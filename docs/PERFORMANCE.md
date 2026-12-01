@@ -119,7 +119,8 @@ directory](#a-sparser-directory-for-small-segments).
 
 ## Real data
 
-`examples/replay.rs` runs the crate over the catalog of the *hashtally*
+`examples/replay.rs` (in the repository, not the published crate, since it
+needs the data below) runs the crate over the catalog of the *hashtally*
 design notes (7 November 2026): 499.4 M postings from 120,329 production
 references, 3.66 M distinct hashes (136 postings per hash on average), and
 the 104 real clips the notes compared with the production ClickHouse query.
@@ -569,7 +570,8 @@ cargo run --release --features mmap --example lifecycle -- 20000 3000 3600000 20
 # Searches beside a writer: refs, postings per ref, hashes, search threads,
 # seconds per policy, references per addition, then the policies.
 cargo run --release --example serve -- 20000 3000 3600000 3 15 1 0.05:8 none
-# A real catalog dumped as raw arrays and its clips (see the example's docs).
+# A real catalog dumped as raw arrays and its clips (see the example's docs;
+# the example is in the repository only).
 cargo run --release --features mmap,simd --example replay -- <snapshot_dir> <fp_dir> <out_dir> [--mmap]
 ```
 

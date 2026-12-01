@@ -1582,9 +1582,8 @@ copies an array that grows where glibc remaps its pages.
 - **Watch** `stats()` (the counters and each segment's size in one
   call: `posting_count`, `live_count`, `heap_bytes`, the segments) and
   search latency percentiles.
-- **Measure on your hardware** with `examples/bench.rs`,
-  `examples/lifecycle.rs` and `examples/replay.rs`
-  ([PERFORMANCE.md](PERFORMANCE.md#reproducing)).
+- **Measure on your hardware** with `examples/bench.rs` and
+  `examples/lifecycle.rs` ([PERFORMANCE.md](PERFORMANCE.md#reproducing)).
 
 ### Sizing
 

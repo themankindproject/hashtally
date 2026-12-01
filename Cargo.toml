@@ -10,7 +10,9 @@ repository   = "https://github.com/themankindproject/hashtally"
 readme       = "README.md"
 keywords     = ["audio", "fingerprint", "inverted-index", "search", "no-std"]
 categories   = ["multimedia::audio", "data-structures", "no-std"]
-include      = ["/src/**", "/examples/**", "/tests/**", "/Cargo.toml", "/README.md", "/docs/**", "/LICENSE", "/CHANGELOG.md"]
+# `examples/replay.rs` needs a catalog dumped as raw arrays and real clips,
+# which a user of the crate does not have, so it stays in the repository.
+include      = ["/src/**", "/examples/**", "/tests/**", "/Cargo.toml", "/README.md", "/docs/**", "/LICENSE", "/CHANGELOG.md", "!/examples/replay.rs"]
 
 [features]
 default = ["std"]
