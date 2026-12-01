@@ -456,6 +456,8 @@ mod tests {
             .into_iter()
             .find(|n| !held.contains(n))
             .expect("a new segment file");
+        // Windows refuses to rewrite a file while a mapping of it is open.
+        drop(store);
         let path = src.join(&new);
         let mut bytes = fs::read(&path).expect("the file");
         let at = bytes.len() / 2;
