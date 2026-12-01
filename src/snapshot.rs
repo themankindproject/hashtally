@@ -58,21 +58,30 @@
 //!
 //! ```text
 //! 0   "AFCT"            4   version u32 = 1
-//! 8   flags u32         12  reserved u32 = 0   (flags bit 0: references coded as gaps)
+//! 8   flags u32         12  removals u32         (flags bit 0: references coded as gaps)
 //! 16  reference_count u64   24  segment_count u64
 //! 32  live bitmap, one bit per id, LSB first, ceil(n / 8) bytes (zero-padded to 8)
 //!     checksum u64 over the header counts and the bitmap bytes
 //!     segment_count segment snapshots, back to back
 //! ```
 //!
-//! A flag or a layout word this version does not know is refused; the
-//! catalog's reserved field is written as zero and ignored on read.
+//! A flag or a layout word this version does not know is refused.
+//!
+//! `removals` records what the catalog knew of its largest segment's
+//! removals when it was written: bit 31 is set in every word this version
+//! writes, bit 30 says the segment may hold postings of removed
+//! references, and bits 0 to 29 count the removals weighed against it
+//! (saturating). Earlier versions write the word as zero and ignore it; a
+//! zero word records nothing, and the segment is then taken to hold the
+//! postings of every removed reference in its range. Of the other
+//! segments nothing is recorded.
 
 use std::io::{Read, Write};
 use std::ops::RangeInclusive;
 use std::sync::{Mutex, PoisonError};
 use std::vec::Vec;
 
+use crate::catalog::Removals;
 use crate::packed::Packed;
 use crate::par::{lock, run_tasks, slots, threads};
 use crate::refs::{self, Layout, RefCoding, Refs};
@@ -1167,7 +1176,8 @@ impl Catalog {
     pub fn write_to<W: Write>(&self, mut w: W) -> std::io::Result<()> {
         let live = self.live_table();
         let (n_refs, n_segments) = (live.len() as u64, self.segment_count() as u64);
-        let fields = (coding_flags(self.ref_coding()), 0);
+        let base = self.removals().next().unwrap_or_default();
+        let fields = (coding_flags(self.ref_coding()), base.0);
         write_header(&mut w, CATALOG_MAGIC, fields, n_refs, n_segments)?;
         let mut ck = checksum_of(fields, n_refs, n_segments);
         let bitmap = live_bitmap(live);
@@ -1219,14 +1229,14 @@ impl Catalog {
 }
 
 fn read_catalog<R: Read>(r: &mut R, check: Check) -> Result<Catalog, SnapshotError> {
-    let (live, n_segments, _, coding) = read_catalog_head(r)?;
+    let (live, n_segments, _, coding, base) = read_catalog_head(r)?;
     let mut segments = Vec::with_capacity(n_segments);
     for _ in 0..n_segments {
         let (seg, ids) = read_segment(r, check)?;
         check_id_space(ids, live.len())?;
         segments.push((seg, ids));
     }
-    Ok(Catalog::from_parts(segments, live, coding))
+    Ok(Catalog::from_parts(segments, live, coding, base))
 }
 
 /// The flags, of a catalog snapshot and of a manifest, that record `coding`
@@ -1266,9 +1276,10 @@ pub(crate) fn live_of_bitmap(bitmap: &[u8], n: usize) -> Vec<bool> {
 }
 
 /// What a catalog snapshot's header holds: the live table, the segment
-/// count, the bytes consumed (where the first segment starts), and how
-/// the catalog stores references.
-type CatalogHead = (Vec<bool>, usize, usize, RefCoding);
+/// count, the bytes consumed (where the first segment starts), how the
+/// catalog stores references, and what it records of the largest
+/// segment's removals.
+type CatalogHead = (Vec<bool>, usize, usize, RefCoding, Removals);
 
 /// The catalog header and liveness bitmap.
 fn read_catalog_head<R: Read>(r: &mut R) -> Result<CatalogHead, SnapshotError> {
@@ -1291,7 +1302,13 @@ fn read_catalog_head<R: Read>(r: &mut R) -> Result<CatalogHead, SnapshotError> {
         return Err(SnapshotError::Checksum);
     }
     let live = live_of_bitmap(&bitmap, n_refs);
-    Ok((live, n_segments as usize, end as usize + 8, coding))
+    Ok((
+        live,
+        n_segments as usize,
+        end as usize + 8,
+        coding,
+        Removals(fields.1),
+    ))
 }
 
 #[cfg(feature = "mmap")]
@@ -1392,7 +1409,7 @@ mod mapped {
     pub(super) fn catalog(path: &Path, check: Check) -> Result<Catalog, SnapshotError> {
         let map = map_file(path, true)?;
         let mut head: &[u8] = &map;
-        let (live, n_segments, mut pos, coding) = read_catalog_head(&mut head)?;
+        let (live, n_segments, mut pos, coding, base) = read_catalog_head(&mut head)?;
         let mut segments = Vec::with_capacity(n_segments);
         for _ in 0..n_segments {
             let (seg, ids, next) = read_segment_at(&map, pos, check)?;
@@ -1401,7 +1418,7 @@ mod mapped {
             pos = next;
         }
         at_end(&map, pos)?;
-        Ok(Catalog::from_parts(segments, live, coding))
+        Ok(Catalog::from_parts(segments, live, coding, base))
     }
 
     /// A file is one snapshot and nothing after it: a shorter snapshot
@@ -1932,7 +1949,12 @@ mod tests {
     #[test]
     fn catalog_reader_rejects_ids_outside_the_id_space() {
         let seg = Segment::from_postings(vec![Posting::new(1, 5, 0)]);
-        let cat = Catalog::from_parts(vec![(seg, Some((5, 5)))], vec![true], RefCoding::Packed);
+        let cat = Catalog::from_parts(
+            vec![(seg, Some((5, 5)))],
+            vec![true],
+            RefCoding::Packed,
+            Removals::default(),
+        );
         let mut bytes = Vec::new();
         cat.write_to(&mut bytes).unwrap();
         assert!(matches!(

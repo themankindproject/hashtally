@@ -217,7 +217,12 @@ impl CatalogStoreBuilder {
                 });
             }
         }
-        let catalog = Catalog::from_files(parts, alloc::vec![true; n], self.coding);
+        let catalog = Catalog::from_files(
+            parts,
+            alloc::vec![true; n],
+            self.coding,
+            crate::catalog::Removals::default(),
+        );
         let mut store =
             CatalogStore::new(&self.dir, catalog, None, self.next_file, self.lock.take());
         store.settings = self.settings;

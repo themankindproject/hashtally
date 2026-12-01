@@ -6,7 +6,20 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+Snapshots and catalog directories stay readable both ways between this
+version and 0.1.x: the one addition is a word that earlier versions write
+as zero and ignore.
+
 ### Fixed
+
+- A catalog loaded from a snapshot or a directory calls for the
+  compactions the catalog saved would. A load took every segment with a
+  removed reference in its range to hold that reference's postings, and
+  counted every such removal against the largest segment. After a full
+  compaction, that called for another full compaction at every restart.
+  The catalog snapshot's reserved header word now records the largest
+  segment's state, and each manifest entry's reserved word that segment's.
+  A zero word, as earlier versions write, is read as before.
 
 - `replica::sync` copies segment files that are read-only at the source.
   A copy took the source's permissions, could not be opened to sync it,

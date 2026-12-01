@@ -8,7 +8,7 @@ use std::fs::{self, File, TryLockError};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::catalog::{MergeParts, NO_FILE, Part};
+use crate::catalog::{MergeParts, NO_FILE, Part, Removals};
 use crate::manifest::{self, LOCK, MANIFEST, Manifest, ManifestEntry};
 use crate::segment::to_file::{Settings, merge_to_file};
 use crate::snapshot::map_segment;
@@ -420,7 +420,7 @@ impl CatalogStore {
     /// The manifest entries of the parts as they stand.
     fn entries(&self) -> io::Result<Vec<ManifestEntry>> {
         let mut entries = Vec::with_capacity(self.catalog.parts().len());
-        for part in self.catalog.parts() {
+        for (part, removals) in self.catalog.parts().iter().zip(self.catalog.removals()) {
             let Some(file) = part.file() else {
                 return Err(io::Error::other("a segment of the catalog has no file"));
             };
@@ -434,6 +434,7 @@ impl CatalogStore {
                 keys: part.segment.key_count() as u64,
                 postings: part.segment.len() as u64,
                 ids: (!part.segment.is_empty()).then_some(part.ids),
+                removals: removals.0,
             });
         }
         Ok(entries)
@@ -525,7 +526,13 @@ fn load(dir: &Path, trusted: bool) -> Result<(Catalog, Manifest), SnapshotError>
         let mut manifest = manifest::read(&bytes)?;
         if let Some(parts) = map_all(dir, &manifest, trusted)? {
             let live = core::mem::take(&mut manifest.live);
-            let catalog = Catalog::from_files(parts, live, manifest.ref_coding);
+            // The first part is the first entry's with postings.
+            let base = manifest
+                .entries
+                .iter()
+                .find(|entry| entry.ids.is_some())
+                .map_or_else(Removals::default, |entry| Removals(entry.removals));
+            let catalog = Catalog::from_files(parts, live, manifest.ref_coding, base);
             return Ok((catalog, manifest));
         }
     }
@@ -578,11 +585,8 @@ fn map_all(
             ));
         }
         let Some(ids) = ids else { continue };
-        // The manifest's reader has checked that the range lies in the id
-        // space.
-        let stale = manifest.live[ids.0 as usize..=ids.1 as usize].contains(&false);
         parts.push(Part {
-            stale,
+            stale: Removals(entry.removals).stale(ids, &manifest.live),
             file: entry.file,
             ..Part::new(segment, ids)
         });
@@ -1630,6 +1634,7 @@ mod tests {
             keys: 0,
             postings: 0,
             ids: None,
+            removals: 0,
         });
         named.next_file = file + 1;
         named.generation += 1;
@@ -1643,6 +1648,76 @@ mod tests {
             assert!(dir.join(&name).exists(), "the file without postings stays");
             assert_eq!(state(store.catalog()), want);
         }
+    }
+
+    /// A directory keeps what its catalog knew of its removals: reopened, it
+    /// calls for the compactions the catalog it was saved from would. A
+    /// manifest whose words record nothing, as earlier versions write it,
+    /// is read as they read it.
+    #[test]
+    fn a_reopened_catalog_weighs_removals_as_it_was_saved() {
+        use crate::{Compaction, CompactionPolicy};
+        let mut rng = Rng(0x5EED_0F0F);
+        let scratch = TempDir::new("removals");
+        let dir = scratch.0.join("store");
+        let policy = CompactionPolicy::default();
+        let reopen = |store: CatalogStore| {
+            drop(store);
+            CatalogStore::open(&dir).expect("the directory opens")
+        };
+        let mut store = small_store(&dir, &mut rng, 100, 300);
+        store.compact().expect("a compaction");
+        // Removed from the middle of the range, so compacting them away
+        // leaves the range as it was.
+        for id in 10..30 {
+            assert!(store.remove(id));
+        }
+        assert_eq!(
+            store.catalog().compaction_due(&policy),
+            Some(Compaction::Full)
+        );
+        store.compact().expect("a compaction");
+        store.save().expect("a save");
+        let mut store = reopen(store);
+        assert_eq!(
+            store.catalog().compaction_due(&policy),
+            None,
+            "nothing to drop"
+        );
+        // Five removals are 5 % of the 100 ids; the sixth passes it.
+        for id in 40..45 {
+            assert!(store.remove(id));
+            store.save().expect("a save");
+            store = reopen(store);
+            assert_eq!(store.catalog().compaction_due(&policy), None, "{id}");
+        }
+        assert!(store.remove(45));
+        store.save().expect("a save");
+        store = reopen(store);
+        assert_eq!(
+            store.catalog().compaction_due(&policy),
+            Some(Compaction::Full)
+        );
+        store.compact().expect("a compaction");
+        store.save().expect("a save");
+        let store = reopen(store);
+        assert_eq!(store.catalog().compaction_due(&policy), None);
+        drop(store);
+
+        // Words that record nothing: every removal in the range counts.
+        let bytes = std::fs::read(dir.join(MANIFEST)).expect("the manifest");
+        let mut unknown = manifest::read(&bytes).expect("the manifest reads");
+        for entry in &mut unknown.entries {
+            entry.removals = 0;
+        }
+        let mut out = Vec::new();
+        unknown.write(&mut out).expect("the manifest is written");
+        std::fs::write(dir.join(MANIFEST), out).expect("the manifest is replaced");
+        let store = CatalogStore::open(&dir).expect("the directory opens");
+        assert_eq!(
+            store.catalog().compaction_due(&policy),
+            Some(Compaction::Full)
+        );
     }
 
     /// A directory that does not exist has no catalog; a store created in

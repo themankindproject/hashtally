@@ -2397,6 +2397,7 @@ mod tests {
             vec![(Segment::from_postings(rows), Some((0, 9)))],
             vec![true; 10],
             crate::RefCoding::Packed,
+            crate::catalog::Removals::default(),
         );
         let mut healthy = Catalog::new();
         for _ in 0..10 {

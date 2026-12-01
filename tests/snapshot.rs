@@ -462,12 +462,12 @@ type Fingerprint = (usize, u64);
 const GOLDEN: [(RefCoding, Fingerprint, Fingerprint); 2] = [
     (
         RefCoding::Packed,
-        (96_960, 1_463_847_483_902_720_414),
+        (96_960, 10_744_184_903_463_216_290),
         (32_096, 8_595_667_794_029_778_045),
     ),
     (
         RefCoding::Gaps,
-        (141_368, 15_643_221_215_204_798_549),
+        (141_368, 340_112_865_334_995_590),
         (48_912, 11_881_422_705_215_068_046),
     ),
 ];
@@ -481,8 +481,9 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 /// The format is a contract with the files already written: a fixed
 /// catalog and a fixed segment must keep producing the same bytes. A
-/// deliberate format change gets a new version number and new constants
-/// here.
+/// deliberate change gets new constants here, and a new version number
+/// unless readers of the version before read the new bytes as they did
+/// (as with the catalog's removals word, which they ignore).
 #[test]
 fn snapshot_bytes_are_stable() {
     for (coding, catalog, segment) in GOLDEN {

@@ -228,6 +228,68 @@ pub(crate) struct Part {
 #[cfg(feature = "mmap")]
 pub(crate) const NO_FILE: u32 = u32::MAX;
 
+/// What a saved catalog records of a segment's removals, in a word that
+/// earlier versions write as zero and ignore on read: whether the segment
+/// may hold postings of removed references and, for the largest, how many
+/// removals count against it since it last held none (what
+/// [`Catalog::compaction_due`] weighs). A zero word records nothing, and
+/// the segment is then taken to hold the postings of every removed
+/// reference in its range, as earlier versions take every segment.
+///
+/// What a load takes from the word only narrows that guess: a segment
+/// with no removed reference in its range is clean whatever the word says,
+/// and a count is never more than the removed references in the range. So
+/// a damaged word can only delay or hasten a compaction; searches skip
+/// removed references either way.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Removals(pub(crate) u32);
+
+#[cfg(feature = "std")]
+impl Removals {
+    /// Set in every word this version writes.
+    const KNOWN: u32 = 1 << 31;
+    /// The segment may hold postings of removed references.
+    const STALE: u32 = 1 << 30;
+    /// The removals counted against the largest segment, saturating.
+    const COUNT: u32 = Self::STALE - 1;
+
+    fn of(stale: bool, counted: usize) -> Self {
+        if stale {
+            let count = u32::try_from(counted).map_or(Self::COUNT, |n| n.min(Self::COUNT));
+            Self(Self::KNOWN | Self::STALE | count)
+        } else {
+            Self(Self::KNOWN)
+        }
+    }
+
+    /// Whether a segment over `ids` may hold postings of removed
+    /// references, as far as `live` and this word tell.
+    pub(crate) fn stale(self, ids: (u32, u32), live: &[bool]) -> bool {
+        // An id outside the id space counts as removed; the readers refuse
+        // such a segment anyway.
+        let removed = live
+            .get(ids.0 as usize..=ids.1 as usize)
+            .is_none_or(|range| range.contains(&false));
+        removed && (self.0 & Self::KNOWN == 0 || self.0 & Self::STALE != 0)
+    }
+
+    /// The removals counted against a stale largest segment over `ids`:
+    /// the count recorded, but never more than the removed references in
+    /// its range, which stand in when none is.
+    fn counted(self, ids: (u32, u32), live: &[bool]) -> usize {
+        let in_range = live
+            .get(ids.0 as usize..=ids.1 as usize)
+            .map_or(0, |range| range.iter().filter(|&&l| !l).count());
+        let recorded = (self.0 & Self::COUNT) as usize;
+        if self.0 & Self::KNOWN != 0 && recorded > 0 {
+            recorded.min(in_range)
+        } else {
+            in_range
+        }
+    }
+}
+
 impl Part {
     /// A part whose references all lie in `ids` and are all live.
     pub(crate) fn new(segment: Segment, ids: (u32, u32)) -> Self {
@@ -316,37 +378,46 @@ impl Catalog {
     }
 
     /// Assemble from validated parts (snapshot reader): each segment with
-    /// the smallest and largest reference it holds, if it holds any.
+    /// the smallest and largest reference it holds, if it holds any, and
+    /// what the snapshot records of the largest segment's removals; it
+    /// records nothing of the others'.
     #[cfg(feature = "std")]
     pub(crate) fn from_parts(
         segments: Vec<(Segment, Option<(u32, u32)>)>,
         live: Vec<bool>,
         coding: RefCoding,
+        base: Removals,
     ) -> Self {
         let parts: Vec<Part> = segments
             .into_iter()
-            .filter_map(|(segment, ids)| {
-                let ids = ids?;
-                // Stale if any id in its range was removed (or lies outside
-                // the id space, which the reader refuses anyway).
-                let stale = live
-                    .get(ids.0 as usize..=ids.1 as usize)
-                    .is_none_or(|range| range.contains(&false));
-                Some(Part {
-                    stale,
-                    ..Part::new(segment, ids)
-                })
+            .filter_map(|(segment, ids)| Some(Part::new(segment, ids?)))
+            .enumerate()
+            .map(|(i, part)| {
+                let removals = if i == 0 { base } else { Removals::default() };
+                Part {
+                    stale: removals.stale(part.ids, &live),
+                    ..part
+                }
             })
             .collect();
-        Self::from_files(parts, live, coding)
+        Self::from_files(parts, live, coding, base)
     }
 
     /// Assemble from parts already validated: segments with the file they
-    /// came from if any, and the liveness table they share.
+    /// came from if any, and the liveness table they share. `base` is what
+    /// was recorded of the first part's removals.
     #[cfg(feature = "std")]
-    pub(crate) fn from_files(parts: Vec<Part>, live: Vec<bool>, coding: RefCoding) -> Self {
+    pub(crate) fn from_files(
+        parts: Vec<Part>,
+        live: Vec<bool>,
+        coding: RefCoding,
+        base: Removals,
+    ) -> Self {
         let live_count = live.iter().filter(|&&l| l).count();
-        let base_removed = base_removed_of(&parts, &live);
+        let base_removed = parts
+            .first()
+            .filter(|part| part.stale)
+            .map_or(0, |part| base.counted(part.ids, &live));
         Self {
             parts,
             live,
@@ -641,6 +712,15 @@ impl Catalog {
             + self.live.capacity()
     }
 
+    /// What a save records of each segment's removals, in segment order.
+    #[cfg(feature = "std")]
+    pub(crate) fn removals(&self) -> impl Iterator<Item = Removals> + '_ {
+        self.parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| Removals::of(part.stale, if i == 0 { self.base_removed } else { 0 }))
+    }
+
     /// The catalog's counters and each segment's shape, in one call: what a
     /// server exports as metrics after each change.
     ///
@@ -725,17 +805,6 @@ impl Catalog {
     pub(crate) fn compact_of<M: MergeParts>(&mut self, merges: &mut M) -> Result<(), M::Error> {
         merge_from(&mut self.parts, 0, &self.live, self.coding, merges)
     }
-}
-
-/// The references removed from the id range of `parts[0]`, the largest
-/// segment, if it may still hold their postings: one pass over its range
-/// of the liveness table, when a catalog is loaded.
-#[cfg(feature = "std")]
-fn base_removed_of(parts: &[Part], live: &[bool]) -> usize {
-    parts.first().filter(|base| base.stale).map_or(0, |base| {
-        live.get(base.ids.0 as usize..=base.ids.1 as usize)
-            .map_or(0, |range| range.iter().filter(|&&l| !l).count())
-    })
 }
 
 impl fmt::Debug for Catalog {
@@ -970,6 +1039,38 @@ mod tests {
         assert_eq!(cat.compaction_due(&policy), Some(Compaction::Deltas));
         cat.compact_deltas();
         assert_eq!(cat.compaction_due(&policy), None);
+    }
+
+    /// A snapshot keeps what the catalog knew of its largest segment's
+    /// removals: read back, it calls for the compactions the catalog would.
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_snapshot_keeps_the_removals_of_its_largest_segment() {
+        let policy = CompactionPolicy::default();
+        let round_trip = |cat: &Catalog| {
+            let mut bytes = Vec::new();
+            cat.write_to(&mut bytes).expect("a snapshot");
+            Catalog::read_from(bytes.as_slice()).expect("it reads")
+        };
+        let mut cat = Catalog::new();
+        for i in 0..100 {
+            cat.add(rows(i, 20));
+        }
+        cat.compact();
+        for id in 10..30 {
+            assert!(cat.remove(id));
+        }
+        cat.compact();
+        let mut cat = round_trip(&cat);
+        assert_eq!(cat.compaction_due(&policy), None, "nothing to drop");
+        for id in 40..45 {
+            assert!(cat.remove(id));
+            cat = round_trip(&cat);
+            assert_eq!(cat.compaction_due(&policy), None, "{id}");
+        }
+        assert!(cat.remove(45));
+        let cat = round_trip(&cat);
+        assert_eq!(cat.compaction_due(&policy), Some(Compaction::Full));
     }
 
     /// A policy of no deltas allows one: a single delta with nothing to
@@ -1318,6 +1419,7 @@ mod tests {
             alloc::vec![(Segment::from_postings(rows), Some((0, 9)))],
             live,
             RefCoding::Packed,
+            Removals::default(),
         );
         let postings = catalog.posting_count();
         for compaction in [Catalog::compact, Catalog::compact_deltas] {

@@ -621,7 +621,9 @@ instructions:
 `delta_share` of the largest segment's postings (5 % by default) or more
 than `removed_share` of its id range has been removed since it was last
 clean (5 %), and `Compaction::Deltas` once there are more than `deltas`
-deltas (8). It costs a few comparisons, so ask after every change.
+deltas (8). It costs a few comparisons, so ask after every change. A
+snapshot and a catalog directory keep what it weighs, so a catalog loaded
+again calls for what the one saved would have.
 
 - The default keeps searches within about a third of a compacted
   catalog's cost. A tighter `delta_share` keeps them closer at the cost
@@ -1058,7 +1060,7 @@ Segment snapshot
 
 Catalog snapshot
 0   "AFCT"            4   version u32 = 1
-8   flags u32         12  reserved u32 = 0   (flags bit 0: the catalog codes references as gaps)
+8   flags u32         12  removals u32       (flags bit 0: the catalog codes references as gaps)
 16  reference_count u64   24  segment_count u64
 32  live bitmap, one bit per id, LSB first              (zero-padded to 8)
     checksum u64
@@ -1109,8 +1111,14 @@ multiplicity. Each run is sorted by
 reference, so its first and last posting bound the segment's range.
 
 A flag or a layout word this version does not know is refused as
-`Corrupt`; the catalog's reserved field is written as zero and ignored
-on read. The directory is not stored; it is rebuilt from the keys and the
+`Corrupt`. `removals` is what the catalog knew of its largest segment's
+removals, so that a catalog read back calls for the compactions it would
+have: bit 31 is set in every word this version writes, bit 30 says the
+segment may hold postings of removed references, and bits 0 to 29 count
+the removals weighed against it. Earlier versions write the word as
+zero and ignore it; a zero word records nothing, and the segment is then
+taken to hold the postings of every removed reference in its range. The
+directory is not stored; it is rebuilt from the keys and the
 multiplicities on load (0.05 s on the real catalog).
 
 ### A catalog in a directory
@@ -1173,10 +1181,15 @@ The layout:
     checksum u64
 ```
 
-Each entry is the segment's file id (`u32`), a reserved word, its length
-in bytes, its key count, its posting count and its reference range. A
-load checks every file against its entry, so a segment that does not match
-its manifest is `SnapshotError::Corrupt` rather than a wrong catalog.
+Each entry is the segment's file id (`u32`), its removals word (as a
+catalog snapshot's, for each segment), its length in bytes, its key
+count, its posting count and its reference range. A load checks every
+file against its entry, so a segment that does not match its manifest is
+`SnapshotError::Corrupt` rather than a wrong catalog. The removals word
+is outside the checksum, as earlier versions write it as zero and
+compute the sum without it; a load takes from it only what narrows the
+guess those versions make, so a damaged word can delay or hasten a
+compaction and nothing else.
 
 **`save` is the durable point.** It writes every segment that has no file
 to `seg-<id>.tmp`, syncs it and renames it to `.afs`; then writes

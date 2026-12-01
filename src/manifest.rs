@@ -18,10 +18,22 @@
 //!     checksum u64
 //! ```
 //!
-//! An entry is the segment's file id (`u32`), a reserved word, its length
-//! in bytes (`u64`), its key count (`u64`), its posting count (`u64`) and
-//! its reference range (`min u32`, `max u32`, both zero without postings):
-//! what a load checks the file against before it trusts a mapping of it.
+//! An entry is the segment's file id (`u32`), its removals (`u32`), its
+//! length in bytes (`u64`), its key count (`u64`), its posting count
+//! (`u64`) and its reference range (`min u32`, `max u32`, both zero
+//! without postings): what a load checks the file against before it trusts
+//! a mapping of it.
+//!
+//! The removals word records what the catalog knew of the segment's
+//! removals when it was saved: bit 31 is set in every word this version
+//! writes, bit 30 says the segment may hold postings of removed
+//! references, and for the first segment bits 0 to 29 count the removals
+//! weighed against it (saturating). Earlier versions write the word as
+//! zero and ignore it, and so does the checksum, which they compute: a
+//! zero word records nothing, and the segment is then taken to hold the
+//! postings of every removed reference in its range. What a load takes
+//! from the word only narrows that, so a damaged one can delay or hasten
+//! a compaction and nothing else.
 //!
 //! A flag this version does not know is refused. The checksum folds the
 //! header words (the flags with `next_file`), the bitmap bytes as little-endian
@@ -81,6 +93,9 @@ pub struct ManifestEntry {
     /// Smallest and largest reference of the segment, or `None` without
     /// postings.
     pub(super) ids: Option<(u32, u32)>,
+    /// What the catalog knew of the segment's removals (see the module
+    /// docs).
+    pub(super) removals: u32,
 }
 
 /// The manifest of a catalog directory: which segment files make the
@@ -216,7 +231,7 @@ impl Manifest {
         for entry in &self.entries {
             let (min, max) = entry.ids.unwrap_or((0, 0));
             w.write_all(&entry.file.to_le_bytes())?;
-            w.write_all(&0u32.to_le_bytes())?;
+            w.write_all(&entry.removals.to_le_bytes())?;
             for word in [entry.bytes, entry.keys, entry.postings] {
                 ck.word(word);
                 w.write_all(&word.to_le_bytes())?;
@@ -392,6 +407,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<Manifest, SnapshotError> {
     for entry in body.as_chunks::<ENTRY>().0 {
         let word = |at: usize| u64::from_le_bytes(entry[at..at + 8].try_into().expect("8 bytes"));
         let file = u32::from_le_bytes(entry[0..4].try_into().expect("4 bytes"));
+        let removals = u32::from_le_bytes(entry[4..8].try_into().expect("4 bytes"));
         let (bytes, keys, postings) = (word(8), word(16), word(24));
         let min = u32::from_le_bytes(entry[32..36].try_into().expect("4 bytes"));
         let max = u32::from_le_bytes(entry[36..40].try_into().expect("4 bytes"));
@@ -417,6 +433,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<Manifest, SnapshotError> {
             keys,
             postings,
             ids: (postings > 0).then_some((min, max)),
+            removals,
         });
     }
     let stored = bytes.get(end..end + 8).ok_or(SnapshotError::Truncated)?;
@@ -458,6 +475,7 @@ mod tests {
                     keys: 10,
                     postings: 50,
                     ids: Some((0, 4)),
+                    removals: 0,
                 },
                 ManifestEntry {
                     file: 8,
@@ -465,6 +483,7 @@ mod tests {
                     keys: 0,
                     postings: 0,
                     ids: None,
+                    removals: 0,
                 },
             ],
         }
