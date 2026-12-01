@@ -4,7 +4,7 @@ use core::fmt;
 
 use crate::packed::Packed;
 use crate::refs::{Coded, Run as CodedRun};
-use crate::simd::{self, Decoder, LANES, Pass};
+use crate::simd::{self, Decoder, LANES, Pass, Scalar};
 use crate::{Catalog, Query, SearchError, Segment};
 
 /// Bounds and statistics parameters for a search.
@@ -54,8 +54,8 @@ pub struct SearchOptions {
     /// Threads one search may run on (`std`): a search that reads many
     /// postings counts them on up to this many threads, at most the
     /// hardware's, the calling thread among them. Results do not depend on
-    /// it. Each thread beyond the first keeps buffers of its own in the
-    /// [`Scratch`], as large as a scratch's on one thread. Default 1, which
+    /// it. Each thread beyond the first keeps counters of its own in the
+    /// [`Scratch`], four bytes per reference id. Default 1, which
     /// suits a server that already runs a search per core. Without `std`
     /// every search runs on the calling thread.
     pub threads: usize,
@@ -366,6 +366,17 @@ impl Scratch {
     }
 
     fn fit(&mut self, n_refs: usize) {
+        self.fit_counters(n_refs);
+        if self.survivor_bits.len() < n_refs.div_ceil(64) {
+            self.survivor_bits.resize(n_refs.div_ceil(64), 0);
+        }
+    }
+
+    /// Size the counters and their marks for `n_refs` references, and
+    /// clean them if a search panicked: all a thread of a parallel search
+    /// counts into, without the survivor bits only the caller's scratch
+    /// uses.
+    fn fit_counters(&mut self, n_refs: usize) {
         if self.dirty {
             self.totals.fill(0);
             self.touched.fill(0);
@@ -382,7 +393,6 @@ impl Scratch {
                 self.totals.resize(n_refs, 0);
             }
             self.touched.resize(n_refs.div_ceil(SCAN_BLOCK), 0);
-            self.survivor_bits.resize(n_refs.div_ceil(64), 0);
         }
     }
 }
@@ -429,10 +439,11 @@ fn vote_count(survivor_totals: &[u32], options: &SearchOptions) -> Result<usize,
 fn scatter_phase(
     segments: &[&Segment],
     query: &Query,
-    fanout: Option<usize>,
+    options: &SearchOptions,
     scratch: &mut Scratch,
     n_votes: usize,
 ) {
+    let fanout = options.fanout;
     let Scratch {
         totals,
         survivor_bits,
@@ -458,9 +469,16 @@ fn scatter_phase(
     }
     // The scatter writes every slot of `votes[..n_votes]` exactly once
     // (the cursors end at the slice ends), so stale contents need no zero
-    // fill; only grow when a search needs more.
+    // fill; only grow when a search needs more. Growth doubles, as a
+    // vector's would, but stops at what `max_votes` allows, and goes to a
+    // fresh buffer after the old one is freed: its contents are dead, so
+    // nothing is copied and the two are never held at once.
     if votes.len() < n_votes {
-        votes.resize(n_votes, (0, 0));
+        let grown = n_votes
+            .max(votes.len().saturating_mul(2))
+            .min(options.max_votes.max(n_votes));
+        *votes = Vec::new();
+        votes.resize(grown, (0, 0));
     }
     let votes = &mut votes[..n_votes];
     cursor.clear();
@@ -538,6 +556,10 @@ const SCAN_BLOCK: usize = 64;
 /// so the lookups are independent: each batch's slots are loaded while the
 /// batch before it resolves. Hashes the query kept no times for cast no
 /// votes and are not located.
+///
+/// Kept out of line, as the other phases are: the lookup loops then
+/// compile the same whatever the search around them does.
+#[inline(never)]
 fn locate(segments: &[&Segment], query: &Query, runs: &mut Vec<RunLoc>) {
     runs.clear();
     // A hash keeps no times only when the cap is zero, and then none does.
@@ -690,7 +712,7 @@ fn for_each_run(segments: &[&Segment], runs: &[RunLoc], visit: impl FnMut(CodedR
 /// `fanout` entries before it have its reference: a count of the streak
 /// so far answers that without a second read of the run.
 macro_rules! count_run {
-    ($fanout:expr, $totals:expr, $marks:expr, $each:expr) => {{
+    ($decoder:expr, $fanout:expr, $totals:expr, $marks:expr, $each:expr) => {{
         let fanout: Option<usize> = $fanout;
         // The largest multiplicity that proves no reference of a run
         // reaches the fanout. A saturated multiplicity is only a lower
@@ -705,12 +727,19 @@ macro_rules! count_run {
                 // Unlike the first reference, so the first entry starts a
                 // streak.
                 let (mut last, mut streak) = (!run.first(), 0usize);
-                run.for_each(|r| {
-                    streak = if r == last { streak + 1 } else { 0 };
-                    last = r;
-                    $totals[r as usize] += qc * u32::from(streak < f);
-                    M::mark(&mut *$marks, r);
-                });
+                run.for_each_in(
+                    $decoder,
+                    // Forced in, as the plain pass's closure is: outside
+                    // the function that enabled the kernel's instructions
+                    // a block costs calls.
+                    #[inline(always)]
+                    |_, r| {
+                        streak = if r == last { streak + 1 } else { 0 };
+                        last = r;
+                        $totals[r as usize] += qc * u32::from(streak < f);
+                        M::mark(&mut *$marks, r);
+                    },
+                );
             }
             None => each(run, qc, &mut *$totals, &mut *$marks),
         }
@@ -763,7 +792,7 @@ impl<M: Marks> Pass for CountPlain<'_, M> {
             segments,
             runs,
             simd::WINDOW - 1,
-            count_run!(fanout, totals, marks, each)
+            count_run!(decoder, fanout, totals, marks, each)
         );
     }
 }
@@ -783,7 +812,11 @@ fn count_plain<M: Marks>(
             M::mark(marks, r);
         });
     };
-    for_each_run(segments, runs, count_run!(fanout, totals, marks, each));
+    for_each_run(
+        segments,
+        runs,
+        count_run!(Scalar, fanout, totals, marks, each),
+    );
 }
 
 /// Count every run straight into the counters, saturating at `u32::MAX`
@@ -1162,14 +1195,19 @@ impl Catalog {
         // small vector is the only per-search allocation beyond the scratch.
         let segments: Vec<&Segment> = self.segments().collect();
         let segments: &[&Segment] = &segments;
-        scratch.fit(self.reference_count());
         locate(segments, query, &mut scratch.runs);
+        // No hash of the query is in the catalog: no counter would be
+        // written, so none is sized or scanned.
+        if scratch.runs.is_empty() {
+            return Ok(());
+        }
+        scratch.fit(self.reference_count());
         self.count_phase(segments, options, scratch)?;
         if scratch.survivors.is_empty() {
             return Ok(());
         }
         let n_votes = vote_count(&scratch.survivor_totals, options)?;
-        scatter_phase(segments, query, fanout, scratch, n_votes);
+        scatter_phase(segments, query, options, scratch, n_votes);
         for (sv, &r) in scratch.survivors.iter().enumerate() {
             let slot = scratch.slots[sv]..scratch.slots[sv + 1];
             bins_of(&mut scratch.votes[slot], &mut scratch.bins);
@@ -1261,12 +1299,14 @@ impl Catalog {
     /// threads.
     ///
     /// The runs are cut into one share per thread of about equal postings,
-    /// and each thread counts its share with the totals pass of a search on
-    /// one thread into counters of its own, marking the blocks it writes.
-    /// The calling thread then adds the marked blocks into the scratch's
-    /// counters, saturating so that an overflow is caught as it is on one
-    /// thread, and the survivor scan reads the marked blocks. A run is never
-    /// cut, so no thread looks anything up to split the work.
+    /// and each share is counted with the totals pass of a search on one
+    /// thread, marking the blocks it writes: the first share into the
+    /// scratch's own counters, every other into the counters of a worker
+    /// scratch. The calling thread then adds the workers' marked blocks into
+    /// the scratch's counters, saturating so that an overflow is caught as
+    /// it is on one thread, and the survivor scan reads the marked blocks.
+    /// A run is never cut, so no thread looks anything up to split the
+    /// work.
     #[cfg(feature = "std")]
     fn count_parallel(
         &self,
@@ -1277,15 +1317,24 @@ impl Catalog {
         floor: u32,
     ) -> Result<(), SearchError> {
         use crate::par::{lock, run_tasks};
+        use std::sync::Mutex;
         let n_refs = self.reference_count();
         let n_blocks = n_refs.div_ceil(SCAN_BLOCK);
-        while scratch.workers.len() < threads {
-            scratch
-                .workers
-                .push(std::sync::Mutex::new(Scratch::default()));
+        while scratch.workers.len() < threads - 1 {
+            scratch.workers.push(Mutex::new(Scratch::default()));
         }
+        let Scratch {
+            totals,
+            touched,
+            runs,
+            survivors,
+            survivor_totals,
+            dirty,
+            workers,
+            ..
+        } = scratch;
         // Share `t` is `runs[cuts[t]..cuts[t + 1]]`.
-        let runs: &[RunLoc] = &scratch.runs;
+        let runs: &[RunLoc] = runs;
         let total = postings_of(runs);
         let mut cuts = Vec::with_capacity(threads + 1);
         cuts.push(0);
@@ -1299,11 +1348,23 @@ impl Catalog {
         while cuts.len() <= threads {
             cuts.push(runs.len());
         }
-        let workers = &scratch.workers[..threads];
+        let workers = &workers[..threads - 1];
+        *dirty = true;
+        // The scratch's own counters, for whichever thread takes share 0.
+        let own = Mutex::new(Some(Counters::<MarkBlocks> {
+            totals: &mut totals[..n_refs],
+            marks: &mut touched[..n_blocks],
+        }));
         run_tasks(threads, threads, |t| {
-            let mut worker = lock(&workers[t]);
+            let share = &runs[cuts[t]..cuts[t + 1]];
+            if t == 0 {
+                let counters = lock(&own).take().expect("share 0 is counted once");
+                totals_pass(counters, segments, fanout, share);
+                return;
+            }
+            let mut worker = lock(&workers[t - 1]);
             let worker = &mut *worker;
-            worker.fit(n_refs);
+            worker.fit_counters(n_refs);
             worker.dirty = true;
             totals_pass(
                 Counters::<MarkBlocks> {
@@ -1312,21 +1373,11 @@ impl Catalog {
                 },
                 segments,
                 fanout,
-                &runs[cuts[t]..cuts[t + 1]],
+                share,
             );
         });
-        let Scratch {
-            totals,
-            touched,
-            survivors,
-            survivor_totals,
-            dirty,
-            workers,
-            ..
-        } = scratch;
         let (totals, touched) = (&mut totals[..n_refs], &mut touched[..n_blocks]);
-        *dirty = true;
-        for worker in &workers[..threads] {
+        for worker in workers {
             let mut worker = lock(worker);
             let Scratch {
                 totals: theirs,
@@ -1334,17 +1385,27 @@ impl Catalog {
                 dirty: their_dirty,
                 ..
             } = &mut *worker;
-            for (b, mark) in marked[..n_blocks].iter_mut().enumerate() {
-                if *mark == 0 {
+            // Eight marks to a word, read as in `take_touched`: a zero word
+            // passes over eight blocks.
+            let marked = &mut marked[..n_blocks];
+            let whole = n_blocks / 8 * 8;
+            let (words, rest) = marked.split_at_mut(whole);
+            for (w, word) in words.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let mut set = u64::from_le_bytes(*word);
+                if set == 0 {
                     continue;
                 }
-                *mark = 0;
-                touched[b] = 1;
-                let lo = b * SCAN_BLOCK;
-                let hi = (lo + SCAN_BLOCK).min(n_refs);
-                for (sum, count) in totals[lo..hi].iter_mut().zip(&mut theirs[lo..hi]) {
-                    *sum = sum.saturating_add(*count);
-                    *count = 0;
+                *word = [0; 8];
+                while set != 0 {
+                    let bit = set.trailing_zeros() as usize;
+                    set &= set - 1;
+                    add_block(w * 8 + bit / 8, totals, touched, theirs);
+                }
+            }
+            for (i, mark) in rest.iter_mut().enumerate() {
+                if *mark != 0 {
+                    *mark = 0;
+                    add_block(whole + i, totals, touched, theirs);
                 }
             }
             *their_dirty = false;
@@ -1480,6 +1541,19 @@ impl Catalog {
                 }
             }
         }
+    }
+}
+
+/// Add block `b` of a worker's counters (`theirs`) into `totals`,
+/// saturating, mark it in `touched`, and zero it in `theirs`.
+#[cfg(feature = "std")]
+fn add_block(b: usize, totals: &mut [u32], touched: &mut [u8], theirs: &mut [u32]) {
+    touched[b] = 1;
+    let lo = b * SCAN_BLOCK;
+    let hi = (lo + SCAN_BLOCK).min(totals.len());
+    for (sum, count) in totals[lo..hi].iter_mut().zip(&mut theirs[lo..hi]) {
+        *sum = sum.saturating_add(*count);
+        *count = 0;
     }
 }
 

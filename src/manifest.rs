@@ -182,7 +182,12 @@ impl Manifest {
     /// catalog saved.
     #[must_use]
     pub fn posting_count(&self) -> u64 {
-        self.entries.iter().map(|e| e.postings).sum()
+        // Saturating: the counts are only checked against the segment
+        // files when a catalog is loaded, and a manifest read on its own
+        // may hold any.
+        self.entries
+            .iter()
+            .fold(0u64, |n, e| n.saturating_add(e.postings))
     }
 
     /// Write the manifest.
@@ -313,7 +318,6 @@ pub(super) fn generation(head: &[u8; GENERATION_END]) -> Option<u64> {
     (magic == MAGIC).then(|| u64::from_le_bytes(rest[4..].try_into().expect("8 bytes")))
 }
 
-/// Read a manifest from `bytes`, the whole file's contents.
 /// Refuse file ids a store did not give: a store gives each file the next
 /// id and never reuses one, so an id at or past the next is not one of its
 /// own, and one file named twice would be mapped twice and its postings
@@ -332,6 +336,7 @@ fn check_files(entries: &[ManifestEntry], next_file: u32) -> Result<(), Snapshot
     Ok(())
 }
 
+/// Read a manifest from `bytes`, the whole file's contents.
 pub(super) fn read(bytes: &[u8]) -> Result<Manifest, SnapshotError> {
     let head = bytes.get(..HEADER).ok_or(SnapshotError::Truncated)?;
     if head[..4] != *MAGIC {

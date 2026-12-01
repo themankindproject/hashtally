@@ -1,6 +1,7 @@
 //! A bulk build into a catalog directory in bounded memory.
 
 use alloc::vec::Vec;
+use core::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -47,7 +48,6 @@ type KeepAll = fn(u32) -> bool;
 /// bytes per distinct hash of each, beside the pieces in flight. Neither
 /// grows with the number of postings.
 #[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
-#[derive(Debug)]
 pub struct CatalogStoreBuilder {
     dir: PathBuf,
     rows: Vec<Posting>,
@@ -62,6 +62,20 @@ pub struct CatalogStoreBuilder {
     faults: Faults,
     /// The directory's lock, handed to the store `finish` returns.
     lock: Option<std::fs::File>,
+}
+
+impl fmt::Debug for CatalogStoreBuilder {
+    /// The rows held are counted rather than listed: up to a chunk of them.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CatalogStoreBuilder")
+            .field("dir", &self.dir)
+            .field("references", &self.next)
+            .field("rows", &self.rows.len())
+            .field("chunk", &self.chunk)
+            .field("chunks", &self.chunks)
+            .field("ref_coding", &self.coding)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CatalogStore {
@@ -122,11 +136,13 @@ impl CatalogStoreBuilder {
         let id = self.next;
         assert!(id < u32::MAX, "reference ids exhausted");
         self.next = id + 1;
-        if self.rows.capacity() == 0 {
-            // A chunk's rows and the slack of the reference that ends it,
-            // so that the rows do not grow to twice a chunk by doubling.
-            self.rows
-                .reserve_exact(self.chunk.saturating_add(self.chunk / 8).min(1 << 30));
+        // A chunk's rows and the slack of the reference that ends it, so
+        // that the rows do not grow to twice a chunk by doubling: reserved
+        // once the rows are an eighth of a chunk, so a small build takes
+        // only what it adds.
+        let full = self.chunk.saturating_add(self.chunk / 8).min(1 << 30);
+        if self.rows.capacity() < full && self.rows.len() >= self.chunk / 8 {
+            self.rows.reserve_exact(full - self.rows.len());
         }
         self.rows
             .extend(rows.into_iter().map(|(hash, time)| Posting {

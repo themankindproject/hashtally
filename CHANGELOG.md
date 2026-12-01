@@ -4,6 +4,66 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- `replica::sync` copies segment files that are read-only at the source.
+  A copy took the source's permissions, could not be opened to sync it,
+  and the sync failed with `PermissionDenied`.
+- `replica::sync` and a store's first save sync the directory's parent,
+  so a crash cannot lose a directory just created along with its catalog.
+- Opening a catalog directory keeps the file of a segment without
+  postings that its manifest names. Opening removed it while the manifest
+  on disk still named it, and the next open failed on the missing file.
+- A segment that a compaction leaves records the range of the references
+  it holds, not the range of the segments merged into it. The wider range
+  showed in `SegmentStats::references`, and a removal inside it of a
+  reference held elsewhere marked the segment as holding removed postings.
+- `CompactionPolicy { deltas: 0, .. }` allows one delta, as `1` does.
+  `compaction_due` asked for a delta compaction even when the only delta
+  had nothing to drop. That compaction changes nothing, so the policy
+  asked for it again after every one.
+- `Catalog::from_segment` refuses a segment that holds the id
+  `u32::MAX` with the panic its documentation describes, before it
+  allocates an id space one past it.
+- A save whose manifest generation would pass `u64::MAX` is an error
+  rather than a wrap, and `Manifest::posting_count` saturates.
+- On 32-bit targets, a packed array whose bit count wraps `usize` panics
+  rather than writing a short array; the cut points of a parallel
+  directory scan and the piece size of a parallel sort no longer overflow.
+- `examples/serve.rs` defaults to the policy `0.05:8`, the library's
+  default and the one its documentation describes.
+
+### Changed
+
+- A merge appends runs of one hash whose references follow one another,
+  each run's above those of the run before it, as a delta's new ids do.
+  Packed references are copied as they are, not decoded into a union and
+  coded again. An in-memory compaction of six segments (60.9 M postings)
+  takes 22.6 % fewer instructions on one thread, and 12 % less time on one
+  thread and 10 % less on eight (medians, alternating rounds).
+- `Catalog::add` sorts a reference's rows with a radix sort, and packed
+  arrays are appended in place: 600 single additions take 5.2 % fewer
+  instructions.
+- Searches take 0.5 to 2.4 % fewer instructions. The directory lookup is
+  compiled on its own, a query none of whose hashes the catalog holds
+  returns before the counters are sized, and a capped fanout decodes runs
+  with the vector kernels.
+- A search on several threads counts one share into the caller's own
+  counters: one set of counters fewer (four bytes per reference id), and
+  the workers' marks are read eight blocks at a time.
+- The vote buffer grows by doubling up to `max_votes` and is not copied
+  when it grows: its contents are dead by then.
+- `read_from` reserves the slack of a packed array with its last block,
+  so the largest array is not copied again at its end, and a packed array
+  read from bytes no longer keeps twice its size reserved.
+- `CatalogStoreBuilder` reserves its chunk once the rows reach an eighth
+  of it, not at the first row, and a merge written to a file sizes its
+  per-key arrays for its largest piece.
+- `CatalogBuilder` and `CatalogStoreBuilder` print counts in `Debug`,
+  not every row they hold.
+
 ## [0.1.1] - 2026-11-28
 
 Additions for running replicas and exporting metrics. The file formats

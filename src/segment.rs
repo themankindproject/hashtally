@@ -385,8 +385,9 @@ const REGION_SLOTS: usize = 1 << 13;
 /// A miss walks to an empty slot, and a delta segment is mostly misses: a
 /// search looks every query hash up in every segment, and most of them are
 /// not in the small ones. Four slots per key make the table sparser, so a
-/// miss finds an empty slot sooner; the price is 64 bytes per key instead
-/// of 27, at most about 67 MB per segment.
+/// miss finds an empty slot sooner; the price is 48 bytes per key instead
+/// of 20 (64 instead of 27 where the references are coded as gaps), at
+/// most about 50 MB (67 MB) per segment.
 const SPARSE_KEYS: usize = 1 << 20;
 
 /// Slots in a directory over `keys` keys at the dense load of a large
@@ -669,8 +670,10 @@ impl Writer {
 
     /// Copy the references of `run` of `source`, whose layout this
     /// writer's [copies](Layout::copies): packed values from width to
-    /// width, gaps as bits.
-    #[inline]
+    /// width, gaps as bits. Forced inline for the reason
+    /// [`PackedBuilder::extend_from`] is: most runs of a small merge hold
+    /// a posting or two.
+    #[inline(always)]
     fn copy_refs<F>(&mut self, source: &Source<'_, '_, F>, run: Span) {
         debug_assert!(
             self.layout.copies(source.refs.layout()),
@@ -743,12 +746,76 @@ impl Writer {
                 }
                 mult
             }
+        } else if let Some(mult) = self.concatenate(sources, runs) {
+            mult
         } else {
             let mult = self.append_union(sources, runs);
             self.code_run();
             mult
         };
         self.close(hash, start, at, mult);
+    }
+
+    /// Append the runs of one hash from several sources one after another,
+    /// if none of their sources filters and, ordered by their first
+    /// references, each run's references end below the next one's first:
+    /// what a merge of segments holding different references meets for
+    /// nearly every hash they share. Packed references are then copied run
+    /// by run, and the times as bits, so that nothing is decoded but the
+    /// ends of the runs; references of another layout are decoded and coded
+    /// again as one run. Returns the multiplicity, or `None` with nothing
+    /// appended.
+    fn concatenate<F>(
+        &mut self,
+        sources: &[Source<'_, '_, F>],
+        runs: &mut [(usize, Span)],
+    ) -> Option<u32> {
+        if runs
+            .iter()
+            .any(|&(source, _)| sources[source].keep.is_some())
+        {
+            return None;
+        }
+        runs.sort_unstable_by_key(|&(source, run)| sources[source].first(run));
+        let copies = matches!(self.layout, Layout::Packed(_))
+            && runs
+                .iter()
+                .all(|&(source, _)| self.layout.copies(sources[source].refs.layout()));
+        if copies {
+            // A packed run's last reference is one read.
+            let last = |(source, run): (usize, Span)| sources[source].refs.bits().get(run.hi - 1);
+            let ordered = runs
+                .windows(2)
+                .all(|w| last(w[0]) < sources[w[1].0].first(w[1].1));
+            if !ordered {
+                return None;
+            }
+            for &(source, run) in &*runs {
+                self.copy_refs(&sources[source], run);
+            }
+        } else {
+            for &(source, run) in &*runs {
+                let at = self.run.len();
+                self.run.extend(
+                    sources[source]
+                        .refs
+                        .run(run.at, run.lo, run.hi - run.lo)
+                        .cursor(),
+                );
+                if at > 0 && self.run[at] <= self.run[at - 1] {
+                    self.run.clear();
+                    return None;
+                }
+            }
+            self.code_run();
+        }
+        for &(source, run) in &*runs {
+            self.times
+                .extend_from(sources[source].times, run.lo, run.hi);
+        }
+        // No reference is in two of the runs, so the most postings one has
+        // in their union is the most it has in any one of them.
+        runs.iter().map(|&(_, run)| u32::from(run.mult)).max()
     }
 
     /// Gather the union of `runs` into the run being written and return
@@ -763,12 +830,7 @@ impl Writer {
         // In a catalog a reference lives in one segment, so the runs of a
         // hash rarely interleave: ordered by their first reference, they
         // are mostly the union already.
-        runs.sort_unstable_by_key(|&(source, run)| {
-            sources[source]
-                .refs
-                .run(run.at, run.lo, run.hi - run.lo)
-                .first()
-        });
+        runs.sort_unstable_by_key(|&(source, run)| sources[source].first(run));
         for &(source, run) in &*runs {
             let source = &sources[source];
             let times = source.times;
@@ -815,6 +877,9 @@ impl Writer {
     }
 
     pub(crate) fn finish(mut self) -> Segment {
+        // The buffers of the run being written are spent: they go before
+        // the directory is built, not after.
+        (self.run, self.union) = (Vec::new(), Vec::new());
         let postings = self.postings() as u64;
         assert!(
             postings < MAX_POSTINGS,
@@ -918,6 +983,12 @@ impl<F> Source<'_, '_, F> {
     /// Stands in for the hash of a source with no run left; above every
     /// hash.
     const DONE: u64 = u64::MAX;
+
+    /// The first (smallest) reference of `run`, one of this source's.
+    #[inline]
+    fn first(&self, run: Span) -> u32 {
+        self.refs.run(run.at, run.lo, run.hi - run.lo).first()
+    }
 
     /// The hash of the next run, or [`Source::DONE`].
     #[inline]
@@ -1043,8 +1114,8 @@ impl Segment {
     /// directory outgrows the cache; see [`AHEAD`]). Instead the directory
     /// is read once in memory order and its runs are sorted by where they
     /// start, which is key order because runs are laid out in key order:
-    /// sequential passes only, over 24 bytes per key that are released
-    /// when the merge ends.
+    /// sequential passes only, over 16 bytes per key (and as many again
+    /// while they are sorted) that are released when the merge ends.
     fn source<'k, F>(&self, keep: Option<&'k F>) -> Source<'_, 'k, F> {
         let mut order: Vec<(u64, u64)> = Vec::with_capacity(self.keys.len());
         self.table.for_each_in(0, self.table.len(), |slot| {
@@ -1122,8 +1193,9 @@ impl Segment {
     ///
     /// Sorts the rows in place (a radix sort on the hash, so close to linear
     /// time), drops exact duplicates and builds the segment; the `12n`-byte
-    /// `rows` are freed before the directory is. With `std`, a million rows
-    /// or more are sorted and packed on every core.
+    /// `rows` are freed before the directory is. With `std`, a large input
+    /// is sorted on every core (from 2<sup>18</sup> rows) and packed on
+    /// every core (from 2<sup>20</sup>).
     #[must_use]
     pub fn from_postings(rows: Vec<Posting>) -> Self {
         Self::from_postings_coded(rows, RefCoding::Packed)
@@ -1263,7 +1335,6 @@ impl Segment {
     }
 
     /// The smallest and the largest reference, if there is a posting.
-    #[cfg(feature = "std")]
     #[inline]
     pub(crate) fn ids(&self) -> Option<(u32, u32)> {
         self.ids
@@ -1508,8 +1579,9 @@ impl Segment {
     ///
     /// A posting costs its share of the coded references and its time
     /// (see [`Segment::bits`]); a distinct hash costs 4 bytes of key and
-    /// about 27 of directory, or 4 bytes of key and 64 of directory in a
-    /// segment of fewer than 2<sup>20</sup> keys.
+    /// about 20 of directory (27 where the references are coded as gaps),
+    /// or 48 of directory (64) in a segment of fewer than 2<sup>20</sup>
+    /// keys.
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
         self.keys.capacity() * size_of::<u32>()
@@ -1761,16 +1833,19 @@ impl PartialEq for Segment {
     /// Same postings, whatever the widths and however the references are
     /// stored.
     fn eq(&self, other: &Self) -> bool {
-        let same_refs = match (self.refs.layout(), other.refs.layout()) {
+        // The cheap comparisons first: the references are decoded only for
+        // segments that agree on everything else.
+        let same_refs = || match (self.refs.layout(), other.refs.layout()) {
             // Canonical, so the same bits.
             (Layout::Gaps, Layout::Gaps) => self.refs == other.refs,
             _ => self.postings().eq(other.postings()),
         };
-        self.keys == other.keys
+        self.len() == other.len()
+            && self.ids == other.ids
+            && self.keys == other.keys
             && self.times == other.times
             && self.offsets().eq(other.offsets())
-            && self.ids == other.ids
-            && same_refs
+            && same_refs()
     }
 }
 

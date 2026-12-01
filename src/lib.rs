@@ -19,8 +19,8 @@
 //! - **Immutable, shared segments.** Additions go into delta segments merged
 //!   geometrically; removals tombstone a reference; ids never change.
 //! - **No unsafe code by default, no dependencies beyond `libm`,** and a
-//!   `no_std + alloc` core. `std` adds snapshot files; `mmap` and `simd`
-//!   bring one `unsafe` block each.
+//!   `no_std + alloc` core. `std` adds snapshot files; `mmap` (which adds
+//!   `memmap2`) and `simd` bring one `unsafe` block each.
 //! - **A catalog in a directory.** With `mmap`, [`CatalogStore`] keeps
 //!   segment files and a manifest, [`Catalog::map_dir`] searches them
 //!   with the postings left in the files' pages, and [`replica::sync`]

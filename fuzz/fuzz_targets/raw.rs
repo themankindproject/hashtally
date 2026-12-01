@@ -10,7 +10,11 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(catalog) = Catalog::read_from(data) {
         exercise(&catalog);
     }
-    if let Ok(segment) = Segment::read_from(data) {
+    // A segment may hold any id but `u32::MAX`, which no catalog assigns
+    // and `Catalog::from_segment` refuses.
+    if let Ok(segment) = Segment::read_from(data)
+        && segment.max_reference() != Some(u32::MAX)
+    {
         exercise(&Catalog::from_segment(segment));
     }
     // A trusted load may take a damaged file, and what is done with it

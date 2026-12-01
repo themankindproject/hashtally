@@ -45,7 +45,8 @@
 //! summed as it is written, and the counts in the header are known only
 //! once the last posting is. The times come before the references because
 //! their size is known from the posting count alone. A reader likewise
-//! sums the two arrays apart, on two cores.
+//! sums the two arrays apart; a mapped one does it on one core while the
+//! others check the runs.
 //!
 //! The two arrays, nearly all of a file, are summed in four lanes:
 //! word `i` goes into lane `i % 4`, and the lanes are folded together at
@@ -331,7 +332,6 @@ pub(crate) fn index_sum(
     ck.finish()
 }
 
-/// The checksum of a packed array's bytes.
 /// Whether a stored checksum is the one computed. Always under
 /// `cfg(fuzzing)`, so that a fuzzer's changes reach the checks past it.
 #[inline]
@@ -339,6 +339,7 @@ pub(crate) fn sums_match<T: PartialEq>(stored: &T, computed: &T) -> bool {
     cfg!(fuzzing) || stored == computed
 }
 
+/// The checksum of a packed array's bytes.
 fn packed_sum(bytes: &[u8]) -> u64 {
     let mut ck = WordSum::new();
     ck.words(bytes);
@@ -524,7 +525,14 @@ fn read_packed<R: Read>(
     // `CHUNK` is a multiple of 8, so word boundaries match the writer's.
     while remaining > 0 {
         let take = remaining.min(CHUNK);
-        grow(&mut out, take, remaining.saturating_add(Packed::SLACK));
+        // The last block leaves room for the slack as well, which
+        // `Packed::from_bytes` then appends without moving the array.
+        let room = if take == remaining {
+            take + Packed::SLACK
+        } else {
+            take
+        };
+        grow(&mut out, room, remaining.saturating_add(Packed::SLACK));
         let at = out.len();
         read_into(r, &mut out, take)?;
         if let Some(ck) = ck.as_deref_mut() {

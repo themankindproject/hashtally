@@ -29,7 +29,8 @@ impl Default for Query {
 
 impl Query {
     /// Group `(hash, time)` rows by hash, keeping each hash's first
-    /// `max_times_per_hash` times in input order (`None` keeps all).
+    /// `max_times_per_hash` times in input order (`None` keeps all, and
+    /// `Some(0)` none, so that a search of the query finds nothing).
     ///
     /// Duplicate `(hash, time)` rows are kept: each is a query row and
     /// votes on its own.

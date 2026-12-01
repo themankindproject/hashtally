@@ -155,10 +155,12 @@ impl CatalogStore {
     ///
     /// Every check of [`Catalog::map_from`] runs, on every segment, and
     /// each file is checked against the shape its manifest entry declares.
-    /// No page is faulted in, so a catalog larger than memory opens with
-    /// only its keys and directories on the heap. Segment and temporary
-    /// files the manifest does not name are removed: a crash can leave
-    /// them.
+    /// The checks read every page of every file through its mapping, pages
+    /// the kernel can drop again, so a catalog larger than memory opens
+    /// with only its keys and directories on the heap;
+    /// [`CatalogStore::open_trusted`] reads no posting at all. Segment and
+    /// temporary files the manifest does not name are removed: a crash can
+    /// leave them.
     ///
     /// # Errors
     ///
@@ -188,7 +190,11 @@ impl CatalogStore {
     /// swept from under a store that holds it.
     fn open_with(dir: &Path, trusted: bool, lock: Option<File>) -> Result<Self, SnapshotError> {
         let (catalog, manifest) = load(dir, trusted)?;
-        sweep(dir, &files_of(&catalog));
+        // Every file the manifest names stays, including one of a segment
+        // without postings, which the catalog holds no part for: until the
+        // next save the manifest on disk still names it.
+        let named: Vec<u32> = manifest.entries.iter().map(|e| e.file).collect();
+        sweep(dir, &named);
         Ok(Self::new(
             dir,
             catalog,
@@ -359,6 +365,11 @@ impl CatalogStore {
         // The renames of the segment files are made durable before a
         // manifest names them.
         sync_dir(&self.dir)?;
+        if self.on_disk.is_none() {
+            // A directory's first save also makes the directory's own entry
+            // durable, or a crash could lose the directory with its catalog.
+            sync_parent(&self.dir)?;
+        }
         let entries = self.entries()?;
         self.put_manifest(entries)?;
         self.faults.stop_at(Stop::BeforeDeletions)?;
@@ -431,7 +442,12 @@ impl CatalogStore {
     /// Write the manifest of `entries`, rename it into place and sync the
     /// directory.
     fn put_manifest(&mut self, entries: Vec<ManifestEntry>) -> io::Result<()> {
-        let generation = self.on_disk.map_or(1, |g| g + 1);
+        let generation = match self.on_disk {
+            None => 1,
+            Some(g) => g
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("the manifest generation is exhausted"))?,
+        };
         let manifest = Manifest {
             generation,
             reference_count: self.catalog.reference_count() as u64,
@@ -466,8 +482,10 @@ impl Catalog {
     /// catalog snapshot: every segment file stays in the file's pages,
     /// while the keys and the directories are built in memory.
     ///
-    /// Nothing is written. The pages are not faulted in, so a catalog
-    /// larger than memory opens: only the pages a search touches arrive.
+    /// Nothing is written. The checks read every page through the mapping,
+    /// pages the kernel can drop again, so a catalog larger than memory
+    /// opens; [`Catalog::map_dir_trusted`] reads no posting, and then only
+    /// the pages a search touches arrive.
     /// A writer may replace the manifest and delete a segment file between
     /// the read of the manifest and the mapping of the file; the directory
     /// is then read again, a few times.
@@ -499,13 +517,15 @@ impl Catalog {
 }
 
 /// Read the manifest of `dir` and map its segments, starting over when a
-/// writer saved in between.
+/// writer saved in between. The liveness table moves from the manifest
+/// returned to the catalog, rather than being copied: one byte per id.
 fn load(dir: &Path, trusted: bool) -> Result<(Catalog, Manifest), SnapshotError> {
     for _ in 0..RETRIES {
         let bytes = fs::read(dir.join(MANIFEST))?;
-        let manifest = manifest::read(&bytes)?;
+        let mut manifest = manifest::read(&bytes)?;
         if let Some(parts) = map_all(dir, &manifest, trusted)? {
-            let catalog = Catalog::from_files(parts, manifest.live.clone(), manifest.ref_coding);
+            let live = core::mem::take(&mut manifest.live);
+            let catalog = Catalog::from_files(parts, live, manifest.ref_coding);
             return Ok((catalog, manifest));
         }
     }
@@ -722,6 +742,16 @@ pub(crate) fn sync_dir(_: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Sync the directory that holds `dir`, so that `dir`'s own entry is
+/// durable: what a directory made for a catalog needs once.
+pub(crate) fn sync_parent(dir: &Path) -> io::Result<()> {
+    match dir.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => sync_dir(Path::new(".")),
+        Some(parent) => sync_dir(parent),
+        None => Ok(()),
+    }
+}
+
 /// A merge that writes its result to a segment file when its inputs are
 /// large enough, and keeps it on the heap otherwise.
 struct DirMerger<'a> {
@@ -741,15 +771,13 @@ impl MergeParts for DirMerger<'_> {
     fn merge<F: Fn(u32) -> bool + Sync>(
         &mut self,
         sides: &[(&Segment, Option<&F>)],
-        ids: (u32, u32),
         coding: RefCoding,
     ) -> io::Result<Option<Part>> {
         let total = sides
             .iter()
             .fold(0usize, |n, (segment, _)| n.saturating_add(segment.len()));
         if total < self.spill {
-            let merged = Segment::merge_all(sides, coding);
-            return Ok((!merged.is_empty()).then(|| Part::new(merged, ids)));
+            return Ok(Part::of_merge(Segment::merge_all(sides, coding)));
         }
         self.faults.create()?;
         let settings = Settings {
@@ -771,8 +799,7 @@ impl MergeParts for DirMerger<'_> {
         self.created.push(file);
         // The merge summed what it wrote and read the sum back, so the
         // file is mapped without another read of its postings. Its range
-        // is the one the file holds, which the removals can have made
-        // narrower than `ids`.
+        // is the one the file holds, as for a merge in memory.
         let (segment, held) = map_segment(&name, true).map_err(io::Error::other)?;
         Ok(held.map(|held| Part {
             file,
@@ -1576,6 +1603,45 @@ mod tests {
                 b"not a segment",
                 "{name}"
             );
+        }
+    }
+
+    /// A manifest may name a segment without postings, which a load maps
+    /// and gives no part: opening the directory keeps the segment's file,
+    /// which the manifest on disk still names, so the directory opens
+    /// again as it was.
+    #[test]
+    fn a_segment_without_postings_keeps_its_file() {
+        let mut rng = Rng(0x0E3F_7A11);
+        let scratch = TempDir::new("no-postings");
+        let dir = scratch.0.join("store");
+        let mut store = small_store(&dir, &mut rng, 4, 30);
+        store.save().expect("a save");
+        let file = store.next_file;
+        store
+            .write_segment(&Segment::from_postings(Vec::new()), file)
+            .expect("a segment file without postings");
+        let name = manifest::segment_name(file);
+        let bytes = std::fs::read(dir.join(MANIFEST)).expect("the manifest");
+        let mut named = manifest::read(&bytes).expect("the manifest reads");
+        named.entries.push(ManifestEntry {
+            file,
+            bytes: std::fs::metadata(dir.join(&name)).expect("the file").len(),
+            keys: 0,
+            postings: 0,
+            ids: None,
+        });
+        named.next_file = file + 1;
+        named.generation += 1;
+        let mut out = Vec::new();
+        named.write(&mut out).expect("the manifest is written");
+        std::fs::write(dir.join(MANIFEST), out).expect("the manifest is replaced");
+        let want = state(store.catalog());
+        drop(store);
+        for _ in 0..2 {
+            let store = CatalogStore::open(&dir).expect("the directory opens");
+            assert!(dir.join(&name).exists(), "the file without postings stays");
+            assert_eq!(state(store.catalog()), want);
         }
     }
 

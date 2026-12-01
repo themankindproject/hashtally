@@ -153,6 +153,11 @@ let catalog = Catalog::read_from(std::fs::File::open("catalog.afx")?)?;
 let catalog = Catalog::map_from("catalog.afx")?;   // `mmap` feature
 ```
 
+Writing over the file a server loads from is not crash-safe: write a
+temporary file, sync it and rename it over the old one, as
+[USAGE.md section 13](docs/USAGE.md) shows, or keep the catalog in a
+directory with `CatalogStore`, whose `save` does that for you.
+
 A snapshot keeps the id space and the removals, so the next `add` returns
 the id it would have returned before. Each segment stores its runs'
 multiplicities and its reference range, so a load need not walk the

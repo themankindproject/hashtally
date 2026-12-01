@@ -873,7 +873,8 @@ A directory of fewer than 2<sup>20</sup> keys leaves four slots per key
 instead of the 1.7 of a larger one: a lookup that misses then reaches an
 empty slot in under two probes instead of five, which is what most
 lookups in a delta segment are, at 48 bytes per key instead of 20 (64
-instead of 27 over gaps; at most about 67 MB for a segment that small). There is no offsets array:
+instead of 27 over gaps; at most about 50 MB, or 67 MB over gaps, for a
+segment that small). There is no offsets array:
 iteration in key order looks each key up in the directory, and a merge
 recovers the order of the runs from one scan of the directory and a sort
 of what it finds (16 bytes per distinct hash while the merge runs). A
@@ -1089,8 +1090,8 @@ merge can write a segment file in one pass: the times and the coded
 references grow side by side, each summed as it is written, and the counts and the index
 are known, and written, only once the last posting is. A load checks the
 last checksum and the index's on every load, trusted or not, since they
-read no posting; a full load also sums the two arrays, on two cores of
-a mapped file. The two arrays are summed in four interleaved
+read no posting; a full load also sums the two arrays, on a core of
+their own while the runs are checked on the others for a mapped file. The two arrays are summed in four interleaved
 lanes (word `i` of an array goes into lane `i % 4`), so that the sum
 runs at memory speed rather than at the latency of one multiplication
 per word.
@@ -1503,8 +1504,8 @@ Segments are shared through `Arc` on targets with atomic pointers and
 
 **Limits.** A segment holds fewer than 2<sup>40</sup> postings. Ids are
 `u32`; `add` panics once every id below `u32::MAX` is assigned. The crate
-is tested on 32-bit x86, where `Catalog::from_segment` with the id
-`u32::MAX` would not fit `usize` and panics.
+is tested on 32-bit x86. `Catalog::from_segment` panics on a segment
+that holds the id `u32::MAX`, which no catalog assigns.
 
 **Minimum Rust version** 1.89 for the library. `examples/audiofp.rs`
 needs 1.93 (its dev-dependency `audiofp` does).

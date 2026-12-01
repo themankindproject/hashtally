@@ -9,7 +9,7 @@
 //!
 //! The catalog is the synthetic one of `examples/bench.rs`. Each policy
 //! runs for `seconds` from the same catalog, and once with no writes
-//! first. A policy is `delta_share:deltas` (`0.05:4` is the default
+//! first. A policy is `delta_share:deltas` (`0.05:8` is the default
 //! policy) or `none`, which never compacts. The writer alternates an
 //! addition of `batch` references (one `add_many`) and a removal of a
 //! random live reference, works on a copy of the catalog (which shares its
@@ -229,7 +229,7 @@ fn main() {
     let policies: Vec<String> = if args.len() > 6 {
         args[6..].to_vec()
     } else {
-        vec!["0.05:4".into(), "none".into()]
+        vec!["0.05:8".into(), "none".into()]
     };
 
     let t = Instant::now();

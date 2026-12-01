@@ -33,7 +33,7 @@ use std::path::Path;
 use crate::SnapshotError;
 use crate::manifest::{self, MANIFEST, MANIFEST_TEMP, Manifest, ManifestEntry};
 use crate::snapshot::{FOOTER, map_segment};
-use crate::store::{lock_dir, sweep, sync_dir, sync_file};
+use crate::store::{lock_dir, sweep, sync_dir, sync_file, sync_parent};
 
 /// Times a sync starts over because a segment file the source's manifest
 /// names was gone: the source's writer saved in between.
@@ -212,7 +212,7 @@ fn copy_segment(
 ) -> Result<Option<()>, SnapshotError> {
     let temp = dst.join(manifest::temp_name(entry.file));
     let checked = (|| {
-        let Some(copied) = gone_as_none(fs::copy(from, &temp))? else {
+        let Some(copied) = gone_as_none(copy_synced(from, &temp))? else {
             return Ok(None);
         };
         if copied != entry.bytes {
@@ -220,7 +220,6 @@ fn copy_segment(
                 "a segment file is not the length its manifest entry declares",
             ));
         }
-        sync_file(&temp)?;
         // The mapping goes before the rename, which Windows refuses while
         // a file is mapped.
         let (segment, ids) = map_segment(&temp, false)?;
@@ -246,6 +245,21 @@ fn copy_segment(
     renamed
 }
 
+/// Copy the file `from` into a new file `to`, sync it, and return the
+/// bytes copied.
+///
+/// Not `fs::copy`, which gives the copy the source's permissions: a source
+/// without write permission (a read-only backup or mount) would give a copy
+/// that could not be opened again to sync it. The copy is synced through
+/// the handle that wrote it instead.
+fn copy_synced(from: &Path, to: &Path) -> io::Result<u64> {
+    let mut source = fs::File::open(from)?;
+    let mut out = fs::File::create(to)?;
+    let copied = io::copy(&mut source, &mut out)?;
+    out.sync_all()?;
+    Ok(copied)
+}
+
 /// Write `bytes` as the manifest of `dst` unless it is that already, and
 /// say whether it was written.
 fn put_manifest(dst: &Path, bytes: &[u8]) -> io::Result<bool> {
@@ -255,6 +269,9 @@ fn put_manifest(dst: &Path, bytes: &[u8]) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
+    // The directory's own entry is made durable before a manifest makes it
+    // a catalog: `sync` may have just made the directory.
+    sync_parent(dst)?;
     let temp = dst.join(MANIFEST_TEMP);
     let written = fs::write(&temp, bytes)
         .and_then(|()| sync_file(&temp))
@@ -472,6 +489,42 @@ mod tests {
             Err(SnapshotError::Io(e)) if e.kind() == io::ErrorKind::NotFound
         ));
         assert!(stray.exists());
+    }
+
+    /// Source files without write permission (a read-only backup or
+    /// mount) still sync: the copies are files of the replica's own, which
+    /// it can sync, and later replace or remove.
+    #[cfg(unix)]
+    #[test]
+    fn copies_read_only_source_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut rng = Rng(0x0EAD_0717);
+        let (_scratch, src, dst) = dirs("replica-read-only");
+        let mut store = CatalogStore::create(&src).expect("a store");
+        for _ in 0..3 {
+            store.add(rows(&mut rng)).expect("an addition");
+        }
+        store.save().expect("a save");
+        let files = segment_files(&src);
+        let set_mode = |mode: u32| {
+            for name in &files {
+                fs::set_permissions(src.join(name), fs::Permissions::from_mode(mode))
+                    .expect("the mode");
+            }
+        };
+        set_mode(0o444);
+        let synced = sync(&src, &dst);
+        set_mode(0o644);
+        assert_eq!(synced.expect("a sync").files_copied, files.len());
+        for name in &files {
+            let mode = fs::metadata(dst.join(name))
+                .expect("a copy")
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o200, 0, "{name} is the replica's to write");
+        }
+        let mapped = Catalog::map_dir(&dst).expect("the replica");
+        assert_eq!(state(&mapped), state(store.catalog()));
     }
 
     /// A replica's directory is a catalog directory: a store opens it and

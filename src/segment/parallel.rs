@@ -310,10 +310,10 @@ impl<'a, F: Fn(u32) -> bool + Sync> Plan<'a, F> {
         let mut scans = Vec::new();
         for (side, &(s, _)) in sides.iter().enumerate() {
             let n = s.table.len().div_ceil(SCAN_SLOTS).max(1);
-            scans.extend((0..n).map(|c| {
-                let lo = s.table.len() * c / n;
-                (side, lo, s.table.len() * (c + 1) / n)
-            }));
+            // In 64 bits: the product of a table's length and a stretch
+            // number passes a 32-bit `usize` from 2^25 slots on.
+            let cut = |c: usize| (s.table.len() as u64 * c as u64 / n as u64) as usize;
+            scans.extend((0..n).map(|c| (side, cut(c), cut(c + 1))));
         }
         let dealt = slots(scans.len());
         Self {
@@ -360,8 +360,11 @@ impl<'a, F: Fn(u32) -> bool + Sync> Plan<'a, F> {
                     let mut runs = lock(&self.dealt[task]);
                     let runs = runs.as_mut().expect("every source was dealt");
                     let runs = core::mem::take(&mut runs[piece]);
-                    if order.is_empty() {
+                    if order.capacity() == 0 {
+                        // The first stretch's runs, with room for the rest
+                        // of the piece's: no doubling as they are added.
                         order = runs;
+                        order.reserve_exact((k1 - k0).saturating_sub(order.len()));
                     } else {
                         order.extend_from_slice(&runs);
                     }

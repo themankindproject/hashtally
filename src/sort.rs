@@ -208,7 +208,9 @@ mod parallel {
         let mut rest = rows;
         let mut b = 0;
         for piece in 1..=pieces {
-            let target = total * piece / pieces;
+            // In 128 bits, as the other cuts: the product passes a 32-bit
+            // `usize` well within the rows such a target can sort.
+            let target = (total as u128 * piece as u128 / pieces as u128) as usize;
             let mut b_end = b;
             while b_end + 1 < start.len() && start[b_end] < target {
                 b_end += 1;

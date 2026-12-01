@@ -21,11 +21,16 @@ pub(crate) trait MergeParts {
     type Error;
 
     /// Merge `sides`, each filtered by its `keep` if it has one, into one
-    /// part whose references lie in `ids`, stored as `coding` says.
+    /// part stored as `coding` says, or `None` when no posting is left.
+    ///
+    /// The part's range is the one its segment holds, which removals can
+    /// make narrower than the union of the sides' ranges: removed
+    /// references compacted away leave the range, so later removals are
+    /// weighed against the references that are left
+    /// ([`Catalog::compaction_due`]).
     fn merge<F: Fn(u32) -> bool + Sync>(
         &mut self,
         sides: &[(&Segment, Option<&F>)],
-        ids: (u32, u32),
         coding: RefCoding,
     ) -> Result<Option<Part>, Self::Error>;
 }
@@ -44,11 +49,9 @@ impl MergeParts for InMemory {
     fn merge<F: Fn(u32) -> bool + Sync>(
         &mut self,
         sides: &[(&Segment, Option<&F>)],
-        ids: (u32, u32),
         coding: RefCoding,
     ) -> Result<Option<Part>, Self::Error> {
-        let merged = Segment::merge_all(sides, coding);
-        Ok((!merged.is_empty()).then(|| Part::new(merged, ids)))
+        Ok(Part::of_merge(Segment::merge_all(sides, coding)))
     }
 }
 
@@ -135,7 +138,9 @@ pub struct CompactionPolicy {
     /// A full compaction once more than this share of the largest
     /// segment's id range has been removed since it was last clean.
     pub removed_share: f64,
-    /// The deltas merged into one once there are more than this many.
+    /// The deltas merged into one once there are more than this many. Zero
+    /// counts as one: a single delta is already merged into one, and
+    /// asking for that again would be asked for forever.
     pub deltas: usize,
 }
 
@@ -235,6 +240,13 @@ impl Part {
         }
     }
 
+    /// The part of a merge's segment, over the references the segment
+    /// holds, or `None` when it holds no posting.
+    pub(crate) fn of_merge(merged: Segment) -> Option<Self> {
+        let ids = merged.ids()?;
+        Some(Self::new(merged, ids))
+    }
+
     /// Hold the mapping of segment file `file` in place of the segment it
     /// was written from. `ids` is the range the file holds, when it holds
     /// a posting: it can only be narrower than the part's.
@@ -276,17 +288,20 @@ impl Catalog {
     ///
     /// # Panics
     ///
-    /// Panics if the largest id plus one does not fit in `usize` (only
-    /// possible on 32-bit targets with the id `u32::MAX`).
+    /// Panics if the segment holds the id `u32::MAX`, which no catalog
+    /// assigns: the ids stop one short of it, so that their count fits a
+    /// `u32` (and a snapshot can hold it).
     #[must_use]
     pub fn from_segment(segment: Segment) -> Self {
         let max = segment.max_reference();
         let coding = segment.ref_coding();
         let n = max.map_or(0, |m| {
-            usize::try_from(m)
-                .ok()
-                .and_then(|m| m.checked_add(1))
-                .expect("reference id space exceeds the address space")
+            assert!(
+                m < u32::MAX,
+                "reference ids exhausted: the segment holds u32::MAX"
+            );
+            // Below `u32::MAX`, so one more fits a `usize` on every target.
+            m as usize + 1
         });
         Self {
             parts: max
@@ -403,7 +418,11 @@ impl Catalog {
             .into_iter()
             .map(|(hash, time)| u64::from(hash) << 32 | u64::from(time))
             .collect();
-        rows.sort_unstable();
+        // A radix sort, linear in the rows: a digit that every row has the
+        // same (the unused bits above the times and the hashes) costs no
+        // pass. A comparison sort took a quarter more instructions per add.
+        let bits = u64::BITS - rows.iter().fold(0, |any, &row| any | row).leading_zeros();
+        crate::sort::radix_sort_by_key(&mut rows, &mut Vec::new(), bits, |&row| row);
         rows.dedup();
         self.live.push(true);
         self.live_count += 1;
@@ -626,8 +645,8 @@ impl Catalog {
     /// server exports as metrics after each change.
     ///
     /// Every field is a counter the catalog already keeps or a segment
-    /// already knows, so a call costs one small allocation per segment and
-    /// reads no posting.
+    /// already knows, so a call costs one small allocation, an entry per
+    /// segment, and reads no posting.
     #[must_use]
     pub fn stats(&self) -> CatalogStats {
         let segments: Vec<SegmentStats> = self
@@ -669,7 +688,7 @@ impl Catalog {
         {
             return Some(Compaction::Full);
         }
-        (self.parts.len() - 1 > policy.deltas).then_some(Compaction::Deltas)
+        (self.parts.len() - 1 > policy.deltas.max(1)).then_some(Compaction::Deltas)
     }
 
     /// Merge every segment but the largest into one, dropping the postings
@@ -677,7 +696,8 @@ impl Catalog {
     /// which rewrites each of their postings once; the largest segment is
     /// not rewritten, so the result may break the half-size rule until the
     /// next [`Catalog::add`] merges them. A no-op when there is at most one
-    /// delta and it has nothing to drop.
+    /// delta, it has nothing to drop and it stores its references as the
+    /// catalog does ([`Catalog::ref_coding`]).
     pub fn compact_deltas(&mut self) {
         never(self.compact_deltas_of(&mut InMemory));
     }
@@ -694,7 +714,8 @@ impl Catalog {
     /// Merge everything into one segment, dropping the postings of removed
     /// references, in one pass that rewrites each posting once. While it
     /// runs, the result is held next to the segments it replaces. A no-op
-    /// when there is one segment and it has nothing to drop.
+    /// when there is one segment, it has nothing to drop and it stores its
+    /// references as the catalog does ([`Catalog::ref_coding`]).
     pub fn compact(&mut self) {
         never(self.compact_of(&mut InMemory));
     }
@@ -756,10 +777,7 @@ fn merge_from<M: MergeParts>(
         .iter()
         .map(|part| (&*part.segment, part.stale.then_some(&keep)))
         .collect();
-    let ids = tail.iter().fold((u32::MAX, 0), |(lo, hi), part| {
-        (lo.min(part.ids.0), hi.max(part.ids.1))
-    });
-    let only = merges.merge(&sides, ids, coding)?;
+    let only = merges.merge(&sides, coding)?;
     parts.truncate(first);
     parts.extend(only);
     Ok(())
@@ -820,11 +838,23 @@ fn tail_start(parts: &[Part]) -> Option<usize> {
 /// Ids are assigned in call order starting at `0`, exactly as
 /// [`Catalog::add`] would, so a builder-built catalog and an add-built one
 /// agree on every id.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct CatalogBuilder {
     rows: Vec<Posting>,
     next: u32,
     coding: RefCoding,
+}
+
+impl fmt::Debug for CatalogBuilder {
+    /// The rows are counted rather than listed: a bulk build holds every
+    /// posting of the catalog.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CatalogBuilder")
+            .field("references", &self.next)
+            .field("postings", &self.rows.len())
+            .field("ref_coding", &self.coding)
+            .finish()
+    }
 }
 
 impl CatalogBuilder {
@@ -939,6 +969,70 @@ mod tests {
         }
         assert_eq!(cat.compaction_due(&policy), Some(Compaction::Deltas));
         cat.compact_deltas();
+        assert_eq!(cat.compaction_due(&policy), None);
+    }
+
+    /// A policy of no deltas allows one: a single delta with nothing to
+    /// drop is what [`Catalog::compact_deltas`] leaves, so a policy that
+    /// called for that compaction would call for it after every one.
+    #[test]
+    fn a_policy_of_no_deltas_allows_one() {
+        let policy = CompactionPolicy {
+            delta_share: f64::INFINITY,
+            deltas: 0,
+            ..CompactionPolicy::default()
+        };
+        let mut b = Catalog::builder();
+        for i in 0..200 {
+            b.add(rows(i, 100));
+        }
+        let mut cat = b.build();
+        let mut i = 200;
+        while cat.segment_count() < 2 {
+            cat.add(rows(i, 100));
+            i += 1;
+        }
+        assert_eq!(cat.compaction_due(&policy), None);
+        while cat.segment_count() < 3 {
+            cat.add(rows(i, 100));
+            i += 1;
+        }
+        assert_eq!(cat.compaction_due(&policy), Some(Compaction::Deltas));
+        cat.compact_deltas();
+        assert_eq!(cat.segment_count(), 2);
+        assert_eq!(cat.compaction_due(&policy), None);
+    }
+
+    /// No catalog assigns the id `u32::MAX`, so a segment that holds it is
+    /// refused before an id space one past it is allocated.
+    #[test]
+    #[should_panic(expected = "reference ids exhausted")]
+    fn a_segment_holding_the_last_id_is_refused() {
+        let seg = Segment::from_postings(alloc::vec![Posting::new(1, u32::MAX, 0)]);
+        let _ = Catalog::from_segment(seg);
+    }
+
+    /// A merge keeps the range of the references its segment holds, not the
+    /// union of the ranges it merged: once removed references are compacted
+    /// away, later removals are weighed against the references left.
+    #[test]
+    fn a_merge_keeps_the_range_its_segment_holds() {
+        let policy = CompactionPolicy::default();
+        let mut cat = Catalog::new();
+        for i in 0..100 {
+            cat.add(rows(i, 20));
+        }
+        for id in 0..90 {
+            assert!(cat.remove(id));
+        }
+        cat.compact();
+        assert_eq!(cat.stats().segments[0].references, Some((90, 99)));
+        assert_eq!(cat.compaction_due(&policy), None);
+        // One of the ten references left holds a tenth of the postings.
+        assert!(cat.remove(90));
+        assert_eq!(cat.compaction_due(&policy), Some(Compaction::Full));
+        cat.compact();
+        assert_eq!(cat.stats().segments[0].references, Some((91, 99)));
         assert_eq!(cat.compaction_due(&policy), None);
     }
 
@@ -1264,7 +1358,7 @@ mod tests {
         let empty = Catalog::new().stats();
         assert_eq!(empty.reference_count, 0);
         assert_eq!(empty.posting_count, 0);
-        assert!(empty.segments.is_empty());
+        assert_eq!(empty.segments, Vec::<SegmentStats>::new());
 
         let mut builder = Catalog::builder();
         for r in 0..30u32 {

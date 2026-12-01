@@ -93,6 +93,8 @@ impl Packed {
         if bits > u32::BITS || bytes.len() != Self::data_len(len, bits) {
             return None;
         }
+        // Exactly the slack: a vector with no spare room would double.
+        bytes.reserve_exact(Self::SLACK);
         bytes.resize(bytes.len() + Self::SLACK, 0);
         Some(Self::new(Bytes::Owned(bytes), len, bits))
     }
@@ -111,7 +113,9 @@ impl Packed {
     }
 
     /// The `n` bits (at most 57) from bit `bit` of the data on, in the low
-    /// end of a word; bits past the data read as zero.
+    /// end of a word. A start past the data reads as zero; bits past its
+    /// end are the slack's, zero only in an array of its own (a mapped
+    /// array's slack is whatever follows it in the file).
     #[cfg(feature = "std")]
     pub(crate) fn bits_at(&self, bit: u64, n: u32) -> u64 {
         debug_assert!(n <= 57, "{n} bits");
@@ -556,7 +560,12 @@ impl PackedBuilder {
     /// are copied from wherever they start in `src` to wherever this array
     /// ends. Decoding is the only way across widths, and the cheaper one
     /// for a few values.
-    #[inline]
+    ///
+    /// Forced inline: a merge of small segments calls this twice per run
+    /// for one or two values, and as a call of its own the entry and exit
+    /// cost more than the values. The copy of a long stretch stays out of
+    /// line.
+    #[inline(always)]
     pub(crate) fn extend_from(&mut self, src: View<'_>, lo: usize, hi: usize) {
         debug_assert!(lo <= hi && hi <= src.len, "{lo}..{hi} past {}", src.len);
         if src.bits == u64::from(self.bits) && hi - lo >= Self::COPY_MIN {
@@ -571,26 +580,24 @@ impl PackedBuilder {
 
     /// Append the bits of values `lo..hi` of `src`, which has this
     /// builder's width, 32 at a time.
+    ///
+    /// The destination grows once, by exactly the whole words, and the
+    /// words are written in place: its length changes once per stretch,
+    /// and no buffer of a fixed size is cleared for a short one.
+    #[inline(never)]
     fn extend_bits(&mut self, src: View<'_>, lo: usize, hi: usize) {
-        /// Bytes gathered on the stack between appends, so the destination
-        /// is written once and its length updated once per block.
-        const BLOCK: usize = 512;
         let total = (hi - lo) as u64 * src.bits;
         let mut bit = lo as u64 * src.bits;
         // Whole 32-bit steps leave the count of pending bits as it is.
         let (mut acc, fill) = (self.acc, self.fill);
-        let mut steps = (total / u64::from(u32::BITS)) as usize;
-        let mut block = [0u8; BLOCK];
-        while steps > 0 {
-            let n = steps.min(BLOCK / 4);
-            for out in block[..4 * n].as_chunks_mut::<4>().0 {
-                acc |= (src.window(bit) & u64::from(u32::MAX)) << fill;
-                *out = (acc as u32).to_le_bytes();
-                acc >>= u32::BITS;
-                bit += u64::from(u32::BITS);
-            }
-            self.bytes.extend_from_slice(&block[..4 * n]);
-            steps -= n;
+        let steps = (total / u64::from(u32::BITS)) as usize;
+        let at = self.bytes.len();
+        self.bytes.resize(at + 4 * steps, 0);
+        for out in self.bytes[at..].as_chunks_mut::<4>().0 {
+            acc |= (src.window(bit) & u64::from(u32::MAX)) << fill;
+            *out = (acc as u32).to_le_bytes();
+            acc >>= u32::BITS;
+            bit += u64::from(u32::BITS);
         }
         (self.acc, self.len) = (acc, self.len + (hi - lo));
         let rest = (total % u64::from(u32::BITS)) as u32;
@@ -605,7 +612,14 @@ impl PackedBuilder {
         let pending = self.fill.div_ceil(8) as usize;
         self.bytes
             .extend_from_slice(&self.acc.to_le_bytes()[..pending]);
-        debug_assert_eq!(self.bytes.len(), Packed::data_len(self.len, self.bits));
+        // A hard check, once per array: a count of bits that wrapped a
+        // 32-bit `usize` (a gap-coded stream of 512 MiB) must not become a
+        // snapshot that names fewer values than it holds.
+        assert_eq!(
+            self.bytes.len(),
+            Packed::data_len(self.len, self.bits),
+            "the values counted are the bytes written"
+        );
         self.bytes.resize(self.bytes.len() + Packed::SLACK, 0);
         self.bytes.shrink_to_fit();
         Packed::new(Bytes::Owned(self.bytes), self.len, self.bits)

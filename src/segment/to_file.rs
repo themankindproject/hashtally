@@ -39,7 +39,9 @@ use std::path::Path;
 use std::sync::{Condvar, Mutex, PoisonError};
 
 use super::parallel::Plan;
-use super::{MAX_POSTINGS, Parts, Segment, copied_ids, layout_of, postings, time_bits, union_ids};
+use super::{
+    MAX_POSTINGS, Parts, Segment, copied_ids, keys, layout_of, postings, time_bits, union_ids,
+};
 use crate::packed::Packed;
 use crate::par::{lock, run_tasks, slots};
 use crate::refs::{Layout, RefCoding};
@@ -134,7 +136,7 @@ pub(crate) fn merge_to_file<F: Fn(u32) -> bool + Sync>(
         &plan,
         path,
         (time_bits(sides), layout, copied),
-        most,
+        (most, keys(sides)),
         settings,
     )?;
     guard.keep();
@@ -179,7 +181,7 @@ fn write_pieces<F: Fn(u32) -> bool + Sync>(
     plan: &Plan<'_, F>,
     path: &Path,
     (time_bits, layout, copied): (u32, Layout, Option<(u32, u32)>),
-    most: usize,
+    (most, most_keys): (usize, usize),
     settings: Settings,
 ) -> std::io::Result<Written> {
     let mut head = Handle::create(path, settings.fail_after)?;
@@ -194,10 +196,13 @@ fn write_pieces<F: Fn(u32) -> bool + Sync>(
         next: 0,
         postings: 0,
         ref_bits: 0,
-        keys: Vec::new(),
-        starts: Vec::new(),
-        ref_starts: Vec::new(),
-        mults: Vec::new(),
+        // The sources' keys bound the result's: the arrays are reserved
+        // once instead of doubling as the pieces arrive, and pages of the
+        // bound the merge does not fill are never taken.
+        keys: Vec::with_capacity(most_keys),
+        starts: Vec::with_capacity(most_keys.saturating_add(1)),
+        ref_starts: Vec::with_capacity(most_keys.saturating_add(1)),
+        mults: Vec::with_capacity(most_keys),
         ids: copied,
         refs: Sink::new(refs),
         times: Sink::new(times),

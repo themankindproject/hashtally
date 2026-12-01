@@ -27,6 +27,10 @@
 //! `build` packs the references, or codes them as gaps when `GAPS` is set
 //! in the environment.
 //!
+//! `THREADS=n` in the environment caps the threads of sorts, merges and
+//! loads at `n` (`set_max_threads`). `--toggle-collect` counts only the
+//! calling thread, so a profile of a compaction runs with `THREADS=1`.
+//!
 //! `load` mode profiles one load of the snapshot, chosen by its last
 //! argument: `map`, `map-trusted`, `read` or `read-trusted`.
 //!
@@ -296,6 +300,12 @@ fn build(refs: usize, per_ref: usize, hashes: u64, path: &str) {
 }
 
 fn main() {
+    // `--toggle-collect` counts the calling thread only: a profile of a
+    // merge or a load caps the threads at one so that all of its work is
+    // counted.
+    if let Some(n) = std::env::var("THREADS").ok().and_then(|n| n.parse().ok()) {
+        hashtally::set_max_threads(n);
+    }
     let a: Vec<String> = std::env::args().skip(1).collect();
     let num = |i: usize| a[i].parse::<usize>().expect("integer");
     let (refs, per_ref, hashes) = (num(1), num(2), num(3) as u64);

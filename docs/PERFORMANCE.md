@@ -527,6 +527,38 @@ the largest delta every few changes for no faster searches, hence eight. In
 batches of 100 references the default policy added 593 a second beside 7,191
 searches, and 912 without compacting.
 
+## Merges that append, and a lookup compiled on its own
+
+When every run of a hash in a merge holds references above those of the
+run before it, which is how a delta's new ids arrive, the merged run is the
+runs one after another. A merge checks that from each run's first and last
+reference and copies the packed references as they are, instead of
+decoding the runs into a union and coding it again. The directory lookup of
+a search is a function of its own, as the other phases are: inlined into
+`Catalog::search`, its loop compiled 2.4 % slower on six segments when the
+code around it changed.
+
+`examples/profile.rs` on the laptop against the tree before, `simd` build,
+the synthetic catalog of 60 M postings; searches count 80 queries, and
+`THREADS=1` keeps a compaction on the one thread `callgrind` counts.
+Candidates were identical:
+
+| measured | before | after | change |
+|---|---|---|---|
+| search, 750 rows, 133 postings per hash | 169,324,575 | 168,503,257 | −0.5 % |
+| search, 800 rows, 17 postings per hash | 76,480,720 | 75,427,819 | −1.4 % |
+| the same after 300 additions, six segments | 99,587,304 | 97,184,364 | −2.4 % |
+| 600 single additions | 6,461,634,705 | 6,124,376,127 | −5.2 % |
+| compacting those six segments in memory, one thread | 5,788,876,576 | 4,480,552,845 | −22.6 % |
+
+The same compaction timed, alternating builds, `profile spill … 300
+memory`:
+
+| threads | before, median | after, median | peak resident set |
+|---|---|---|---|
+| all eight (nine rounds) | 0.728 s | 0.656 s | 1.0 GB, unchanged |
+| one (eight rounds) | 1.239 s | 1.091 s | 0.85 GB, unchanged |
+
 ## Reproducing
 
 ```bash
