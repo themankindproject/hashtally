@@ -309,10 +309,8 @@ indexing or searching: they cost the most and tell the least.
 
 ## Roadmap
 
-- Release 0.1.0 on crates.io.
 - Count by reference range, so each segment's counters fit the fastest
   cache: the measured ceiling is a third off the totals pass.
-- Several cores on one heavy query, for the p95.
 - A parallel first level of the build sort.
 - AVX2's counterpart on aarch64 (NEON), for Graviton hosts.
 - Sliding-window queries for live audio (`audiofp::StreamingWang`).

@@ -4,11 +4,32 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate
 follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.1] - 2026-12-02
 
-Snapshots and catalog directories stay readable both ways between this
-version and 0.1.x: the one addition is a word that earlier versions write
-as zero and ignore.
+Additions for running replicas and exporting metrics, fixes to compaction
+and directories, and less work and memory in merges, additions and
+searches. 0.1.0 and 0.1.1 read each other's snapshots and catalog
+directories: the one addition is a word that 0.1.0 writes as zero and
+ignores.
+
+### Added
+
+- `Catalog::stats`, with `CatalogStats` and `SegmentStats`: the
+  catalog's counters and each segment's postings, keys, heap bytes,
+  reference coding and reference range, in one call.
+- `Manifest` and `ManifestEntry` (`mmap`): `Manifest::read(dir)` and
+  `Manifest::from_bytes` read a catalog directory's manifest, with every
+  check of a load, and give its generation, id space, liveness, reference
+  coding and segment files without mapping a segment.
+- `replica::sync(src, dst)` (`mmap`): brings a directory up to another
+  catalog directory, copying the segment files it lacks, checking each
+  fully before it takes its name, and writing the manifest last. A file
+  already present is kept only when its length and footer checksums match,
+  so a source created again from nothing is copied again rather than mixed
+  in. `replica::prune(dir)` removes the files a directory's manifest no
+  longer names. Both hold the directory's lock.
+- Fuzzing of the manifest reader and of `replica::sync` on damaged
+  directories.
 
 ### Fixed
 
@@ -19,20 +40,16 @@ as zero and ignore.
   compaction, that called for another full compaction at every restart.
   The catalog snapshot's reserved header word now records the largest
   segment's state, and each manifest entry's reserved word that segment's.
-  A zero word, as earlier versions write, is read as before.
-
-- `replica::sync` copies segment files that are read-only at the source.
-  A copy took the source's permissions, could not be opened to sync it,
-  and the sync failed with `PermissionDenied`.
-- `replica::sync` and a store's first save sync the directory's parent,
-  so a crash cannot lose a directory just created along with its catalog.
+  A zero word, as 0.1.0 writes, is read as before.
+- A store's first save syncs the directory's parent, so a crash cannot
+  lose a directory just created along with its catalog.
 - Opening a catalog directory keeps the file of a segment without
   postings that its manifest names. Opening removed it while the manifest
   on disk still named it, and the next open failed on the missing file.
 - A segment that a compaction leaves records the range of the references
-  it holds, not the range of the segments merged into it. The wider range
-  showed in `SegmentStats::references`, and a removal inside it of a
-  reference held elsewhere marked the segment as holding removed postings.
+  it holds, not the range of the segments merged into it. A removal inside
+  the wider range of a reference held elsewhere marked the segment as
+  holding removed postings.
 - `CompactionPolicy { deltas: 0, .. }` allows one delta, as `1` does.
   `compaction_due` asked for a delta compaction even when the only delta
   had nothing to drop. That compaction changes nothing, so the policy
@@ -83,30 +100,6 @@ as zero and ignore.
   synthetic catalog of 60 M postings, a load peaks 27 MB lower (634
   against 661 MB) and an in-memory compaction 81 MB lower (884 against
   973 MB) at the same speed.
-
-## [0.1.1] - 2026-11-28
-
-Additions for running replicas and exporting metrics. The file formats
-are unchanged: 0.1.0 and 0.1.1 read and write the same directories.
-
-### Added
-
-- `Catalog::stats`, with `CatalogStats` and `SegmentStats`: the
-  catalog's counters and each segment's postings, keys, heap bytes,
-  reference coding and reference range, in one call.
-- `Manifest` and `ManifestEntry` (`mmap`): `Manifest::read(dir)` and
-  `Manifest::from_bytes` read a catalog directory's manifest, with every
-  check of a load, and give its generation, id space, liveness, reference
-  coding and segment files without mapping a segment.
-- `replica::sync(src, dst)` (`mmap`): brings a directory up to another
-  catalog directory, copying the segment files it lacks, checking each
-  fully before it takes its name, and writing the manifest last. A file
-  already present is kept only when its length and footer checksums match,
-  so a source created again from nothing is copied again rather than mixed
-  in. `replica::prune(dir)` removes the files a directory's manifest no
-  longer names. Both hold the directory's lock.
-- Fuzzing of the manifest reader and of `replica::sync` on damaged
-  directories.
 
 ## [0.1.0] - 2026-11-25
 
