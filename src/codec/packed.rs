@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::ops::Range;
 
-use crate::simd::{Decoder, LANES, WINDOW};
+use crate::codec::simd::{Decoder, LANES, WINDOW};
 
 /// Unsigned integers of one width, `bits` each, packed back to back in
 /// little-endian bit order. Reading one is an unaligned 64-bit load, a
@@ -653,7 +653,7 @@ impl fmt::Debug for Packed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::Rng;
+    use crate::util::test_util::Rng;
     use core::iter::once;
 
     /// `n` random values of at most `bits` bits.

@@ -1,7 +1,7 @@
 //! Eight packed values at a time, on vector instructions where the CPU
 //! has them.
 //!
-//! A pass that reads many values of a [`Packed`](crate::packed::Packed)
+//! A pass that reads many values of a [`Packed`](crate::codec::packed::Packed)
 //! array is written once, generic over a [`Decoder`], and started through
 //! [`run`]. Without the `simd` feature, off x86-64, or on a CPU without
 //! AVX2, the decoder is [`Scalar`] and the pass reads one value at a time
@@ -230,10 +230,10 @@ mod avx2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::Rng;
+    use crate::util::test_util::Rng;
     use alloc::vec::Vec;
 
-    use crate::packed::Packed;
+    use crate::codec::packed::Packed;
 
     /// Reads every value of a range through whatever decoder it is given.
     #[derive(Clone, Copy)]

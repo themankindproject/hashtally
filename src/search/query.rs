@@ -45,9 +45,12 @@ impl Query {
         let hash_bits = rows.iter().fold(0, |bits, &(hash, _)| {
             bits.max(u32::BITS - hash.leading_zeros())
         });
-        crate::sort::radix_sort_by_key(&mut rows, &mut Vec::new(), hash_bits, |&(hash, _)| {
-            u64::from(hash)
-        });
+        crate::util::sort::radix_sort_by_key(
+            &mut rows,
+            &mut Vec::new(),
+            hash_bits,
+            |&(hash, _)| u64::from(hash),
+        );
         let cap = max_times_per_hash.unwrap_or(usize::MAX);
         // The groups are counted first, so the arrays are allocated once
         // at their final size.

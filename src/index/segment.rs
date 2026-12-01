@@ -3,8 +3,8 @@ use core::fmt;
 use core::iter::FusedIterator;
 
 use crate::Posting;
-use crate::packed::{Packed, PackedBuilder, View};
-use crate::refs::{self, Layout, RefCoding, Refs};
+use crate::codec::packed::{Packed, PackedBuilder, View};
+use crate::codec::refs::{self, Layout, RefCoding, Refs};
 
 #[cfg(feature = "std")]
 mod parallel;
@@ -549,7 +549,7 @@ pub(crate) struct Writer {
     /// Per key, the most postings any one reference has in its run.
     mults: Vec<u8>,
     /// The references, packed or coded as gaps as `layout` says (see
-    /// [`crate::refs`]).
+    /// [`crate::codec::refs`]).
     refs: PackedBuilder,
     layout: Layout,
     times: PackedBuilder,
@@ -1033,7 +1033,7 @@ impl Walk {
     fn sort(&mut self, postings: usize, ref_bits: u64) {
         let bits = |n: u64| u64::BITS - n.leading_zeros();
         let mut scratch = Vec::new();
-        crate::sort::radix_sort_by_key(
+        crate::util::sort::radix_sort_by_key(
             &mut self.order,
             &mut scratch,
             bits(postings as u64),
@@ -1041,9 +1041,12 @@ impl Walk {
         );
         drop(scratch);
         if !self.ats.is_empty() {
-            crate::sort::radix_sort_by_key(&mut self.ats, &mut Vec::new(), bits(ref_bits), |&at| {
-                at
-            });
+            crate::util::sort::radix_sort_by_key(
+                &mut self.ats,
+                &mut Vec::new(),
+                bits(ref_bits),
+                |&at| at,
+            );
         }
     }
 }
@@ -1290,7 +1293,7 @@ impl Segment {
     /// says.
     #[must_use]
     pub fn from_postings_coded(mut rows: Vec<Posting>, coding: RefCoding) -> Self {
-        crate::sort::sort_postings(&mut rows);
+        crate::util::sort::sort_postings(&mut rows);
         // A large input is packed on every core, in pieces cut at hash
         // boundaries; the result is the same segment.
         #[cfg(feature = "std")]
@@ -2025,7 +2028,7 @@ impl FusedIterator for Postings<'_> {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::Rng;
+    use crate::util::test_util::Rng;
 
     /// Every way two segments of a merge can store their references.
     const CODING_PAIRS: [(RefCoding, RefCoding); 4] = [

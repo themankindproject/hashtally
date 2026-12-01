@@ -1,10 +1,16 @@
+//! The exact search: a query's rows grouped by hash, every posting of
+//! those hashes counted against the vote floor, and the references that
+//! reach it binned by time offset.
+
+pub(crate) mod query;
+
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 use core::fmt;
 
-use crate::packed::Packed;
-use crate::refs::{Coded, Run as CodedRun};
-use crate::simd::{self, Decoder, LANES, Pass, Scalar};
+use crate::codec::packed::Packed;
+use crate::codec::refs::{Coded, Run as CodedRun};
+use crate::codec::simd::{self, Decoder, LANES, Pass, Scalar};
 use crate::{Catalog, Query, SearchError, Segment};
 
 /// Bounds and statistics parameters for a search.
@@ -266,7 +272,7 @@ struct RunLoc {
 impl RunLoc {
     /// The run's coded references.
     #[inline]
-    fn refs<'a>(&self, segments: &[&'a Segment]) -> crate::refs::Run<'a> {
+    fn refs<'a>(&self, segments: &[&'a Segment]) -> crate::codec::refs::Run<'a> {
         segments[self.segment as usize]
             .refs()
             .run(self.at, self.lo, self.hi - self.lo)
@@ -347,7 +353,7 @@ impl Scratch {
             + self
                 .workers
                 .iter()
-                .map(|w| crate::par::lock(w).heap_bytes())
+                .map(|w| crate::util::par::lock(w).heap_bytes())
                 .sum::<usize>();
         #[cfg(not(feature = "std"))]
         let workers = 0;
@@ -528,7 +534,7 @@ fn parallel_threads(options: &SearchOptions, runs: &[RunLoc]) -> Option<usize> {
     // Every thread gets a quarter of the threshold's postings at least.
     let threads = options
         .threads
-        .min(crate::par::hardware())
+        .min(crate::util::par::hardware())
         .min(postings / (PARALLEL_POSTINGS / 4));
     (threads > 1).then_some(threads)
 }
@@ -1316,7 +1322,7 @@ impl Catalog {
         threads: usize,
         floor: u32,
     ) -> Result<(), SearchError> {
-        use crate::par::{lock, run_tasks};
+        use crate::util::par::{lock, run_tasks};
         use std::sync::Mutex;
         let n_refs = self.reference_count();
         let n_blocks = n_refs.div_ceil(SCAN_BLOCK);
@@ -1587,7 +1593,7 @@ impl<'a> SurvivorScan<'a> {
 mod tests {
     use super::*;
     use crate::Posting;
-    use crate::test_util::Rng;
+    use crate::util::test_util::Rng;
     use alloc::vec;
 
     fn bin(delta: i64, votes: u32) -> Bin {
@@ -1778,7 +1784,7 @@ mod tests {
     /// without repeated references, for one survivor up to all of them.
     #[test]
     fn passes_agree_across_decoders() {
-        use crate::simd::Scalar;
+        use crate::codec::simd::Scalar;
 
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15u64);
         let mut below = move |n: u64| rng.below(n) as u32;
@@ -2397,7 +2403,7 @@ mod tests {
             vec![(Segment::from_postings(rows), Some((0, 9)))],
             vec![true; 10],
             crate::RefCoding::Packed,
-            crate::catalog::Removals::default(),
+            crate::index::catalog::Removals::default(),
         );
         let mut healthy = Catalog::new();
         for _ in 0..10 {

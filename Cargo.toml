@@ -72,7 +72,7 @@ missing_panics_doc       = "allow"
 many_single_char_names   = "allow"
 # A vector kernel can only be inlined into code compiled with its
 # instructions, so what lies between a pass and its kernel must be inlined
-# into the pass rather than left to the inliner (see `src/simd.rs`).
+# into the pass rather than left to the inliner (see `src/codec/simd.rs`).
 inline_always            = "allow"
 
 [[example]]

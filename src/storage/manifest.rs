@@ -53,7 +53,7 @@ use core::fmt;
 use std::io::Write;
 use std::path::Path;
 
-use crate::snapshot::{
+use crate::storage::snapshot::{
     Checksum, coding_flags, coding_of_flags, live_bitmap, live_of_bitmap, pad_len, sums_match,
 };
 use crate::{RefCoding, SnapshotError};
@@ -104,7 +104,7 @@ pub struct ManifestEntry {
 ///
 /// A [`CatalogStore`](crate::CatalogStore) writes it; [`Manifest::read`]
 /// reads it without mapping a segment, for a process that copies a
-/// directory (see [`crate::replica`]) or watches one change. Every check of
+/// directory (see [`crate::storage::replica`]) or watches one change. Every check of
 /// a load runs on it: the checksum, the id space, and file ids that a store
 /// gave out and that name one segment each.
 #[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]

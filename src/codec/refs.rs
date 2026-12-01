@@ -21,13 +21,13 @@
 //!
 //! A gap is mostly much smaller than a reference (see [`RefCoding::Gaps`]
 //! for the sizes). A block decodes with the same kernels as a packed
-//! array (eight gaps a lane each, `crate::simd`), and a running sum from
+//! array (eight gaps a lane each, `crate::codec::simd`), and a running sum from
 //! its base turns the gaps back into references. Because every block
 //! starts from a whole reference, a reader looking for a few references
 //! steps from base to base and decodes only the blocks that can hold them.
 
-use crate::packed::{Packed, PackedBuilder, View};
-use crate::simd::{Decoder, LANES, Scalar, WINDOW};
+use crate::codec::packed::{Packed, PackedBuilder, View};
+use crate::codec::simd::{Decoder, LANES, Scalar, WINDOW};
 
 /// References per block: a base and up to 64 gaps, eight kernel blocks.
 /// Measured on the real catalog against blocks of 33, the longer block
@@ -794,7 +794,7 @@ mod tests {
         }
     }
 
-    use crate::test_util::Rng;
+    use crate::util::test_util::Rng;
 
     /// Runs of every shape: one reference, repeats, every gap width, the
     /// largest id, and lengths around the block size.
@@ -861,13 +861,13 @@ mod tests {
             run.for_each(|r| got.push(r));
             assert_eq!(got, *want, "run {k}");
             got.clear();
-            crate::simd::run(Collect { run, out: &mut got });
+            crate::codec::simd::run(Collect { run, out: &mut got });
             assert_eq!(got, *want, "run {k}, blocks");
             got.clear();
             run.check(Scalar, starts[k + 1], |r| got.push(r)).unwrap();
             assert_eq!(got, *want, "run {k}, checked");
             got.clear();
-            crate::simd::run(Checked {
+            crate::codec::simd::run(Checked {
                 run,
                 end: starts[k + 1],
                 out: &mut got,
@@ -885,7 +885,7 @@ mod tests {
         out: &'b mut Vec<u32>,
     }
 
-    impl crate::simd::Pass for Collect<'_, '_> {
+    impl crate::codec::simd::Pass for Collect<'_, '_> {
         type Out = ();
 
         #[inline(always)]
@@ -904,7 +904,7 @@ mod tests {
         out: &'b mut Vec<u32>,
     }
 
-    impl crate::simd::Pass for Checked<'_, '_> {
+    impl crate::codec::simd::Pass for Checked<'_, '_> {
         type Out = Result<(), &'static str>;
 
         #[inline(always)]
@@ -995,7 +995,7 @@ mod tests {
             offered: &'b mut Vec<(u32, u32)>,
             out: &'b mut Vec<(usize, u32)>,
         }
-        impl crate::simd::Pass for Where<'_, '_> {
+        impl crate::codec::simd::Pass for Where<'_, '_> {
             type Out = ();
             #[inline(always)]
             fn run<D: Decoder>(self, decoder: D) {
@@ -1016,7 +1016,7 @@ mod tests {
             let run = gap_run(&refs, starts[k], want.len());
             for keep in [want[0], want[want.len() / 2], want[want.len() - 1]] {
                 let (mut offered, mut out) = (Vec::new(), Vec::new());
-                crate::simd::run(Where {
+                crate::codec::simd::run(Where {
                     run,
                     keep,
                     offered: &mut offered,

@@ -7,10 +7,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::{CatalogStore, Faults, claim_new, publish, sync_file, write_file};
-use crate::catalog::Part;
-use crate::manifest;
-use crate::segment::to_file::{Settings, merge_to_file};
-use crate::snapshot::map_segment;
+use crate::index::catalog::Part;
+use crate::index::segment::to_file::{Settings, merge_to_file};
+use crate::storage::manifest;
+use crate::storage::snapshot::map_segment;
 use crate::{Catalog, Posting, RefCoding, Segment, SnapshotError};
 
 /// Rows a builder holds before it sorts them into a chunk file: 16 M, a
@@ -221,7 +221,7 @@ impl CatalogStoreBuilder {
             parts,
             alloc::vec![true; n],
             self.coding,
-            crate::catalog::Removals::default(),
+            crate::index::catalog::Removals::default(),
         );
         let mut store =
             CatalogStore::new(&self.dir, catalog, None, self.next_file, self.lock.take());
@@ -291,13 +291,13 @@ impl Drop for CatalogStoreBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::Stop;
+    use crate::storage::store::Stop;
     use crate::{CatalogBuilder, Query, Scratch, SearchOptions};
     use alloc::format;
 
-    use crate::test_util::TempDir;
+    use crate::util::test_util::TempDir;
 
-    use crate::test_util::Rng;
+    use crate::util::test_util::Rng;
 
     /// References of random rows, some with none and some with rows
     /// repeated.
@@ -326,7 +326,7 @@ mod tests {
                     .flatten()
                     .map(|e| e.file_name().to_string_lossy().into_owned())
                     // The lock file is the store's, not the catalog's.
-                    .filter(|name| name != crate::manifest::LOCK)
+                    .filter(|name| name != crate::storage::manifest::LOCK)
                     .collect()
             })
             .unwrap_or_default();

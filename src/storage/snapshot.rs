@@ -27,7 +27,7 @@
 //! Times are packed at the width of the largest in the segment, and the
 //! references as the layout word says (see [`crate::RefCoding`]): packed
 //! at the width it gives, or coded run by run in blocks that each hold a
-//! whole reference and the gaps after it (see [`crate::refs`]), both in
+//! whole reference and the gaps after it (see [`crate::codec::refs`]), both in
 //! little-endian bit order, as held in memory. `offsets` holds where each
 //! key's run starts among the postings and `ref_offsets` where its coded
 //! references start, in bits; each closes with the total. Packed
@@ -41,7 +41,7 @@
 //!
 //! The postings come first and every section has a checksum of its own so
 //! that a merge can write the file in one pass
-//! ([`crate::segment::to_file`]): the two arrays grow side by side, each
+//! ([`crate::index::segment::to_file`]): the two arrays grow side by side, each
 //! summed as it is written, and the counts in the header are known only
 //! once the last posting is. The times come before the references because
 //! their size is known from the posting count alone. A reader likewise
@@ -81,12 +81,12 @@ use std::ops::RangeInclusive;
 use std::sync::{Mutex, PoisonError};
 use std::vec::Vec;
 
-use crate::catalog::Removals;
-use crate::packed::Packed;
-use crate::par::{lock, run_tasks, slots, threads};
-use crate::refs::{self, Layout, RefCoding, Refs};
-use crate::segment::MAX_POSTINGS;
-use crate::simd::{self, Decoder, Pass};
+use crate::codec::packed::Packed;
+use crate::codec::refs::{self, Layout, RefCoding, Refs};
+use crate::codec::simd::{self, Decoder, Pass};
+use crate::index::catalog::Removals;
+use crate::index::segment::MAX_POSTINGS;
+use crate::util::par::{lock, run_tasks, slots, threads};
 use crate::{Catalog, Segment, SnapshotError};
 
 pub(crate) const SEGMENT_MAGIC: [u8; 4] = *b"AFIX";
@@ -834,7 +834,7 @@ const PARALLEL_MIN: usize = 1 << 22;
 const PARALLEL_MIN: usize = 1 << 10;
 
 /// Check that the arrays describe a valid segment (keys ascending, offsets
-/// consistent, each run coded as [`crate::refs`] codes it and sorted by
+/// consistent, each run coded as [`crate::codec::refs`] codes it and sorted by
 /// `(reference, time)` without duplicates) and assemble it, with each
 /// run's multiplicity for its directory slot and the range of the
 /// references.
@@ -1058,7 +1058,7 @@ fn walk_runs<T: Send, P: Pass<Out = Walk>>(
 }
 
 /// The walk over every run of a segment being loaded: each run coded as
-/// [`crate::refs`] codes it, ending where the next begins, and sorted by
+/// [`crate::codec::refs`] codes it, ending where the next begins, and sorted by
 /// `(reference, time)` without duplicates. Returns each run's
 /// multiplicity and the range of the references.
 #[derive(Clone, Copy)]
@@ -1322,8 +1322,8 @@ mod mapped {
         Check, Head, Ids, check_id_space, finish_segment, packed_sum, read_catalog_head,
         read_footer, read_index, read_pad, segment_counts,
     };
-    use crate::packed::Packed;
-    use crate::refs::Refs;
+    use crate::codec::packed::Packed;
+    use crate::codec::refs::Refs;
     use crate::{Catalog, Segment, SnapshotError};
 
     /// Map `path` read-only, with its pages faulted in unless `populate`
@@ -1574,7 +1574,7 @@ mod tests {
         // A run coded wider than it needs: it decodes, but it is not the
         // coding a writer makes, which is what lets a merge copy a run's
         // bits and code another again alike.
-        let mut wide = crate::packed::PackedBuilder::with_capacity(0, 1);
+        let mut wide = crate::codec::packed::PackedBuilder::with_capacity(0, 1);
         wide.push_bits(8, 5);
         wide.push_bits(3, 8);
         let ref_offsets = [0, wide.len() as u64];
@@ -1762,7 +1762,7 @@ mod tests {
         // can produce: the run holds a streak of two and the file says one.
         let keys = [1u32];
         let offsets = [0u64, 2];
-        let mut coded = crate::packed::PackedBuilder::with_capacity(0, 1);
+        let mut coded = crate::codec::packed::PackedBuilder::with_capacity(0, 1);
         refs::push_run(&mut coded, &[3, 3]);
         let ref_offsets = [0, coded.len() as u64];
         let refs = Refs::new(coded.finish(), Layout::Gaps);

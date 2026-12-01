@@ -12,7 +12,7 @@ type Shared<T> = alloc::rc::Rc<T>;
 
 /// A merge the catalog's policy asks for, carried out by the caller.
 ///
-/// [`Catalog::merge_tail_of`] and [`Catalog::merged_from`] decide when the
+/// [`merge_tail_in`] and [`merge_from`] decide when the
 /// catalog merges and which parts it merges; a catalog on the heap and one
 /// in a directory differ only in the implementation of this trait, so the
 /// policy exists once.
@@ -493,7 +493,7 @@ impl Catalog {
         // same (the unused bits above the times and the hashes) costs no
         // pass. A comparison sort took a quarter more instructions per add.
         let bits = u64::BITS - rows.iter().fold(0, |any, &row| any | row).leading_zeros();
-        crate::sort::radix_sort_by_key(&mut rows, &mut Vec::new(), bits, |&row| row);
+        crate::util::sort::radix_sort_by_key(&mut rows, &mut Vec::new(), bits, |&row| row);
         rows.dedup();
         self.live.push(true);
         self.live_count += 1;

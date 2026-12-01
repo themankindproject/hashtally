@@ -31,10 +31,10 @@ use super::{
     union_ids,
 };
 use crate::Posting;
-use crate::packed::Packed;
-use crate::par::{lock, run_tasks, slots, threads};
-use crate::refs;
-use crate::refs::{Layout, RefCoding};
+use crate::codec::packed::Packed;
+use crate::codec::refs;
+use crate::codec::refs::{Layout, RefCoding};
+use crate::util::par::{lock, run_tasks, slots, threads};
 
 /// Postings below which a merge runs on the calling thread: below this,
 /// starting threads costs more than it saves.
@@ -784,11 +784,13 @@ fn slots_of_vecs<T>(n: usize) -> Vec<Mutex<Vec<T>>> {
 mod tests {
     use super::*;
     use crate::Posting;
-    use crate::segment::{Index, Slot, build_table_with, dense_slots, layout_of, sparse_slots};
+    use crate::index::segment::{
+        Index, Slot, build_table_with, dense_slots, layout_of, sparse_slots,
+    };
 
     type Keep<'a> = &'a (dyn Fn(u32) -> bool + Sync);
 
-    use crate::test_util::Rng;
+    use crate::util::test_util::Rng;
 
     /// Every key's run, and a lookup of hashes the segment does not hold,
     /// agree between `got` and `want`, as do the postings in order.
@@ -1009,7 +1011,7 @@ mod tests {
                 want.write_to(&mut want_bytes).expect("writing to memory");
                 for (threads, pieces) in [(1, 1), (2, 3), (4, 16), (3, 64)] {
                     let mut sorted = rows.clone();
-                    crate::sort::sort_postings(&mut sorted);
+                    crate::util::sort::sort_postings(&mut sorted);
                     let got = pack_in_pieces(sorted, threads, pieces, coding);
                     let mut got_bytes = Vec::new();
                     got.write_to(&mut got_bytes).expect("writing to memory");

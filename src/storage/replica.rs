@@ -31,9 +31,9 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::SnapshotError;
-use crate::manifest::{self, MANIFEST, MANIFEST_TEMP, Manifest, ManifestEntry};
-use crate::snapshot::{FOOTER, map_segment};
-use crate::store::{lock_dir, sweep, sync_dir, sync_file, sync_parent};
+use crate::storage::manifest::{self, MANIFEST, MANIFEST_TEMP, Manifest, ManifestEntry};
+use crate::storage::snapshot::{FOOTER, map_segment};
+use crate::storage::store::{lock_dir, sweep, sync_dir, sync_file, sync_parent};
 
 /// Times a sync starts over because a segment file the source's manifest
 /// names was gone: the source's writer saved in between.
@@ -316,7 +316,7 @@ fn gone_as_none<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::{Rng, TempDir};
+    use crate::util::test_util::{Rng, TempDir};
     use crate::{Catalog, CatalogStore, Posting};
     use alloc::string::String;
     use alloc::vec::Vec;

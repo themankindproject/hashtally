@@ -424,7 +424,7 @@ gaps between neighbours instead of packing each at the width of the largest
 id, which stays the default (`RefCoding::Packed`). A run is cut into blocks
 of 65 references; each block holds its first reference whole (at a width
 shared by the run), a five-bit width, and 64 gaps at the width of its widest
-(`src/refs.rs`). A segment of gaps has 16-byte directory slots instead of 12
+(`src/codec/refs.rs`). A segment of gaps has 16-byte directory slots instead of 12
 to hold where a run's coded references start, and its file stores that
 offset per key; a packed segment needs neither.
 

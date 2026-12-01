@@ -1,7 +1,7 @@
 //! Merges that write straight into a snapshot file (`std`).
 //!
 //! [`merge_to_file`] joins segments the way [`Segment::merge_all`] does and
-//! writes the result as a segment snapshot (see [`crate::snapshot`])
+//! writes the result as a segment snapshot (see [`crate::storage::snapshot`])
 //! without ever holding the result in memory. The merge is cut into pieces
 //! by hash, as the merge on every core cuts it ([`Plan`]), and each piece
 //! is appended to the file in piece order as soon as the pieces before it
@@ -43,10 +43,12 @@ use super::parallel::Plan;
 use super::{
     MAX_POSTINGS, Parts, Segment, copied_ids, keys, layout_of, postings, time_bits, union_ids,
 };
-use crate::packed::Packed;
-use crate::par::{lock, run_tasks, slots};
-use crate::refs::{Layout, RefCoding};
-use crate::snapshot::{ByteSum, HEADER, Head, index_sum, pad_len, stored_ref_offsets, write_index};
+use crate::codec::packed::Packed;
+use crate::codec::refs::{Layout, RefCoding};
+use crate::storage::snapshot::{
+    ByteSum, HEADER, Head, index_sum, pad_len, stored_ref_offsets, write_index,
+};
+use crate::util::par::{lock, run_tasks, slots};
 
 /// Postings of input a piece holds at most: a piece in flight is tens of
 /// megabytes however large the merge is.
@@ -79,7 +81,7 @@ pub(crate) struct Written {
 /// use to reach the error paths.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Settings {
-    /// Threads the pieces merge on, or 0 for what [`crate::par::threads`]
+    /// Threads the pieces merge on, or 0 for what [`crate::util::par::threads`]
     /// says when the merge starts, so that a cap set after a store opened
     /// still holds for its merges.
     pub(crate) threads: usize,
@@ -342,7 +344,7 @@ fn write_in_pieces<F: Fn(u32) -> bool + Sync>(
     settings: Settings,
 ) -> std::io::Result<()> {
     let threads = match settings.threads {
-        0 => crate::par::threads(),
+        0 => crate::util::par::threads(),
         n => n,
     };
     let window = WINDOW * threads;
@@ -611,9 +613,9 @@ mod tests {
     use super::*;
     use crate::Posting;
 
-    use crate::test_util::TempDir;
+    use crate::util::test_util::TempDir;
 
-    use crate::test_util::Rng;
+    use crate::util::test_util::Rng;
 
     /// `rows` postings over `hashes` hashes and `refs` references.
     fn segment(rng: &mut Rng, rows: usize, hashes: u64, refs: u32, max_time: u64) -> Segment {

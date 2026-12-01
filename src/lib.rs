@@ -79,29 +79,13 @@
 
 extern crate alloc;
 
-mod catalog;
+mod codec;
 mod error;
-#[cfg(feature = "mmap")]
-mod manifest;
-mod packed;
-#[cfg(feature = "std")]
-mod par;
-mod posting;
-mod query;
-mod refs;
-#[cfg(feature = "mmap")]
-#[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
-pub mod replica;
+mod index;
 mod search;
-mod segment;
-mod simd;
 #[cfg(feature = "std")]
-mod snapshot;
-mod sort;
-#[cfg(feature = "mmap")]
-mod store;
-#[cfg(test)]
-mod test_util;
+mod storage;
+mod util;
 
 // The guide's examples run as doctests, so they cannot drift from the API.
 // They map snapshots, hence `mmap`; the first one uses the `audiofp`
@@ -110,20 +94,23 @@ mod test_util;
 #[doc = include_str!("../docs/USAGE.md")]
 mod usage_guide {}
 
-pub use catalog::{
-    Catalog, CatalogBuilder, CatalogStats, Compaction, CompactionPolicy, SegmentStats,
-};
+pub use codec::refs::RefCoding;
 pub use error::SearchError;
 #[cfg(feature = "std")]
 pub use error::SnapshotError;
-#[cfg(feature = "mmap")]
-pub use manifest::{Manifest, ManifestEntry};
-#[cfg(feature = "std")]
-pub use par::{set_max_threads, threads as max_threads};
-pub use posting::Posting;
-pub use query::Query;
-pub use refs::RefCoding;
+pub use index::catalog::{
+    Catalog, CatalogBuilder, CatalogStats, Compaction, CompactionPolicy, SegmentStats,
+};
+pub use index::posting::Posting;
+pub use index::segment::{Postings, Run, Segment};
+pub use search::query::Query;
 pub use search::{Bin, Candidate, NoiseStats, Scratch, SearchOptions, Survivor, vote_floor};
-pub use segment::{Postings, Run, Segment};
 #[cfg(feature = "mmap")]
-pub use store::{CatalogStore, CatalogStoreBuilder};
+pub use storage::manifest::{Manifest, ManifestEntry};
+#[cfg(feature = "mmap")]
+#[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
+pub use storage::replica;
+#[cfg(feature = "mmap")]
+pub use storage::store::{CatalogStore, CatalogStoreBuilder};
+#[cfg(feature = "std")]
+pub use util::par::{set_max_threads, threads as max_threads};

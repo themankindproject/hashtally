@@ -1,17 +1,17 @@
 //! A catalog kept in a directory (`mmap`): [`CatalogStore`], its one
 //! writer, and [`Catalog::map_dir`] for everyone who only reads it. The
 //! files and their order of writing are described on the store; the
-//! manifest's layout is in [`crate::manifest`].
+//! manifest's layout is in [`crate::storage::manifest`].
 
 use alloc::vec::Vec;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::catalog::{MergeParts, NO_FILE, Part, Removals};
-use crate::manifest::{self, LOCK, MANIFEST, Manifest, ManifestEntry};
-use crate::segment::to_file::{Settings, merge_to_file};
-use crate::snapshot::map_segment;
+use crate::index::catalog::{MergeParts, NO_FILE, Part, Removals};
+use crate::index::segment::to_file::{Settings, merge_to_file};
+use crate::storage::manifest::{self, LOCK, MANIFEST, Manifest, ManifestEntry};
+use crate::storage::snapshot::map_segment;
 use crate::{Catalog, RefCoding, Segment, SnapshotError};
 
 mod build;
@@ -908,7 +908,7 @@ mod tests {
     use crate::{Posting, Query, Scratch, SearchOptions};
     use alloc::format;
 
-    use crate::test_util::TempDir;
+    use crate::util::test_util::TempDir;
 
     /// Open a directory without its lock, as a store on a file system that
     /// does not honour locks would.
@@ -916,7 +916,7 @@ mod tests {
         CatalogStore::open_with(dir, false, None)
     }
 
-    use crate::test_util::Rng;
+    use crate::util::test_util::Rng;
 
     fn rows(rng: &mut Rng, hashes: u32) -> Vec<(u32, u32)> {
         let n = 20 + rng.below(120) as usize;

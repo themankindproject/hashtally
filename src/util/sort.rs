@@ -186,7 +186,7 @@ mod parallel {
     use std::sync::Mutex;
 
     use super::Posting;
-    use crate::par::{lock, run_tasks, threads};
+    use crate::util::par::{lock, run_tasks, threads};
 
     /// A range of the buckets to sort, and the bounds of its buckets.
     type Piece<'a> = (&'a mut [Posting], &'a [usize]);
@@ -247,7 +247,7 @@ mod parallel {
 mod tests {
     use super::*;
 
-    use crate::test_util::Rng;
+    use crate::util::test_util::Rng;
 
     /// `n` postings whose hashes `hash` makes of random words; their
     /// references and times come from the same words.
