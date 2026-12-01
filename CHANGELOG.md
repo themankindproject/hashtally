@@ -103,7 +103,7 @@ ignores.
 
 ## [0.1.0] - 2026-11-25
 
-First release: the engine of the *hashtally* design notes as a library.
+First release: an exact inverted index for audio fingerprints.
 
 ### Added
 
@@ -149,9 +149,9 @@ First release: the engine of the *hashtally* design notes as a library.
   `docs/PERFORMANCE.md` and `docs/SCALING.md`.
 
 On an AWS `m7i-flex.large` (two hardware threads) with the 499 M-posting
-catalog of the design notes (120,329 references) and its 104 real clips,
+real catalog (120,329 references) and 104 real clips,
 `simd` build, references packed: 1.94 GiB in memory (1.70 GiB coded as
 gaps), a search takes 0.65 ms at the median and 4.5 ms at p95 on one
 thread, two threads answer 779 searches per second, and the snapshot
 loads in 2.0 s (`read_from`) or 0.9 s (`map_from`). Candidates are
-identical to the design notes' prototype on all 104 clips.
+identical to an earlier prototype's on all 104 clips.

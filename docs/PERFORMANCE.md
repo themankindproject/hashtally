@@ -6,7 +6,7 @@ arranged, and what was tried and left out. Two machines appear:
 - an Intel i5-1135G7 laptop (4 cores, 15 GB), on an otherwise idle
   machine, where cycle counts are available;
 - an AWS `m7i-flex.large` (two hardware threads of one Sapphire Rapids
-  core, 8 GiB), the size of a production task, whose hypervisor exposes
+  core, 8 GiB), a small cloud instance, whose hypervisor exposes
   no hardware counters.
 
 Builds are for the generic x86-64 target unless a row says otherwise. Where
@@ -120,25 +120,24 @@ directory](#a-sparser-directory-for-small-segments).
 ## Real data
 
 `examples/replay.rs` (in the repository, not the published crate, since it
-needs the data below) runs the crate over the catalog of the *hashtally*
-design notes (7 November 2026): 499.4 M postings from 120,329 production
-references, 3.66 M distinct hashes (136 postings per hash on average), and
-the 104 real clips the notes compared with the production ClickHouse query.
+needs the data below) runs the crate over a real catalog: 499.4 M
+postings from 120,329 references, 3.66 M distinct hashes (136 postings per
+hash on average), and 104 real clips.
 On the laptop:
 
-| | this crate | prototype in the notes |
+| | this crate | earlier prototype |
 |---|---|---|
 | memory | 1.94 GiB (17-bit references, 15-bit times; 1.70 GiB with [references coded as gaps](#references-coded-as-gaps)) | 3.0 GiB packed, 3.8 GiB raw |
 | build from rows in memory | 8.3 s | 333 s including the export |
 | search, one thread | p50 1.10 ms, p95 8.8 ms, max 14.2 ms | p50 2.9 ms |
 | searches per second, 4 threads | 1,456 | 890 |
-| candidates | identical to the prototype on all 104 clips | 103 of 104 match ClickHouse |
+| candidates | identical to the prototype on all 104 clips | 103 of 104 match a SQL query |
 
-The one clip where both differ from ClickHouse is the one where ClickHouse's
-`LIMIT 64 BY` keeps an arbitrary 64 of 74 postings of a hash and the exact
-engines keep the first 64 by time.
+The SQL query caps each hash at 64 postings. The one clip where both
+engines differ from it is the one where it keeps an arbitrary 64 of 74
+postings of a hash and the exact engines keep the first 64 by time.
 
-On a production-sized host, an AWS `m7i-flex.large` (two hardware threads of
+On the smaller host, an AWS `m7i-flex.large` (two hardware threads of
 one Sapphire Rapids core, 8 GiB) loading the catalog from its snapshot file,
 generic x86-64 build:
 
@@ -152,8 +151,7 @@ Candidates were identical between the laptop run, this host and the
 prototype on all 104 clips, and the same 71 candidates came back in all four
 load modes (`read_from`, `map_from` and their trusted forms), with each
 clip's best time summing over the 104 clips to 121.2 ms after `read_from`
-and 126.5 ms after `map_from`. The design notes estimated 50 to 450 searches
-per second for a two-vCPU task.
+and 126.5 ms after `map_from`.
 
 ## Search passes
 
@@ -376,7 +374,7 @@ MaxScore-style pruning was simulated on the real catalog before building it:
 take a query's runs in order of their weight, and once the runs left could
 not lift a reference with no votes yet to the floor, stop counting whole
 runs and only look up, in each remaining run, the references that already
-have votes. On the 102 clips with production options the counted postings
+have votes. On the 102 clips with a fanout of 64 and a 2 % floor the counted postings
 were 1.44 % fewer and the lookups that replaced them cost another 0.24 %,
 for a net 1.2 % (candidates identical): the floor is a few dozen votes
 against thousands of runs per query, so almost every run has to be counted

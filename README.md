@@ -229,7 +229,7 @@ everything before a catalog exists
 
 ## Performance
 
-A real catalog, 499.4 M postings from 120,329 production references
+A real catalog, 499.4 M postings from 120,329 references
 (3.66 M distinct hashes) with 104 real clips, on an AWS `m7i-flex.large`
 (two hardware threads of one Sapphire Rapids core), `simd` build, five
 alternating rounds; candidates were identical in every run:
@@ -259,8 +259,8 @@ cargo run --release --features mmap,simd --example lifecycle -- 20000 3000 36000
 cargo run --release --example serve -- 20000 3000 3600000 3 15 1 0.05:8 none
 ```
 
-Building, additions, compaction, loading, the real catalog against the
-prototype it replaced, and the allocator comparison are in
+Building, additions, compaction, loading, the real catalog against an
+earlier prototype, and the allocator comparison are in
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## Running in Production
@@ -290,10 +290,10 @@ indexing or searching: they cost the most and tell the least.
 - **A catalog:** `hashtally` is measured at 120,329 references and 499 M
   postings. One search covers every reference exactly, the catalog
   survives restarts as a snapshot, and it changes while it serves.
-- **Instead of SQL:** on the 104 real clips, the production ClickHouse
-  query agreed on 103. On the last one its `LIMIT 64 BY` keeps an
-  arbitrary 64 of a hash's 74 postings, where `hashtally` keeps the first
-  64 by time.
+- **Instead of SQL:** on the 104 real clips, a SQL query capped at 64
+  postings per hash agreed on 103. On the last one it keeps an arbitrary
+  64 of a hash's 74 postings, where `hashtally` keeps the first 64 by
+  time.
 
 ## Security
 

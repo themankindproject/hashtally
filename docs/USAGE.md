@@ -422,9 +422,9 @@ density yields `min_votes`.
 Calibrate the two numbers on labelled clips: the floor should sit above
 the totals of non-matching references and below those of true matches at
 the shortest clip length you need. The values above (16 votes, 2 %) are
-the ones used against the production catalog of 120,329 references, and
-gave the same candidates as the production ClickHouse query on 103 of
-104 clips (the last differs because ClickHouse keeps an arbitrary 64 of a
+the ones used against a real catalog of 120,329 references, and gave the
+same candidates as a SQL query capped at 64 postings per hash on 103 of
+104 clips (the last differs because the query keeps an arbitrary 64 of a
 hash's 74 postings).
 
 ---
