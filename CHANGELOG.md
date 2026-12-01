@@ -63,6 +63,13 @@ follows [Semantic Versioning](https://semver.org/).
   per-key arrays for its largest piece.
 - `CatalogBuilder` and `CatalogStoreBuilder` print counts in `Debug`,
   not every row they hold.
+- Packed references keep no per-run bit offsets while a segment is
+  loaded, built or merged: a run's offset is its first posting times the
+  width. A load holds 8 bytes less per key, and a merge's walk over a
+  source 8 bytes less per key, and as much again while it sorts. On the
+  synthetic catalog of 60 M postings, a load peaks 27 MB lower (634
+  against 661 MB) and an in-memory compaction 81 MB lower (884 against
+  973 MB) at the same speed.
 
 ## [0.1.1] - 2026-11-28
 

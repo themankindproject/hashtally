@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use std::sync::{Mutex, PoisonError};
 
 use super::{
-    Index, MAX_POSTINGS, Parts, REGION_SLOTS, Refs, Segment, Stored, Writer, build_table,
+    Index, MAX_POSTINGS, Parts, REGION_SLOTS, Refs, Segment, Stored, Walk, Writer, build_table,
     copied_ids, keys, measure, merge_sources, place, postings, ref_room, slot_of, time_bits,
     union_ids,
 };
@@ -271,9 +271,9 @@ pub(super) fn merge_in_pieces<F: Fn(u32) -> bool + Sync>(
     out.into_segment(done, copied_ids(sides))
 }
 
-/// One stretch of a source's runs, dealt out: per piece, each run's
-/// walk entry (see `Segment::walk_entry`).
-type Deal = Vec<Vec<(u64, u64)>>;
+/// One stretch of a source's runs, dealt out: per piece, a walk over the
+/// runs it takes.
+type Deal = Vec<Walk>;
 
 /// A merge cut into pieces: which keys and runs of every source each
 /// piece takes.
@@ -335,11 +335,11 @@ impl<'a, F: Fn(u32) -> bool + Sync> Plan<'a, F> {
             let (side, lo, hi) = self.scans[task];
             let starts = &self.cuts[side].starts;
             let segment = self.sides[side].0;
-            let mut out: Deal = vec![Vec::new(); pieces];
+            let mut out: Deal = vec![Walk::default(); pieces];
             segment.table.for_each_in(lo, hi, |slot| {
                 let start = slot.start() as usize;
                 let piece = starts.partition_point(|&b| b <= start) - 1;
-                out[piece.min(pieces - 1)].push(segment.walk_entry(&slot));
+                out[piece.min(pieces - 1)].push(segment, &slot);
             });
             *lock(&self.dealt[task]) = Some(out);
         });
@@ -354,19 +354,19 @@ impl<'a, F: Fn(u32) -> bool + Sync> Plan<'a, F> {
             let (k0, k1) = (cut.keys[piece], cut.keys[piece + 1]);
             // The piece's runs, taken out of the deal so that their memory
             // goes as the pieces are merged.
-            let mut order: Vec<(u64, u64)> = Vec::new();
+            let mut order = Walk::default();
             for (task, &(of, _, _)) in self.scans.iter().enumerate() {
                 if of == side {
                     let mut runs = lock(&self.dealt[task]);
                     let runs = runs.as_mut().expect("every source was dealt");
                     let runs = core::mem::take(&mut runs[piece]);
-                    if order.capacity() == 0 {
+                    if order.is_empty() {
                         // The first stretch's runs, with room for the rest
                         // of the piece's: no doubling as they are added.
                         order = runs;
                         order.reserve_exact((k1 - k0).saturating_sub(order.len()));
                     } else {
-                        order.extend_from_slice(&runs);
+                        order.append(&runs);
                     }
                 }
             }
@@ -416,7 +416,11 @@ impl Output {
         Self {
             keys: vec![0; keys],
             starts: vec![0; keys + 1],
-            ref_starts: vec![0; keys + 1],
+            // Packed references start where their runs do.
+            ref_starts: match layout {
+                Layout::Packed(_) => Vec::new(),
+                Layout::Gaps => vec![0; keys + 1],
+            },
             mults: vec![0; keys],
             refs: vec![0; Packed::data_len(ref_bits, 1) + Packed::SLACK],
             times: vec![0; Packed::data_len(postings, time_bits) + Packed::SLACK],
@@ -431,7 +435,7 @@ impl Output {
         Joined {
             keys: &mut self.keys,
             starts: &mut self.starts[..keys],
-            ref_starts: &mut self.ref_starts[..keys],
+            ref_starts: self.ref_starts.get_mut(..keys).unwrap_or_default(),
             mults: &mut self.mults,
             refs: Bits::new(&mut self.refs),
             times: Bits::new(&mut self.times),
@@ -467,12 +471,14 @@ impl Output {
         self.keys.truncate(key_count);
         self.keys.shrink_to_fit();
         self.starts[key_count] = postings as u64;
-        self.ref_starts[key_count] = ref_bits;
+        if let Some(end) = self.ref_starts.get_mut(key_count) {
+            *end = ref_bits;
+        }
         let directory = build_table(
             Index {
                 keys: &self.keys,
                 offsets: &self.starts[..=key_count],
-                ref_starts: &self.ref_starts[..=key_count],
+                ref_starts: self.ref_starts.get(..=key_count).unwrap_or_default(),
                 mults: &self.mults[..key_count],
             },
             self.layout,
@@ -543,7 +549,12 @@ impl<'a> Joined<'a> {
         let place = Place {
             keys: self.keys.split_off_mut(..n).expect(ROOM),
             starts: self.starts.split_off_mut(..n).expect(ROOM),
-            ref_starts: self.ref_starts.split_off_mut(..n).expect(ROOM),
+            // Empty for packed references, as each piece's are.
+            ref_starts: if self.ref_starts.is_empty() {
+                &mut []
+            } else {
+                self.ref_starts.split_off_mut(..n).expect(ROOM)
+            },
             mults: self.mults.split_off_mut(..n).expect(ROOM),
             refs,
             times,

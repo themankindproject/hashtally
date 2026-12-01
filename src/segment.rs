@@ -416,8 +416,10 @@ fn slots_for(keys: usize) -> usize {
 
 /// What a directory is built from: the sorted keys, where each key's run
 /// starts (and the posting count after the last), where its coded
-/// references start (and the bit count after the last), and its
-/// multiplicity.
+/// references start (and the bit count after the last) when they are coded
+/// as gaps, and its multiplicity. Packed references need no starts of
+/// their own: a run's is its first posting times the width, and a slot
+/// over them records none.
 #[derive(Clone, Copy)]
 pub(crate) struct Index<'a> {
     pub(crate) keys: &'a [u32],
@@ -541,7 +543,8 @@ pub(crate) struct Writer {
     keys: Vec<u32>,
     /// Where each key's run starts.
     starts: Vec<u64>,
-    /// Where each key's coded references start.
+    /// Where each key's coded references start, when they are coded as
+    /// gaps; empty for packed references, whose run starts give them.
     ref_starts: Vec<u64>,
     /// Per key, the most postings any one reference has in its run.
     mults: Vec<u8>,
@@ -592,7 +595,10 @@ impl Writer {
             keys: Vec::with_capacity(keys),
             // One past the keys: `finish` records where the last run ends.
             starts: Vec::with_capacity(keys.saturating_add(1)),
-            ref_starts: Vec::with_capacity(keys.saturating_add(1)),
+            ref_starts: match layout {
+                Layout::Packed(_) => Vec::new(),
+                Layout::Gaps => Vec::with_capacity(keys.saturating_add(1)),
+            },
             mults: Vec::with_capacity(keys),
             refs,
             layout,
@@ -663,7 +669,9 @@ impl Writer {
             );
             self.keys.push(hash);
             self.starts.push(start as u64);
-            self.ref_starts.push(at);
+            if self.layout == Layout::Gaps {
+                self.ref_starts.push(at);
+            }
             self.mults.push(u8::try_from(mult).unwrap_or(u8::MAX));
         }
     }
@@ -886,7 +894,9 @@ impl Writer {
             "a segment holds fewer than 2^40 postings, not {postings}"
         );
         self.starts.push(postings);
-        self.ref_starts.push(self.ref_len());
+        if self.layout == Layout::Gaps {
+            self.ref_starts.push(self.ref_len());
+        }
         let (table, pages) = build_table(
             Index {
                 keys: &self.keys,
@@ -960,6 +970,84 @@ struct Span {
     end: u64,
 }
 
+/// A source's runs as a merge walks them: per run, [`Slot::order`] (where
+/// it starts, and its multiplicity), and where its coded references start
+/// when they are coded as gaps. Packed references need no starts of their
+/// own, a run's being its first posting times the width, so a walk over
+/// them holds 8 bytes a key rather than 16, and its sort as much again.
+#[derive(Clone, Default)]
+struct Walk {
+    order: Vec<u64>,
+    /// Empty for packed references.
+    ats: Vec<u64>,
+}
+
+impl Walk {
+    /// Room for `runs` runs of a segment of `segment`'s layout.
+    fn with_capacity(runs: usize, segment: &Segment) -> Self {
+        let gaps = segment.refs.layout() == Layout::Gaps;
+        Self {
+            order: Vec::with_capacity(runs),
+            ats: Vec::with_capacity(if gaps { runs } else { 0 }),
+        }
+    }
+
+    /// Add the run of `slot`, one of `segment`'s.
+    #[inline]
+    fn push(&mut self, segment: &Segment, slot: &Slot) {
+        self.order.push(slot.order());
+        if segment.refs.layout() == Layout::Gaps {
+            self.ats.push(segment.ref_at(slot));
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    #[cfg(feature = "std")]
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    /// Make room for `more` runs.
+    #[cfg(feature = "std")]
+    fn reserve_exact(&mut self, more: usize) {
+        self.order.reserve_exact(more);
+        if !self.ats.is_empty() {
+            self.ats.reserve_exact(more);
+        }
+    }
+
+    /// Add the runs of `other`, a walk over the same segment.
+    #[cfg(feature = "std")]
+    fn append(&mut self, other: &Self) {
+        self.order.extend_from_slice(&other.order);
+        self.ats.extend_from_slice(&other.ats);
+    }
+
+    /// Put the runs in key order, for a segment of `postings` postings
+    /// and `ref_bits` bits of references. Runs are laid out in key order,
+    /// so their starts and those of their references rise together: each
+    /// array sorted on its own pairs up as the runs do.
+    fn sort(&mut self, postings: usize, ref_bits: u64) {
+        let bits = |n: u64| u64::BITS - n.leading_zeros();
+        let mut scratch = Vec::new();
+        crate::sort::radix_sort_by_key(
+            &mut self.order,
+            &mut scratch,
+            bits(postings as u64),
+            |&run| run >> 8,
+        );
+        drop(scratch);
+        if !self.ats.is_empty() {
+            crate::sort::radix_sort_by_key(&mut self.ats, &mut Vec::new(), bits(ref_bits), |&at| {
+                at
+            });
+        }
+    }
+}
+
 /// A segment being merged: its arrays, its filter, and a walk over its
 /// runs in key order (see [`Segment::source`]).
 struct Source<'a, 'k, F> {
@@ -968,9 +1056,8 @@ struct Source<'a, 'k, F> {
     /// Which references to keep; `None` keeps every posting unread.
     keep: Option<&'k F>,
     keys: &'a [u32],
-    /// Per key, `start << 8 | multiplicity` of its run and where its
-    /// coded references start.
-    order: Vec<(u64, u64)>,
+    /// Its runs in key order.
+    walk: Walk,
     /// Where the last run ends: the posting count.
     end: usize,
     /// Where the last run's coded references end.
@@ -1003,16 +1090,23 @@ impl<F> Source<'_, '_, F> {
     fn take(&mut self) -> Span {
         let k = self.next;
         self.next += 1;
-        let (run, at) = self.order[k];
+        let run = self.walk.order[k];
+        let lo = (run >> 8) as usize;
         // Runs are laid out in key order: one ends where the next begins.
-        let (hi, end) = self
+        let hi = self
+            .walk
             .order
             .get(k + 1)
-            .map_or((self.end, self.end_bit), |&(next, next_at)| {
-                ((next >> 8) as usize, next_at)
-            });
+            .map_or(self.end, |&next| (next >> 8) as usize);
+        let (at, end) = match self.refs.layout() {
+            Layout::Packed(width) => (lo as u64 * u64::from(width), hi as u64 * u64::from(width)),
+            Layout::Gaps => (
+                self.walk.ats[k],
+                self.walk.ats.get(k + 1).copied().unwrap_or(self.end_bit),
+            ),
+        };
         Span {
-            lo: (run >> 8) as usize,
+            lo,
             hi,
             mult: run as u8,
             at,
@@ -1115,21 +1209,15 @@ impl Segment {
     /// is read once in memory order and its runs are sorted by where they
     /// start, which is key order because runs are laid out in key order:
     /// sequential passes only, over 16 bytes per key (and as many again
-    /// while they are sorted) that are released when the merge ends.
+    /// while they are sorted; twice that over references coded as gaps)
+    /// that are released when the merge ends.
     fn source<'k, F>(&self, keep: Option<&'k F>) -> Source<'_, 'k, F> {
-        let mut order: Vec<(u64, u64)> = Vec::with_capacity(self.keys.len());
+        let mut walk = Walk::with_capacity(self.keys.len(), self);
         self.table.for_each_in(0, self.table.len(), |slot| {
-            order.push(self.walk_entry(&slot));
+            walk.push(self, &slot);
         });
-        debug_assert_eq!(order.len(), self.keys.len(), "every key has a run");
-        self.source_of(keep, &self.keys, order, (self.len(), self.refs.bit_len()))
-    }
-
-    /// What a merge's walk keeps of a slot: [`Slot::order`], and where its
-    /// run's coded references start.
-    #[inline]
-    fn walk_entry(&self, slot: &Slot) -> (u64, u64) {
-        (slot.order(), self.ref_at(slot))
+        debug_assert_eq!(walk.len(), self.keys.len(), "every key has a run");
+        self.source_of(keep, &self.keys, walk, (self.len(), self.refs.bit_len()))
     }
 
     /// Where the coded references of `slot`'s run start.
@@ -1143,26 +1231,23 @@ impl Segment {
 
     /// A walk over `keys`, a stretch of this segment's keys whose runs
     /// end at entry `end.0` and bit `end.1` of the references, from their
-    /// runs as [`Segment::walk_entry`] gives them in any order.
+    /// runs as [`Walk::push`] took them, in any order.
     fn source_of<'a, 'k, F>(
         &'a self,
         keep: Option<&'k F>,
         keys: &'a [u32],
-        mut order: Vec<(u64, u64)>,
+        mut walk: Walk,
         (end, end_bit): (usize, u64),
     ) -> Source<'a, 'k, F> {
-        let start_bits = u64::BITS - (self.len() as u64).leading_zeros();
-        crate::sort::radix_sort_by_key(&mut order, &mut Vec::new(), start_bits, |&(run, _)| {
-            run >> 8
-        });
+        walk.sort(self.len(), self.refs.bit_len());
         Source {
             refs: &self.refs,
             times: self.times.view(),
             keep,
             // Every key has a run; the shorter of the two bounds the walk
             // all the same.
-            keys: &keys[..keys.len().min(order.len())],
-            order,
+            keys: &keys[..keys.len().min(walk.len())],
+            walk,
             end,
             end_bit,
             next: 0,
@@ -1231,9 +1316,10 @@ impl Segment {
         out.finish()
     }
 
-    /// Assemble from arrays the caller has validated (`index.offsets` and
-    /// `index.ref_starts` one longer than the keys and spanning
-    /// `times` and `refs`, each run's references at most
+    /// Assemble from arrays the caller has validated (`index.offsets` one
+    /// longer than the keys and spanning `times`, `index.ref_starts`
+    /// likewise for `refs` when they are coded as gaps and empty when they
+    /// are packed, each run's references at most
     /// [`refs::max_run_bits`] long, fewer than [`MAX_POSTINGS`] postings,
     /// `mults[k]` the most postings one reference has in key `k`'s run,
     /// saturating at 255, and `ids` the smallest and largest reference).
@@ -1249,9 +1335,11 @@ impl Segment {
     ) -> Self {
         let (offsets, ref_starts, mults) = index;
         debug_assert_eq!(offsets.len(), keys.len() + 1);
-        debug_assert_eq!(ref_starts.len(), keys.len() + 1);
         debug_assert_eq!(offsets.last().copied(), Some(times.len() as u64));
-        debug_assert_eq!(ref_starts.last().copied(), Some(refs.bit_len()));
+        if refs.layout() == Layout::Gaps {
+            debug_assert_eq!(ref_starts.len(), keys.len() + 1);
+            debug_assert_eq!(ref_starts.last().copied(), Some(refs.bit_len()));
+        }
         assert!(
             (times.len() as u64) < MAX_POSTINGS,
             "a segment holds fewer than 2^40 postings"

@@ -877,7 +877,8 @@ instead of 27 over gaps; at most about 50 MB, or 67 MB over gaps, for a
 segment that small). There is no offsets array:
 iteration in key order looks each key up in the directory, and a merge
 recovers the order of the runs from one scan of the directory and a sort
-of what it finds (16 bytes per distinct hash while the merge runs). A
+of what it finds (8 bytes per distinct hash while the merge runs, 16
+over gaps, and as much again while it sorts them). A
 directory too large for the cache is filled a region at a time from a
 copy of its entries sorted by region, another slot per hash until it
 is built.

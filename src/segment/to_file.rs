@@ -26,9 +26,10 @@
 //! single writer.
 //!
 //! Memory is bounded by what a piece is worth and by what the result holds
-//! per distinct hash (its key, the start of its run and of its references
-//! and its multiplicity, 21 bytes), never by the posting count. A piece holds at
-//! most [`PIECE`] postings of input, and no piece is started while it is
+//! per distinct hash (its key, the start of its run and its multiplicity,
+//! 13 bytes, and the start of its references when they are coded as gaps,
+//! 21), never by the posting count. A piece holds at most [`PIECE`]
+//! postings of input, and no piece is started while it is
 //! more than [`WINDOW`] times the thread count ahead of the one the file
 //! waits for, so pieces that merge early cannot pile up.
 
@@ -201,7 +202,10 @@ fn write_pieces<F: Fn(u32) -> bool + Sync>(
         // bound the merge does not fill are never taken.
         keys: Vec::with_capacity(most_keys),
         starts: Vec::with_capacity(most_keys.saturating_add(1)),
-        ref_starts: Vec::with_capacity(most_keys.saturating_add(1)),
+        ref_starts: match layout {
+            Layout::Packed(_) => Vec::new(),
+            Layout::Gaps => Vec::with_capacity(most_keys.saturating_add(1)),
+        },
         mults: Vec::with_capacity(most_keys),
         ids: copied,
         refs: Sink::new(refs),
@@ -243,7 +247,9 @@ fn write_pieces<F: Fn(u32) -> bool + Sync>(
     // The last start is where the postings end, which closes the offsets,
     // and likewise for the references.
     starts.push(postings);
-    ref_starts.push(ref_bits);
+    if layout == Layout::Gaps {
+        ref_starts.push(ref_bits);
+    }
     let times_sum = times.finish()?;
     let refs_sum = refs.finish()?;
     let refs_at = after_packed(times_at, n, time_bits);
@@ -286,7 +292,8 @@ struct Writer {
     keys: Vec<u32>,
     /// Where each key's run starts, counted from the file's first posting.
     starts: Vec<u64>,
-    /// Where each key's coded references start, counted from the first.
+    /// Where each key's coded references start, counted from the first,
+    /// when they are coded as gaps; empty for packed references.
     ref_starts: Vec<u64>,
     mults: Vec<u8>,
     /// The range of the references written so far.

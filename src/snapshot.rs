@@ -474,17 +474,14 @@ impl Index {
 /// Read the keys, the offsets, the reference offsets and the
 /// multiplicities of a segment of `n_keys` keys whose references are held
 /// as `layout` says, with the padding of each. Packed references have no
-/// offsets stored: each run's is its first posting times the width (one
-/// that overflows saturates, which [`check_index`] refuses).
+/// offsets, stored or held: each run's is its first posting times the
+/// width.
 fn read_index<R: Read>(r: &mut R, n_keys: usize, layout: Layout) -> Result<Index, SnapshotError> {
     let keys = read_values(r, n_keys, u32::from_le_bytes)?;
     read_pad(r, 4 * n_keys as u64)?;
     let offsets = read_values(r, n_keys + 1, u64::from_le_bytes)?;
     let ref_offsets = match layout {
-        Layout::Packed(width) => offsets
-            .iter()
-            .map(|&start| start.saturating_mul(u64::from(width)))
-            .collect(),
+        Layout::Packed(_) => Vec::new(),
         Layout::Gaps => read_values(r, n_keys + 1, u64::from_le_bytes)?,
     };
     let mults = read_u8s(r, n_keys)?;
@@ -679,15 +676,21 @@ fn write_segment<W: Write>(seg: &Segment, w: &mut W) -> std::io::Result<()> {
     // range.
     let n_keys = seg.key_count();
     let mut offsets = Vec::with_capacity(n_keys + 1);
-    let mut ref_offsets = Vec::with_capacity(n_keys + 1);
+    // Packed references store no offsets (see `stored_ref_offsets`).
+    let gaps = seg.refs().layout() == Layout::Gaps;
+    let mut ref_offsets = Vec::with_capacity(if gaps { n_keys + 1 } else { 0 });
     let mut mults = Vec::with_capacity(n_keys);
     for (start, at, mult) in seg.index_walk() {
         offsets.push(start);
-        ref_offsets.push(at);
+        if gaps {
+            ref_offsets.push(at);
+        }
         mults.push(mult);
     }
     offsets.push(n_post);
-    ref_offsets.push(seg.refs().bit_len());
+    if gaps {
+        ref_offsets.push(seg.refs().bit_len());
+    }
     let head = Head {
         time_bits: seg.time_bits(),
         refs: seg.refs().layout(),
@@ -867,7 +870,8 @@ fn finish_segment(
                 &offsets,
                 |keys| CheckRuns {
                     offsets: &offsets[keys.clone()],
-                    ref_offsets: &ref_offsets[keys],
+                    // None to slice for packed references.
+                    ref_offsets: ref_offsets.get(keys).unwrap_or_default(),
                     refs: &refs,
                     times: &times,
                 },
@@ -911,11 +915,12 @@ fn check_range(ids: Ids) -> Result<(), SnapshotError> {
 }
 
 /// Keys strictly ascending; offsets strictly ascending from 0 to the
-/// posting count; reference offsets from 0 to the bit count, each a run's
-/// first posting times the width for packed references, and for gaps each
-/// run's coding no shorter than a run's can be and no longer than its
-/// postings' can be ([`refs::max_run_bits`]): what the walk over the runs
-/// and the directory rely on.
+/// posting count; for packed references (which have no reference offsets)
+/// a bit count of the postings times the width, and for gaps reference
+/// offsets from 0 to the bit count, each run's coding no shorter than a
+/// run's can be and no longer than its postings' can be
+/// ([`refs::max_run_bits`]): what the walk over the runs and the directory
+/// rely on.
 fn check_index(
     keys: &[u32],
     offsets: &[u64],
@@ -931,16 +936,23 @@ fn check_index(
     if !offsets.windows(2).all(|w| w[0] < w[1]) {
         return Err(SnapshotError::Corrupt("offsets not strictly ascending"));
     }
-    if ref_offsets.first() != Some(&0) || ref_offsets.last().copied() != Some(ref_bits) {
+    let spans = match layout {
+        Layout::Packed(width) => (n_post as u64).checked_mul(u64::from(width)) == Some(ref_bits),
+        Layout::Gaps => {
+            ref_offsets.len() == offsets.len()
+                && ref_offsets.first() == Some(&0)
+                && ref_offsets.last().copied() == Some(ref_bits)
+        }
+    };
+    if !spans {
         return Err(SnapshotError::Corrupt(
             "reference offsets do not span the references",
         ));
     }
     let fits = match layout {
-        Layout::Packed(width) => offsets
-            .iter()
-            .zip(ref_offsets)
-            .all(|(&start, &at)| start.checked_mul(u64::from(width)) == Some(at)),
+        // Every run starts at its first posting times the width, which
+        // the bit count bounds.
+        Layout::Packed(_) => true,
         Layout::Gaps => offsets
             .windows(2)
             .zip(ref_offsets.windows(2))
@@ -1043,6 +1055,8 @@ fn walk_runs<T: Send, P: Pass<Out = Walk>>(
 #[derive(Clone, Copy)]
 struct CheckRuns<'a> {
     offsets: &'a [u64],
+    /// As long as `offsets` for references coded as gaps; empty for
+    /// packed ones, which start at their first posting times the width.
     ref_offsets: &'a [u64],
     refs: &'a Refs,
     times: &'a Packed,
@@ -1061,8 +1075,13 @@ impl Pass for CheckRuns<'_> {
         let mut mults = Vec::with_capacity(self.offsets.len().saturating_sub(1));
         let mut ids: Ids = None;
         let times = self.times.view();
-        for (w, bits) in self.offsets.windows(2).zip(self.ref_offsets.windows(2)) {
+        let bits_at = |k: usize| match self.refs.layout() {
+            Layout::Packed(width) => self.offsets[k] * u64::from(width),
+            Layout::Gaps => self.ref_offsets[k],
+        };
+        for (k, w) in self.offsets.windows(2).enumerate() {
             let (lo, hi) = (w[0] as usize, w[1] as usize);
+            let bits = [bits_at(k), bits_at(k + 1)];
             let (mut mult, mut streak) = (0u32, 0u32);
             let (mut prev, mut first, mut sorted) = (None::<u64>, None, true);
             let mut i = lo;
