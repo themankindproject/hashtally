@@ -1478,6 +1478,12 @@ impl Catalog {
     /// that read every posting, under the terms of
     /// [`Catalog::read_from_trusted`].
     ///
+    /// The pages are still faulted in before this returns where
+    /// `map_from` faults them in (Linux and Android): the file is read
+    /// once, and no search waits for the disk afterwards.
+    /// [`Catalog::map_dir_trusted`] maps a catalog directory without
+    /// that, and only the pages a search touches arrive.
+    ///
     /// # Errors
     ///
     /// As [`Catalog::map_from`], except checksum mismatches in the
@@ -1503,7 +1509,8 @@ impl Segment {
 
     /// Map a snapshot as [`Segment::map_from`] does, without the checks
     /// that read every posting, under the terms of
-    /// [`Catalog::read_from_trusted`].
+    /// [`Catalog::read_from_trusted`]. The pages are faulted in as
+    /// [`Catalog::map_from_trusted`] faults them in.
     ///
     /// # Errors
     ///

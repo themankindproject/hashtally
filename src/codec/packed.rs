@@ -227,127 +227,9 @@ impl Packed {
         }
     }
 
-    /// Call `f` with entries `lo..hi` in order. A streaming decode: one
-    /// word load every few entries instead of one per entry, and no
-    /// per-entry bounds check.
-    #[inline]
-    pub(crate) fn for_each(&self, lo: usize, hi: usize, mut f: impl FnMut(u32)) {
-        debug_assert!(lo <= hi && hi <= self.len, "{lo}..{hi} past {}", self.len);
-        if lo >= hi {
-            return;
-        }
-        let bits = u64::from(self.bits);
-        let mask = self.mask;
-        let start = lo as u64 * bits;
-        let mut byte = (start >> 3) as usize;
-        // Bits of the word already consumed; at most 32 at the top of the
-        // loop, so a 32-bit entry always lies inside the word.
-        let mut shift = start & 7;
-        let bytes = self.bytes.as_slice();
-        let mut w = u64::from_le_bytes(bytes[byte..byte + 8].try_into().expect("8 bytes"));
-        for _ in lo..hi {
-            f(((w >> shift) & mask) as u32);
-            shift += bits;
-            if shift > 32 {
-                byte += (shift >> 3) as usize;
-                shift &= 7;
-                w = u64::from_le_bytes(bytes[byte..byte + 8].try_into().expect("8 bytes"));
-            }
-        }
-    }
-
-    /// A cursor over the entries from `at` on in blocks of [`LANES`], if
-    /// `decoder` has a kernel for this width.
-    #[inline(always)]
-    pub(crate) fn blocks<D: Decoder>(
-        &self,
-        at: usize,
-        decoder: D,
-    ) -> Option<Blocks<'_, D::Kernel>> {
-        debug_assert!(at <= self.len, "{at} past {}", self.len);
-        let start = at as u64 * u64::from(self.bits);
-        let kernel = decoder.kernel(self.bits, (start & 7) as usize)?;
-        Some(Blocks {
-            bytes: self.bytes.as_slice(),
-            kernel,
-            byte: (start >> 3) as usize,
-            // A block of eight values is `bits` whole bytes.
-            step: self.bits as usize,
-        })
-    }
-
-    /// Call `f` with entries `lo..hi` in blocks of up to [`LANES`], as far
-    /// as `decoder` has a kernel for them, and return the entry it stopped
-    /// at: `hi`, or an earlier one the caller reads the rest from.
-    ///
-    /// `f` gets the index of the block's first entry, the block, and how
-    /// many of its lanes are entries of the range (all of them but in the
-    /// last block); the other lanes hold no particular value. Nothing is
-    /// decoded this way without a kernel, for a range shorter than
-    /// [`Packed::BLOCK_MIN`], or within a window of the array's end.
-    #[inline(always)]
-    pub(crate) fn for_each_block<D: Decoder>(
-        &self,
-        lo: usize,
-        hi: usize,
-        decoder: D,
-        mut f: impl FnMut(usize, &[u32; LANES], usize),
-    ) -> usize {
-        debug_assert!(lo <= hi && hi <= self.len, "{lo}..{hi} past {}", self.len);
-        if hi - lo < Self::BLOCK_MIN {
-            return lo;
-        }
-        let Some(mut blocks) = self.blocks(lo, decoder) else {
-            return lo;
-        };
-        let mut i = lo;
-        while i < hi {
-            let Some(block) = blocks.next() else { break };
-            let n = (hi - i).min(LANES);
-            f(i, &block, n);
-            i += n;
-        }
-        i
-    }
-
     /// Entries a range must have before it is decoded in blocks: below
     /// this, setting a kernel up costs more than the values it decodes.
     pub(crate) const BLOCK_MIN: usize = 4;
-
-    /// Call `f` with entries `lo..hi` in order, decoded in blocks where
-    /// `decoder` has a kernel and as a stream ([`Packed::for_each`])
-    /// otherwise.
-    #[inline(always)]
-    pub(crate) fn for_each_in<D: Decoder>(
-        &self,
-        lo: usize,
-        hi: usize,
-        decoder: D,
-        mut f: impl FnMut(u32),
-    ) {
-        let rest = self.for_each_block(
-            lo,
-            hi,
-            decoder,
-            // Left to itself the inliner keeps a larger `f` out of the
-            // caller, and with it this closure: outside the function that
-            // enabled the kernel's instructions a block costs calls.
-            #[inline(always)]
-            |_, block, n| {
-                if n == LANES {
-                    // The common block, with a loop of fixed length.
-                    for &v in block {
-                        f(v);
-                    }
-                } else {
-                    for &v in &block[..n] {
-                        f(v);
-                    }
-                }
-            },
-        );
-        self.for_each(rest, hi, f);
-    }
 
     pub(crate) const fn len(&self) -> usize {
         self.len
@@ -390,27 +272,6 @@ impl Packed {
     pub(crate) fn iter(&self, range: Range<usize>) -> impl ExactSizeIterator<Item = u32> + '_ {
         range.map(move |i| self.get(i))
     }
-
-    /// First index in `lo..hi` whose value fails `pred`, or `hi`; the
-    /// values in the range must be partitioned by `pred`.
-    #[inline]
-    pub(crate) fn partition_point(
-        &self,
-        mut lo: usize,
-        mut hi: usize,
-        pred: impl Fn(u32) -> bool,
-    ) -> usize {
-        let view = self.view();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if pred(view.get(mid)) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
-    }
 }
 
 /// A cursor over a [`Packed`] array in blocks of [`LANES`] values
@@ -445,7 +306,7 @@ pub(crate) struct View<'a> {
     len: usize,
 }
 
-impl View<'_> {
+impl<'a> View<'a> {
     /// Value `i`.
     #[inline]
     pub(crate) fn get(&self, i: usize) -> u32 {
@@ -453,6 +314,156 @@ impl View<'_> {
         (self.window(i as u64 * self.bits) & self.mask) as u32
     }
 
+    /// Bits per value: no value has more.
+    #[inline]
+    pub(crate) const fn bits(&self) -> u32 {
+        self.bits as u32
+    }
+
+    /// The data bytes and the slack after them: what a reader that loads
+    /// a window at a time reads from.
+    #[inline]
+    pub(crate) fn raw(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Call `f` with entries `lo..hi` in order. A streaming decode: one
+    /// word load every few entries instead of one per entry, and no
+    /// per-entry bounds check.
+    #[inline]
+    pub(crate) fn for_each(&self, lo: usize, hi: usize, mut f: impl FnMut(u32)) {
+        debug_assert!(lo <= hi && hi <= self.len, "{lo}..{hi} past {}", self.len);
+        if lo >= hi {
+            return;
+        }
+        let bits = self.bits;
+        let mask = self.mask;
+        let start = lo as u64 * bits;
+        let mut byte = (start >> 3) as usize;
+        // Bits of the word already consumed; at most 32 at the top of the
+        // loop, so a 32-bit entry always lies inside the word.
+        let mut shift = start & 7;
+        let bytes = self.bytes;
+        let mut w = u64::from_le_bytes(bytes[byte..byte + 8].try_into().expect("8 bytes"));
+        for _ in lo..hi {
+            f(((w >> shift) & mask) as u32);
+            shift += bits;
+            if shift > 32 {
+                byte += (shift >> 3) as usize;
+                shift &= 7;
+                w = u64::from_le_bytes(bytes[byte..byte + 8].try_into().expect("8 bytes"));
+            }
+        }
+    }
+
+    /// A cursor over the entries from `at` on in blocks of [`LANES`], if
+    /// `decoder` has a kernel for this width.
+    #[inline(always)]
+    pub(crate) fn blocks<D: Decoder>(
+        &self,
+        at: usize,
+        decoder: D,
+    ) -> Option<Blocks<'a, D::Kernel>> {
+        debug_assert!(at <= self.len, "{at} past {}", self.len);
+        let start = at as u64 * self.bits;
+        let kernel = decoder.kernel(self.bits as u32, (start & 7) as usize)?;
+        Some(Blocks {
+            bytes: self.bytes,
+            kernel,
+            byte: (start >> 3) as usize,
+            // A block of eight values is `bits` whole bytes.
+            step: self.bits as usize,
+        })
+    }
+
+    /// Call `f` with entries `lo..hi` in blocks of up to [`LANES`], as far
+    /// as `decoder` has a kernel for them, and return the entry it stopped
+    /// at: `hi`, or an earlier one the caller reads the rest from.
+    ///
+    /// `f` gets the index of the block's first entry, the block, and how
+    /// many of its lanes are entries of the range (all of them but in the
+    /// last block); the other lanes hold no particular value. Nothing is
+    /// decoded this way without a kernel, for a range shorter than
+    /// [`Packed::BLOCK_MIN`], or within a window of the array's end.
+    #[inline(always)]
+    pub(crate) fn for_each_block<D: Decoder>(
+        &self,
+        lo: usize,
+        hi: usize,
+        decoder: D,
+        mut f: impl FnMut(usize, &[u32; LANES], usize),
+    ) -> usize {
+        debug_assert!(lo <= hi && hi <= self.len, "{lo}..{hi} past {}", self.len);
+        if hi - lo < Packed::BLOCK_MIN {
+            return lo;
+        }
+        let Some(mut blocks) = self.blocks(lo, decoder) else {
+            return lo;
+        };
+        let mut i = lo;
+        while i < hi {
+            let Some(block) = blocks.next() else { break };
+            let n = (hi - i).min(LANES);
+            f(i, &block, n);
+            i += n;
+        }
+        i
+    }
+
+    /// Call `f` with entries `lo..hi` in order, decoded in blocks where
+    /// `decoder` has a kernel and as a stream ([`Packed::for_each`])
+    /// otherwise.
+    #[inline(always)]
+    pub(crate) fn for_each_in<D: Decoder>(
+        &self,
+        lo: usize,
+        hi: usize,
+        decoder: D,
+        mut f: impl FnMut(u32),
+    ) {
+        let rest = self.for_each_block(
+            lo,
+            hi,
+            decoder,
+            // Left to itself the inliner keeps a larger `f` out of the
+            // caller, and with it this closure: outside the function that
+            // enabled the kernel's instructions a block costs calls.
+            #[inline(always)]
+            |_, block, n| {
+                if n == LANES {
+                    // The common block, with a loop of fixed length.
+                    for &v in block {
+                        f(v);
+                    }
+                } else {
+                    for &v in &block[..n] {
+                        f(v);
+                    }
+                }
+            },
+        );
+        self.for_each(rest, hi, f);
+    }
+
+    /// First index in `lo..hi` whose value fails `pred`, or `hi`; the
+    /// values in the range must be partitioned by `pred`.
+    #[inline]
+    pub(crate) fn partition_point(
+        &self,
+        mut lo: usize,
+        mut hi: usize,
+        pred: impl Fn(u32) -> bool,
+    ) -> usize {
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pred(self.get(mid)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
     /// The bits from position `bit` on, in the low end of a word: at least
     /// 57 of them are data (or slack past the last value).
     #[inline]
@@ -779,7 +790,7 @@ mod tests {
                 (499, 500),
             ] {
                 let mut got = Vec::new();
-                p.for_each(lo, hi, |v| got.push(v));
+                p.view().for_each(lo, hi, |v| got.push(v));
                 assert_eq!(got, values[lo..hi], "bits {bits}, {lo}..{hi}");
             }
         }
@@ -788,10 +799,10 @@ mod tests {
     #[test]
     fn partition_point_and_value_equality() {
         let p = Packed::from_values(&[1, 3, 3, 3, 8, 9]);
-        assert_eq!(p.partition_point(0, 6, |x| x < 3), 1);
-        assert_eq!(p.partition_point(1, 6, |x| x == 3), 4);
-        assert_eq!(p.partition_point(0, 6, |x| x < 100), 6);
-        assert_eq!(p.partition_point(2, 2, |_| true), 2);
+        assert_eq!(p.view().partition_point(0, 6, |x| x < 3), 1);
+        assert_eq!(p.view().partition_point(1, 6, |x| x == 3), 4);
+        assert_eq!(p.view().partition_point(0, 6, |x| x < 100), 6);
+        assert_eq!(p.view().partition_point(2, 2, |_| true), 2);
         let wide = Packed::pack(&[1, 3, 3, 3, 8, 9], 32, 6);
         assert_eq!(p, wide);
         assert_ne!(p, Packed::from_values(&[1, 3, 3, 3, 8]));

@@ -53,8 +53,14 @@ const RETRIES: usize = 8;
 /// is merged in memory and stays there until a save writes it.
 ///
 /// [`CatalogStore::save`] is the durable point: it writes every segment
-/// that has no file yet, then the manifest, and only then removes the
-/// segment files the new manifest does not name. A crash before the
+/// that has no file yet and syncs the files merges wrote since the last
+/// save, which a merge leaves unsynced since the next merge may replace
+/// its file before any manifest names it. Then it writes the manifest, and
+/// only then removes the segment files the new manifest does not name. Between saves, the file
+/// of a segment that a later merge replaces is removed as soon as it is
+/// replaced, unless the manifest on disk names it: the directory holds the
+/// files of the last save and of the catalog as it stands, and not every
+/// merge made since. A crash before the
 /// manifest is replaced leaves the previous catalog, so after a crash the
 /// directory opens as the catalog of the last `save` that returned. What
 /// was added or removed since then is lost, and the id the next reference
@@ -103,6 +109,17 @@ pub struct CatalogStore {
     on_disk: Option<u64>,
     /// The id the next segment file gets; ids are never reused.
     next_file: u32,
+    /// The segment files the manifest on disk names. They stay until a
+    /// save replaces that manifest, whatever becomes of their parts in
+    /// this store's catalog: a reader maps them, and so does the store
+    /// that opens the directory after a crash.
+    named: Vec<u32>,
+    /// The segment files a merge wrote that no save has synced yet, all of
+    /// them files of the catalog as it stands.
+    unsynced: Vec<u32>,
+    /// The directories made for this store, `dir` and the ones above it
+    /// that were not there: the first save makes their entries durable.
+    made: usize,
     /// The spill threshold, in postings of a merge's inputs.
     spill: usize,
     /// How a merge to a file runs.
@@ -142,13 +159,15 @@ impl CatalogStore {
     /// As [`CatalogStore::create`].
     pub fn create_from(dir: impl AsRef<Path>, mut catalog: Catalog) -> Result<Self, SnapshotError> {
         let dir = dir.as_ref();
-        let lock = claim_new(dir)?;
+        let (lock, made) = claim_new(dir)?;
         // The segments come from wherever the catalog was, and this
         // directory holds none of them yet.
         for part in catalog.parts_mut() {
             part.file = NO_FILE;
         }
-        Ok(Self::new(dir, catalog, None, 0, Some(lock)))
+        let mut store = Self::new(dir, catalog, None, 0, Vec::new(), Some(lock));
+        store.made = made;
+        Ok(store)
     }
 
     /// Open the catalog of `dir` and take over as its writer.
@@ -167,10 +186,11 @@ impl CatalogStore {
     /// [`SnapshotError`] when the manifest is missing or does not read, a
     /// segment file is missing or is not the segment its entry describes,
     /// or a checksum or structural check fails, and a `WouldBlock` I/O
-    /// error when another store holds the directory's lock.
+    /// error when another store holds the directory's lock. A directory
+    /// without a manifest is left as it was, without a lock file.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, SnapshotError> {
         let dir = dir.as_ref();
-        Self::open_with(dir, false, Some(lock_dir(dir)?))
+        Self::open_with(dir, false, Some(lock_catalog(dir)?))
     }
 
     /// Open `dir` as [`CatalogStore::open`] does, without the checks that
@@ -183,7 +203,7 @@ impl CatalogStore {
     /// segments and unsorted runs, which go unnoticed.
     pub fn open_trusted(dir: impl AsRef<Path>) -> Result<Self, SnapshotError> {
         let dir = dir.as_ref();
-        Self::open_with(dir, true, Some(lock_dir(dir)?))
+        Self::open_with(dir, true, Some(lock_catalog(dir)?))
     }
 
     /// The lock is taken before the directory is read, so that nothing is
@@ -200,6 +220,7 @@ impl CatalogStore {
             catalog,
             Some(manifest.generation),
             manifest.next_file,
+            named,
             lock,
         ))
     }
@@ -209,6 +230,7 @@ impl CatalogStore {
         catalog: Catalog,
         on_disk: Option<u64>,
         next_file: u32,
+        named: Vec<u32>,
         lock: Option<File>,
     ) -> Self {
         Self {
@@ -216,6 +238,9 @@ impl CatalogStore {
             catalog,
             on_disk,
             next_file,
+            named,
+            unsynced: Vec::new(),
+            made: 0,
             spill: SPILL,
             settings: Settings::default(),
             faults: Faults::default(),
@@ -314,11 +339,22 @@ impl CatalogStore {
     }
 
     /// Run `change`, whose merges go where this store's threshold sends
-    /// them, and remove the segment files a failed call wrote.
+    /// them, and remove the segment files a failed call wrote, or the ones
+    /// a call that went through left to no one.
+    ///
+    /// A merge takes the place of the parts it joins. A file of one of
+    /// them that the manifest on disk does not name (a merge wrote it
+    /// since the last save, or a save that failed did) is then no
+    /// catalog's, and it goes here rather than at the next save: a store
+    /// that adds for long between saves would otherwise keep every merge
+    /// it has since merged again, several times the catalog on disk. A
+    /// file that cannot be removed (Windows refuses while a clone of the
+    /// catalog maps it) is left to the sweep of the next save.
     fn change<T>(
         &mut self,
         change: impl FnOnce(&mut Catalog, &mut DirMerger<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
+        let before = files_of(&self.catalog);
         let mut merger = DirMerger {
             dir: &self.dir,
             next_file: &mut self.next_file,
@@ -328,19 +364,33 @@ impl CatalogStore {
             faults: &mut self.faults,
         };
         let outcome = change(&mut self.catalog, &mut merger);
+        let created = merger.created;
         if outcome.is_err() {
             // The catalog took none of them: a failed change leaves its
             // parts as they were.
-            for file in merger.created {
+            for file in created {
                 let _ = fs::remove_file(self.dir.join(manifest::segment_name(file)));
             }
+        } else if !(before.is_empty() && created.is_empty()) {
+            let after = files_of(&self.catalog);
+            for file in before {
+                if !after.contains(&file) && !self.named.contains(&file) {
+                    let _ = fs::remove_file(self.dir.join(manifest::segment_name(file)));
+                }
+            }
+            // A merge leaves its file unsynced: the save that names the
+            // file syncs it, and a file merged again before that never
+            // waits for the disk.
+            self.unsynced.extend(created);
+            self.unsynced.retain(|file| after.contains(file));
         }
         outcome
     }
 
     /// Write the catalog to the directory and make it durable.
     ///
-    /// Every segment that has no file is written to its temporary name,
+    /// The segment files merges wrote since the last save are synced, and
+    /// every segment that has no file is written to its temporary name,
     /// synced and renamed into place; then the manifest is written to
     /// `MANIFEST.tmp`, synced and renamed over `MANIFEST`, and the
     /// directory is synced (on Unix). Only then are the segment files the
@@ -361,19 +411,32 @@ impl CatalogStore {
     /// the next `save`, which does not write them again.
     pub fn save(&mut self) -> io::Result<()> {
         unchanged(&self.dir, self.on_disk)?;
+        self.sync_merged()?;
         self.write_segments()?;
         // The renames of the segment files are made durable before a
         // manifest names them.
         sync_dir(&self.dir)?;
         if self.on_disk.is_none() {
             // A directory's first save also makes the directory's own entry
-            // durable, or a crash could lose the directory with its catalog.
-            sync_parent(&self.dir)?;
+            // durable, and those of the directories made above it, or a
+            // crash could lose the directory with its catalog.
+            sync_parents(&self.dir, self.made)?;
         }
         let entries = self.entries()?;
         self.put_manifest(entries)?;
         self.faults.stop_at(Stop::BeforeDeletions)?;
         sweep(&self.dir, &files_of(&self.catalog));
+        Ok(())
+    }
+
+    /// Sync the segment files that merges wrote since the last save: a
+    /// manifest is about to name them. A file synced stays synced, so a
+    /// save that fails later does not sync it again.
+    fn sync_merged(&mut self) -> io::Result<()> {
+        while let Some(&file) = self.unsynced.last() {
+            sync_file(&self.dir.join(manifest::segment_name(file)))?;
+            self.unsynced.pop();
+        }
         Ok(())
     }
 
@@ -407,6 +470,7 @@ impl CatalogStore {
     ) -> io::Result<(Segment, Option<(u32, u32)>)> {
         let name = self.dir.join(manifest::segment_name(file));
         let temp = self.dir.join(manifest::temp_name(file));
+        free(&name)?;
         write_file(&mut self.faults, &temp, true, |out| segment.write_to(out))?;
         publish(&temp, &name)?;
         // This process wrote the file a moment ago, so it is mapped
@@ -473,6 +537,7 @@ impl CatalogStore {
         // The rename is where a save takes effect: the catalog on disk is
         // this store's from here on, whatever fails after it.
         self.on_disk = Some(generation);
+        self.named = manifest.entries.iter().map(|entry| entry.file).collect();
         self.faults.stop_at(Stop::AfterRename)?;
         sync_dir(&self.dir)
     }
@@ -629,10 +694,32 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<File, SnapshotError> {
     }
 }
 
+/// Take the write lock of the catalog directory `dir` as [`lock_dir`]
+/// does, unless the directory holds neither a lock file nor a manifest.
+/// Such a directory is no catalog and no store's, and is not given a lock
+/// file it never had: the error is the `NotFound` of its missing manifest.
+pub(crate) fn lock_catalog(dir: &Path) -> Result<File, SnapshotError> {
+    if !dir.join(LOCK).try_exists()? {
+        fs::metadata(dir.join(MANIFEST))?;
+    }
+    lock_dir(dir)
+}
+
+/// How many directories `create_dir_all(dir)` has to make: `dir` and the
+/// ones above it that are not there. A level that cannot be looked at is
+/// taken to be there.
+pub(crate) fn levels_to_make(dir: &Path) -> usize {
+    dir.ancestors()
+        .take_while(|level| !level.as_os_str().is_empty() && !level.try_exists().unwrap_or(true))
+        .count()
+}
+
 /// Make `dir` if need be, lock it for a new catalog, and clear it of what a
 /// store that never saved left: without a manifest there is no catalog here.
-/// `AlreadyExists` when a manifest is already in `dir`.
-pub(crate) fn claim_new(dir: &Path) -> Result<File, SnapshotError> {
+/// `AlreadyExists` when a manifest is already in `dir`. The count is of the
+/// directories made, for [`sync_parents`].
+pub(crate) fn claim_new(dir: &Path) -> Result<(File, usize), SnapshotError> {
+    let made = levels_to_make(dir);
     fs::create_dir_all(dir)?;
     let lock = lock_dir(dir)?;
     if dir.join(MANIFEST).try_exists()? {
@@ -642,7 +729,7 @@ pub(crate) fn claim_new(dir: &Path) -> Result<File, SnapshotError> {
         )));
     }
     sweep(dir, &[]);
-    Ok(lock)
+    Ok((lock, made))
 }
 
 /// An error unless the manifest in `dir` is still at generation `on_disk`,
@@ -712,17 +799,24 @@ fn write_file(
     written
 }
 
+/// An error when a file called `name` is there: it is another writer's
+/// segment. Asked before a segment is written as well as before it takes
+/// the name, so that a merge of the whole catalog is not written only to
+/// be refused.
+fn free(name: &Path) -> io::Result<()> {
+    if name.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "another writer wrote a segment file of this name",
+        ));
+    }
+    Ok(())
+}
+
 /// Give the finished file `temp` its name. A file of that name is another
 /// writer's segment, which a rename would silently replace.
 fn publish(temp: &Path, name: &Path) -> io::Result<()> {
-    let renamed = match name.try_exists() {
-        Ok(false) => fs::rename(temp, name),
-        Ok(true) => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "another writer wrote a segment file of this name",
-        )),
-        Err(e) => Err(e),
-    };
+    let renamed = free(name).and_then(|()| fs::rename(temp, name));
     if renamed.is_err() {
         let _ = fs::remove_file(temp);
     }
@@ -746,9 +840,17 @@ pub(crate) fn sync_dir(_: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Make the entry of `dir` durable, and those of the directories above it
+/// that were made with it, `made` of them in all (see [`levels_to_make`]):
+/// what a directory made for a catalog needs once. A directory that was
+/// there already still has its own entry synced.
+pub(crate) fn sync_parents(dir: &Path, made: usize) -> io::Result<()> {
+    dir.ancestors().take(made.max(1)).try_for_each(sync_parent)
+}
+
 /// Sync the directory that holds `dir`, so that `dir`'s own entry is
-/// durable: what a directory made for a catalog needs once.
-pub(crate) fn sync_parent(dir: &Path) -> io::Result<()> {
+/// durable.
+fn sync_parent(dir: &Path) -> io::Result<()> {
     match dir.parent() {
         Some(parent) if parent.as_os_str().is_empty() => sync_dir(Path::new(".")),
         Some(parent) => sync_dir(parent),
@@ -783,14 +885,17 @@ impl MergeParts for DirMerger<'_> {
         if total < self.spill {
             return Ok(Part::of_merge(Segment::merge_all(sides, coding)));
         }
-        self.faults.create()?;
-        let settings = Settings {
-            fail_after: self.faults.write().or(self.settings.fail_after),
-            ..self.settings
-        };
         let file = *self.next_file;
         let name = self.dir.join(manifest::segment_name(file));
         let temp = self.dir.join(manifest::temp_name(file));
+        free(&name)?;
+        self.faults.create()?;
+        let settings = Settings {
+            fail_after: self.faults.write().or(self.settings.fail_after),
+            // The save that names the file syncs it.
+            sync: false,
+            ..self.settings
+        };
         // A merge that fails removes what it wrote.
         let written = merge_to_file(sides, &temp, coding, settings)?;
         if written.ids.is_none() {
@@ -1043,6 +1148,68 @@ mod tests {
                 assert_eq!(got, want, "spill {spill}: after a crash");
             }
         }
+    }
+
+    /// A segment file that a later merge replaces goes when it is replaced,
+    /// unless the manifest on disk names it: between saves the directory
+    /// holds the files of the catalog's parts and those of the last save,
+    /// and no others, however many merges were merged again. A file the
+    /// manifest names stays until the save that replaces the manifest, so
+    /// the directory maps as the saved catalog all along.
+    #[test]
+    fn a_replaced_segment_file_goes_unless_the_manifest_names_it() {
+        let mut rng = Rng(0x0DD_F11E5);
+        let scratch = TempDir::new("replaced");
+        let dir = scratch.0.join("store");
+        let mut store = CatalogStore::create(&dir).expect("a fresh directory");
+        // Every merge goes to a file.
+        store.set_spill_postings(0);
+        let on_disk = |dir: &Path| -> Vec<String> {
+            files(dir)
+                .into_iter()
+                .map(|(name, _)| name)
+                .filter(|name| manifest::segment_id(name).is_some())
+                .collect()
+        };
+        let held = |store: &CatalogStore, saved: &[u32]| -> Vec<String> {
+            let mut ids = files_of(store.catalog());
+            ids.extend_from_slice(saved);
+            ids.sort_unstable();
+            ids.dedup();
+            ids.into_iter().map(manifest::segment_name).collect()
+        };
+        let first = store.next_file;
+        for step in 0..40 {
+            store.add(rows(&mut rng, 60)).expect("an addition");
+            assert_eq!(on_disk(&dir), held(&store, &[]), "step {step}");
+        }
+        let merges = (store.next_file - first) as usize;
+        assert!(
+            merges > on_disk(&dir).len() + 4,
+            "{merges} merges wrote a file each, and most were merged again"
+        );
+
+        store.save().expect("a save");
+        let saved = files_of(store.catalog());
+        let want = state(store.catalog());
+        assert_eq!(on_disk(&dir), held(&store, &[]), "a save sweeps");
+        let mut replaced = false;
+        for step in 0..40 {
+            store.add(rows(&mut rng, 60)).expect("an addition");
+            assert_eq!(
+                on_disk(&dir),
+                held(&store, &saved),
+                "step {step} since the save"
+            );
+            let parts = files_of(store.catalog());
+            replaced |= saved.iter().any(|file| !parts.contains(file));
+        }
+        assert!(replaced, "a merge replaced a segment the manifest names");
+        let mapped = Catalog::map_dir(&dir).expect("the saved catalog");
+        assert_eq!(state(&mapped), want, "the directory is the saved catalog");
+        drop(mapped);
+        store.save().expect("a second save");
+        assert_eq!(on_disk(&dir), held(&store, &[]), "the second save sweeps");
     }
 
     /// Two catalogs made by the same calls have the same segments, ids and
@@ -1480,10 +1647,13 @@ mod tests {
         // Without the lock, as on a file system that does not honour it.
         let mut second = open_unlocked(&dir).expect("a second store");
         second.set_spill_postings(0);
-        // An addition and a compaction merge at least once, and every
-        // merge of this store writes a file.
-        second.add(rows(&mut rng, 30)).expect("an addition");
+        // One merge, written to a file: a compaction with a reference to
+        // drop merges whatever the segments are. (A file of a merge that
+        // is merged again before a save would be gone by now, and its
+        // name free.)
+        assert!(second.remove(0), "a reference to drop");
         second.compact().expect("a compaction");
+        assert_eq!(second.next_file, first.next_file + 1, "one file");
         let taken = files(&dir);
         let name = dir.join(manifest::segment_name(first.next_file));
         let bytes = std::fs::read(&name).expect("the second store's segment");
@@ -1503,6 +1673,135 @@ mod tests {
         second.save().expect("the second store saves");
         let opened = Catalog::map_dir(&dir).expect("the directory opens");
         assert_same(&opened, second.catalog(), "the second store's");
+    }
+
+    /// A merge to a file asks whether its name is free before it writes
+    /// anything: the merge of a whole catalog is not written only to be
+    /// refused its name.
+    #[test]
+    fn a_taken_name_stops_a_merge_before_it_is_written() {
+        let mut rng = Rng(0x7A4E_0F11);
+        let scratch = TempDir::new("taken-name");
+        let dir = scratch.0.join("store");
+        let mut store = small_store(&dir, &mut rng, 6, 30);
+        // Another writer's file where the next merge would go.
+        let name = dir.join(manifest::segment_name(store.next_file));
+        std::fs::write(&name, b"another writer's").expect("a file");
+        assert!(store.remove(0), "a reference to drop");
+        let before = state(store.catalog());
+        let taken = files(&dir);
+        // A write that would fail at its first byte, were there one.
+        store.faults.write = Some(0);
+        let err = store.compact().expect_err("the name is taken");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(store.faults.write, Some(0), "the merge wrote nothing");
+        assert_eq!(state(store.catalog()), before, "the catalog");
+        assert_eq!(files(&dir), taken, "the directory");
+    }
+
+    /// A merge leaves its file unsynced and the save that names the file
+    /// syncs it: between saves the store holds the files of its catalog
+    /// that no save has synced, and after a save none, whether the save
+    /// went through or stopped once its segments were on disk.
+    #[test]
+    fn a_merge_file_waits_for_a_save_to_be_synced() {
+        let mut rng = Rng(0x5A7E_D15C);
+        let scratch = TempDir::new("unsynced");
+        let dir = scratch.0.join("store");
+        let mut store = CatalogStore::create(&dir).expect("a fresh directory");
+        store.set_spill_postings(0);
+        let sorted = |mut files: Vec<u32>| {
+            files.sort_unstable();
+            files
+        };
+        for step in 0..20 {
+            store.add(rows(&mut rng, 60)).expect("an addition");
+            // No save yet: every file is a merge's.
+            assert_eq!(
+                sorted(store.unsynced.clone()),
+                sorted(files_of(store.catalog())),
+                "step {step}"
+            );
+        }
+        assert!(!store.unsynced.is_empty(), "a merge wrote a file");
+        store.faults.stop = Some(Stop::AfterSegments);
+        store.save().expect_err("a save stopped");
+        assert!(store.unsynced.is_empty(), "synced before the stop");
+        store.save().expect("a save");
+        assert!(store.unsynced.is_empty());
+
+        let mut merged = false;
+        for step in 0..20 {
+            store.add(rows(&mut rng, 60)).expect("an addition");
+            let held = files_of(store.catalog());
+            assert!(
+                store
+                    .unsynced
+                    .iter()
+                    .all(|file| held.contains(file) && !store.named.contains(file)),
+                "step {step}: files of the catalog that no manifest names"
+            );
+            merged |= !store.unsynced.is_empty();
+        }
+        assert!(merged, "a merge wrote a file after the save");
+        store.save().expect("a second save");
+        assert!(store.unsynced.is_empty());
+        let want = state(store.catalog());
+        drop(store);
+        let opened = CatalogStore::open(&dir).expect("every check of a load");
+        assert_eq!(state(opened.catalog()), want);
+    }
+
+    /// A directory without a manifest is no catalog: opening or pruning it
+    /// fails and leaves it as it was, without a lock file.
+    #[test]
+    fn a_directory_without_a_catalog_is_left_alone() {
+        let scratch = TempDir::new("no-catalog");
+        let dir = scratch.0.join("plain");
+        std::fs::create_dir_all(&dir).expect("a directory");
+        std::fs::write(dir.join("notes.txt"), b"not a catalog").expect("a file");
+        let missing = |err: SnapshotError| {
+            assert!(
+                matches!(&err, SnapshotError::Io(e) if e.kind() == io::ErrorKind::NotFound),
+                "{err:?}"
+            );
+        };
+        missing(CatalogStore::open(&dir).expect_err("no catalog"));
+        missing(CatalogStore::open_trusted(&dir).expect_err("no catalog"));
+        missing(crate::storage::replica::prune(&dir).expect_err("no catalog"));
+        missing(CatalogStore::open(dir.join("absent")).expect_err("no directory"));
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .expect("the directory")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(names, ["notes.txt"]);
+    }
+
+    /// A store counts the directories made for it, and its first save
+    /// syncs the entry of each one, not only of the last: a crash cannot
+    /// lose one of them with the catalog inside it.
+    #[test]
+    fn the_directories_made_for_a_store_are_counted() {
+        let scratch = TempDir::new("nested");
+        assert_eq!(levels_to_make(&scratch.0), 0);
+        assert_eq!(levels_to_make(Path::new("")), 0);
+        let dir = scratch.0.join("a").join("b").join("c");
+        assert_eq!(levels_to_make(&dir), 3);
+        let mut store = CatalogStore::create(&dir).expect("a fresh directory");
+        assert_eq!(store.made, 3);
+        store.add([(1, 2)]).expect("an addition");
+        store.save().expect("a first save");
+        drop(store);
+        assert_eq!(levels_to_make(&dir), 0);
+        assert_eq!(CatalogStore::open(&dir).expect("the catalog").made, 0);
+
+        let built = scratch.0.join("x").join("y");
+        let mut builder = CatalogStore::builder(&built).expect("a builder");
+        builder.add([(1, 2)]).expect("an addition");
+        assert_eq!(builder.finish().expect("a build").made, 2);
+        sync_parents(&built, 2).expect("every level syncs");
+        sync_parents(Path::new("relative"), 5).expect("up to where the path starts");
     }
 
     /// A directory with segment files and no manifest holds no catalog: a

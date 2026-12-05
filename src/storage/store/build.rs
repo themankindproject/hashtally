@@ -60,6 +60,11 @@ pub struct CatalogStoreBuilder {
     coding: RefCoding,
     settings: Settings,
     faults: Faults,
+    /// Set once a chunk could not be written. Its rows are gone, so a
+    /// builder that went on would finish a catalog without them.
+    failed: bool,
+    /// The directories made for the build, as a store counts them.
+    made: usize,
     /// The directory's lock, handed to the store `finish` returns.
     lock: Option<std::fs::File>,
 }
@@ -89,7 +94,7 @@ impl CatalogStore {
     /// another builder has the directory.
     pub fn builder(dir: impl AsRef<Path>) -> Result<CatalogStoreBuilder, SnapshotError> {
         let dir = dir.as_ref();
-        let lock = claim_new(dir)?;
+        let (lock, made) = claim_new(dir)?;
         Ok(CatalogStoreBuilder {
             dir: dir.to_path_buf(),
             rows: Vec::new(),
@@ -100,6 +105,8 @@ impl CatalogStore {
             coding: RefCoding::default(),
             settings: Settings::default(),
             faults: Faults::default(),
+            failed: false,
+            made,
             lock: Some(lock),
         })
     }
@@ -127,12 +134,15 @@ impl CatalogStoreBuilder {
     /// # Errors
     ///
     /// Any error of writing a chunk file. The builder is then of no further
-    /// use: drop it, which removes its files.
+    /// use: drop it, which removes its files. The rows of the chunk are
+    /// lost with the file, so every later call returns an error rather
+    /// than build a catalog without them.
     ///
     /// # Panics
     ///
     /// Panics once every id below `u32::MAX` has been assigned.
     pub fn add(&mut self, rows: impl IntoIterator<Item = (u32, u32)>) -> io::Result<u32> {
+        self.usable()?;
         let id = self.next;
         assert!(id < u32::MAX, "reference ids exhausted");
         self.next = id + 1;
@@ -156,6 +166,16 @@ impl CatalogStoreBuilder {
         Ok(id)
     }
 
+    /// The error of going on after a chunk was lost.
+    fn usable(&self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other(
+                "the builder lost a chunk to an earlier error",
+            ));
+        }
+        Ok(())
+    }
+
     /// Sort the rows held into a segment and write it to a chunk file.
     fn write_chunk(&mut self) -> io::Result<()> {
         let segment = Segment::from_postings_coded(core::mem::take(&mut self.rows), self.coding);
@@ -166,7 +186,10 @@ impl CatalogStoreBuilder {
         let path = self.temp(file);
         // A chunk is merged and deleted, or synced in `finish` when it is
         // the only one, so it is written without a sync of its own.
-        write_file(&mut self.faults, &path, false, |out| segment.write_to(out))?;
+        let written = write_file(&mut self.faults, &path, false, |out| segment.write_to(out));
+        // The rows went into the segment, which goes with the error.
+        self.failed = written.is_err();
+        written?;
         self.chunks.push(file);
         Ok(())
     }
@@ -179,6 +202,7 @@ impl CatalogStoreBuilder {
     /// Any error of writing, merging or saving. Nothing is left in the
     /// directory then: no manifest and none of the builder's files.
     pub fn finish(mut self) -> io::Result<CatalogStore> {
+        self.usable()?;
         self.write_chunk()?;
         while self.chunks.len() > 1 {
             let level = core::mem::take(&mut self.chunks);
@@ -223,8 +247,15 @@ impl CatalogStoreBuilder {
             self.coding,
             crate::index::catalog::Removals::default(),
         );
-        let mut store =
-            CatalogStore::new(&self.dir, catalog, None, self.next_file, self.lock.take());
+        let mut store = CatalogStore::new(
+            &self.dir,
+            catalog,
+            None,
+            self.next_file,
+            Vec::new(),
+            self.lock.take(),
+        );
+        store.made = self.made;
         store.settings = self.settings;
         store.faults = core::mem::take(&mut self.faults);
         if let Err(e) = store.save() {
@@ -479,5 +510,27 @@ mod tests {
             plain.add(rows.iter().copied());
         }
         assert_same(builder.finish().unwrap().catalog(), &plain.build(), "again");
+    }
+
+    /// A builder whose chunk could not be written has lost that chunk's
+    /// rows. It takes no further reference and does not finish, where going
+    /// on would build a catalog without them; dropped, it leaves nothing.
+    #[test]
+    fn a_builder_that_lost_a_chunk_goes_no_further() {
+        let scratch = TempDir::new("lost");
+        let dir = scratch.0.join("store");
+        let mut builder = CatalogStore::builder(&dir).unwrap();
+        builder.chunk_postings(1);
+        assert_eq!(builder.add([(1, 2), (3, 4)]).unwrap(), 0);
+        builder.faults.write = Some(16);
+        assert!(builder.add([(5, 6)]).is_err(), "the chunk write fails");
+        assert!(builder.add([(7, 8)]).is_err(), "no further reference");
+        assert!(builder.add([]).is_err(), "not even one without rows");
+        assert!(builder.finish().is_err(), "no catalog without the chunk");
+        assert_eq!(files(&dir), Vec::<String>::new());
+        // The directory is free for a build that starts again.
+        let mut builder = CatalogStore::builder(&dir).unwrap();
+        builder.add([(1, 2)]).unwrap();
+        assert_eq!(builder.finish().unwrap().catalog().posting_count(), 1);
     }
 }

@@ -31,9 +31,11 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::SnapshotError;
-use crate::storage::manifest::{self, MANIFEST, MANIFEST_TEMP, Manifest, ManifestEntry};
+use crate::storage::manifest::{self, MANIFEST, MANIFEST_TEMP, ManifestEntry};
 use crate::storage::snapshot::{FOOTER, map_segment};
-use crate::storage::store::{lock_dir, sweep, sync_dir, sync_file, sync_parent};
+use crate::storage::store::{
+    levels_to_make, lock_catalog, lock_dir, sweep, sync_dir, sync_file, sync_parents,
+};
 
 /// Times a sync starts over because a segment file the source's manifest
 /// names was gone: the source's writer saved in between.
@@ -97,7 +99,7 @@ pub struct Synced {
 ///
 /// [`SnapshotError::Io`] for any error reading `src` or writing `dst`, a
 /// `WouldBlock` error when another store or sync holds `dst`'s lock, and
-/// the errors of [`Manifest::from_bytes`] and
+/// the errors of [`Manifest::from_bytes`](crate::Manifest::from_bytes) and
 /// [`Segment::map_from`](crate::Segment::map_from) for a manifest or a
 /// segment file of `src` that does not read. A sync that fails leaves the
 /// catalog of `dst` as it was, or none if it had begun to replace files of
@@ -105,20 +107,23 @@ pub struct Synced {
 #[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
 pub fn sync(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<Synced, SnapshotError> {
     let (src, dst) = (src.as_ref(), dst.as_ref());
+    let made = levels_to_make(dst);
     fs::create_dir_all(dst)?;
     let _lock = lock_dir(dst)?;
     for _ in 0..RETRIES {
         let bytes = fs::read(src.join(MANIFEST))?;
-        let manifest = manifest::read(&bytes)?;
-        let Some((files_copied, bytes_copied)) = copy_segments(src, dst, &manifest)? else {
+        // Without the liveness table, a byte per id that a copy never
+        // looks at.
+        let (generation, entries) = manifest::read_segments(&bytes)?;
+        let Some((files_copied, bytes_copied)) = copy_segments(src, dst, &entries)? else {
             continue;
         };
         // The renames of the segment files are made durable before a
         // manifest names them.
         sync_dir(dst)?;
-        let manifest_replaced = put_manifest(dst, &bytes)?;
+        let manifest_replaced = put_manifest(dst, &bytes, made)?;
         return Ok(Synced {
-            generation: manifest.generation(),
+            generation,
             files_copied,
             bytes_copied,
             manifest_replaced,
@@ -149,29 +154,43 @@ pub fn sync(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<Synced, Snap
 /// [`SnapshotError::Io`] when `dir` has no manifest (`NotFound`: nothing
 /// is removed from a directory without a catalog) or cannot be read, a
 /// `WouldBlock` error when a store or a sync holds the lock, and the errors
-/// of [`Manifest::from_bytes`] for a manifest that does not read.
+/// of [`Manifest::from_bytes`](crate::Manifest::from_bytes) for a manifest
+/// that does not read.
 #[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
 pub fn prune(dir: impl AsRef<Path>) -> Result<usize, SnapshotError> {
     let dir = dir.as_ref();
-    let _lock = lock_dir(dir)?;
-    let manifest = Manifest::read(dir)?;
-    let keep: alloc::vec::Vec<u32> = manifest.entries().iter().map(|e| e.file).collect();
+    // A directory that is no catalog is not given a lock file either.
+    let _lock = lock_catalog(dir)?;
+    let (_, entries) = manifest::read_segments(&fs::read(dir.join(MANIFEST))?)?;
+    let keep: alloc::vec::Vec<u32> = entries.iter().map(|e| e.file).collect();
     Ok(sweep(dir, &keep))
 }
 
-/// Copy into `dst` every segment file of `manifest` that `dst` lacks, and
-/// return how many files and bytes were copied. `None` when a source file
-/// is gone: the source's writer saved after its manifest was read.
+/// Copy into `dst` every segment file of `entries`, a manifest's, that
+/// `dst` lacks, and return how many files and bytes were copied. `None`
+/// when a source file is gone: the source's writer saved after its
+/// manifest was read.
 fn copy_segments(
     src: &Path,
     dst: &Path,
-    manifest: &Manifest,
+    entries: &[ManifestEntry],
 ) -> Result<Option<(usize, u64)>, SnapshotError> {
     let (mut files, mut bytes) = (0, 0);
     let mut manifest_removed = false;
-    for entry in manifest.entries() {
+    for entry in entries {
         let name = entry.file_name();
         let from = src.join(&name);
+        // The length first: a file that is not the one its entry describes
+        // is not copied whole to find that out.
+        match gone_as_none(fs::metadata(&from))? {
+            None => return Ok(None),
+            Some(meta) if meta.len() == entry.bytes => {}
+            Some(_) => {
+                return Err(SnapshotError::Corrupt(
+                    "a segment file is not the length its manifest entry declares",
+                ));
+            }
+        }
         let Some(source_tail) = gone_as_none(tail(&from, entry.bytes))? else {
             return Ok(None);
         };
@@ -262,7 +281,7 @@ fn copy_synced(from: &Path, to: &Path) -> io::Result<u64> {
 
 /// Write `bytes` as the manifest of `dst` unless it is that already, and
 /// say whether it was written.
-fn put_manifest(dst: &Path, bytes: &[u8]) -> io::Result<bool> {
+fn put_manifest(dst: &Path, bytes: &[u8], made: usize) -> io::Result<bool> {
     match fs::read(dst.join(MANIFEST)) {
         Ok(held) if held == bytes => return Ok(false),
         Ok(_) => {}
@@ -270,8 +289,9 @@ fn put_manifest(dst: &Path, bytes: &[u8]) -> io::Result<bool> {
         Err(e) => return Err(e),
     }
     // The directory's own entry is made durable before a manifest makes it
-    // a catalog: `sync` may have just made the directory.
-    sync_parent(dst)?;
+    // a catalog, and those of the `made` directories above it: `sync` may
+    // have just made them.
+    sync_parents(dst, made)?;
     let temp = dst.join(MANIFEST_TEMP);
     let written = fs::write(&temp, bytes)
         .and_then(|()| sync_file(&temp))
@@ -317,7 +337,7 @@ fn gone_as_none<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 mod tests {
     use super::*;
     use crate::util::test_util::{Rng, TempDir};
-    use crate::{Catalog, CatalogStore, Posting};
+    use crate::{Catalog, CatalogStore, Manifest, Posting};
     use alloc::string::String;
     use alloc::vec::Vec;
     use std::path::PathBuf;
@@ -468,6 +488,20 @@ mod tests {
         assert_eq!(segment_files(&dst), held, "nothing half-copied");
         assert!(!dst.join(MANIFEST_TEMP).exists());
         assert_eq!(state(&Catalog::map_dir(&dst).expect("the replica")), had);
+
+        // A file longer or shorter than its entry says is refused by its
+        // length, which is looked at before the file is copied.
+        for len in [bytes.len() + 8, bytes.len() - 8] {
+            let mut wrong = bytes.clone();
+            wrong.resize(len, 0);
+            fs::write(&path, &wrong).expect("a rewrite");
+            assert!(matches!(
+                sync(&src, &dst),
+                Err(SnapshotError::Corrupt(what)) if what.contains("length")
+            ));
+            assert_eq!(segment_files(&dst), held, "nothing copied");
+            assert_eq!(state(&Catalog::map_dir(&dst).expect("the replica")), had);
+        }
     }
 
     /// A store holding a directory keeps a sync and a prune out of it, and a

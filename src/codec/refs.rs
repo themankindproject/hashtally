@@ -79,14 +79,23 @@ pub(crate) const fn max_run_bits(n: u64) -> u64 {
 pub(crate) const MIN_RUN_BITS: u64 = WIDTH_BITS as u64;
 
 /// An upper bound on the bits of `runs` runs holding `postings` references
-/// between them: what a buffer that must hold any coding of them reserves.
+/// between them: what a reader holds a stream's length against.
 #[cfg(any(feature = "std", test))]
 #[inline]
 pub(crate) const fn bound_bits(postings: u64, runs: u64) -> u64 {
+    bound_bits_to(postings, runs, u32::MAX)
+}
+
+/// [`bound_bits`] for references none of which is above `max_ref`: what a
+/// buffer that must hold any coding of them reserves.
+#[cfg(any(feature = "std", test))]
+#[inline]
+pub(crate) const fn bound_bits_to(postings: u64, runs: u64, max_ref: u32) -> u64 {
     // Per run its width and the gap width of a partial block; per
-    // reference 32 bits and a share (5/65) of a full block's gap width.
+    // reference a field no wider than the largest reference's, base or
+    // gap, and a share (5/65) of a full block's gap width.
     runs.saturating_mul(WIDTH_BITS as u64 * 2)
-        .saturating_add(postings.saturating_mul(33))
+        .saturating_add(postings.saturating_mul(width_of(max_ref) as u64 + 1))
 }
 
 /// The bits from position `bit` on, in the low end of a word: at least 57
@@ -232,14 +241,44 @@ impl Refs {
         self.bits.heap_bytes()
     }
 
+    /// The references with the bytes of their stream located: what a
+    /// pass that reads many runs takes once, where [`Refs::run`] locates
+    /// them for every run.
+    #[inline]
+    pub(crate) fn view(&self) -> RefsView<'_> {
+        RefsView {
+            bits: self.bits.view(),
+            layout: self.layout,
+        }
+    }
+
     /// The run of `n` references (at least one) of postings `lo..lo + n`,
     /// whose stream starts at bit `at`.
     #[inline]
     pub(crate) fn run(&self, at: u64, lo: usize, n: usize) -> Run<'_> {
+        self.view().run(at, lo, n)
+    }
+}
+
+/// A borrowed [`Refs`]: the same references, with the bytes of the
+/// stream already located. A mapped stream's bytes are a window of its
+/// mapping, found through three loads and two bounds checks, which a
+/// search would otherwise pay several times for every run it reads.
+#[derive(Clone, Copy)]
+pub(crate) struct RefsView<'a> {
+    bits: View<'a>,
+    layout: Layout,
+}
+
+impl<'a> RefsView<'a> {
+    /// The run of `n` references (at least one) of postings `lo..lo + n`,
+    /// whose stream starts at bit `at`.
+    #[inline]
+    pub(crate) fn run(&self, at: u64, lo: usize, n: usize) -> Run<'a> {
         debug_assert!(n > 0, "a run is never empty");
         match self.layout {
             Layout::Packed(_) => Run::Packed {
-                refs: &self.bits,
+                refs: self.bits,
                 lo,
                 hi: lo + n,
             },
@@ -315,7 +354,7 @@ impl core::fmt::Debug for Refs {
 pub(crate) enum Run<'a> {
     /// Values `lo..hi` of a packed array.
     Packed {
-        refs: &'a Packed,
+        refs: View<'a>,
         lo: usize,
         hi: usize,
     },
@@ -338,7 +377,7 @@ impl<'a> Run<'a> {
     pub(crate) fn cursor(&self) -> Cursor<'a> {
         match *self {
             Self::Packed { refs, lo, hi } => Cursor::Packed {
-                values: refs.view(),
+                values: refs,
                 next: lo,
                 end: hi,
             },
@@ -879,6 +918,53 @@ mod tests {
         assert!(refs.bit_len() <= bound_bits(total, runs.len() as u64));
     }
 
+    /// No coding of runs outgrows the bound for their largest reference:
+    /// at every width, with the references as far apart and the runs as
+    /// short, and so as costly, as the width allows.
+    #[test]
+    fn the_bound_for_a_largest_reference_holds() {
+        let mut rng = Rng(0x00B0_D1E5);
+        assert_eq!(bound_bits_to(7, 3, u32::MAX), bound_bits(7, 3));
+        assert_eq!(bound_bits_to(7, 3, 0), 3 * 10 + 7);
+        for bits in 0..=32u32 {
+            let max_ref = if bits == 0 {
+                0
+            } else {
+                u32::MAX >> (32 - bits)
+            };
+            let mut runs: Vec<Vec<u32>> = Vec::new();
+            for n in [1usize, 2, 3, 64, 65, 66, 67, 130, 131, 200] {
+                // Every reference the largest, the largest after zeros,
+                // steps of the widest gap that fits, and random ones.
+                runs.push(vec![max_ref; n]);
+                let mut late = vec![0; n];
+                late[n - 1] = max_ref;
+                runs.push(late);
+                let step = max_ref / n as u32;
+                runs.push((1..=n as u32).map(|i| i * step).collect());
+                let mut any: Vec<u32> = (0..n).map(|_| rng.bits(bits)).collect();
+                any.sort_unstable();
+                runs.push(any);
+            }
+            let (refs, _) = coded(&runs);
+            let total: u64 = runs.iter().map(|r| r.len() as u64).sum();
+            let bound = bound_bits_to(total, runs.len() as u64, max_ref);
+            assert!(
+                refs.bit_len() <= bound,
+                "{bits} bits: {} of {bound}",
+                refs.bit_len()
+            );
+            // One run at a time as well: the bound holds for each alone.
+            for run in &runs {
+                let top = *run.last().expect("a run holds a reference");
+                assert!(
+                    run_bits(run) <= bound_bits_to(run.len() as u64, 1, top),
+                    "{run:?}"
+                );
+            }
+        }
+    }
+
     /// Reads a run through whatever decoder it is given.
     struct Collect<'a, 'b> {
         run: Coded<'a>,
@@ -1054,12 +1140,12 @@ mod tests {
         let (refs, starts) = coded(&runs());
         for w in starts.windows(2) {
             for reach in [0, 7, WINDOW - 1, usize::MAX] {
-                refs.touch(w[0], w[1] - w[0], reach);
-                refs.touch(w[0], 1 << 40, reach);
+                refs.view().touch(w[0], w[1] - w[0], reach);
+                refs.view().touch(w[0], 1 << 40, reach);
             }
         }
         let empty = Refs::default();
         assert_eq!(empty.bit_len(), 0);
-        empty.touch(0, 0, 8);
+        empty.view().touch(0, 0, 8);
     }
 }

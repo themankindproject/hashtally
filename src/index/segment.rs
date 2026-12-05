@@ -4,7 +4,7 @@ use core::iter::FusedIterator;
 
 use crate::Posting;
 use crate::codec::packed::{Packed, PackedBuilder, View};
-use crate::codec::refs::{self, Layout, RefCoding, Refs};
+use crate::codec::refs::{self, Layout, RefCoding, Refs, RefsView};
 
 #[cfg(feature = "std")]
 mod parallel;
@@ -1257,10 +1257,49 @@ impl Segment {
         }
     }
 
+    /// The arrays a search reads, with their bytes located once (see
+    /// [`Reads`]).
+    #[inline]
+    pub(crate) fn reads(&self) -> Reads<'_> {
+        Reads {
+            refs: self.refs.view(),
+            times: self.times.view(),
+            density: self.density,
+        }
+    }
+}
+
+/// A segment's references and times as a search reads them. Where the
+/// bytes of the two arrays live is worked out here, once per search and
+/// segment: a mapped array's are a window of its mapping, found through
+/// three loads and two bounds checks, and found again for every run and
+/// every group they were 4 % of a search's instructions on short runs.
+#[derive(Clone, Copy)]
+pub(crate) struct Reads<'a> {
+    refs: RefsView<'a>,
+    times: View<'a>,
+    /// [`Segment::density`]: how far a prefetch of a run reaches.
+    density: u32,
+}
+
+impl<'a> Reads<'a> {
+    /// The references of the run of postings `lo..lo + n` (at least
+    /// one), which start at bit `at` of their stream.
+    #[inline]
+    pub(crate) fn run(&self, at: u64, lo: usize, n: usize) -> refs::Run<'a> {
+        self.refs.run(at, lo, n)
+    }
+
+    /// The times, posting by posting.
+    #[inline]
+    pub(crate) fn times(&self) -> View<'a> {
+        self.times
+    }
+
     /// Load every cache line of the coded references of a run of `n`
     /// postings from bit `at`, as far as the segment's density says it
     /// reaches, and those up to `reach` bytes past it (the caller discards
-    /// the value the same way; see [`Refs::touch`]).
+    /// the value the same way; see [`RefsView::touch`]).
     #[inline]
     pub(crate) fn touch_refs(&self, at: u64, n: usize, reach: usize) -> u32 {
         debug_assert!(n > 0, "a run is never empty");
@@ -1532,11 +1571,13 @@ impl Segment {
         self.table = Table::build(index, &self.pages, slots, self.refs.layout());
     }
 
+    #[cfg(feature = "std")]
     #[inline]
     pub(crate) fn refs(&self) -> &Refs {
         &self.refs
     }
 
+    #[cfg(any(feature = "std", test))]
     #[inline]
     pub(crate) fn times(&self) -> &Packed {
         &self.times
@@ -1853,16 +1894,21 @@ fn ref_bits<F>(sides: &[(&Segment, Option<&F>)]) -> u64 {
         .fold(0u64, |n, (s, _)| n.saturating_add(s.refs.bit_len()))
 }
 
-/// The layout of a merge of `sides` stored as `coding` says: packed, at
-/// the width of the largest reference any side holds.
-pub(crate) fn layout_of<F>(sides: &[(&Segment, Option<&F>)], coding: RefCoding) -> Layout {
-    let max_ref = sides
+/// The largest reference any of `sides` holds, 0 when none holds one: no
+/// reference of their merge is above it.
+pub(crate) fn max_ref<F>(sides: &[(&Segment, Option<&F>)]) -> u32 {
+    sides
         .iter()
         .filter_map(|(s, _)| s.ids)
         .map(|(_, max)| max)
         .max()
-        .unwrap_or(0);
-    Layout::new(coding, max_ref)
+        .unwrap_or(0)
+}
+
+/// The layout of a merge of `sides` stored as `coding` says: packed, at
+/// the width of the largest reference any side holds.
+pub(crate) fn layout_of<F>(sides: &[(&Segment, Option<&F>)], coding: RefCoding) -> Layout {
+    Layout::new(coding, max_ref(sides))
 }
 
 /// The range of the references of the sides without a `keep`, whose

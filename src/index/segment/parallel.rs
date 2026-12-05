@@ -27,8 +27,8 @@ use std::sync::{Mutex, PoisonError};
 
 use super::{
     Index, MAX_POSTINGS, Parts, REGION_SLOTS, Refs, Segment, Stored, Walk, Writer, build_table,
-    copied_ids, keys, measure, merge_sources, place, postings, ref_room, slot_of, time_bits,
-    union_ids,
+    copied_ids, keys, max_ref, measure, merge_sources, place, postings, ref_room, slot_of,
+    time_bits, union_ids,
 };
 use crate::Posting;
 use crate::codec::packed::Packed;
@@ -119,7 +119,7 @@ fn pack_in_pieces(rows: Vec<Posting>, threads: usize, pieces: usize, coding: Ref
         .fold((0, 0, 0), |(r, t, k), c| (r.max(c.0), t.max(c.1), k + c.2));
     let time_bits = Packed::bits_for(max_time);
     let layout = Layout::new(coding, max_ref);
-    let mut out = Output::with_capacity(keys, rows.len(), time_bits, layout);
+    let mut out = Output::with_capacity(keys, rows.len(), time_bits, layout, max_ref);
     let packed = slots::<Parts>(n);
     let joined = Mutex::new(out.joined());
     run_tasks(threads, n, |i| {
@@ -259,7 +259,13 @@ pub(super) fn merge_in_pieces<F: Fn(u32) -> bool + Sync>(
     // The second and third passes. A thread that copies a piece frees it
     // before it takes the next, so the pieces in flight at once are about
     // all the memory beyond the joined arrays.
-    let mut out = Output::with_capacity(keys(sides), postings(sides), plan.time_bits, layout);
+    let mut out = Output::with_capacity(
+        keys(sides),
+        postings(sides),
+        plan.time_bits,
+        layout,
+        max_ref(sides),
+    );
     let merged = slots::<Parts>(plan.pieces);
     let joined = Mutex::new(out.joined());
     run_tasks(threads, plan.pieces, |piece| {
@@ -391,8 +397,9 @@ impl<'a, F: Fn(u32) -> bool + Sync> Plan<'a, F> {
 /// merge outgrows, and cut to the output's at the end: a page is only
 /// taken when a piece is copied into it. References coded as gaps have no
 /// size before they are coded, so theirs is a bound on any coding of the
-/// postings ([`refs::bound_bits`]): pages past what the pieces fill are
-/// never taken.
+/// postings, given the largest reference ([`refs::bound_bits_to`]): pages
+/// past what the pieces fill are never taken, but where memory is
+/// committed as it is reserved the bound is what a merge is charged.
 struct Output {
     keys: Vec<u32>,
     starts: Vec<u64>,
@@ -406,11 +413,18 @@ struct Output {
 
 impl Output {
     /// Room for `keys` distinct hashes and `postings` postings, times of
-    /// `time_bits` and references laid out as `layout` says.
-    fn with_capacity(keys: usize, postings: usize, time_bits: u32, layout: Layout) -> Self {
+    /// `time_bits` and references up to `max_ref` laid out as `layout`
+    /// says.
+    fn with_capacity(
+        keys: usize,
+        postings: usize,
+        time_bits: u32,
+        layout: Layout,
+        max_ref: u32,
+    ) -> Self {
         let ref_bits = match layout {
             Layout::Packed(width) => postings as u64 * u64::from(width),
-            Layout::Gaps => refs::bound_bits(postings as u64, keys as u64),
+            Layout::Gaps => refs::bound_bits_to(postings as u64, keys as u64, max_ref),
         };
         let ref_bits = usize::try_from(ref_bits).expect("room for the references");
         Self {

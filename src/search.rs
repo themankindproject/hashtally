@@ -8,9 +8,10 @@ use alloc::vec::Vec;
 use core::cmp::Reverse;
 use core::fmt;
 
-use crate::codec::packed::Packed;
+use crate::codec::packed::{Packed, View};
 use crate::codec::refs::{Coded, Run as CodedRun};
 use crate::codec::simd::{self, Decoder, LANES, Pass, Scalar};
+use crate::index::segment::Reads;
 use crate::{Catalog, Query, SearchError, Segment};
 
 /// Bounds and statistics parameters for a search.
@@ -50,12 +51,12 @@ pub struct SearchOptions {
     /// (`NoiseStats::bins` still counts them). Default 10.
     pub min_noise_bins: usize,
     /// Most votes the survivors of one search may scatter in total; the
-    /// histogram pass holds 16 bytes per vote and 32 per group of a
-    /// survivor's postings in one run, so 48 bytes per vote at worst, when
+    /// histogram pass holds 8 bytes per vote and 32 per group of a
+    /// survivor's postings in one run, so 40 bytes per vote at worst, when
     /// every posting is a group of its own. Exceeding it returns
-    /// [`SearchError::TooManyVotes`]. Default `1 << 26` (about 1 GiB of
-    /// votes, up to 3 GiB with the groups). The scratch keeps what a search
-    /// grew; [`Scratch::shrink_to_fit`] gives it back.
+    /// [`SearchError::TooManyVotes`]. Default `1 << 26` (about 0.5 GiB of
+    /// votes, up to 2.5 GiB with the groups). The scratch keeps what a
+    /// search grew; [`Scratch::shrink_to_fit`] gives it back.
     pub max_votes: usize,
     /// Threads one search may run on (`std`): a search that reads many
     /// postings counts them on up to this many threads, at most the
@@ -272,10 +273,8 @@ struct RunLoc {
 impl RunLoc {
     /// The run's coded references.
     #[inline]
-    fn refs<'a>(&self, segments: &[&'a Segment]) -> crate::codec::refs::Run<'a> {
-        segments[self.segment as usize]
-            .refs()
-            .run(self.at, self.lo, self.hi - self.lo)
+    fn refs<'a>(&self, segments: &[Reads<'a>]) -> CodedRun<'a> {
+        segments[self.segment as usize].run(self.at, self.lo, self.hi - self.lo)
     }
 }
 
@@ -289,8 +288,8 @@ impl RunLoc {
 /// bin buffers.
 /// After the first search on a catalog, [`Catalog::search_with`] on a
 /// query of similar size allocates nothing but the small vector of
-/// segment handles it collects on every search; [`Catalog::search`] also
-/// allocates its result. A search on several threads
+/// segment views it collects on every search that finds one of its
+/// hashes; [`Catalog::search`] also allocates its result. A search on several threads
 /// ([`SearchOptions::threads`]) also starts its threads and keeps a
 /// scratch per thread beyond the first in this one. One scratch serves any number of catalogs.
 /// Searches leave it clean, including on an error, and so does a panic
@@ -316,7 +315,7 @@ pub struct Scratch {
     survivor_totals: Vec<u32>,
     slots: Vec<usize>,
     cursor: Vec<usize>,
-    votes: Vec<(i64, u32)>,
+    votes: Vec<Vote>,
     bins: Vec<Bin>,
     /// Set while a search may have counters, marks or survivor bits
     /// written, cleared once it has reset them: still set at the next
@@ -366,7 +365,7 @@ impl Scratch {
             + self.survivor_totals.capacity() * size_of::<u32>()
             + self.slots.capacity() * size_of::<usize>()
             + self.cursor.capacity() * size_of::<usize>()
-            + self.votes.capacity() * size_of::<(i64, u32)>()
+            + self.votes.capacity() * size_of::<Vote>()
             + self.bins.capacity() * size_of::<Bin>()
             + workers
     }
@@ -443,7 +442,7 @@ fn vote_count(survivor_totals: &[u32], options: &SearchOptions) -> Result<usize,
 // layout and cost about 0.5% of a search's instructions.
 #[inline(never)]
 fn scatter_phase(
-    segments: &[&Segment],
+    segments: &[Reads<'_>],
     query: &Query,
     options: &SearchOptions,
     scratch: &mut Scratch,
@@ -566,14 +565,14 @@ const SCAN_BLOCK: usize = 64;
 /// Kept out of line, as the other phases are: the lookup loops then
 /// compile the same whatever the search around them does.
 #[inline(never)]
-fn locate(segments: &[&Segment], query: &Query, runs: &mut Vec<RunLoc>) {
+fn locate<'a>(segments: impl Iterator<Item = &'a Segment>, query: &Query, runs: &mut Vec<RunLoc>) {
     runs.clear();
     // A hash keeps no times only when the cap is zero, and then none does.
     if query.is_empty() {
         return;
     }
     let hashes = query.hashes();
-    for (si, seg) in segments.iter().enumerate() {
+    for (si, seg) in segments.enumerate() {
         seg.locate_each(hashes, LOOKUP_BATCH, |qi, run| {
             runs.push(RunLoc {
                 segment: si as u32,
@@ -651,7 +650,7 @@ struct Counters<'a, M: Marks> {
 /// afterwards.
 fn totals_pass<'a, M: Marks>(
     counters: Counters<'a, M>,
-    segments: &'a [&'a Segment],
+    segments: &'a [Reads<'a>],
     fanout: Option<usize>,
     runs: &'a [RunLoc],
 ) {
@@ -684,7 +683,7 @@ fn totals_pass<'a, M: Marks>(
 /// pass.
 macro_rules! for_each_run {
     ($segments:expr, $runs:expr, $reach:expr, $visit:expr) => {{
-        let (segments, runs): (&[&Segment], &[RunLoc]) = ($segments, $runs);
+        let (segments, runs): (&[Reads<'_>], &[RunLoc]) = ($segments, $runs);
         let mut visit = $visit;
         let n = runs.len();
         let touch = |from: usize, to: usize| {
@@ -705,7 +704,7 @@ macro_rules! for_each_run {
 
 /// Visit every run's references with its vote weight. Each batch of runs
 /// is loaded while the batch before it is visited.
-fn for_each_run(segments: &[&Segment], runs: &[RunLoc], visit: impl FnMut(CodedRun<'_>, u32, u8)) {
+fn for_each_run(segments: &[Reads<'_>], runs: &[RunLoc], visit: impl FnMut(CodedRun<'_>, u32, u8)) {
     // One field at a time reads 8 bytes from the byte a field starts in.
     for_each_run!(segments, runs, Packed::SLACK, visit);
 }
@@ -754,7 +753,7 @@ macro_rules! count_run {
 
 /// The totals pass with plain adds.
 struct CountPlain<'a, M: Marks> {
-    segments: &'a [&'a Segment],
+    segments: &'a [Reads<'a>],
     fanout: Option<usize>,
     runs: &'a [RunLoc],
     counters: Counters<'a, M>,
@@ -805,7 +804,7 @@ impl<M: Marks> Pass for CountPlain<'_, M> {
 
 /// Count every run with plain adds, decoding each run a field at a time.
 fn count_plain<M: Marks>(
-    segments: &[&Segment],
+    segments: &[Reads<'_>],
     fanout: Option<usize>,
     runs: &[RunLoc],
     counters: Counters<'_, M>,
@@ -829,7 +828,7 @@ fn count_plain<M: Marks>(
 /// so an overflow is detectable afterwards. An entry counts unless the
 /// `fanout` entries before it have its reference.
 fn count_direct<M: Marks>(
-    segments: &[&Segment],
+    segments: &[Reads<'_>],
     fanout: Option<usize>,
     runs: &[RunLoc],
     counters: Counters<'_, M>,
@@ -879,7 +878,7 @@ struct Group {
 /// not looked for when that is one. The references are decoded through
 /// the pass's decoder and are still cached from the totals pass.
 struct FindGroups<'a> {
-    segments: &'a [&'a Segment],
+    segments: &'a [Reads<'a>],
     fanout: Option<usize>,
     runs: &'a [RunLoc],
     survivors: &'a [u32],
@@ -1009,7 +1008,7 @@ const SCAN: usize = 24;
 /// references in the range are ascending.
 #[inline(always)]
 fn first_not_below<D: Decoder>(
-    refs: &Packed,
+    refs: View<'_>,
     mut lo: usize,
     hi: usize,
     r: u32,
@@ -1096,16 +1095,16 @@ fn gap_groups<D: Decoder>(
     }
 }
 
-/// Second half of the histogram pass: write each group's `(Δ, query_time)`
-/// votes at its survivor's cursor. The times of a group are the first
-/// cold lines of the search, so each batch of groups is loaded while the
-/// batch before it is written.
+/// Second half of the histogram pass: write each group's votes at its
+/// survivor's cursor. The times of a group are the first cold lines of the
+/// search, so each batch of groups is loaded while the batch before it is
+/// written.
 fn write_votes(
-    segments: &[&Segment],
+    segments: &[Reads<'_>],
     query: &Query,
     groups: &[Group],
     cursor: &mut [usize],
-    votes: &mut [(i64, u32)],
+    votes: &mut [Vote],
 ) {
     let n = groups.len();
     let touch = |from: usize, to: usize| {
@@ -1121,32 +1120,78 @@ fn write_votes(
             let times = segments[g.segment as usize].times();
             let qts = query.times(g.hash as usize);
             let c = &mut cursor[g.survivor as usize];
-            for t in times.iter(g.lo..g.hi) {
-                for &qt in qts {
-                    votes[*c] = (i64::from(t) - i64::from(qt), qt);
+            let postings = (g.lo..g.hi).map(|i| times.get(i));
+            // Most hashes are at one query time, and a loop over one is
+            // compiled for many: it costs more than the vote it writes.
+            if let [qt] = *qts {
+                for t in postings {
+                    votes[*c] = vote(t, qt);
                     *c += 1;
+                }
+            } else {
+                for t in postings {
+                    for &qt in qts {
+                        votes[*c] = vote(t, qt);
+                        *c += 1;
+                    }
                 }
             }
         }
     }
 }
 
-/// Sort one survivor's votes by Δ and merge equal Δs into bins.
-fn bins_of(votes: &mut [(i64, u32)], bins: &mut Vec<Bin>) {
-    votes.sort_unstable_by_key(|x| x.0);
+/// One vote: its Δ modulo 2³², read as a signed number, and the query time
+/// it was cast at. Eight bytes, where the whole Δ beside the query time
+/// took sixteen.
+///
+/// Nothing is lost: the posting's time is the two added back, and the Δ is
+/// that time less the query time. While no time of a search reaches 2³¹
+/// the signed number is the Δ itself and the votes are sorted by it as
+/// they are; otherwise [`bins_of`] sorts them by the Δ it works out.
+type Vote = (i32, u32);
+
+/// The vote of a posting at `time` that met `query_time`.
+#[inline]
+fn vote(time: u32, query_time: u32) -> Vote {
+    (time.wrapping_sub(query_time).cast_signed(), query_time)
+}
+
+/// The Δ of a vote: `reference_time − query_time`.
+#[inline]
+fn delta_of((wrapped, query_time): Vote) -> i64 {
+    i64::from(query_time.wrapping_add_signed(wrapped)) - i64::from(query_time)
+}
+
+/// Sort one survivor's votes by Δ and merge equal Δs into bins. `narrow`
+/// says that no time of the search reaches 2³¹, so that every Δ fits the
+/// 32 bits a [`Vote`] keeps of it.
+fn bins_of(votes: &mut [Vote], narrow: bool, bins: &mut Vec<Bin>) {
+    if narrow {
+        bins_by(votes, bins, |vote| vote.0);
+    } else {
+        bins_by(votes, bins, delta_of);
+    }
+}
+
+/// Sort votes by `delta`, which is their Δ, and merge equal Δs into bins.
+fn bins_by<D>(votes: &mut [Vote], bins: &mut Vec<Bin>, delta: impl Fn(Vote) -> D)
+where
+    D: Ord + Copy + Into<i64>,
+{
+    votes.sort_unstable_by_key(|&vote| delta(vote));
     bins.clear();
     let mut i = 0;
     while i < votes.len() {
-        let delta = votes[i].0;
+        let at = delta(votes[i]);
         let (mut n, mut first, mut last) = (0u32, u32::MAX, 0u32);
-        while i < votes.len() && votes[i].0 == delta {
+        while i < votes.len() && delta(votes[i]) == at {
             n += 1;
             first = first.min(votes[i].1);
             last = last.max(votes[i].1);
             i += 1;
         }
         bins.push(Bin {
-            delta,
+            delta: at.into(),
             votes: n,
             first_time: first,
             last_time: last,
@@ -1197,16 +1242,18 @@ impl Catalog {
         if fanout == Some(0) {
             return Ok(());
         }
-        // Segments are shared handles; the passes take a view of them. The
-        // small vector is the only per-search allocation beyond the scratch.
-        let segments: Vec<&Segment> = self.segments().collect();
-        let segments: &[&Segment] = &segments;
-        locate(segments, query, &mut scratch.runs);
+        locate(self.segments(), query, &mut scratch.runs);
         // No hash of the query is in the catalog: no counter would be
         // written, so none is sized or scanned.
         if scratch.runs.is_empty() {
             return Ok(());
         }
+        // Segments are shared handles; the passes take a view of what
+        // they read of each, with the bytes of its arrays located once.
+        // The small vector is the only per-search allocation beyond the
+        // scratch.
+        let segments: Vec<Reads<'_>> = self.segments().map(Segment::reads).collect();
+        let segments: &[Reads<'_>] = &segments;
         scratch.fit(self.reference_count());
         self.count_phase(segments, options, scratch)?;
         if scratch.survivors.is_empty() {
@@ -1214,9 +1261,12 @@ impl Catalog {
         }
         let n_votes = vote_count(&scratch.survivor_totals, options)?;
         scatter_phase(segments, query, options, scratch, n_votes);
+        // Whether every Δ fits the 32 bits a vote keeps of it: no time at
+        // 2³¹ or past it, in the query or in a segment.
+        let narrow = query.latest() < 1 << 31 && segments.iter().all(|s| s.times().bits() < 32);
         for (sv, &r) in scratch.survivors.iter().enumerate() {
             let slot = scratch.slots[sv]..scratch.slots[sv + 1];
-            bins_of(&mut scratch.votes[slot], &mut scratch.bins);
+            bins_of(&mut scratch.votes[slot], narrow, &mut scratch.bins);
             visit(Survivor {
                 reference: r,
                 total_votes: scratch.survivor_totals[sv],
@@ -1232,7 +1282,7 @@ impl Catalog {
     /// entry too.
     fn count_phase(
         &self,
-        segments: &[&Segment],
+        segments: &[Reads<'_>],
         options: &SearchOptions,
         scratch: &mut Scratch,
     ) -> Result<(), SearchError> {
@@ -1316,7 +1366,7 @@ impl Catalog {
     #[cfg(feature = "std")]
     fn count_parallel(
         &self,
-        segments: &[&Segment],
+        segments: &[Reads<'_>],
         fanout: Option<usize>,
         scratch: &mut Scratch,
         threads: usize,
@@ -1436,9 +1486,11 @@ impl Catalog {
         survivor_totals: &mut Vec<u32>,
     ) -> Result<(), SearchError> {
         let mut scratch = SurvivorScan::new(survivors, survivor_totals);
-        for (b, block) in totals.chunks_mut(SCAN_BLOCK).enumerate() {
+        let (blocks, rest) = totals.as_chunks_mut::<SCAN_BLOCK>();
+        for (b, block) in blocks.iter_mut().enumerate() {
             self.drain_block(b, block, floor, &mut scratch);
         }
+        self.drain_rest(blocks.len(), rest, floor, &mut scratch);
         scratch.finish()
     }
 
@@ -1495,27 +1547,44 @@ impl Catalog {
     fn scan_block(&self, b: usize, totals: &mut [u32], floor: u32, scan: &mut SurvivorScan<'_>) {
         let lo = b * SCAN_BLOCK;
         assert!(lo < totals.len(), "block {b} is past the counters");
-        let hi = (lo + SCAN_BLOCK).min(totals.len());
-        self.drain_block(b, &mut totals[lo..hi], floor, scan);
+        let block = &mut totals[lo..];
+        match block.first_chunk_mut::<SCAN_BLOCK>() {
+            Some(block) => self.drain_block(b, block, floor, scan),
+            None => self.drain_rest(b, block, floor, scan),
+        }
     }
 
     /// Collect the survivors of block `b` and zero it. A full block is
-    /// an array of known length, so the zeroing is plain stores.
+    /// an array of known length, so the zeroing is plain stores: the
+    /// short block after the last full one goes through
+    /// [`Catalog::drain_rest`], a function of its own, because a zeroing
+    /// of either length in one function is compiled as one call to
+    /// `memset` with the length as an argument, which cost a search of
+    /// many references 3 % of its instructions.
     #[inline]
-    fn drain_block(&self, b: usize, block: &mut [u32], floor: u32, scan: &mut SurvivorScan<'_>) {
-        if block.len() == SCAN_BLOCK {
-            let block: &mut [u32; SCAN_BLOCK] = block.try_into().expect("a full block");
-            let any = block.iter().fold(0u32, |m, &t| m | t);
-            if any != 0 {
-                self.collect_block(b, block, any, floor, scan);
-                *block = [0; SCAN_BLOCK];
-            }
-        } else {
-            let any = block.iter().fold(0u32, |m, &t| m | t);
-            if any != 0 {
-                self.collect_block(b, block, any, floor, scan);
-                block.fill(0);
-            }
+    fn drain_block(
+        &self,
+        b: usize,
+        block: &mut [u32; SCAN_BLOCK],
+        floor: u32,
+        scan: &mut SurvivorScan<'_>,
+    ) {
+        let any = block.iter().fold(0u32, |m, &t| m | t);
+        if any != 0 {
+            self.collect_block(b, block, any, floor, scan);
+            *block = [0; SCAN_BLOCK];
+        }
+    }
+
+    /// [`Catalog::drain_block`] for the counters after the last full
+    /// block, fewer than [`SCAN_BLOCK`] and possibly none: once per scan
+    /// at most, so it is kept out of the full blocks' code.
+    #[inline(never)]
+    fn drain_rest(&self, b: usize, block: &mut [u32], floor: u32, scan: &mut SurvivorScan<'_>) {
+        let any = block.iter().fold(0u32, |m, &t| m | t);
+        if any != 0 {
+            self.collect_block(b, block, any, floor, scan);
+            block.fill(0);
         }
     }
 
@@ -1628,6 +1697,108 @@ mod tests {
                 assert!(f64::from(v) / rows as f64 >= density);
                 assert!(v == 0 || f64::from(v - 1) / (rows as f64) < density);
             }
+        }
+    }
+
+    /// The bins of votes given as `(time, query_time)`, from a map.
+    fn bins_slowly(pairs: &[(u32, u32)]) -> Vec<Bin> {
+        let mut bins = alloc::collections::BTreeMap::<i64, Bin>::new();
+        for &(t, qt) in pairs {
+            let delta = i64::from(t) - i64::from(qt);
+            let bin = bins.entry(delta).or_insert(Bin::new(delta, 0, qt, qt));
+            bin.votes += 1;
+            bin.first_time = bin.first_time.min(qt);
+            bin.last_time = bin.last_time.max(qt);
+        }
+        bins.into_values().collect()
+    }
+
+    /// A vote keeps 32 bits of its Δ and gives all of it back, and the
+    /// bins come out in the order of their Δ at every time a posting or a
+    /// query can have: sorted by those 32 bits while no time reaches 2³¹,
+    /// and by the whole Δ at any time.
+    #[test]
+    fn bins_come_out_by_delta_at_every_time() {
+        let mut rng = Rng(0x0B17_5EED);
+        let edges = [
+            0,
+            1,
+            2,
+            (1 << 31) - 1,
+            1 << 31,
+            (1 << 31) + 1,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        let mut time = |early: bool| match rng.bits(2) {
+            0 if early => (1 << 31) - 1 - rng.bits(3),
+            0 => edges[rng.bits(3) as usize],
+            1 => rng.bits(if early { 31 } else { 32 }),
+            2 => rng.bits(3),
+            _ => (1 << 31) - 12 + rng.bits(3),
+        };
+        let (mut narrow_rounds, mut wide_votes) = (0, 0);
+        for round in 0..400 {
+            let early = round % 2 == 0;
+            let pairs: Vec<(u32, u32)> = (0..round % 60)
+                .map(|_| (time(early), time(early)))
+                .collect();
+            for &(t, qt) in &pairs {
+                let delta = i64::from(t) - i64::from(qt);
+                assert_eq!(delta_of(vote(t, qt)), delta);
+                assert_eq!(vote(t, qt).1, qt);
+                wide_votes += usize::from(i32::try_from(delta).is_err());
+            }
+            let want = bins_slowly(&pairs);
+            let mut votes: Vec<Vote> = pairs.iter().map(|&(t, qt)| vote(t, qt)).collect();
+            let mut bins = vec![Bin::new(9, 9, 9, 9)];
+            bins_of(&mut votes, false, &mut bins);
+            assert_eq!(bins, want, "round {round}");
+            if pairs.iter().all(|&(t, qt)| t.max(qt) < 1 << 31) {
+                votes.reverse();
+                bins_of(&mut votes, true, &mut bins);
+                assert_eq!(bins, want, "round {round}, narrow");
+                narrow_rounds += 1;
+            }
+        }
+        assert!(
+            narrow_rounds >= 200 && wide_votes > 100,
+            "{narrow_rounds}, {wide_votes}"
+        );
+    }
+
+    /// A search bins as exactly with times at 2³¹ and past it, in the
+    /// catalog, in the query or in both, where a Δ needs 33 bits, as with
+    /// the small ones a vote is laid out for.
+    #[test]
+    fn a_search_bins_exactly_at_every_time() {
+        let late = [0, 5, (1 << 31) - 1, 1 << 31, u32::MAX - 5, u32::MAX];
+        let early = [0, 5, 9, (1 << 31) - 1];
+        let o = SearchOptions {
+            fanout: None,
+            ..SearchOptions::default()
+        };
+        for (times, query_times) in [(late, &early[..]), (late, &late[..])].into_iter().chain(
+            [(early, &late[..]), (early, &early[..])]
+                .map(|(t, q)| ([t[0], t[1], t[2], t[3], 7, 8], q)),
+        ) {
+            let rows: Vec<Posting> = times.iter().map(|&t| Posting::new(1, 0, t)).collect();
+            let cat = Catalog::from_segment(Segment::from_postings(rows));
+            let q = Query::from_pairs(query_times.iter().map(|&qt| (1, qt)), None);
+            let pairs: Vec<(u32, u32)> = times
+                .iter()
+                .flat_map(|&t| query_times.iter().map(move |&qt| (t, qt)))
+                .collect();
+            let mut got = Vec::new();
+            cat.search_with(&q, &o, &mut Scratch::new(), |s| {
+                got.extend_from_slice(s.bins);
+            })
+            .unwrap();
+            assert_eq!(
+                got,
+                bins_slowly(&pairs),
+                "{times:?} against {query_times:?}"
+            );
         }
     }
 
@@ -1806,10 +1977,10 @@ mod tests {
         }
         let seg = Segment::from_postings(rows);
         let n_refs = seg.max_reference().unwrap() as usize + 1;
-        let segments = [&seg];
+        let segments = [seg.reads()];
         let query = Query::from_pairs((0..48).flat_map(|h| [(h, 0), (h, 5)]), None);
         let mut runs = Vec::new();
-        locate(&segments, &query, &mut runs);
+        locate(core::iter::once(&seg), &query, &mut runs);
         assert_eq!(runs.len(), 48);
 
         for fanout in [Some(64), Some(3), Some(1), None] {
@@ -2029,9 +2200,9 @@ mod tests {
         let blocks = n.div_ceil(SCAN_BLOCK);
         let mut totals = alloc::vec![0u32; n];
         let mut touched = alloc::vec![0u8; blocks];
-        let segments: Vec<&Segment> = cat.segments().collect();
+        let segments: Vec<Reads<'_>> = cat.segments().map(Segment::reads).collect();
         let mut runs = Vec::new();
-        locate(&segments, query, &mut runs);
+        locate(cat.segments(), query, &mut runs);
         totals_pass(
             Counters::<MarkBlocks> {
                 totals: &mut totals,

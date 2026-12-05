@@ -351,8 +351,48 @@ fn check_files(entries: &[ManifestEntry], next_file: u32) -> Result<(), Snapshot
     Ok(())
 }
 
+/// A manifest as its file holds it, every check made: the liveness table
+/// is still the file's bitmap, a bit per id.
+struct Checked<'a> {
+    generation: u64,
+    reference_count: u64,
+    next_file: u32,
+    ref_coding: RefCoding,
+    bitmap: &'a [u8],
+    entries: Vec<ManifestEntry>,
+}
+
 /// Read a manifest from `bytes`, the whole file's contents.
 pub(super) fn read(bytes: &[u8]) -> Result<Manifest, SnapshotError> {
+    let Checked {
+        generation,
+        reference_count,
+        next_file,
+        ref_coding,
+        bitmap,
+        entries,
+    } = check(bytes)?;
+    Ok(Manifest {
+        generation,
+        reference_count,
+        next_file,
+        ref_coding,
+        live: live_of_bitmap(bitmap, reference_count as usize),
+        entries,
+    })
+}
+
+/// The generation and the segments of the manifest in `bytes`, with every
+/// check of [`read`] and without its liveness table: a byte per id, which
+/// a copy of the directory has no use for.
+pub(super) fn read_segments(bytes: &[u8]) -> Result<(u64, Vec<ManifestEntry>), SnapshotError> {
+    let checked = check(bytes)?;
+    Ok((checked.generation, checked.entries))
+}
+
+/// Check a manifest in `bytes`, the whole file's contents, and take it
+/// apart.
+fn check(bytes: &[u8]) -> Result<Checked<'_>, SnapshotError> {
     let head = bytes.get(..HEADER).ok_or(SnapshotError::Truncated)?;
     if head[..4] != *MAGIC {
         return Err(SnapshotError::BadMagic);
@@ -444,13 +484,12 @@ pub(super) fn read(bytes: &[u8]) -> Result<Manifest, SnapshotError> {
         return Err(SnapshotError::Checksum);
     }
     check_files(&entries, next_file)?;
-    let live = live_of_bitmap(bitmap, n_refs);
-    Ok(Manifest {
+    Ok(Checked {
         generation,
         reference_count,
         next_file,
         ref_coding,
-        live,
+        bitmap,
         entries,
     })
 }

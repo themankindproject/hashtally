@@ -4,6 +4,61 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate
 follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-05
+
+Less work and memory in searches, fixes to catalog directories, and less
+waiting for the disk between saves. Snapshots and catalog directories are
+read and written as before.
+
+### Fixed
+
+- `CatalogStore` removes the file of a merge once a later merge has
+  replaced it, unless the manifest on disk names it. Such a file stayed
+  until the next save or open, so a long run of changes between two saves
+  could keep several copies of the largest segments on disk.
+- `CatalogStoreBuilder` goes no further after an `add` that failed to
+  write its chunk: `add` and `finish` return an error. The rows of that
+  chunk were gone, and `finish` returned a store without them.
+- A store's first save, a bulk build and `replica::sync` sync the entry
+  of every directory made for the catalog, not only of the last: a crash
+  could lose a directory made above it, with the catalog inside.
+- `CatalogStore::open`, `open_trusted` and `replica::prune` leave a
+  directory that holds neither a manifest nor a lock file as it was. They
+  failed, as they should, but left a `LOCK` file behind.
+
+### Changed
+
+- A merge written to a file is no longer synced as it is written:
+  `CatalogStore::save` syncs the files of the merges since the last save
+  before the manifest names them. A file merged again before a save never
+  waits for the disk, and no addition does.
+- A merge written to a file asks whether its file name is free before it
+  writes, not after: a store that finds another writer's file there fails
+  at once rather than after merging the catalog.
+- `replica::sync` looks at the length of a source file before copying it,
+  and `sync` and `prune` read a manifest without building its liveness
+  table, a byte per id that neither uses.
+- A merge on several threads reserves the room of references coded as gaps
+  by the largest reference, not at 33 bits a posting: 22 bits for a
+  catalog of a million references. Pages a merge does not fill were never
+  taken, but where memory is committed as it is reserved a merge is
+  charged a third less.
+- A search's histogram holds 8 bytes per vote instead of 16: a vote keeps
+  its Δ modulo 2³² beside its query time, which is the whole Δ while no
+  time of the search reaches 2³¹, and the votes of a search with such a
+  time are sorted by the Δ the two give back. The default `max_votes`
+  bounds the votes at about 0.5 GiB instead of 1 (2.5 GiB instead of 3
+  with the groups).
+- Searches take 4.5 to 6.9 % fewer instructions, candidates identical. A
+  search locates the bytes of each segment's arrays once, not at every
+  read, which a mapped catalog paid for in every loop; a whole block of
+  counters is cleared in place, not through a call to `memset`; and a
+  hash at one query time writes its votes without a loop over the query
+  times. On mapped snapshots of 60 M postings, 120 searches take 5.9 %
+  fewer instructions at 133 postings per hash and 6.9 % fewer at 17, and
+  4.5 % and 5.0 % fewer with a floor of one vote, where the histogram is
+  most of the work.
+
 ## [0.1.1] - 2026-12-02
 
 Additions for running replicas and exporting metrics, fixes to compaction

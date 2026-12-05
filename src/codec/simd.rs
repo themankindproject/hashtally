@@ -250,15 +250,17 @@ mod tests {
         fn run<D: Decoder>(self, decoder: D) -> Self::Out {
             let mut values = Vec::new();
             let mut blocks = 0;
-            let done = self
-                .packed
-                .for_each_block(self.lo, self.hi, decoder, |at, block, n| {
-                    assert_eq!(at, self.lo + values.len());
-                    values.extend_from_slice(&block[..n]);
-                    blocks += 1;
-                });
+            let done =
+                self.packed
+                    .view()
+                    .for_each_block(self.lo, self.hi, decoder, |at, block, n| {
+                        assert_eq!(at, self.lo + values.len());
+                        values.extend_from_slice(&block[..n]);
+                        blocks += 1;
+                    });
             assert_eq!(done, self.lo + values.len());
             self.packed
+                .view()
                 .for_each_in(done, self.hi, decoder, |v| values.push(v));
             (values, blocks)
         }

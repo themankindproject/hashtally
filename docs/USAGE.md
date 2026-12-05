@@ -396,7 +396,7 @@ fields.
 | `min_total_votes` | `1` | The vote floor: a reference needs this many votes in total to survive. `0` and `1` are equivalent. | The most important knob. Too low and chance matches pay for histograms (slow, many weak candidates); too high and short or noisy true matches are lost. Use `vote_floor`. |
 | `offset_tolerance` | `2` | Bins within `±offset_tolerance` frames of the best Δ are left out of the noise statistics. | At 62.5 frames per second, 2 frames is ±32 ms. Raise it if true matches smear over neighbouring bins (resampling, slight drift). Does not change `votes`. |
 | `min_noise_bins` | `10` | With fewer noise bins than this, the noise mean, deviation and max are reported as `0`. | Avoids statistics from a handful of bins. `noise.bins` always counts them. |
-| `max_votes` | `1 << 26` | Most votes the survivors of one search may scatter; the histogram holds 16 bytes per vote and 32 per group, and in the worst case (every posting its own group) 48 bytes per vote: about 1 GiB at the default, up to 3 GiB. Exceeding it returns `TooManyVotes`. | A guard against a query with a floor so low that the histogram would exhaust memory. Lower it on small machines. |
+| `max_votes` | `1 << 26` | Most votes the survivors of one search may scatter; the histogram holds 8 bytes per vote and 32 per group, and in the worst case (every posting its own group) 40 bytes per vote: about 0.5 GiB at the default, up to 2.5 GiB. Exceeding it returns `TooManyVotes`. | A guard against a query with a floor so low that the histogram would exhaust memory. Lower it on small machines. |
 | `threads` | `1` | Threads one search may run on (`std`): a search that reads two million postings or more splits its runs between them, up to the hardware's thread count. Results do not change. | Leave it at 1 when the server already runs a search per core. Where cores sit idle, 4 took a third off the searches of 5 ms and more on the real clips and left the others as they were; each extra thread keeps its own counters in the scratch (4 bytes per id). |
 
 Together, the query's `max_times_per_hash` and the `fanout` bound the
@@ -828,7 +828,7 @@ caps it.
 | A distinct hash, per segment | 4 bytes of key plus about 20 of directory (27 over references coded as gaps), or plus about 48 (64) in a segment of fewer than 2<sup>20</sup> keys |
 | An id | 1 byte of liveness table |
 | A `Scratch`, per thread | 4 bytes and a bit per id of the largest catalog it searched, plus buffers that grow with the queries; a search on several threads adds 4 bytes per id for each thread beyond the first |
-| A search's histogram | 16 bytes per survivor vote and 32 bytes per survivor group, while it runs |
+| A search's histogram | 8 bytes per survivor vote and 32 bytes per survivor group, while it runs |
 | Building with `CatalogBuilder` | 12 bytes per collected posting, about 20 while `build` runs |
 
 **References and times.** A segment holds its references in one of two
@@ -1191,7 +1191,10 @@ compute the sum without it; a load takes from it only what narrows the
 guess those versions make, so a damaged word can delay or hasten a
 compaction and nothing else.
 
-**`save` is the durable point.** It writes every segment that has no file
+**`save` is the durable point.** It syncs the segment files that merges
+wrote since the last save (a merge to a file leaves the sync to the save
+that names its file, since the next merge may replace it first), writes
+every segment that has no file
 to `seg-<id>.tmp`, syncs it and renames it to `.afs`; then writes
 `MANIFEST.tmp`, syncs it and renames it over `MANIFEST`; syncs the
 directory (on Unix); and only then deletes the segment files the previous
@@ -1433,7 +1436,7 @@ clean.
 | Variant | Cause | What to do |
 |---|---|---|
 | `TotalsOverflow { reference }` | A live reference's total reached `u32::MAX` | Cap the query's times per hash, lower the fanout, or split the query. Only absurd queries get here (billions of votes). |
-| `TooManyVotes { votes, max }` | The survivors would scatter more than `max_votes` votes (16 to 48 bytes each) | Raise the floor (usually the floor is far too low), lower the fanout, or raise `max_votes` if the memory is there |
+| `TooManyVotes { votes, max }` | The survivors would scatter more than `max_votes` votes (8 to 40 bytes each) | Raise the floor (usually the floor is far too low), lower the fanout, or raise `max_votes` if the memory is there |
 
 ```rust
 use hashtally::{Candidate, Catalog, Query, Scratch, SearchError, SearchOptions};

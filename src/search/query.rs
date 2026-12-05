@@ -12,6 +12,8 @@ pub struct Query {
     /// `times[offsets[i]..offsets[i + 1]]`.
     offsets: Vec<usize>,
     times: Vec<u32>,
+    /// The largest of `times`, 0 without one.
+    latest: u32,
     input_rows: usize,
 }
 
@@ -22,6 +24,7 @@ impl Default for Query {
             hashes: Vec::new(),
             offsets: alloc::vec![0],
             times: Vec::new(),
+            latest: 0,
             input_rows: 0,
         }
     }
@@ -69,10 +72,12 @@ impl Query {
             times.extend(group.iter().take(cap).map(|&(_, time)| time));
             offsets.push(times.len());
         }
+        let latest = times.iter().copied().max().unwrap_or(0);
         Self {
             hashes,
             offsets,
             times,
+            latest,
             input_rows,
         }
     }
@@ -91,6 +96,11 @@ impl Query {
     #[must_use]
     pub fn times(&self, i: usize) -> &[u32] {
         &self.times[self.offsets[i]..self.offsets[i + 1]]
+    }
+
+    /// The largest kept time, 0 when none was kept.
+    pub(crate) fn latest(&self) -> u32 {
+        self.latest
     }
 
     /// Number of distinct hashes.
