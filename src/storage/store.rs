@@ -1726,9 +1726,9 @@ mod tests {
         assert!(!store.unsynced.is_empty(), "a merge wrote a file");
         store.faults.stop = Some(Stop::AfterSegments);
         store.save().expect_err("a save stopped");
-        assert!(store.unsynced.is_empty(), "synced before the stop");
+        assert_eq!(store.unsynced, Vec::<u32>::new(), "synced before the stop");
         store.save().expect("a save");
-        assert!(store.unsynced.is_empty());
+        assert_eq!(store.unsynced, Vec::<u32>::new());
 
         let mut merged = false;
         for step in 0..20 {
@@ -1745,7 +1745,7 @@ mod tests {
         }
         assert!(merged, "a merge wrote a file after the save");
         store.save().expect("a second save");
-        assert!(store.unsynced.is_empty());
+        assert_eq!(store.unsynced, Vec::<u32>::new());
         let want = state(store.catalog());
         drop(store);
         let opened = CatalogStore::open(&dir).expect("every check of a load");
