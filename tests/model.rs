@@ -885,3 +885,98 @@ fn fanout_boundaries_match_the_model() {
         assert_same(&got, &want, &format!("fanout {fanout:?}"));
     }
 }
+
+/// Times from `base` on, where `base` sits at a boundary of the time
+/// range: zero, just below and at 2^31 (where a vote's Δ stops fitting
+/// 32 bits), and the top of `u32`.
+fn edge_time(rng: &mut Rng, base: u32, span: u32) -> u32 {
+    base.saturating_add(rng.below(u64::from(span)) as u32)
+}
+
+/// Searches whose times reach the ends of the `u32` range, whose Δs
+/// span more than 32 bits, and whose options take extreme values, against
+/// the model, on one search thread and on several.
+#[test]
+fn matches_the_model_at_the_ends_of_the_value_ranges() {
+    const BASES: [u32; 5] = [
+        0,
+        (1 << 31) - 1_000,
+        1 << 31,
+        u32::MAX - 2_000,
+        u32::MAX - 3,
+    ];
+    let mut rng = Rng(0xED6E_5EED_0BAD_F00D);
+    let mut scratch = Scratch::new();
+    // Candidates whose best Δ does not fit 32 bits: the test reaches the
+    // wide path of the histogram.
+    let mut wide = 0;
+    let extreme = [
+        options(Some(64), 1, 2, 10, usize::MAX),
+        options(None, 0, u32::MAX, 0, usize::MAX),
+        options(Some(0), 0, 0, 0, usize::MAX),
+        options(Some(usize::MAX), 3, 1, usize::MAX, usize::MAX),
+        options(Some(2), u32::MAX, 2, 10, usize::MAX),
+    ];
+    for case in 0..60 {
+        let refs = 1 + rng.below(12) as u32;
+        let hashes = 1 + rng.below(60) as u32;
+        let spread = case % 2 == 1;
+        let mut rows = Vec::new();
+        for r in 0..refs {
+            // Each reference lives near one boundary, so a query near
+            // another casts votes whose Δ is near ±2^32.
+            let base = BASES[rng.below(BASES.len() as u64) as usize];
+            for _ in 0..20 + rng.below(200) {
+                let h = hash_of(rng.below(u64::from(hashes)) as u32, spread);
+                rows.push(Posting::new(h, r, edge_time(&mut rng, base, 3_000)));
+            }
+        }
+        let base = BASES[rng.below(BASES.len() as u64) as usize];
+        let pairs: Vec<(u32, u32)> = (0..=rng.below(300))
+            .map(|_| {
+                let h = hash_of(rng.below(u64::from(hashes)) as u32, spread);
+                (h, edge_time(&mut rng, base, 2_000))
+            })
+            .collect();
+        let mut builder = Catalog::builder();
+        let mut incremental = Catalog::new();
+        incremental.set_ref_coding(RefCoding::Gaps);
+        for r in 0..refs {
+            let mine: Vec<(u32, u32)> = rows
+                .iter()
+                .filter(|p| p.reference == r)
+                .map(|p| (p.hash, p.time))
+                .collect();
+            builder.add(mine.iter().copied());
+            incremental.add(mine);
+        }
+        let built = builder.build();
+        let removed = (refs > 1).then(|| rng.below(u64::from(refs)) as u32);
+        if let Some(r) = removed {
+            incremental.remove(r);
+        }
+        let clean = dedup(&rows);
+        for cap in [Some(64), None, Some(1)] {
+            let query = Query::from_pairs(pairs.iter().copied(), cap);
+            let grouped = group(&pairs, cap);
+            for (oi, o) in extreme.iter().enumerate() {
+                for threads in [1, 4] {
+                    let mut o = *o;
+                    o.threads = threads;
+                    let what = format!("case {case} cap {cap:?} options {oi} threads {threads}");
+                    let want = model(&clean, |_| true, &grouped, &o);
+                    let got = built.search(&query, &o, &mut scratch).unwrap();
+                    assert_same(&got, &want, &format!("{what} builder"));
+                    wide += got
+                        .iter()
+                        .filter(|c| i32::try_from(c.delta).is_err())
+                        .count();
+                    let want = model(&clean, |r| Some(r) != removed, &grouped, &o);
+                    let got = incremental.search(&query, &o, &mut scratch).unwrap();
+                    assert_same(&got, &want, &format!("{what} incremental"));
+                }
+            }
+        }
+    }
+    assert!(wide > 100, "only {wide} candidates with a wide best Δ");
+}

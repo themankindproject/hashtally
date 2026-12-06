@@ -79,6 +79,19 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  # The public API against the last release on crates.io: a change that
+  # would break a caller's build needs a new minor version (0.x) first.
+  semver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo semver-checks --all-features
+
   # Each reader against damaged files for a minute a target: a load under
   # the full checks either fails or gives a catalog that searches, changes
   # and compacts without a panic.

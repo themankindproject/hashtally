@@ -6,3 +6,5 @@ Cargo.lock
 .idea/
 .vscode/
 *.afx
+# Files written by released versions, which every later one must read.
+!/tests/data/**
