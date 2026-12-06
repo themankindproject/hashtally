@@ -88,7 +88,7 @@ fn reader(dir: &Path, done: &AtomicBool, seen: &Mutex<Seen>) {
         seen.reads += 1;
         match read {
             Ok(state) => seen.states.push(state),
-            Err(e) => seen.errors.push(format!("map_dir: {e}")),
+            Err(e) => seen.errors.push(format!("map_dir: {e:?}")),
         }
     }
 }
@@ -96,13 +96,13 @@ fn reader(dir: &Path, done: &AtomicBool, seen: &Mutex<Seen>) {
 fn follower(src: &Path, dst: &Path, done: &AtomicBool, seen: &Mutex<Seen>) {
     while !done.load(Relaxed) {
         let read = replica::sync(src, dst)
-            .map_err(|e| format!("sync: {e}"))
+            .map_err(|e| format!("sync: {e:?}"))
             .and_then(|_| {
                 let catalog =
-                    Catalog::map_dir_trusted(dst).map_err(|e| format!("replica map: {e}"))?;
+                    Catalog::map_dir_trusted(dst).map_err(|e| format!("replica map: {e:?}"))?;
                 let state = state(&catalog);
                 drop(catalog);
-                replica::prune(dst).map_err(|e| format!("prune: {e}"))?;
+                replica::prune(dst).map_err(|e| format!("prune: {e:?}"))?;
                 Ok(state)
             });
         let mut seen = seen.lock().unwrap();
@@ -171,10 +171,10 @@ fn readers_see_only_saved_catalogs_while_a_writer_saves() {
     let seen = seen.lock().unwrap();
     assert!(
         seen.errors.is_empty(),
-        "{} of {} reads failed, first: {:?}",
+        "{} of {} reads failed: {:#?}",
         seen.errors.len(),
         seen.reads,
-        seen.errors.first()
+        seen.errors
     );
     let distinct: HashSet<&State> = seen.states.iter().collect();
     for state in &distinct {

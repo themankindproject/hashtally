@@ -4,6 +4,19 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- On Windows, `Catalog::map_dir`, `map_dir_trusted`, `CatalogStore::open`
+  and `replica::sync` could fail with "access denied" when a writer saved
+  while they read the directory. A segment file the writer removes keeps
+  its name while another catalog still maps it, and Windows refuses to
+  open it rather than reporting it missing, so the read gave up instead
+  of starting over from the newer manifest. Such a file is now taken as
+  gone, as a missing one is. A file that still cannot be opened once the
+  reads that start over are spent gives its own error, not `NotFound`.
+
 ## [0.1.2] - 2026-12-05
 
 Less work and memory in searches, fixes to catalog directories, and less

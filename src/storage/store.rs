@@ -586,51 +586,95 @@ impl Catalog {
 /// writer saved in between. The liveness table moves from the manifest
 /// returned to the catalog, rather than being copied: one byte per id.
 fn load(dir: &Path, trusted: bool) -> Result<(Catalog, Manifest), SnapshotError> {
+    let mut gone = None;
     for _ in 0..RETRIES {
         let bytes = fs::read(dir.join(MANIFEST))?;
         let mut manifest = manifest::read(&bytes)?;
-        if let Some(parts) = map_all(dir, &manifest, trusted)? {
-            let live = core::mem::take(&mut manifest.live);
-            // The first part is the first entry's with postings.
-            let base = manifest
-                .entries
-                .iter()
-                .find(|entry| entry.ids.is_some())
-                .map_or_else(Removals::default, |entry| Removals(entry.removals));
-            let catalog = Catalog::from_files(parts, live, manifest.ref_coding, base);
-            return Ok((catalog, manifest));
+        match map_all(dir, &manifest, trusted)? {
+            Err(e) => gone = Some(e),
+            Ok(parts) => {
+                let live = core::mem::take(&mut manifest.live);
+                // The first part is the first entry's with postings.
+                let base = manifest
+                    .entries
+                    .iter()
+                    .find(|entry| entry.ids.is_some())
+                    .map_or_else(Removals::default, |entry| Removals(entry.removals));
+                let catalog = Catalog::from_files(parts, live, manifest.ref_coding, base);
+                return Ok((catalog, manifest));
+            }
         }
     }
-    Err(SnapshotError::Io(io::Error::new(
-        io::ErrorKind::NotFound,
+    Err(exhausted(
+        gone,
         "a segment file the manifest names is missing",
-    )))
+    ))
+}
+
+/// A read of a catalog directory that starts over from a newer manifest
+/// when a segment file is gone: `Err` holds the error that said so.
+pub(crate) type Attempt<T> = Result<T, io::Error>;
+
+/// `ERROR_DELETE_PENDING`, Windows' own code for a file being removed.
+const ERROR_DELETE_PENDING: i32 = 303;
+
+/// Whether `e`, from opening or reading a segment file a manifest names,
+/// says the file is gone: a writer that saved since removed it.
+///
+/// On Windows a removed file that another handle or mapping still holds
+/// (another catalog mapped from the directory) keeps its name until that
+/// handle closes, and opening it fails with "access denied" instead of
+/// `NotFound`. A file that cannot be opened for any other reason fails
+/// again once the reads that start over are spent, and that error is
+/// returned (`exhausted`).
+pub(crate) fn is_gone(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound
+        || (cfg!(windows)
+            && (e.kind() == io::ErrorKind::PermissionDenied
+                || e.raw_os_error() == Some(ERROR_DELETE_PENDING)))
+}
+
+/// `attempt`'s error once every read that starts over found a segment
+/// file gone: `NotFound` with `what` for a missing file, and the error
+/// itself for any other, which was not a writer's doing after all.
+pub(crate) fn exhausted(gone: Option<io::Error>, what: &'static str) -> SnapshotError {
+    match gone {
+        Some(e) if e.kind() != io::ErrorKind::NotFound => e.into(),
+        _ => SnapshotError::Io(io::Error::new(io::ErrorKind::NotFound, what)),
+    }
+}
+
+/// `Ok(Err(e))` when `result` failed because the file is gone (`is_gone`).
+pub(crate) fn attempt<T>(result: io::Result<T>) -> io::Result<Attempt<T>> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(e) if is_gone(&e) => Ok(Err(e)),
+        Err(e) => Err(e),
+    }
 }
 
 /// Map every segment a manifest names, checking each file against its
-/// entry. `None` when one of the files is gone: either a writer saved
-/// after the manifest was read, or the directory lost a file.
+/// entry. `Ok(Err(_))` when one of the files is gone: either a writer
+/// saved after the manifest was read, or the directory lost a file.
 fn map_all(
     dir: &Path,
     manifest: &Manifest,
     trusted: bool,
-) -> Result<Option<Vec<Part>>, SnapshotError> {
-    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+) -> Result<Attempt<Vec<Part>>, SnapshotError> {
     // Every file is looked at before any is mapped: a full check of the
     // ones before a missing or cut file would be wasted, and on a large
     // catalog it takes seconds. Segment files never change once named, so
     // what holds here holds for the mapping below.
     for entry in &manifest.entries {
         let path = dir.join(manifest::segment_name(entry.file));
-        match fs::metadata(&path) {
+        match attempt(fs::metadata(&path))? {
             Ok(meta) if meta.len() == entry.bytes => {}
             Ok(_) => {
                 return Err(SnapshotError::Corrupt(
                     "a segment file is not the length its manifest entry declares",
                 ));
             }
-            Err(e) if gone(&e) => return Ok(None),
-            Err(e) => return Err(e.into()),
+            Err(gone) => return Ok(Err(gone)),
         }
     }
     let mut parts = Vec::with_capacity(manifest.entries.len());
@@ -638,7 +682,7 @@ fn map_all(
         let path = dir.join(manifest::segment_name(entry.file));
         let (segment, ids) = match map_segment(&path, trusted) {
             Ok(mapped) => mapped,
-            Err(SnapshotError::Io(e)) if gone(&e) => return Ok(None),
+            Err(SnapshotError::Io(e)) if is_gone(&e) => return Ok(Err(e)),
             Err(e) => return Err(e),
         };
         let fits = segment.key_count() as u64 == entry.keys
@@ -656,7 +700,7 @@ fn map_all(
             ..Part::new(segment, ids)
         });
     }
-    Ok(Some(parts))
+    Ok(Ok(parts))
 }
 
 /// The generation of the manifest in `dir`, or `None` when there is none.

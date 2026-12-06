@@ -34,7 +34,8 @@ use crate::SnapshotError;
 use crate::storage::manifest::{self, MANIFEST, MANIFEST_TEMP, ManifestEntry};
 use crate::storage::snapshot::{FOOTER, map_segment};
 use crate::storage::store::{
-    levels_to_make, lock_catalog, lock_dir, sweep, sync_dir, sync_file, sync_parents,
+    Attempt, attempt, exhausted, levels_to_make, lock_catalog, lock_dir, sweep, sync_dir,
+    sync_file, sync_parents,
 };
 
 /// Times a sync starts over because a segment file the source's manifest
@@ -110,13 +111,18 @@ pub fn sync(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<Synced, Snap
     let made = levels_to_make(dst);
     fs::create_dir_all(dst)?;
     let _lock = lock_dir(dst)?;
+    let mut gone = None;
     for _ in 0..RETRIES {
         let bytes = fs::read(src.join(MANIFEST))?;
         // Without the liveness table, a byte per id that a copy never
         // looks at.
         let (generation, entries) = manifest::read_segments(&bytes)?;
-        let Some((files_copied, bytes_copied)) = copy_segments(src, dst, &entries)? else {
-            continue;
+        let (files_copied, bytes_copied) = match copy_segments(src, dst, &entries)? {
+            Ok(copied) => copied,
+            Err(e) => {
+                gone = Some(e);
+                continue;
+            }
         };
         // The renames of the segment files are made durable before a
         // manifest names them.
@@ -129,10 +135,10 @@ pub fn sync(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<Synced, Snap
             manifest_replaced,
         });
     }
-    Err(SnapshotError::Io(io::Error::new(
-        io::ErrorKind::NotFound,
+    Err(exhausted(
+        gone,
         "a segment file the source's manifest names is missing",
-    )))
+    ))
 }
 
 /// Remove from the catalog directory `dir` every segment file its manifest
@@ -167,14 +173,14 @@ pub fn prune(dir: impl AsRef<Path>) -> Result<usize, SnapshotError> {
 }
 
 /// Copy into `dst` every segment file of `entries`, a manifest's, that
-/// `dst` lacks, and return how many files and bytes were copied. `None`
-/// when a source file is gone: the source's writer saved after its
-/// manifest was read.
+/// `dst` lacks, and return how many files and bytes were copied.
+/// `Ok(Err(_))` when a source file is gone: the source's writer saved
+/// after its manifest was read.
 fn copy_segments(
     src: &Path,
     dst: &Path,
     entries: &[ManifestEntry],
-) -> Result<Option<(usize, u64)>, SnapshotError> {
+) -> Result<Attempt<(usize, u64)>, SnapshotError> {
     let (mut files, mut bytes) = (0, 0);
     let mut manifest_removed = false;
     for entry in entries {
@@ -182,17 +188,18 @@ fn copy_segments(
         let from = src.join(&name);
         // The length first: a file that is not the one its entry describes
         // is not copied whole to find that out.
-        match gone_as_none(fs::metadata(&from))? {
-            None => return Ok(None),
-            Some(meta) if meta.len() == entry.bytes => {}
-            Some(_) => {
+        match attempt(fs::metadata(&from))? {
+            Err(gone) => return Ok(Err(gone)),
+            Ok(meta) if meta.len() == entry.bytes => {}
+            Ok(_) => {
                 return Err(SnapshotError::Corrupt(
                     "a segment file is not the length its manifest entry declares",
                 ));
             }
         }
-        let Some(source_tail) = gone_as_none(tail(&from, entry.bytes))? else {
-            return Ok(None);
+        let source_tail = match attempt(tail(&from, entry.bytes))? {
+            Ok(tail) => tail,
+            Err(gone) => return Ok(Err(gone)),
         };
         let to = dst.join(&name);
         let held = match fs::metadata(&to) {
@@ -211,28 +218,29 @@ fn copy_segments(
             }
             _ => {}
         }
-        if copy_segment(&from, dst, &name, entry)?.is_none() {
-            return Ok(None);
+        if let Err(gone) = copy_segment(&from, dst, &name, entry)? {
+            return Ok(Err(gone));
         }
         files += 1;
         bytes += entry.bytes;
     }
-    Ok(Some((files, bytes)))
+    Ok(Ok((files, bytes)))
 }
 
 /// Copy the segment file `from` to `dst` under a temporary name, check it
-/// fully and against `entry`, and rename it to `name`. `None` when the
-/// source file is gone.
+/// fully and against `entry`, and rename it to `name`. `Ok(Err(_))` when
+/// the source file is gone.
 fn copy_segment(
     from: &Path,
     dst: &Path,
     name: &str,
     entry: &ManifestEntry,
-) -> Result<Option<()>, SnapshotError> {
+) -> Result<Attempt<()>, SnapshotError> {
     let temp = dst.join(manifest::temp_name(entry.file));
     let checked = (|| {
-        let Some(copied) = gone_as_none(copy_synced(from, &temp))? else {
-            return Ok(None);
+        let copied = match attempt(copy_synced(from, &temp))? {
+            Ok(copied) => copied,
+            Err(gone) => return Ok(Err(gone)),
         };
         if copied != entry.bytes {
             return Err(SnapshotError::Corrupt(
@@ -250,15 +258,15 @@ fn copy_segment(
                 "a segment does not match its manifest entry",
             ));
         }
-        Ok(Some(()))
+        Ok(Ok(()))
     })();
     let renamed = match checked {
-        Ok(Some(())) => fs::rename(&temp, dst.join(name))
-            .map(Some)
+        Ok(Ok(())) => fs::rename(&temp, dst.join(name))
+            .map(Ok)
             .map_err(Into::into),
         other => other,
     };
-    if !matches!(renamed, Ok(Some(()))) {
+    if !matches!(renamed, Ok(Ok(()))) {
         let _ = fs::remove_file(&temp);
     }
     renamed
@@ -322,15 +330,6 @@ fn tail(path: &Path, len: u64) -> io::Result<alloc::vec::Vec<u8>> {
     let mut out = alloc::vec![0u8; n as usize];
     file.read_exact(&mut out)?;
     Ok(out)
-}
-
-/// `None` for an error that says the file is not there.
-fn gone_as_none<T>(result: io::Result<T>) -> io::Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
 }
 
 #[cfg(test)]
