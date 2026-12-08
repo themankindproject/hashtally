@@ -4,7 +4,11 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate
 follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.3] - 2026-12-08
+
+A fix to reading catalog directories on Windows while a writer saves.
+Snapshots and catalog directories are read and written as before, and the
+public API is unchanged.
 
 ### Fixed
 
