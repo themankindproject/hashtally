@@ -8,7 +8,7 @@
 //! to (a shared volume, or a local copy of what an object store holds):
 //!
 //! ```no_run
-//! # fn main() -> Result<(), hashtally::SnapshotError> {
+//! # fn main() -> Result<(), hashtally::StorageError> {
 //! use hashtally::{Catalog, replica};
 //!
 //! let synced = replica::sync("/mnt/primary/catalog", "/var/lib/replica/catalog")?;
@@ -30,7 +30,7 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::SnapshotError;
+use crate::StorageError;
 use crate::storage::keys::{self, KeyFile, Keys};
 use crate::storage::manifest::{self, MANIFEST, MANIFEST_TEMP, ManifestEntry};
 use crate::storage::snapshot::{FOOTER, live_of_bitmap, map_segment};
@@ -104,15 +104,15 @@ pub struct Synced {
 ///
 /// # Errors
 ///
-/// [`SnapshotError::Io`] for any error reading `src` or writing `dst`, a
-/// `WouldBlock` error when another store or sync holds `dst`'s lock, and
-/// the errors of [`Manifest::from_bytes`](crate::Manifest::from_bytes) and
+/// [`StorageError::Io`] for any error reading `src` or writing `dst`,
+/// [`StorageError::Locked`] when another store or sync holds `dst`'s lock,
+/// and the errors of [`Manifest::from_bytes`](crate::Manifest::from_bytes) and
 /// [`Segment::map_from`](crate::Segment::map_from) for a manifest or a
 /// segment file of `src` that does not read. A sync that fails leaves the
 /// catalog of `dst` as it was, or none if it had begun to replace files of
 /// a recreated source; the files it finished stay for the next sync.
 #[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
-pub fn sync(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<Synced, SnapshotError> {
+pub fn sync(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<Synced, StorageError> {
     let (src, dst) = (src.as_ref(), dst.as_ref());
     let made = levels_to_make(dst);
     fs::create_dir_all(dst)?;
@@ -180,13 +180,13 @@ pub fn sync(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<Synced, Snap
 ///
 /// # Errors
 ///
-/// [`SnapshotError::Io`] when `dir` has no manifest (`NotFound`: nothing
-/// is removed from a directory without a catalog) or cannot be read, a
-/// `WouldBlock` error when a store or a sync holds the lock, and the errors
+/// [`StorageError::Io`] when `dir` has no manifest (`NotFound`: nothing
+/// is removed from a directory without a catalog) or cannot be read,
+/// [`StorageError::Locked`] when a store or a sync holds the lock, and the errors
 /// of [`Manifest::from_bytes`](crate::Manifest::from_bytes) for a manifest
 /// that does not read.
 #[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
-pub fn prune(dir: impl AsRef<Path>) -> Result<usize, SnapshotError> {
+pub fn prune(dir: impl AsRef<Path>) -> Result<usize, StorageError> {
     let dir = dir.as_ref();
     // A directory that is no catalog is not given a lock file either.
     let _lock = lock_catalog(dir)?;
@@ -206,7 +206,7 @@ fn holds_manifest(dst: &Path, bytes: &[u8]) -> io::Result<bool> {
 
 /// Check the key files in `dst` against the manifest `bytes` as a load
 /// does: one live reference per key, the one of its latest record.
-fn check_keys(dst: &Path, bytes: &[u8]) -> Result<(), SnapshotError> {
+fn check_keys(dst: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     let manifest = manifest::read(bytes)?;
     let live = live_of_bitmap(&manifest.live, manifest.reference_count as usize);
     let mut files = alloc::vec::Vec::with_capacity(manifest.key_files.len());
@@ -250,15 +250,15 @@ impl Named<'_> {
     /// Check the copy at `path` fully and against the manifest's entry.
     /// A segment is mapped and dropped again: Windows refuses to rename a
     /// mapped file.
-    fn check(self, path: &Path) -> Result<(), SnapshotError> {
+    fn check(self, path: &Path) -> Result<(), StorageError> {
         match self {
             Named::Segment(entry) => {
                 let (segment, ids) = map_segment(path, false)?;
-                let fits = segment.key_count() as u64 == entry.keys
+                let fits = segment.hash_count() as u64 == entry.keys
                     && segment.len() as u64 == entry.postings
                     && ids == entry.ids;
                 if !fits {
-                    return Err(SnapshotError::Corrupt(
+                    return Err(StorageError::Corrupt(
                         "a segment does not match its manifest entry",
                     ));
                 }
@@ -277,7 +277,7 @@ fn copy_segments(
     src: &Path,
     dst: &Path,
     named: &[Named<'_>],
-) -> Result<Attempt<(usize, u64)>, SnapshotError> {
+) -> Result<Attempt<(usize, u64)>, StorageError> {
     let (mut files, mut bytes) = (0, 0);
     let mut manifest_removed = false;
     for &entry in named {
@@ -289,7 +289,7 @@ fn copy_segments(
             Err(gone) => return Ok(Err(gone)),
             Ok(meta) if meta.len() == entry.bytes() => {}
             Ok(_) => {
-                return Err(SnapshotError::Corrupt(
+                return Err(StorageError::Corrupt(
                     "a segment file is not the length its manifest entry declares",
                 ));
             }
@@ -334,7 +334,7 @@ fn copy_segment(
     dst: &Path,
     name: &str,
     entry: Named<'_>,
-) -> Result<Attempt<()>, SnapshotError> {
+) -> Result<Attempt<()>, StorageError> {
     let temp = dst.join(manifest::temp_name(entry.file()));
     let checked = (|| {
         let copied = match attempt(copy_synced(from, &temp))? {
@@ -342,7 +342,7 @@ fn copy_segment(
             Err(gone) => return Ok(Err(gone)),
         };
         if copied != entry.bytes() {
-            return Err(SnapshotError::Corrupt(
+            return Err(StorageError::Corrupt(
                 "a segment file is not the length its manifest entry declares",
             ));
         }
@@ -579,7 +579,7 @@ mod tests {
         manifest.write(&mut bytes).expect("a manifest");
         std::fs::write(src.join(MANIFEST), bytes).expect("the manifest is replaced");
         let err = sync(&src, &dst).expect_err("the sync refuses");
-        assert!(matches!(err, SnapshotError::Corrupt(m) if m.contains("later record")));
+        assert!(matches!(err, StorageError::Corrupt(m) if m.contains("later record")));
         assert_eq!(
             std::fs::read(dst.join(MANIFEST)).expect("the replica's manifest"),
             before
@@ -627,7 +627,7 @@ mod tests {
             fs::write(&path, &wrong).expect("a rewrite");
             assert!(matches!(
                 sync(&src, &dst),
-                Err(SnapshotError::Corrupt(what)) if what.contains("length")
+                Err(StorageError::Corrupt(what)) if what.contains("length")
             ));
             assert_eq!(segment_files(&dst), held, "nothing copied");
             assert_eq!(state(&Catalog::map_dir(&dst).expect("the replica")), had);
@@ -643,7 +643,7 @@ mod tests {
         store.add([(1, 2), (3, 4)]).expect("an addition");
         store.save().expect("a save");
         let held = CatalogStore::create(&dst).expect("a store on the replica");
-        let busy = |e: SnapshotError| matches!(e, SnapshotError::Io(e) if e.kind() == io::ErrorKind::WouldBlock);
+        let busy = |e: StorageError| matches!(e, StorageError::Locked);
         assert!(busy(sync(&src, &dst).unwrap_err()));
         assert!(busy(prune(&dst).unwrap_err()));
         drop(held);
@@ -652,7 +652,7 @@ mod tests {
         fs::write(&stray, b"not yet named").expect("a stray file");
         assert!(matches!(
             prune(&dst),
-            Err(SnapshotError::Io(e)) if e.kind() == io::ErrorKind::NotFound
+            Err(StorageError::Io(e)) if e.kind() == io::ErrorKind::NotFound
         ));
         assert!(stray.exists());
     }

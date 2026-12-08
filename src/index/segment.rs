@@ -1433,14 +1433,28 @@ impl Segment {
 
     /// Number of distinct hashes.
     #[must_use]
-    pub fn key_count(&self) -> usize {
+    pub fn hash_count(&self) -> usize {
         self.keys.len()
     }
 
     /// The distinct hashes, ascending.
     #[must_use]
-    pub fn keys(&self) -> &[u32] {
+    pub fn hashes(&self) -> &[u32] {
         &self.keys
+    }
+
+    /// The name of [`Segment::hash_count`] before 0.2.
+    #[deprecated(since = "0.2.0", note = "renamed to `hash_count`")]
+    #[must_use]
+    pub fn key_count(&self) -> usize {
+        self.hash_count()
+    }
+
+    /// The name of [`Segment::hashes`] before 0.2.
+    #[deprecated(since = "0.2.0", note = "renamed to `hashes`")]
+    #[must_use]
+    pub fn keys(&self) -> &[u32] {
+        self.hashes()
     }
 
     /// Where each key's run starts, then the posting count: `key_count + 1`
@@ -1874,7 +1888,7 @@ fn postings<F>(sides: &[(&Segment, Option<&F>)]) -> usize {
 fn keys<F>(sides: &[(&Segment, Option<&F>)]) -> usize {
     sides
         .iter()
-        .fold(0usize, |n, (s, _)| n.saturating_add(s.key_count()))
+        .fold(0usize, |n, (s, _)| n.saturating_add(s.hash_count()))
 }
 
 /// The widest times across `sides`: the width of their merge's.
@@ -2093,7 +2107,7 @@ mod tests {
     fn empty_segment_has_no_runs() {
         let s = Segment::default();
         assert!(s.is_empty());
-        assert_eq!(s.key_count(), 0);
+        assert_eq!(s.hash_count(), 0);
         assert!(s.run(0).is_none());
         assert!(s.run(5).is_none());
         assert!(s.run(u32::MAX).is_none());
@@ -2118,7 +2132,7 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(s.len(), 6);
-        assert_eq!(s.keys(), &[0, 2, 5, u32::MAX]);
+        assert_eq!(s.hashes(), &[0, 2, 5, u32::MAX]);
         let run = s.run(5).unwrap();
         assert_eq!(run.len(), 3);
         assert!(!run.is_empty());
@@ -2214,7 +2228,7 @@ mod tests {
                 .map(|(i, &h)| p(h, 0, i as u32))
                 .collect();
             let mut s = Segment::from_postings(rows.clone());
-            let n = s.key_count();
+            let n = s.hash_count();
             assert_eq!(s.table.len(), slots_for(n));
             // The sparse load this size gets, then the dense one of a
             // large segment.
@@ -2233,7 +2247,7 @@ mod tests {
                     probes,
                     rows.len()
                 );
-                assert!(s.table.len() > s.key_count());
+                assert!(s.table.len() > s.hash_count());
                 for probe in [1u32, 65_537, 1 << 20, 0xAB00_0000 | 1, u32::MAX] {
                     assert_eq!(s.run(probe).is_some(), rows.iter().any(|r| r.hash == probe));
                 }
@@ -2437,10 +2451,10 @@ mod tests {
             .map(|i| p(i.wrapping_mul(0x9E37_79B1) >> 8, i % 7, i % 5))
             .collect();
         let s = Segment::from_postings(rows);
-        assert!(s.key_count() > 4 * AHEAD);
+        assert!(s.hash_count() > 4 * AHEAD);
         let mut source = s.source::<fn(u32) -> bool>(None);
         let mut at = 0;
-        for &hash in s.keys() {
+        for &hash in s.hashes() {
             assert_eq!(source.head(), u64::from(hash));
             let run = source.take();
             assert_eq!((run.lo, run.hi, run.mult), s.range_mult(hash).unwrap());
@@ -2450,12 +2464,12 @@ mod tests {
         assert_eq!(source.head(), u64::MAX);
         assert_eq!(at, s.len());
         let offsets: Vec<u64> = s.offsets().collect();
-        assert_eq!(offsets.len(), s.key_count() + 1);
+        assert_eq!(offsets.len(), s.hash_count() + 1);
         assert!(offsets.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(offsets.last(), Some(&(s.len() as u64)));
         let mut walked = s.postings();
         assert_eq!(walked.len(), s.len());
-        for &hash in s.keys() {
+        for &hash in s.hashes() {
             for (reference, time) in s.run(hash).unwrap().iter() {
                 assert_eq!(walked.next(), Some(p(hash, reference, time)));
             }
@@ -2477,7 +2491,7 @@ mod tests {
             .collect();
         let rows: Vec<Posting> = keys.iter().map(|&(hash, t)| p(hash, 0, t)).collect();
         let s = Segment::from_postings(rows);
-        assert_eq!(s.key_count(), SPARSE_KEYS);
+        assert_eq!(s.hash_count(), SPARSE_KEYS);
         assert_eq!(s.len(), SPARSE_KEYS);
         // Three keys per five slots, not the four per key a smaller segment
         // gets: the dense directory is the one every large segment has.

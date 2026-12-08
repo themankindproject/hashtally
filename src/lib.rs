@@ -97,7 +97,12 @@ mod usage_guide {}
 pub use codec::refs::RefCoding;
 pub use error::SearchError;
 #[cfg(feature = "std")]
-pub use error::SnapshotError;
+pub use error::StorageError;
+/// The name of [`StorageError`] before 0.2, when it was only about
+/// snapshots.
+#[cfg(feature = "std")]
+#[deprecated(since = "0.2.0", note = "renamed to `StorageError`")]
+pub type SnapshotError = StorageError;
 pub use index::catalog::{
     Catalog, CatalogBuilder, CatalogStats, Compaction, CompactionPolicy, SegmentStats,
 };
@@ -113,6 +118,6 @@ pub use storage::manifest::{Manifest, ManifestEntry};
 #[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
 pub use storage::replica;
 #[cfg(feature = "mmap")]
-pub use storage::store::{CatalogStore, CatalogStoreBuilder, MappedDir};
+pub use storage::store::{CatalogStore, CatalogStoreBuilder, MappedDir, Saved};
 #[cfg(feature = "std")]
 pub use util::par::{set_max_threads, threads as max_threads};

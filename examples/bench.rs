@@ -52,7 +52,7 @@ fn main() {
         "catalog: {} references, {} postings, {} keys, {:.2} GiB, built in {:.1} s",
         refs,
         catalog.posting_count(),
-        seg.key_count(),
+        seg.hash_count(),
         catalog.heap_bytes() as f64 / (1u64 << 30) as f64,
         build.as_secs_f64()
     );

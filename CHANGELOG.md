@@ -34,15 +34,47 @@ follows [Semantic Versioning](https://semver.org/).
   knows the generation, store id, metadata and keys of the very catalog
   it mapped.
 - `CatalogStore::generation` and `Manifest::format_version`.
+- `CatalogStore::save` returns a `Saved`: the generation of the manifest
+  it wrote and the files and bytes it added to the catalog on disk.
+- `StorageError::Locked`, `Conflict` and `SyncFailed`, so that a writer
+  can tell the errors it must answer differently from an I/O error:
+  another store has the directory (wait), another writer changed it under
+  the store (stop), or a sync failed (open the directory again). They
+  were `io::Error`s of the kinds `WouldBlock`, `Other` or
+  `AlreadyExists`, and `Other`.
+- `StorageError::UnsupportedFeature`: a manifest of a later version holds
+  a section that this one must understand to read it, or to keep it in
+  the manifests a store saves.
+- `From<StorageError> for std::io::Error`, so a function that returns
+  `std::io::Result` can still use `?` on the calls of a store.
 - `replica::sync` and `prune` copy and keep the key files a manifest
   names, checked in full as they land, and `sync` checks a new manifest
   against them as a load does before it writes it.
 
 ### Changed
 
+- `SnapshotError` is renamed `StorageError`, as it is about catalog
+  directories and stores as much as snapshots; `SnapshotError` stays as a
+  deprecated alias. Its messages no longer say "snapshot" ("the file ends
+  early" for `Truncated`).
+- Every method of `CatalogStore` and `CatalogStoreBuilder` returns
+  `StorageError`: `add`, `add_many`, `upsert`, `remove_key`,
+  `compact_deltas`, `compact`, `save`, and the builder's `add` and
+  `finish` returned `io::Error`.
+- The distinct hashes of a segment are `Segment::hashes` and
+  `Segment::hash_count`, as on `Query`, so that "key" names only the
+  caller's keys: `Segment::keys`, `Segment::key_count` and
+  `ManifestEntry::key_count` are deprecated aliases, and
+  `SegmentStats::key_count` is now `hash_count`.
 - Catalog directories are saved with manifest format 2, which adds the
-  store id, the metadata and the key files. Directories of format 1 open as before, and
-  a store's first save rewrites the manifest in format 2.
+  store id and sections: the metadata and the key files go in sections,
+  and a later version can add sections without a new format. A section
+  says whether a version that does not know it may read the directory
+  anyway and whether a store may keep it in the manifests it saves;
+  when neither holds, the version refuses with the new
+  `SnapshotError::UnsupportedFeature` rather than reading the directory
+  wrong. Directories of format 1 open as before, and a store's first save
+  rewrites the manifest in format 2.
   **hashtally 0.1 cannot read format 2**: upgrade the processes that read
   a directory, and its replicas, before its writer. Snapshots and segment
   files are written as before.

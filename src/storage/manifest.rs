@@ -13,23 +13,48 @@
 //! 24  segment_count u64 32  next_file u32
 //! 36  flags u32         (bit 0: the catalog stores references as gaps)
 //! 40  store id, 16 bytes (a u128, little-endian)
-//! 56  metadata_len u32  60  key_file_count u32
+//! 56  section_count u32 60  zero u32
 //! 64  live bitmap, one bit per id, LSB first, ceil(n / 8) bytes
 //!     (zero-padded to 8)
 //!     segment_count entries of 40 bytes, in catalog order (largest first)
-//!     key_file_count entries of 24 bytes, in id order
-//!     metadata, metadata_len bytes (zero-padded to 8)
+//!     section_count sections, each:
+//!       tag u32, flags u32, len u64, then len bytes (zero-padded to 8)
 //!     checksum u64
 //! ```
 //!
-//! A key file entry is the file id (`u32`), the first id it holds a
-//! record of (`u32`), its record count (`u32`), a zero word and its length
-//! in bytes (`u64`); see [`crate::storage::keys`] for the file.
-//!
 //! Format 1, which hashtally 0.1 writes, has neither the store id nor the
-//! metadata: its bitmap starts at byte 40 and its entries are followed by
+//! sections: its bitmap starts at byte 40 and its entries are followed by
 //! the checksum. This version reads both formats and writes format 2,
 //! which 0.1 refuses as an unsupported version.
+//!
+//! # Sections
+//!
+//! What a manifest holds beyond the segments goes into sections, so that
+//! a later version can add to the manifest without a new format, and a
+//! version that does not know a section can tell what it may do with it.
+//! Two flags say so:
+//!
+//! - bit 0, **required**: a reader that does not know the tag refuses the
+//!   manifest ([`StorageError::UnsupportedFeature`]): it cannot read the
+//!   catalog without it. A section that names files of the directory must
+//!   be required, or a copy made by a version that does not know it would
+//!   leave its files behind.
+//! - bit 1, **keep**: a store that does not know the tag writes the
+//!   section unchanged into every manifest it saves. A store that opens a
+//!   directory with an unknown section without this flag refuses to, since
+//!   it could not keep the section right.
+//!
+//! A section with a flag above these is taken as required. A tag appears
+//! once at most. This version knows two:
+//!
+//! - tag 1, the **metadata** (keep): the bytes of
+//!   [`CatalogStore::set_metadata`](crate::CatalogStore::set_metadata).
+//! - tag 2, the **key files** (required): 24 bytes per key file, in id
+//!   order: its file id (`u32`), the first id it holds a record of (`u32`),
+//!   its record count (`u32`), a zero word and its length in bytes
+//!   (`u64`); see [`crate::storage::keys`] for the file.
+//!
+//! A section is written only when it has something to hold.
 //!
 //! The store id is drawn at random when a store is created (or when a
 //! store first saves a directory of format 1), so two directories created
@@ -54,14 +79,13 @@
 //! from the word only narrows that, so a damaged one can delay or hasten
 //! a compaction and nothing else.
 //!
-//! A flag this version does not know is refused, and so is a key file
-//! entry whose zero word is not zero. The checksum folds the header words
-//! (the flags with `next_file`), in format 2 the store id's two halves and
-//! `metadata_len | key_file_count << 32`, the bitmap bytes as little-endian
-//! 64-bit words (the last one zero-padded), each segment entry's five
-//! words and, in format 2, each key file entry's three
-//! (`file | first << 32`, the count, the length) and the metadata bytes as
-//! words, as [`Checksum`] does elsewhere.
+//! A header flag this version does not know is refused, and so is a key
+//! file entry whose zero word is not zero. The checksum folds the header
+//! words (the flags with `next_file`), in format 2 the store id's two
+//! halves and the section count, the bitmap bytes as little-endian 64-bit
+//! words (the last one zero-padded), each segment entry's five words and,
+//! in format 2, each section's `tag | flags << 32`, its length and its
+//! bytes as words, as [`Checksum`] does elsewhere.
 //!
 //! The generation rises by one with every manifest written, and a store
 //! refuses to replace a manifest whose generation is not the one it last
@@ -78,7 +102,7 @@ use std::path::Path;
 
 use crate::storage::keys::{self, KeyFile};
 use crate::storage::snapshot::{Checksum, coding_flags, coding_of_flags, pad_len, sums_match};
-use crate::{RefCoding, SnapshotError};
+use crate::{RefCoding, StorageError};
 
 /// The first bytes of a manifest.
 const MAGIC: &[u8; 4] = b"AFCM";
@@ -91,6 +115,16 @@ const HEADER_1: usize = 40;
 const ENTRY: usize = 40;
 /// Bytes of one key file entry.
 const KEY_ENTRY: usize = 24;
+/// Bytes before a section's own.
+const SECTION_HEAD: usize = 16;
+/// A reader that does not know the section's tag refuses the manifest.
+pub(super) const REQUIRED: u32 = 1;
+/// A store that does not know the section's tag keeps it as it is.
+pub(super) const KEEP: u32 = 2;
+/// The section of the owner's metadata.
+const METADATA: u32 = 1;
+/// The section of the key files.
+const KEY_FILES: u32 = 2;
 /// Version of the manifest format this crate writes; it reads 1 as well.
 pub(super) const VERSION: u32 = 2;
 /// Name of the file that names the catalog.
@@ -154,6 +188,24 @@ pub struct Manifest {
     pub(super) entries: Vec<ManifestEntry>,
     /// The key files, in id order; none in format 1.
     pub(super) key_files: Vec<KeyFile>,
+    /// Sections of tags this version does not know, as read.
+    pub(super) unknown: Vec<Section>,
+}
+
+/// A section of the manifest that this version does not know.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Section {
+    pub(super) tag: u32,
+    pub(super) flags: u32,
+    pub(super) bytes: Vec<u8>,
+}
+
+impl Section {
+    /// Whether a store that does not know the section may keep it as it
+    /// is in the manifests it saves.
+    pub(super) fn kept(&self) -> bool {
+        self.flags & KEEP != 0
+    }
 }
 
 impl Manifest {
@@ -166,10 +218,10 @@ impl Manifest {
     ///
     /// # Errors
     ///
-    /// [`SnapshotError::Io`] when the file cannot be read (`NotFound` when
+    /// [`StorageError::Io`] when the file cannot be read (`NotFound` when
     /// the directory holds no catalog), and the errors of
     /// [`Manifest::from_bytes`].
-    pub fn read(dir: impl AsRef<Path>) -> Result<Manifest, SnapshotError> {
+    pub fn read(dir: impl AsRef<Path>) -> Result<Manifest, StorageError> {
         read(&std::fs::read(dir.as_ref().join(MANIFEST))?)
     }
 
@@ -177,10 +229,10 @@ impl Manifest {
     ///
     /// # Errors
     ///
-    /// [`SnapshotError`] when the bytes are not a manifest this version
+    /// [`StorageError`] when the bytes are not a manifest this version
     /// reads, are cut short, do not match their checksum, or describe
     /// segments outside the id space or a file id the store did not give.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Manifest, SnapshotError> {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Manifest, StorageError> {
         read(bytes)
     }
 
@@ -282,12 +334,7 @@ impl Manifest {
 
     /// Write the manifest, in format 2 whatever format it was read from.
     pub(super) fn write(&self, w: &mut impl Write) -> std::io::Result<()> {
-        let metadata_len = u32::try_from(self.metadata.len()).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "the metadata is longer than 4 GiB",
-            )
-        })?;
+        let sections = self.sections();
         let mut ck = Checksum::new();
         w.write_all(MAGIC)?;
         w.write_all(&VERSION.to_le_bytes())?;
@@ -310,10 +357,10 @@ impl Manifest {
             ck.word(u64::from_le_bytes(half.try_into().expect("8 bytes")));
         }
         w.write_all(&id)?;
-        let key_file_count = u32::try_from(self.key_files.len()).expect("fewer key files than ids");
-        ck.word(u64::from(metadata_len) | u64::from(key_file_count) << 32);
-        w.write_all(&metadata_len.to_le_bytes())?;
-        w.write_all(&key_file_count.to_le_bytes())?;
+        let section_count = u32::try_from(sections.len()).expect("a few sections");
+        ck.word(u64::from(section_count));
+        w.write_all(&section_count.to_le_bytes())?;
+        w.write_all(&0u32.to_le_bytes())?;
         let bitmap = &self.live[..(self.reference_count as usize).div_ceil(8)];
         ck.words(bitmap);
         w.write_all(bitmap)?;
@@ -332,20 +379,47 @@ impl Manifest {
             ck.word(u64::from(entry.file));
             ck.word(u64::from(min) | u64::from(max) << 32);
         }
-        for key_file in &self.key_files {
-            for word in [key_file.file, key_file.first, key_file.count, 0] {
-                w.write_all(&word.to_le_bytes())?;
-            }
-            w.write_all(&key_file.bytes.to_le_bytes())?;
-            ck.word(u64::from(key_file.file) | u64::from(key_file.first) << 32);
-            ck.word(u64::from(key_file.count));
-            ck.word(key_file.bytes);
+        for (tag, flags, bytes) in sections {
+            let len = bytes.len() as u64;
+            ck.word(u64::from(tag) | u64::from(flags) << 32);
+            ck.word(len);
+            ck.words(&bytes);
+            w.write_all(&tag.to_le_bytes())?;
+            w.write_all(&flags.to_le_bytes())?;
+            w.write_all(&len.to_le_bytes())?;
+            w.write_all(&bytes)?;
+            w.write_all(&[0u8; 8][..pad_len(len)])?;
         }
-        ck.words(&self.metadata);
-        w.write_all(&self.metadata)?;
-        w.write_all(&[0u8; 8][..pad_len(self.metadata.len() as u64)])?;
         w.write_all(&ck.finish().to_le_bytes())?;
         w.flush()
+    }
+
+    /// The sections to write: the ones this version knows that have
+    /// something to hold, then the unknown ones as they were read.
+    fn sections(&self) -> Vec<(u32, u32, alloc::borrow::Cow<'_, [u8]>)> {
+        use alloc::borrow::Cow;
+        let mut sections = Vec::new();
+        if !self.metadata.is_empty() {
+            sections.push((METADATA, KEEP, Cow::Borrowed(self.metadata.as_slice())));
+        }
+        if !self.key_files.is_empty() {
+            let mut bytes = Vec::with_capacity(self.key_files.len() * KEY_ENTRY);
+            for key_file in &self.key_files {
+                for word in [key_file.file, key_file.first, key_file.count, 0] {
+                    bytes.extend_from_slice(&word.to_le_bytes());
+                }
+                bytes.extend_from_slice(&key_file.bytes.to_le_bytes());
+            }
+            sections.push((KEY_FILES, REQUIRED, Cow::Owned(bytes)));
+        }
+        for section in &self.unknown {
+            sections.push((
+                section.tag,
+                section.flags,
+                Cow::Borrowed(section.bytes.as_slice()),
+            ));
+        }
+        sections
     }
 }
 
@@ -364,6 +438,7 @@ impl fmt::Debug for Manifest {
             .field("ref_coding", &self.ref_coding)
             .field("entries", &self.entries)
             .field("key_files", &self.key_files.len())
+            .field("unknown_sections", &self.unknown.len())
             .finish_non_exhaustive()
     }
 }
@@ -383,8 +458,15 @@ impl ManifestEntry {
 
     /// Distinct hashes in the segment.
     #[must_use]
-    pub fn key_count(&self) -> u64 {
+    pub fn hash_count(&self) -> u64 {
         self.keys
+    }
+
+    /// The name of [`ManifestEntry::hash_count`] before 0.2.
+    #[deprecated(since = "0.2.0", note = "renamed to `hash_count`")]
+    #[must_use]
+    pub fn key_count(&self) -> u64 {
+        self.hash_count()
     }
 
     /// Postings in the segment.
@@ -454,20 +536,20 @@ fn check_files(
     entries: &[ManifestEntry],
     key_files: &[KeyFile],
     next_file: u32,
-) -> Result<(), SnapshotError> {
+) -> Result<(), StorageError> {
     let mut files: Vec<u32> = entries
         .iter()
         .map(|e| e.file)
         .chain(key_files.iter().map(|k| k.file))
         .collect();
     if files.iter().any(|&file| file >= next_file) {
-        return Err(SnapshotError::Corrupt(
+        return Err(StorageError::Corrupt(
             "a segment file id at or past the next one",
         ));
     }
     files.sort_unstable();
     if files.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(SnapshotError::Corrupt("a segment file named twice"));
+        return Err(StorageError::Corrupt("a segment file named twice"));
     }
     Ok(())
 }
@@ -485,10 +567,11 @@ struct Checked<'a> {
     bitmap: &'a [u8],
     entries: Vec<ManifestEntry>,
     key_files: Vec<KeyFile>,
+    unknown: Vec<Section>,
 }
 
 /// Read a manifest from `bytes`, the whole file's contents.
-pub(super) fn read(bytes: &[u8]) -> Result<Manifest, SnapshotError> {
+pub(super) fn read(bytes: &[u8]) -> Result<Manifest, StorageError> {
     let Checked {
         version,
         store_id,
@@ -500,6 +583,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<Manifest, SnapshotError> {
         bitmap,
         entries,
         key_files,
+        unknown,
     } = check(bytes)?;
     Ok(Manifest {
         version,
@@ -512,6 +596,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<Manifest, SnapshotError> {
         live: bitmap.to_vec(),
         entries,
         key_files,
+        unknown,
     })
 }
 
@@ -527,7 +612,7 @@ pub(super) struct Segments {
 /// The segments of the manifest in `bytes`, with every check of [`read`]
 /// and without copying its liveness bitmap or its metadata, which a copy
 /// of the directory has no use for.
-pub(super) fn read_segments(bytes: &[u8]) -> Result<Segments, SnapshotError> {
+pub(super) fn read_segments(bytes: &[u8]) -> Result<Segments, StorageError> {
     let checked = check(bytes)?;
     Ok(Segments {
         generation: checked.generation,
@@ -537,42 +622,91 @@ pub(super) fn read_segments(bytes: &[u8]) -> Result<Segments, SnapshotError> {
     })
 }
 
-/// The store id, the metadata length and the key file count of a format 2
-/// header `head`, folded into `ck`.
-fn read_extension(head: &[u8], ck: &mut Checksum) -> (u128, usize, usize) {
+/// The store id and the section count of a format 2 header `head`,
+/// folded into `ck`.
+fn read_extension(head: &[u8], ck: &mut Checksum) -> Result<(u128, u32), StorageError> {
     let id: [u8; 16] = head[40..56].try_into().expect("16 bytes");
-    let metadata_len = u32::from_le_bytes(head[56..60].try_into().expect("4 bytes"));
-    let key_file_count = u32::from_le_bytes(head[60..64].try_into().expect("4 bytes"));
+    let section_count = u32::from_le_bytes(head[56..60].try_into().expect("4 bytes"));
+    if head[60..64] != [0; 4] {
+        return Err(StorageError::Corrupt("a reserved word is not zero"));
+    }
     let (low, high) = id.split_at(8);
     for half in [low, high] {
         ck.word(u64::from_le_bytes(half.try_into().expect("8 bytes")));
     }
-    ck.word(u64::from(metadata_len) | u64::from(key_file_count) << 32);
-    (
-        u128::from_le_bytes(id),
-        metadata_len as usize,
-        key_file_count as usize,
-    )
+    ck.word(u64::from(section_count));
+    Ok((u128::from_le_bytes(id), section_count))
 }
 
-/// Read the key file entries in `body`, fold them into `ck` and check
-/// them: in id order, each within the id space, none overlapping another
-/// and each of the length its count gives.
-fn read_key_files(
-    body: &[u8],
+/// What the sections of a manifest hold.
+#[derive(Default)]
+struct Sections<'a> {
+    metadata: &'a [u8],
+    key_files: Vec<KeyFile>,
+    unknown: Vec<Section>,
+}
+
+/// Read `count` sections from `start` on, fold them into `ck`, and return
+/// what they hold and where they end. An unknown section that is required
+/// (or has a flag this version does not know) is refused.
+fn read_sections<'a>(
+    bytes: &'a [u8],
+    start: usize,
+    count: u32,
     reference_count: u64,
     ck: &mut Checksum,
-) -> Result<Vec<KeyFile>, SnapshotError> {
+) -> Result<(Sections<'a>, usize), StorageError> {
+    let mut sections = Sections::default();
+    let mut tags = Vec::new();
+    let mut at = start;
+    for _ in 0..count {
+        let (head, body_at) = section(bytes, at, 1, SECTION_HEAD)?;
+        let word = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().expect("4 bytes"));
+        let (tag, flags) = (word(0), word(4));
+        let len = u64::from_le_bytes(head[8..16].try_into().expect("8 bytes"));
+        let len = usize::try_from(len)
+            .map_err(|_| StorageError::Corrupt("a count exceeds the address space"))?;
+        let (body, end) = section(bytes, body_at, len, 1)?;
+        ck.word(u64::from(tag) | u64::from(flags) << 32);
+        ck.word(len as u64);
+        ck.words(body);
+        if tags.contains(&tag) {
+            return Err(StorageError::Corrupt("a manifest section appears twice"));
+        }
+        tags.push(tag);
+        match tag {
+            METADATA => sections.metadata = body,
+            KEY_FILES => sections.key_files = read_key_files(body, reference_count)?,
+            _ if flags & REQUIRED != 0 || flags & !(REQUIRED | KEEP) != 0 => {
+                return Err(StorageError::UnsupportedFeature(tag));
+            }
+            _ => sections.unknown.push(Section {
+                tag,
+                flags,
+                bytes: body.to_vec(),
+            }),
+        }
+        at = end + pad_len(len as u64);
+    }
+    Ok((sections, at))
+}
+
+/// Read the key file entries in `body` and check them: in id order, each
+/// within the id space, none overlapping another and each of the length
+/// its count gives.
+fn read_key_files(body: &[u8], reference_count: u64) -> Result<Vec<KeyFile>, StorageError> {
+    if !body.len().is_multiple_of(KEY_ENTRY) {
+        return Err(StorageError::Corrupt(
+            "the key file section is not whole entries",
+        ));
+    }
     let mut key_files: Vec<KeyFile> = Vec::with_capacity(body.len() / KEY_ENTRY);
     for entry in body.as_chunks::<KEY_ENTRY>().0 {
         let word = |at: usize| u32::from_le_bytes(entry[at..at + 4].try_into().expect("4 bytes"));
         let (file, first, count) = (word(0), word(4), word(8));
         let bytes = u64::from_le_bytes(entry[16..24].try_into().expect("8 bytes"));
-        ck.word(u64::from(file) | u64::from(first) << 32);
-        ck.word(u64::from(count));
-        ck.word(bytes);
         if word(12) != 0 {
-            return Err(SnapshotError::Corrupt(
+            return Err(StorageError::Corrupt(
                 "a key file entry's zero word is not zero",
             ));
         }
@@ -588,7 +722,7 @@ fn read_key_files(
             || u64::from(first) < after
             || key_file.end() > reference_count
         {
-            return Err(SnapshotError::Corrupt(
+            return Err(StorageError::Corrupt(
                 "a key file entry out of order or outside the id space",
             ));
         }
@@ -603,7 +737,7 @@ fn read_entry(
     entry: &[u8; ENTRY],
     reference_count: u64,
     ck: &mut Checksum,
-) -> Result<ManifestEntry, SnapshotError> {
+) -> Result<ManifestEntry, StorageError> {
     let word = |at: usize| u64::from_le_bytes(entry[at..at + 8].try_into().expect("8 bytes"));
     let file = u32::from_le_bytes(entry[0..4].try_into().expect("4 bytes"));
     let removals = u32::from_le_bytes(entry[4..8].try_into().expect("4 bytes"));
@@ -616,13 +750,13 @@ fn read_entry(
     ck.word(u64::from(file));
     ck.word(u64::from(min) | u64::from(max) << 32);
     if postings == 0 && (min != 0 || max != 0) {
-        return Err(SnapshotError::Corrupt("a reference range without postings"));
+        return Err(StorageError::Corrupt("a reference range without postings"));
     }
     if postings > 0 && min > max {
-        return Err(SnapshotError::Corrupt("an inverted reference range"));
+        return Err(StorageError::Corrupt("an inverted reference range"));
     }
     if postings > 0 && u64::from(max) >= reference_count {
-        return Err(SnapshotError::Corrupt(
+        return Err(StorageError::Corrupt(
             "a segment references an id outside the id space",
         ));
     }
@@ -638,31 +772,31 @@ fn read_entry(
 
 /// Check a manifest in `bytes`, the whole file's contents, and take it
 /// apart.
-fn check(bytes: &[u8]) -> Result<Checked<'_>, SnapshotError> {
-    let start = bytes.get(..8).ok_or(SnapshotError::Truncated)?;
+fn check(bytes: &[u8]) -> Result<Checked<'_>, StorageError> {
+    let start = bytes.get(..8).ok_or(StorageError::Truncated)?;
     if start[..4] != *MAGIC {
-        return Err(SnapshotError::BadMagic);
+        return Err(StorageError::BadMagic);
     }
     let version = u32::from_le_bytes(start[4..8].try_into().expect("4 bytes"));
     let header = match version {
         1 => HEADER_1,
         VERSION => HEADER,
-        _ => return Err(SnapshotError::UnsupportedVersion(version)),
+        _ => return Err(StorageError::UnsupportedVersion(version)),
     };
-    let head = bytes.get(..header).ok_or(SnapshotError::Truncated)?;
+    let head = bytes.get(..header).ok_or(StorageError::Truncated)?;
     let mut words = head[8..32].as_chunks::<8>().0.iter();
     let mut next_word = || words.next().map(|&w| u64::from_le_bytes(w));
-    let generation = next_word().ok_or(SnapshotError::Truncated)?;
-    let reference_count = next_word().ok_or(SnapshotError::Truncated)?;
-    let n_segments = next_word().ok_or(SnapshotError::Truncated)?;
+    let generation = next_word().ok_or(StorageError::Truncated)?;
+    let reference_count = next_word().ok_or(StorageError::Truncated)?;
+    let n_segments = next_word().ok_or(StorageError::Truncated)?;
     let next_file = u32::from_le_bytes(head[32..36].try_into().expect("4 bytes"));
     let flags = u32::from_le_bytes(head[36..40].try_into().expect("4 bytes"));
     let ref_coding = coding_of_flags(flags)?;
     if n_segments > MAX_SEGMENTS {
-        return Err(SnapshotError::Corrupt("implausible segment count"));
+        return Err(StorageError::Corrupt("implausible segment count"));
     }
     if reference_count > u64::from(u32::MAX) {
-        return Err(SnapshotError::Corrupt("id space exceeds u32"));
+        return Err(StorageError::Corrupt("id space exceeds u32"));
     }
     let mut ck = Checksum::new();
     for word in [
@@ -674,16 +808,16 @@ fn check(bytes: &[u8]) -> Result<Checked<'_>, SnapshotError> {
     ] {
         ck.word(word);
     }
-    let (store_id, metadata_len, key_file_count) = if version == 1 {
-        (0, 0, 0)
+    let (store_id, section_count) = if version == 1 {
+        (0, 0)
     } else {
-        read_extension(head, &mut ck)
+        read_extension(head, &mut ck)?
     };
     let n_refs = reference_count as usize;
     let bitmap_len = n_refs.div_ceil(8);
     let bitmap = bytes
         .get(header..header + bitmap_len)
-        .ok_or(SnapshotError::Truncated)?;
+        .ok_or(StorageError::Truncated)?;
     ck.words(bitmap);
     let after = header + bitmap_len + pad_len((header + bitmap_len) as u64);
     let (body, end) = section(bytes, after, n_segments as usize, ENTRY)?;
@@ -693,19 +827,22 @@ fn check(bytes: &[u8]) -> Result<Checked<'_>, SnapshotError> {
         .iter()
         .map(|entry| read_entry(entry, reference_count, &mut ck))
         .collect::<Result<Vec<_>, _>>()?;
-    let (body, end) = section(bytes, end, key_file_count, KEY_ENTRY)?;
-    let key_files = read_key_files(body, reference_count, &mut ck)?;
-    let (metadata, metadata_end) = section(bytes, end, metadata_len, 1)?;
-    ck.words(metadata);
-    let end = metadata_end + pad_len(metadata_len as u64);
+    let (
+        Sections {
+            metadata,
+            key_files,
+            unknown,
+        },
+        end,
+    ) = read_sections(bytes, end, section_count, reference_count, &mut ck)?;
     let stored = bytes
         .get(end..end.saturating_add(8))
-        .ok_or(SnapshotError::Truncated)?;
+        .ok_or(StorageError::Truncated)?;
     if !sums_match(
         &u64::from_le_bytes(stored.try_into().expect("8 bytes")),
         &ck.finish(),
     ) {
-        return Err(SnapshotError::Checksum);
+        return Err(StorageError::Checksum);
     }
     check_files(&entries, &key_files, next_file)?;
     Ok(Checked {
@@ -719,6 +856,7 @@ fn check(bytes: &[u8]) -> Result<Checked<'_>, SnapshotError> {
         bitmap,
         entries,
         key_files,
+        unknown,
     })
 }
 
@@ -729,12 +867,12 @@ fn section(
     start: usize,
     count: usize,
     size: usize,
-) -> Result<(&[u8], usize), SnapshotError> {
+) -> Result<(&[u8], usize), StorageError> {
     let end = count
         .checked_mul(size)
         .and_then(|len| start.checked_add(len))
-        .ok_or(SnapshotError::Corrupt("a count exceeds the address space"))?;
-    let body = bytes.get(start..end).ok_or(SnapshotError::Truncated)?;
+        .ok_or(StorageError::Corrupt("a count exceeds the address space"))?;
+    let body = bytes.get(start..end).ok_or(StorageError::Truncated)?;
     Ok((body, end))
 }
 
@@ -756,6 +894,7 @@ mod tests {
             ref_coding: RefCoding::Gaps,
             live: live_bitmap(&live),
             key_files: alloc::vec![KeyFile::new(2, 1, 3)],
+            unknown: Vec::new(),
             entries: alloc::vec![
                 ManifestEntry {
                     file: 3,
@@ -792,7 +931,7 @@ mod tests {
         let e = m.entries()[0];
         assert_eq!(e.file_name(), "seg-00000003.afs");
         assert_eq!(
-            (e.bytes(), e.key_count(), e.posting_count()),
+            (e.bytes(), e.hash_count(), e.posting_count()),
             (1_000, 10, 50)
         );
         assert_eq!(e.references(), Some((0, 4)));
@@ -814,7 +953,12 @@ mod tests {
         let mut bytes = Vec::new();
         sample().write(&mut bytes).unwrap();
         assert_eq!(read(&bytes).unwrap(), sample());
-        assert_eq!(bytes.len(), HEADER + 1 + 7 + 2 * ENTRY + KEY_ENTRY + 16 + 8);
+        // Two sections: the metadata (13 bytes, padded to 16) and one key
+        // file entry.
+        assert_eq!(
+            bytes.len(),
+            HEADER + 1 + 7 + 2 * ENTRY + (SECTION_HEAD + 16) + (SECTION_HEAD + KEY_ENTRY) + 8
+        );
         // Metadata of every length up to a word and past it, and none.
         for len in [0, 1, 7, 8, 9, 1_000] {
             let mut m = sample();
@@ -853,25 +997,33 @@ mod tests {
     fn refuses_damaged_metadata_and_key_files() {
         let mut bytes = Vec::new();
         sample().write(&mut bytes).unwrap();
-        let metadata_at = bytes.len() - 8 - 16;
-        let key_file_at = metadata_at - KEY_ENTRY;
+        // From the end: the checksum, the key file entry and its section
+        // head, the metadata (padded) and its section head.
+        let key_file_at = bytes.len() - 8 - KEY_ENTRY;
+        let metadata_at = key_file_at - SECTION_HEAD - 16;
         // The checks of an entry run as it is read, before the checksum:
         // flipped here, its file id and first id still pass them.
         for at in [41, metadata_at + 3, key_file_at, key_file_at + 4] {
             let mut flipped = bytes.clone();
             flipped[at] ^= 1;
             assert!(
-                matches!(read(&flipped), Err(SnapshotError::Checksum)),
+                matches!(read(&flipped), Err(StorageError::Checksum)),
                 "byte {at}"
             );
         }
+        let mut more_sections = bytes.clone();
+        more_sections[56] = 200;
+        assert!(matches!(read(&more_sections), Err(StorageError::Truncated)));
         let mut longer = bytes.clone();
-        longer[56] = 200;
-        assert!(matches!(read(&longer), Err(SnapshotError::Truncated)));
+        longer[metadata_at - 8] = 200;
+        assert!(matches!(read(&longer), Err(StorageError::Truncated)));
+        let mut reserved = bytes.clone();
+        reserved[61] = 1;
+        assert!(matches!(read(&reserved), Err(StorageError::Corrupt(m)) if m.contains("reserved")));
         let mut zero_word = bytes;
         zero_word[key_file_at + 12] = 1;
         assert!(
-            matches!(read(&zero_word), Err(SnapshotError::Corrupt(m)) if m.contains("zero word"))
+            matches!(read(&zero_word), Err(StorageError::Corrupt(m)) if m.contains("zero word"))
         );
         // Key files out of order, past the id space, of the wrong length,
         // or sharing an id with a segment.
@@ -889,7 +1041,7 @@ mod tests {
             let mut bytes = Vec::new();
             m.write(&mut bytes).unwrap();
             assert!(
-                matches!(read(&bytes), Err(SnapshotError::Corrupt(m)) if m.contains("key file")),
+                matches!(read(&bytes), Err(StorageError::Corrupt(m)) if m.contains("key file")),
                 "{:?}",
                 read(&bytes)
             );
@@ -898,7 +1050,71 @@ mod tests {
         m.key_files = alloc::vec![KeyFile::new(3, 1, 3)];
         let mut bytes = Vec::new();
         m.write(&mut bytes).unwrap();
-        assert!(matches!(read(&bytes), Err(SnapshotError::Corrupt(m)) if m.contains("twice")));
+        assert!(matches!(read(&bytes), Err(StorageError::Corrupt(m)) if m.contains("twice")));
+    }
+
+    fn with_unknown(tag: u32, flags: u32) -> Manifest {
+        let mut m = sample();
+        m.unknown = alloc::vec![Section {
+            tag,
+            flags,
+            bytes: b"from a later version".to_vec(),
+        }];
+        m
+    }
+
+    /// A section of a tag this version does not know is read and kept
+    /// unless it is required; one that is required, or has a flag this
+    /// version does not know, is refused as a feature it lacks.
+    #[test]
+    fn unknown_sections_are_kept_or_refused_as_their_flags_say() {
+        for flags in [0, KEEP] {
+            let m = with_unknown(77, flags);
+            let mut bytes = Vec::new();
+            m.write(&mut bytes).unwrap();
+            let back = read(&bytes).unwrap();
+            assert_eq!(back, m, "flags {flags}");
+            assert_eq!(back.unknown[0].kept(), flags == KEEP);
+            assert_eq!(back.metadata(), b"lsn 0/16B3748");
+            assert_eq!(back.key_files, sample().key_files);
+            assert!(alloc::format!("{back:?}").contains("unknown_sections: 1"));
+        }
+        for flags in [REQUIRED, REQUIRED | KEEP, 4, KEEP | 8] {
+            let mut bytes = Vec::new();
+            with_unknown(77, flags).write(&mut bytes).unwrap();
+            assert!(
+                matches!(read(&bytes), Err(StorageError::UnsupportedFeature(77))),
+                "flags {flags}"
+            );
+        }
+        // Damage to an unknown section is caught like any other.
+        let mut bytes = Vec::new();
+        with_unknown(77, KEEP).write(&mut bytes).unwrap();
+        // Its 20 bytes are padded to 24: flip one of its own.
+        let mut flipped = bytes.clone();
+        let at = bytes.len() - 8 - 4 - 3;
+        flipped[at] ^= 1;
+        assert!(matches!(read(&flipped), Err(StorageError::Checksum)));
+        // A tag twice is refused, a known one as much as an unknown one.
+        let mut twice = with_unknown(77, 0);
+        twice.unknown.push(twice.unknown[0].clone());
+        let mut bytes = Vec::new();
+        twice.write(&mut bytes).unwrap();
+        assert!(matches!(read(&bytes), Err(StorageError::Corrupt(m)) if m.contains("twice")));
+        let mut bytes = Vec::new();
+        with_unknown(METADATA, KEEP).write(&mut bytes).unwrap();
+        assert!(matches!(read(&bytes), Err(StorageError::Corrupt(m)) if m.contains("twice")));
+        // A key file section that is not whole entries.
+        let mut bytes = Vec::new();
+        let mut m = sample();
+        m.key_files.clear();
+        m.unknown = alloc::vec![Section {
+            tag: KEY_FILES,
+            flags: REQUIRED,
+            bytes: alloc::vec![0; KEY_ENTRY + 1],
+        }];
+        m.write(&mut bytes).unwrap();
+        assert!(matches!(read(&bytes), Err(StorageError::Corrupt(m)) if m.contains("whole")));
     }
 
     #[test]
@@ -907,21 +1123,21 @@ mod tests {
         sample().write(&mut bytes).unwrap();
         for cut in [0, 4, 40, bytes.len() - 1] {
             assert!(
-                matches!(read(&bytes[..cut]), Err(SnapshotError::Truncated)),
+                matches!(read(&bytes[..cut]), Err(StorageError::Truncated)),
                 "{cut} bytes"
             );
         }
         let mut flipped = bytes.clone();
         flipped[HEADER] ^= 1;
-        assert!(matches!(read(&flipped), Err(SnapshotError::Checksum)));
+        assert!(matches!(read(&flipped), Err(StorageError::Checksum)));
         let mut bad_magic = bytes.clone();
         bad_magic[0] = b'X';
-        assert!(matches!(read(&bad_magic), Err(SnapshotError::BadMagic)));
+        assert!(matches!(read(&bad_magic), Err(StorageError::BadMagic)));
         let mut later = bytes;
         later[4] = 3;
         assert!(matches!(
             read(&later),
-            Err(SnapshotError::UnsupportedVersion(3))
+            Err(StorageError::UnsupportedVersion(3))
         ));
         // A flag this version does not know.
         let mut flagged = sample();
@@ -930,7 +1146,7 @@ mod tests {
         flagged.write(&mut bytes).unwrap();
         assert_eq!(read(&bytes).unwrap().ref_coding, RefCoding::Packed);
         bytes[36] |= 2;
-        assert!(matches!(read(&bytes), Err(SnapshotError::Corrupt(_))));
+        assert!(matches!(read(&bytes), Err(StorageError::Corrupt(_))));
     }
 
     #[test]
@@ -939,19 +1155,19 @@ mod tests {
         m.entries[0].ids = Some((0, 5));
         let mut bytes = Vec::new();
         m.write(&mut bytes).unwrap();
-        assert!(matches!(read(&bytes), Err(SnapshotError::Corrupt(m)) if m.contains("id space")));
+        assert!(matches!(read(&bytes), Err(StorageError::Corrupt(m)) if m.contains("id space")));
         let mut m = sample();
         m.entries[0].ids = Some((4, 1));
         let mut bytes = Vec::new();
         m.write(&mut bytes).unwrap();
-        assert!(matches!(read(&bytes), Err(SnapshotError::Corrupt(m)) if m.contains("inverted")));
+        assert!(matches!(read(&bytes), Err(StorageError::Corrupt(m)) if m.contains("inverted")));
         let mut m = sample();
         m.entries[1].ids = Some((0, 1));
         m.entries[1].postings = 0;
         let mut bytes = Vec::new();
         m.write(&mut bytes).unwrap();
         assert!(
-            matches!(read(&bytes), Err(SnapshotError::Corrupt(m)) if m.contains("without postings"))
+            matches!(read(&bytes), Err(StorageError::Corrupt(m)) if m.contains("without postings"))
         );
     }
 
@@ -963,12 +1179,12 @@ mod tests {
         m.entries[1].file = 9;
         let mut bytes = Vec::new();
         m.write(&mut bytes).unwrap();
-        assert!(matches!(read(&bytes), Err(SnapshotError::Corrupt(m)) if m.contains("next one")));
+        assert!(matches!(read(&bytes), Err(StorageError::Corrupt(m)) if m.contains("next one")));
         let mut m = sample();
         m.entries[1].file = 3;
         let mut bytes = Vec::new();
         m.write(&mut bytes).unwrap();
-        assert!(matches!(read(&bytes), Err(SnapshotError::Corrupt(m)) if m.contains("twice")));
+        assert!(matches!(read(&bytes), Err(StorageError::Corrupt(m)) if m.contains("twice")));
     }
 
     #[test]

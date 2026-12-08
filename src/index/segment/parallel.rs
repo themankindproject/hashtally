@@ -810,12 +810,12 @@ mod tests {
     /// agree between `got` and `want`, as do the postings in order.
     fn assert_same(got: &Segment, want: &Segment, what: &str) {
         assert_eq!(got, want, "{what}: postings");
-        assert_eq!(got.keys(), want.keys(), "{what}: keys");
-        for &k in want.keys() {
+        assert_eq!(got.hashes(), want.hashes(), "{what}: keys");
+        for &k in want.hashes() {
             assert_eq!(got.range_mult(k), want.range_mult(k), "{what}: run of {k}");
         }
         for h in [1u32, 7, 1 << 20, u32::MAX - 1] {
-            if want.keys().binary_search(&h).is_err() {
+            if want.hashes().binary_search(&h).is_err() {
                 assert_eq!(got.range_mult(h), None, "{what}: absent {h}");
             }
         }

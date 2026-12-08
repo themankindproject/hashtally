@@ -891,7 +891,7 @@ mod tests {
             // pages are the file's.
             let back = Segment::map_from(&path).expect("a valid snapshot");
             assert_eq!(back, merged, "the file maps back");
-            for &hash in merged.keys() {
+            for &hash in merged.hashes() {
                 assert_eq!(
                     back.range_mult(hash),
                     merged.range_mult(hash),

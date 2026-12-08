@@ -67,7 +67,7 @@ hashtally = { version = "0.1", features = ["mmap", "simd"] }
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `std` | Yes | `Catalog` and `Segment` snapshot I/O, `std::error::Error` for `SnapshotError` |
+| `std` | Yes | `Catalog` and `Segment` snapshot I/O, `std::error::Error` for `StorageError` |
 | `mmap` | No | `Catalog::map_from` and `Segment::map_from`, and their `_trusted` forms (implies `std`; adds `memmap2`) |
 | `simd` | No | AVX2 decoding of packed postings on x86-64, chosen at run time (implies `std`; a no-op elsewhere) |
 
@@ -298,7 +298,7 @@ indexing or searching: they cost the most and tell the least.
 ## Security
 
 - **Snapshots are checked, not authenticated.** A corrupt or truncated
-  file returns a `SnapshotError`; the checksum catches accidents, not
+  file returns a `StorageError`; the checksum catches accidents, not
   tampering, so load snapshots only from where you write them.
 - **A mapped file must not change.** `map_from` relies on the file staying
   as it was while anything mapped from it is alive: write a new snapshot

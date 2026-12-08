@@ -195,8 +195,8 @@ pub struct CatalogStats {
 pub struct SegmentStats {
     /// Postings in the segment: [`Segment::len`].
     pub posting_count: usize,
-    /// Distinct hashes in the segment: [`Segment::key_count`].
-    pub key_count: usize,
+    /// Distinct hashes in the segment: [`Segment::hash_count`].
+    pub hash_count: usize,
     /// Heap bytes the segment holds: [`Segment::heap_bytes`].
     pub heap_bytes: usize,
     /// How the segment stores its references.
@@ -734,7 +734,7 @@ impl Catalog {
             .iter()
             .map(|part| SegmentStats {
                 posting_count: part.segment.len(),
-                key_count: part.segment.key_count(),
+                hash_count: part.segment.hash_count(),
                 heap_bytes: part.segment.heap_bytes(),
                 ref_coding: part.segment.ref_coding(),
                 references: (!part.segment.is_empty()).then_some(part.ids),
@@ -1479,7 +1479,7 @@ mod tests {
         assert_eq!(stats.segments.len(), catalog.segment_count());
         for (s, segment) in stats.segments.iter().zip(catalog.segments()) {
             assert_eq!(s.posting_count, segment.len());
-            assert_eq!(s.key_count, segment.key_count());
+            assert_eq!(s.hash_count, segment.hash_count());
             assert_eq!(s.heap_bytes, segment.heap_bytes());
             assert_eq!(s.ref_coding, segment.ref_coding());
         }

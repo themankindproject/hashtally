@@ -30,7 +30,7 @@ use core::fmt;
 use std::collections::HashMap;
 use std::io::Write;
 
-use crate::SnapshotError;
+use crate::StorageError;
 use crate::storage::snapshot::{Checksum, sums_match};
 
 /// A key of the caller's: 16 bytes, which hold a UUID or an integer id.
@@ -114,36 +114,36 @@ pub(crate) fn write(w: &mut impl Write, first: u32, records: &[(Key, u64)]) -> s
 
 /// Read the key file `bytes` that the manifest describes as `entry`, and
 /// return its records.
-pub(crate) fn read(bytes: &[u8], entry: &KeyFile) -> Result<Vec<(Key, u64)>, SnapshotError> {
-    let head = bytes.get(..HEAD).ok_or(SnapshotError::Truncated)?;
+pub(crate) fn read(bytes: &[u8], entry: &KeyFile) -> Result<Vec<(Key, u64)>, StorageError> {
+    let head = bytes.get(..HEAD).ok_or(StorageError::Truncated)?;
     if head[..4] != *MAGIC {
-        return Err(SnapshotError::BadMagic);
+        return Err(StorageError::BadMagic);
     }
     let word = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().expect("4 bytes"));
     let version = word(4);
     if version != VERSION {
-        return Err(SnapshotError::UnsupportedVersion(version));
+        return Err(StorageError::UnsupportedVersion(version));
     }
     let (first, count) = (word(8), word(12));
     if (first, count) != (entry.first, entry.count) || bytes.len() as u64 != entry.bytes {
-        return Err(SnapshotError::Corrupt(
+        return Err(StorageError::Corrupt(
             "a key file does not match its manifest entry",
         ));
     }
     let body_end = HEAD + RECORD * count as usize;
-    let body = bytes.get(HEAD..body_end).ok_or(SnapshotError::Truncated)?;
+    let body = bytes.get(HEAD..body_end).ok_or(StorageError::Truncated)?;
     let mut ck = Checksum::new();
     ck.word(u64::from(version));
     ck.word(u64::from(first) | u64::from(count) << 32);
     ck.words(body);
     let stored = bytes
         .get(body_end..body_end + 8)
-        .ok_or(SnapshotError::Truncated)?;
+        .ok_or(StorageError::Truncated)?;
     if !sums_match(
         &u64::from_le_bytes(stored.try_into().expect("8 bytes")),
         &ck.finish(),
     ) {
-        return Err(SnapshotError::Checksum);
+        return Err(StorageError::Checksum);
     }
     Ok(body
         .as_chunks::<RECORD>()
@@ -316,7 +316,7 @@ impl Keys {
     pub(crate) fn from_files(
         files: impl IntoIterator<Item = (u32, Vec<(Key, u64)>)>,
         live: &[bool],
-    ) -> Result<Self, SnapshotError> {
+    ) -> Result<Self, StorageError> {
         let mut keys = Keys::default();
         for (first, records) in files {
             for (id, (key, version)) in (first..).zip(records) {
@@ -328,7 +328,7 @@ impl Keys {
                 let newer = match keys.latest.get(&key) {
                     None => true,
                     Some(latest) if latest.version == version => {
-                        return Err(SnapshotError::Corrupt(
+                        return Err(StorageError::Corrupt(
                             "two records of one key at one version",
                         ));
                     }
@@ -355,7 +355,7 @@ impl Keys {
                 && live.get(id).copied().unwrap_or(false)
                 && keys.latest[key].id as usize != id
             {
-                return Err(SnapshotError::Corrupt(
+                return Err(StorageError::Corrupt(
                     "a live reference has a key with a later record",
                 ));
             }
@@ -407,29 +407,29 @@ mod tests {
         flipped[HEAD + 20] ^= 1;
         assert!(matches!(
             read(&flipped, &entry),
-            Err(SnapshotError::Checksum)
+            Err(StorageError::Checksum)
         ));
         let elsewhere = KeyFile::new(5, 11, 3);
         assert!(matches!(
             read(&bytes, &elsewhere),
-            Err(SnapshotError::Corrupt(_))
+            Err(StorageError::Corrupt(_))
         ));
         assert!(matches!(
             read(&bytes[..bytes.len() - 1], &entry),
-            Err(SnapshotError::Corrupt(_))
+            Err(StorageError::Corrupt(_))
         ));
         assert!(matches!(
             read(&bytes[..3], &entry),
-            Err(SnapshotError::Truncated)
+            Err(StorageError::Truncated)
         ));
         let mut magic = bytes.clone();
         magic[0] = b'X';
-        assert!(matches!(read(&magic, &entry), Err(SnapshotError::BadMagic)));
+        assert!(matches!(read(&magic, &entry), Err(StorageError::BadMagic)));
         let mut later = bytes;
         later[4] = 2;
         assert!(matches!(
             read(&later, &entry),
-            Err(SnapshotError::UnsupportedVersion(2))
+            Err(StorageError::UnsupportedVersion(2))
         ));
     }
 
@@ -472,9 +472,9 @@ mod tests {
     #[test]
     fn inconsistent_records_are_refused() {
         let twice = Keys::from_files([(0, alloc::vec![(key(1), 5), (key(1), 5)])], &[false, true]);
-        assert!(matches!(twice, Err(SnapshotError::Corrupt(m)) if m.contains("one version")));
+        assert!(matches!(twice, Err(StorageError::Corrupt(m)) if m.contains("one version")));
         // The old version's reference is still live.
         let stale = Keys::from_files([(0, alloc::vec![(key(1), 5), (key(1), 6)])], &[true, true]);
-        assert!(matches!(stale, Err(SnapshotError::Corrupt(m)) if m.contains("later record")));
+        assert!(matches!(stale, Err(StorageError::Corrupt(m)) if m.contains("later record")));
     }
 }

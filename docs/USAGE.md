@@ -910,7 +910,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 
-use hashtally::{Catalog, SnapshotError};
+use hashtally::{Catalog, StorageError};
 
 /// Write a snapshot so that a crash leaves either the old file or the new one.
 pub fn save(catalog: &Catalog, path: &Path) -> std::io::Result<()> {
@@ -929,12 +929,12 @@ pub fn save(catalog: &Catalog, path: &Path) -> std::io::Result<()> {
 }
 
 /// Read a snapshot into memory.
-pub fn load(path: &Path) -> Result<Catalog, SnapshotError> {
+pub fn load(path: &Path) -> Result<Catalog, StorageError> {
     Catalog::read_from(File::open(path)?)
 }
 
 /// Map a snapshot instead (`mmap` feature).
-pub fn map(path: &Path) -> Result<Catalog, SnapshotError> {
+pub fn map(path: &Path) -> Result<Catalog, StorageError> {
     Catalog::map_from(path)
 }
 ```
@@ -964,7 +964,7 @@ Reading verifies, before the catalog is usable:
   ones the runs hold (see [Trusted loads](#trusted-loads)).
 
 A large segment's runs are checked on every core. A file that fails any
-check returns a `SnapshotError` ([section 15](#15-errors)) instead of a
+check returns a `StorageError` ([section 15](#15-errors)) instead of a
 catalog. The checksum is a fast 64-bit hash that catches accidents
 (truncation, bit rot, a partial copy), not tampering: load snapshots only
 from where you write them.
@@ -990,10 +990,10 @@ range are stored in the file (see [The format](#the-format)).
 ```rust
 use std::path::Path;
 
-use hashtally::{Catalog, SnapshotError};
+use hashtally::{Catalog, StorageError};
 
 /// Map a snapshot this service wrote and has loaded with every check before.
-pub fn restart(path: &Path) -> Result<Catalog, SnapshotError> {
+pub fn restart(path: &Path) -> Result<Catalog, StorageError> {
     Catalog::map_from_trusted(path)
 }
 ```
@@ -1043,7 +1043,7 @@ section 8-byte aligned, closed by checksums. References and times are
 stored as they are in memory, so a file is about the size of the
 catalog, references packed or coded as gaps as the catalog holds them. A
 file of another version is refused with
-`SnapshotError::UnsupportedVersion`: this crate has no reader for it.
+`StorageError::UnsupportedVersion`: this crate has no reader for it.
 
 ```text
 Segment snapshot
@@ -1181,15 +1181,35 @@ The layout:
 24  segment_count u64 32  next_file u32
 36  flags u32         (bit 0: the catalog codes references as gaps)
 40  store id, 16 bytes
-56  metadata_len u32  60  zero u32
+56  section_count u32 60  zero u32
 64  live bitmap, one bit per id, LSB first, ceil(n / 8) bytes
     (zero-padded to 8)
     segment_count entries of 40 bytes, in catalog order (largest first)
-    metadata, metadata_len bytes (zero-padded to 8)
+    section_count sections, each:
+      tag u32, flags u32, len u64, then len bytes (zero-padded to 8)
     checksum u64
 ```
 
-hashtally 0.1 wrote format 1, without the store id and the metadata (the
+Whatever the manifest holds beyond the segments is in a section: the
+metadata (tag 1) and the list of key files (tag 2), each written only when
+it has something to hold. Sections let a later version add to the manifest
+without a new format, and their flags tell an older version what to do with
+a section it does not know:
+
+- **required** (bit 0): the reader refuses the manifest with
+  `StorageError::UnsupportedFeature(tag)`. It is set on a section the
+  catalog cannot be read without, and on one that names files, which a
+  replica made by a version that did not know it would leave behind.
+- **keep** (bit 1): a store keeps the section unchanged in every manifest
+  it saves. A store refuses to open a directory with an unknown section
+  that lacks this flag, as it could not keep that section right, while a
+  mapping of the directory still reads it.
+
+So a version of this crate reads the directories of a later one unless
+that one added something it must understand, and then it says so instead
+of reading them wrong.
+
+hashtally 0.1 wrote format 1, without the store id and the sections (the
 bitmap starts at byte 40, and the checksum follows the entries). Such a
 directory opens as before, and a store's first save rewrites its manifest
 in format 2, which 0.1 refuses as an unsupported version: **upgrade the
@@ -1199,7 +1219,7 @@ Each entry is the segment's file id (`u32`), its removals word (as a
 catalog snapshot's, for each segment), its length in bytes, its key
 count, its posting count and its reference range. A load checks every
 file against its entry, so a segment that does not match its manifest is
-`SnapshotError::Corrupt` rather than a wrong catalog. The removals word
+`StorageError::Corrupt` rather than a wrong catalog. The removals word
 is outside the checksum, as earlier versions write it as zero and
 compute the sum without it; a load takes from it only what narrows the
 guess those versions make, so a damaged word can delay or hasten a
@@ -1216,6 +1236,9 @@ manifest named and the new one does not. A crash at any point leaves the
 directory as the catalog of the last `save` that returned, and so does a
 `save` that returns an error before it has replaced the manifest: the
 segment files it finished stay, and the next `save` goes on from them.
+A `save` returns a `Saved`: the generation of the manifest it wrote and
+the files and bytes it added to the catalog on disk, for a log line or a
+metric.
 **What was added or removed since the last `save` is lost.** The crate
 keeps no log of its own: the source of truth the catalog follows (a
 database, a queue) is the log. Before each save, record how far the
@@ -1259,9 +1282,13 @@ pub fn resume(
 }
 ```
 
-The `SnapshotError` of `open` and the `io::Error` of `add` and `save`
-travel as one boxed error here; a caller that has to tell them apart
-matches on them instead. A reader that maps the directory finds the
+Every call of a store returns a `StorageError`, boxed here. Three of its
+variants ask a writer for an answer of its own: `Locked` from `open`
+(another store has the directory: wait for it), `Conflict` from a change
+or a `save` (another writer changed the directory: stop), and
+`SyncFailed` from `save` (open the directory again, below). After any
+other error of a change or a `save`, the store is as it was before the
+call, and the call can be made again. A reader that maps the directory finds the
 metadata of the very catalog it mapped with `MappedDir::map`, which
 returns the manifest beside the catalog (its generation, its store id and
 its metadata) and the keys saved with it.
@@ -1291,8 +1318,8 @@ use hashtally::{CatalogStore, Query, Scratch, SearchOptions, Upsert};
 use std::path::Path;
 
 /// Index two recordings under their own ids, re-index one, and find it.
-pub fn keyed(dir: &Path) -> std::io::Result<()> {
-    let mut store = CatalogStore::create(dir).map_err(std::io::Error::other)?;
+pub fn keyed(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut store = CatalogStore::create(dir)?;
     let (song, jingle) = (*b"song-0000000001\0", *b"jingle-000000002");
     let rows: Vec<(u32, u32)> = (0..50).map(|i| (1_000 + i, 10 * i)).collect();
     store.upsert(song, 1, rows.iter().copied())?;
@@ -1310,8 +1337,7 @@ pub fn keyed(dir: &Path) -> std::io::Result<()> {
     options.min_total_votes = 10;
     let found = store
         .catalog()
-        .search(&query, &options, &mut Scratch::new())
-        .map_err(std::io::Error::other)?;
+        .search(&query, &options, &mut Scratch::new())?;
     assert_eq!(store.keys().key(found[0].reference), Some(&song));
     Ok(())
 }
@@ -1327,8 +1353,9 @@ take about 32 bytes per id plus a table entry per key. A key's record
 outlives its removal, so that a late change stays ignored.
 
 **A failed sync stops the store.** When the sync of a file a merge wrote,
-or of the directory, fails, `save` returns the error and so does every
-later `save` of that store: the kernel may have dropped the pages it
+or of the directory, fails, `save` returns `StorageError::SyncFailed`
+with the error as its source, and so does every later `save` of that
+store: the kernel may have dropped the pages it
 could not write, and a second sync would then succeed with the data gone.
 Drop the store and `open` the directory again, which gives back the
 catalog of the last `save` that returned, and replay from its metadata.
@@ -1353,12 +1380,12 @@ snapshot of the source of truth records the position of that snapshot
 with `builder.metadata(...)`, which `finish` saves with the catalog.
 
 ```rust
-use hashtally::CatalogStore;
+use hashtally::{CatalogStore, StorageError};
 use std::path::Path;
 
 /// Build a catalog directory from references too many to hold at once.
-pub fn bulk(dir: &Path, references: impl Iterator<Item = Vec<(u32, u32)>>) -> std::io::Result<CatalogStore> {
-    let mut builder = CatalogStore::builder(dir).map_err(std::io::Error::other)?;
+pub fn bulk(dir: &Path, references: impl Iterator<Item = Vec<(u32, u32)>>) -> Result<CatalogStore, StorageError> {
+    let mut builder = CatalogStore::builder(dir)?;
     for rows in references {
         builder.add(rows)?;
     }
@@ -1376,15 +1403,16 @@ segment and temporary files (the names above) that the manifest does not
 name, which is what a crash or a replaced segment leaves behind. Files of
 any other name are left alone. A store, and a builder, hold an exclusive
 lock on the directory's `LOCK` file for as long as they live, so a second
-one, in the same process or another, fails to open with a `WouldBlock`
-error rather than removing the files the first has not saved yet. The
+one, in the same process or another, fails to open with
+`StorageError::Locked` rather than removing the files the first has not
+saved yet. The
 lock goes with the process, so a crash leaves none behind; a new process
 in a rolling deploy waits for the old one to drop its store (or exit)
 before it opens the directory. `map_dir` takes no lock. Where locks are
 not honoured (some network file systems), two more guards hold: `save`
 refuses to replace a manifest whose generation is not the one this store
 read or wrote last, and a store never writes a segment file over an
-existing one.
+existing one. Both refuse with `StorageError::Conflict`.
 
 **The pages are not faulted in.** `map_dir` and the store map their
 segments without asking the kernel to populate them, so opening a catalog
@@ -1429,7 +1457,7 @@ use std::path::Path;
 
 /// Refresh a replica from the writer's directory; the new catalog, if the
 /// writer saved since the last refresh.
-pub fn refresh(primary: &Path, local: &Path) -> Result<Option<Catalog>, hashtally::SnapshotError> {
+pub fn refresh(primary: &Path, local: &Path) -> Result<Option<Catalog>, hashtally::StorageError> {
     let synced = replica::sync(primary, local)?;
     if !synced.manifest_replaced {
         return Ok(None);
@@ -1463,7 +1491,7 @@ pub fn segment_tour() -> Catalog {
         Posting::new(7, 1, 3), // an exact duplicate: dropped
     ]);
     assert_eq!(segment.len(), 3);
-    assert_eq!(segment.keys(), &[7, 9]);
+    assert_eq!(segment.hashes(), &[7, 9]);
     assert_eq!(segment.max_reference(), Some(1));
 
     // A hash's run: (reference, time), grouped by reference, times ascending.
@@ -1518,7 +1546,7 @@ use hashtally::Catalog;
 pub fn common_hashes(catalog: &Catalog, max_postings: usize) -> BTreeSet<u32> {
     let mut postings: BTreeMap<u32, usize> = BTreeMap::new();
     for segment in catalog.segments() {
-        for &hash in segment.keys() {
+        for &hash in segment.hashes() {
             let run = segment.run(hash).expect("a key has a run");
             *postings.entry(hash).or_default() += run.len();
         }
@@ -1580,19 +1608,29 @@ pub fn search_or_nothing(
 }
 ```
 
-### `SnapshotError` (`std`)
+### `StorageError` (`std`)
 
 | Variant | Cause |
 |---|---|
-| `Io(e)` | The reader failed (the error's `source()` is the I/O error) |
+| `Io(e)` | Reading or writing failed (the error's `source()` is the I/O error) |
 | `Truncated` | The input ended before the snapshot did |
 | `BadMagic` | Not a snapshot of this kind (a segment snapshot read as a catalog lands here too) |
 | `UnsupportedVersion(v)` | Written by a format version this crate does not read |
+| `UnsupportedFeature(tag)` | A later version wrote a manifest section this one must understand (or, for a store, cannot keep): upgrade |
 | `Checksum` | The data does not hash to the stored checksum |
 | `Corrupt(what)` | The header or arrays are inconsistent; `what` names the check |
+| `Locked` | Another store holds the directory's lock |
+| `Conflict` | Another writer changed the directory under the store: stop the store |
+| `SyncFailed(e)` | A sync failed, in this save or an earlier one: open the directory again |
 
-All but `Io` mean the file is not a usable snapshot: rebuild it from the
-source rows, or fall back to the previous file.
+`Truncated` to `Corrupt` mean the file is not a usable snapshot or
+directory: rebuild it from the source rows, or fall back to the previous
+file or a replica. A function that returns `std::io::Result` can use `?`
+on a `StorageError`: it converts to an `io::Error` (the error itself for
+`Io`, and the variant as the source otherwise).
+
+Before 0.2 this type was called `SnapshotError`, a name kept as a
+deprecated alias.
 
 ---
 
@@ -1600,7 +1638,7 @@ source rows, or fall back to the previous file.
 
 | Feature | Default | Adds |
 |---|---|---|
-| `std` | yes | Snapshots (`write_to`, `read_from`, `read_from_trusted`), `std::error::Error` for `SnapshotError`, sorting the build's buckets, merging, filling directories and checking loads on every core, and `set_max_threads` / `max_threads` to cap those threads |
+| `std` | yes | Snapshots (`write_to`, `read_from`, `read_from_trusted`), `std::error::Error` for `StorageError`, sorting the build's buckets, merging, filling directories and checking loads on every core, and `set_max_threads` / `max_threads` to cap those threads |
 | `mmap` | no | `Catalog::map_from`, `map_from_trusted` and the same on `Segment` (implies `std`; adds `memmap2`). The mapping call is the feature's one `unsafe` block |
 | `simd` | no | AVX2 decoding of packed postings (implies `std`) |
 
@@ -1732,6 +1770,6 @@ the segment files ([SCALING.md](SCALING.md)).
 | Slow searches | Hashes that appear everywhere; many segments; a floor so low that chance matches get histograms; no huge pages | Drop common hashes ([section 14](#14-working-with-segments-directly)); `compact_deltas`; raise the floor; `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`; the `simd` feature |
 | `TooManyVotes` | Floor far too low, or a query full of common hashes | Raise the floor; drop common hashes; lower the fanout |
 | Memory above the estimate | Removed references not yet compacted; one long reference widening a segment's times; a scratch kept large by one huge query | `compact`; split long recordings into chunks; `Scratch::shrink_to_fit` |
-| `SnapshotError::Checksum` or `Corrupt` | A partial copy or a file changed in place | Write snapshots atomically; rebuild from rows |
-| `SnapshotError::BadMagic` | A segment snapshot read as a catalog or the reverse, or not a snapshot | Use the matching `read_from` |
+| `StorageError::Checksum` or `Corrupt` | A partial copy or a file changed in place | Write snapshots atomically; rebuild from rows |
+| `StorageError::BadMagic` | A segment snapshot read as a catalog or the reverse, or not a snapshot | Use the matching `read_from` |
 | A mapped catalog crashes or reads garbage | The file was modified or truncated while mapped | Never write to a mapped snapshot; write a new file and rename it |

@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use crate::index::catalog::{MergeParts, NO_FILE, Part, Removals};
 use crate::index::segment::to_file::{Settings, merge_to_file};
 use crate::storage::keys::{self, Key, KeyFile, Keys, Upsert};
-use crate::storage::manifest::{self, LOCK, MANIFEST, Manifest, ManifestEntry};
+use crate::storage::manifest::{self, LOCK, MANIFEST, Manifest, ManifestEntry, Section};
 use crate::storage::snapshot::{live_bitmap, live_of_bitmap, map_segment};
-use crate::{Catalog, RefCoding, Segment, SnapshotError};
+use crate::{Catalog, RefCoding, Segment, StorageError};
 
 mod build;
 pub use build::CatalogStoreBuilder;
@@ -134,13 +134,17 @@ pub struct CatalogStore {
     metadata: Vec<u8>,
     /// A sync failed: the files may not hold what the store wrote, and no
     /// save may name them.
-    sync_failed: bool,
+    /// The error of a sync that failed, as the saves after it report it.
+    sync_failed: Option<(io::ErrorKind, String)>,
     /// The caller's keys of the references, as they stand.
     keys: Keys,
     /// The key files the manifest on disk names, in id order.
     key_files: Vec<KeyFile>,
     /// The ids below this one have their records in `key_files`, or none.
     keys_saved: u32,
+    /// Sections of the manifest that a later version wrote and asked to be
+    /// kept: written back unchanged by every save.
+    kept: Vec<Section>,
     /// The lock on the directory's `LOCK` file, held as long as the store
     /// is; `None` only for a test of what stands in the way of a second
     /// writer without it.
@@ -154,11 +158,12 @@ impl CatalogStore {
     ///
     /// # Errors
     ///
-    /// [`SnapshotError::Io`] when the directory cannot be made or read, an
-    /// `AlreadyExists` error when a manifest is already in `dir` (taking
-    /// over a catalog is [`CatalogStore::open`]'s job), and a `WouldBlock`
-    /// error when another store holds the directory's lock.
-    pub fn create(dir: impl AsRef<Path>) -> Result<Self, SnapshotError> {
+    /// [`StorageError::Io`] when the directory cannot be made or read, or
+    /// with an `AlreadyExists` error when a manifest is already in `dir`
+    /// (taking over a catalog is [`CatalogStore::open`]'s job), and
+    /// [`StorageError::Locked`] when another store holds the directory's
+    /// lock.
+    pub fn create(dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         Self::create_from(dir, Catalog::new())
     }
 
@@ -172,7 +177,7 @@ impl CatalogStore {
     /// # Errors
     ///
     /// As [`CatalogStore::create`].
-    pub fn create_from(dir: impl AsRef<Path>, mut catalog: Catalog) -> Result<Self, SnapshotError> {
+    pub fn create_from(dir: impl AsRef<Path>, mut catalog: Catalog) -> Result<Self, StorageError> {
         let dir = dir.as_ref();
         let (lock, made) = claim_new(dir)?;
         // The segments come from wherever the catalog was, and this
@@ -198,12 +203,14 @@ impl CatalogStore {
     ///
     /// # Errors
     ///
-    /// [`SnapshotError`] when the manifest is missing or does not read, a
+    /// [`StorageError`] when the manifest is missing or does not read, a
     /// segment file is missing or is not the segment its entry describes,
-    /// or a checksum or structural check fails, and a `WouldBlock` I/O
-    /// error when another store holds the directory's lock. A directory
+    /// or a checksum or structural check fails;
+    /// [`StorageError::Locked`] when another store holds the directory's
+    /// lock; and [`StorageError::UnsupportedFeature`] when a later version
+    /// wrote the manifest with a section this one cannot keep. A directory
     /// without a manifest is left as it was, without a lock file.
-    pub fn open(dir: impl AsRef<Path>) -> Result<Self, SnapshotError> {
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         let dir = dir.as_ref();
         Self::open_with(dir, false, Some(lock_catalog(dir)?))
     }
@@ -216,15 +223,20 @@ impl CatalogStore {
     ///
     /// As [`CatalogStore::open`], except checksum mismatches in the
     /// segments and unsorted runs, which go unnoticed.
-    pub fn open_trusted(dir: impl AsRef<Path>) -> Result<Self, SnapshotError> {
+    pub fn open_trusted(dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         let dir = dir.as_ref();
         Self::open_with(dir, true, Some(lock_catalog(dir)?))
     }
 
     /// The lock is taken before the directory is read, so that nothing is
     /// swept from under a store that holds it.
-    fn open_with(dir: &Path, trusted: bool, lock: Option<File>) -> Result<Self, SnapshotError> {
+    fn open_with(dir: &Path, trusted: bool, lock: Option<File>) -> Result<Self, StorageError> {
         let (catalog, manifest, keys) = load(dir, trusted)?;
+        // A section of a later version that does not ask to be kept is one
+        // this store could not keep right: it does not take the directory.
+        if let Some(section) = manifest.unknown.iter().find(|s| !s.kept()) {
+            return Err(StorageError::UnsupportedFeature(section.tag));
+        }
         // Every file the manifest names stays, including one of a segment
         // without postings, which the catalog holds no part for: until the
         // next save the manifest on disk still names it.
@@ -247,6 +259,7 @@ impl CatalogStore {
         store.keys = keys;
         store.key_files = manifest.key_files;
         store.metadata = manifest.metadata;
+        store.kept = manifest.unknown;
         Ok(store)
     }
 
@@ -271,10 +284,11 @@ impl CatalogStore {
             faults: Faults::default(),
             store_id: new_store_id(),
             metadata: Vec::new(),
-            sync_failed: false,
+            sync_failed: None,
             keys: Keys::default(),
             key_files: Vec::new(),
             keys_saved: 0,
+            kept: Vec::new(),
             lock,
         }
     }
@@ -359,13 +373,15 @@ impl CatalogStore {
     ///
     /// # Errors
     ///
-    /// Any error of a merge that writes a file. The store and its catalog
-    /// are then what they were before the call.
+    /// Any error of a merge that writes a file, and
+    /// [`StorageError::Conflict`] when another writer has a file of the
+    /// name the merge was to write. The store and its catalog are then what
+    /// they were before the call.
     ///
     /// # Panics
     ///
     /// Panics once every id below `u32::MAX` has been assigned.
-    pub fn add(&mut self, rows: impl IntoIterator<Item = (u32, u32)>) -> io::Result<u32> {
+    pub fn add(&mut self, rows: impl IntoIterator<Item = (u32, u32)>) -> Result<u32, StorageError> {
         self.change(|catalog, merges| catalog.add_of(rows, merges))
     }
 
@@ -380,7 +396,7 @@ impl CatalogStore {
     /// # Panics
     ///
     /// Panics once every id below `u32::MAX` has been assigned.
-    pub fn add_many<I, R>(&mut self, references: I) -> io::Result<core::ops::Range<u32>>
+    pub fn add_many<I, R>(&mut self, references: I) -> Result<core::ops::Range<u32>, StorageError>
     where
         I: IntoIterator<Item = R>,
         R: IntoIterator<Item = (u32, u32)>,
@@ -434,7 +450,7 @@ impl CatalogStore {
         key: Key,
         version: u64,
         rows: impl IntoIterator<Item = (u32, u32)>,
-    ) -> io::Result<Upsert> {
+    ) -> Result<Upsert, StorageError> {
         let latest = self.keys.latest(&key);
         if latest.is_some_and(|latest| version <= latest.version) {
             return Ok(Upsert::Ignored);
@@ -468,7 +484,7 @@ impl CatalogStore {
     /// # Panics
     ///
     /// Panics once every id below `u32::MAX` has been assigned.
-    pub fn remove_key(&mut self, key: Key, version: u64) -> io::Result<bool> {
+    pub fn remove_key(&mut self, key: Key, version: u64) -> Result<bool, StorageError> {
         let latest = self.keys.latest(&key);
         if latest.is_some_and(|latest| version <= latest.version) {
             return Ok(false);
@@ -489,7 +505,7 @@ impl CatalogStore {
     /// # Errors
     ///
     /// As [`CatalogStore::add`].
-    pub fn compact_deltas(&mut self) -> io::Result<()> {
+    pub fn compact_deltas(&mut self) -> Result<(), StorageError> {
         self.change(|catalog, merges| catalog.compact_deltas_of(merges))
     }
 
@@ -498,7 +514,7 @@ impl CatalogStore {
     /// # Errors
     ///
     /// As [`CatalogStore::add`].
-    pub fn compact(&mut self) -> io::Result<()> {
+    pub fn compact(&mut self) -> Result<(), StorageError> {
         self.change(|catalog, merges| catalog.compact_of(merges))
     }
 
@@ -516,8 +532,8 @@ impl CatalogStore {
     /// catalog maps it) is left to the sweep of the next save.
     fn change<T>(
         &mut self,
-        change: impl FnOnce(&mut Catalog, &mut DirMerger<'_>) -> io::Result<T>,
-    ) -> io::Result<T> {
+        change: impl FnOnce(&mut Catalog, &mut DirMerger<'_>) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
         let before = files_of(&self.catalog);
         let mut merger = DirMerger {
             dir: &self.dir,
@@ -565,20 +581,27 @@ impl CatalogStore {
     /// After a crash at any of those points the directory opens as the
     /// catalog of the last `save` that returned.
     ///
+    /// Returns what the save did: the generation of the manifest it wrote,
+    /// and the files and bytes it added to the catalog on disk.
+    ///
     /// # Errors
     ///
-    /// Any error of writing, syncing or renaming a file, and an error when
-    /// the manifest on disk is not the one this store read or wrote last:
-    /// another writer has the directory. A call that fails before the
-    /// manifest is replaced leaves the catalog on disk as it was and this
-    /// store's catalog unchanged; the segment files it finished stay for
-    /// the next `save`, which does not write them again.
-    pub fn save(&mut self) -> io::Result<()> {
-        if self.sync_failed {
-            return Err(io::Error::other(
-                "a sync failed in an earlier save of this store, and a failed sync cannot be \
-                 retried safely: open the directory again",
-            ));
+    /// - [`StorageError::Io`]: writing or renaming a file failed. The
+    ///   catalog on disk is as it was and this store's catalog unchanged;
+    ///   the files the call finished stay for the next `save`, which does
+    ///   not write them again, and may be tried at once.
+    /// - [`StorageError::Conflict`]: the manifest on disk is not the one
+    ///   this store read or wrote last, or a file of a name it was to write
+    ///   is there: another writer has the directory. Stop this store.
+    /// - [`StorageError::SyncFailed`]: a sync of a file a merge wrote or
+    ///   of the directory failed, in this save or an earlier one, and this
+    ///   store saves nothing more. Open the directory again.
+    pub fn save(&mut self) -> Result<Saved, StorageError> {
+        if let Some((kind, message)) = &self.sync_failed {
+            return Err(StorageError::SyncFailed(io::Error::new(
+                *kind,
+                format!("a sync failed in an earlier save of this store: {message}"),
+            )));
         }
         unchanged(&self.dir, self.on_disk)?;
         self.sync_merged()?;
@@ -596,12 +619,29 @@ impl CatalogStore {
             self.note_sync(synced)?;
         }
         let entries = self.entries()?;
+        // The files the last manifest did not name: what this save made
+        // part of the catalog on disk.
+        let new = entries
+            .iter()
+            .map(|entry| (entry.file, entry.bytes))
+            .chain(
+                key_files
+                    .iter()
+                    .map(|key_file| (key_file.file, key_file.bytes)),
+            )
+            .filter(|(file, _)| !self.named.contains(file));
+        let (files_written, bytes_written) =
+            new.fold((0, 0), |(files, bytes), (_, len)| (files + 1, bytes + len));
         self.put_manifest(entries, key_files)?;
         self.faults.stop_at(Stop::BeforeDeletions)?;
         let mut keep = files_of(&self.catalog);
         keep.extend(self.key_files.iter().map(|key_file| key_file.file));
         sweep(&self.dir, &keep);
-        Ok(())
+        Ok(Saved {
+            generation: self.on_disk.expect("a manifest was written"),
+            files_written,
+            bytes_written,
+        })
     }
 
     /// Write the records of the ids added since the last save to key
@@ -609,7 +649,7 @@ impl CatalogStore {
     /// files the next manifest names. A run joins the key file before it
     /// once it holds half as many records as that file or more, so the
     /// files stay few and a record is written again a few times at most.
-    fn write_keys(&mut self) -> io::Result<Vec<KeyFile>> {
+    fn write_keys(&mut self) -> Result<Vec<KeyFile>, StorageError> {
         let n = self.catalog.reference_count() as u32;
         let mut files = self.key_files.clone();
         let mut id = self.keys_saved;
@@ -635,7 +675,7 @@ impl CatalogStore {
     }
 
     /// Write the records of the ids `first..end` as a new key file.
-    fn write_key_file(&mut self, first: u32, end: u32) -> io::Result<KeyFile> {
+    fn write_key_file(&mut self, first: u32, end: u32) -> Result<KeyFile, StorageError> {
         let file = self.next_file;
         let key_file = KeyFile::new(file, first, end - first);
         let name = self.dir.join(key_file.file_name());
@@ -653,7 +693,7 @@ impl CatalogStore {
     /// Sync the segment files that merges wrote since the last save: a
     /// manifest is about to name them. A file synced stays synced, so a
     /// save that fails later does not sync it again.
-    fn sync_merged(&mut self) -> io::Result<()> {
+    fn sync_merged(&mut self) -> Result<(), StorageError> {
         while let Some(&file) = self.unsynced.last() {
             let path = self.dir.join(manifest::segment_name(file));
             let synced = self.faults.sync().and_then(|()| sync_file(&path));
@@ -673,18 +713,18 @@ impl CatalogStore {
     /// files a save writes from the heap (a new segment, the manifest) are
     /// written again from the start by the next save, so a failed sync of
     /// one of those does not count here.
-    fn note_sync(&mut self, synced: io::Result<()>) -> io::Result<()> {
-        if synced.is_err() {
-            self.sync_failed = true;
-        }
-        synced
+    fn note_sync(&mut self, synced: io::Result<()>) -> Result<(), StorageError> {
+        synced.map_err(|e| {
+            self.sync_failed = Some((e.kind(), e.to_string()));
+            StorageError::SyncFailed(e)
+        })
     }
 
     /// Give every segment that has none a file of its own, and hold the
     /// mapping of that file from then on instead of the segment on the
     /// heap. A clone of the catalog keeps the heap's copy alive until it
     /// goes.
-    fn write_segments(&mut self) -> io::Result<()> {
+    fn write_segments(&mut self) -> Result<(), StorageError> {
         for i in 0..self.catalog.parts().len() {
             let part = &self.catalog.parts()[i];
             if part.file().is_some() {
@@ -698,7 +738,7 @@ impl CatalogStore {
             self.next_file = file + 1;
             self.catalog.parts_mut()[i].move_to_file(mapped, ids, file);
         }
-        self.faults.stop_at(Stop::AfterSegments)
+        Ok(self.faults.stop_at(Stop::AfterSegments)?)
     }
 
     /// Write `segment` as segment file `file` and map it. The range is
@@ -707,7 +747,7 @@ impl CatalogStore {
         &mut self,
         segment: &Segment,
         file: u32,
-    ) -> io::Result<(Segment, Option<(u32, u32)>)> {
+    ) -> Result<(Segment, Option<(u32, u32)>), StorageError> {
         let name = self.dir.join(manifest::segment_name(file));
         let temp = self.dir.join(manifest::temp_name(file));
         free(&name)?;
@@ -715,18 +755,17 @@ impl CatalogStore {
         publish(&temp, &name)?;
         // This process wrote the file a moment ago, so it is mapped
         // without a second read of its postings.
-        map_segment(&name, true).map_err(|e| {
+        map_segment(&name, true).inspect_err(|_| {
             let _ = fs::remove_file(&name);
-            io::Error::other(e)
         })
     }
 
     /// The manifest entries of the parts as they stand.
-    fn entries(&self) -> io::Result<Vec<ManifestEntry>> {
+    fn entries(&self) -> Result<Vec<ManifestEntry>, StorageError> {
         let mut entries = Vec::with_capacity(self.catalog.parts().len());
         for (part, removals) in self.catalog.parts().iter().zip(self.catalog.removals()) {
             let Some(file) = part.file() else {
-                return Err(io::Error::other("a segment of the catalog has no file"));
+                return Err(io::Error::other("a segment of the catalog has no file").into());
             };
             // The length is read here rather than remembered, so a file
             // that someone removed stops the save before the manifest
@@ -735,7 +774,7 @@ impl CatalogStore {
             entries.push(ManifestEntry {
                 file,
                 bytes: meta.len(),
-                keys: part.segment.key_count() as u64,
+                keys: part.segment.hash_count() as u64,
                 postings: part.segment.len() as u64,
                 ids: (!part.segment.is_empty()).then_some(part.ids),
                 removals: removals.0,
@@ -750,7 +789,7 @@ impl CatalogStore {
         &mut self,
         entries: Vec<ManifestEntry>,
         key_files: Vec<KeyFile>,
-    ) -> io::Result<()> {
+    ) -> Result<(), StorageError> {
         let generation = match self.on_disk {
             None => 1,
             Some(g) => g
@@ -768,6 +807,7 @@ impl CatalogStore {
             live: live_bitmap(self.catalog.live_table()),
             entries,
             key_files,
+            unknown: self.kept.clone(),
         };
         let temp = self.dir.join(manifest::MANIFEST_TEMP);
         write_file(&mut self.faults, &temp, true, |out| manifest.write(out))?;
@@ -776,8 +816,9 @@ impl CatalogStore {
         let renamed = self
             .faults
             .stop_at(Stop::AfterTempManifest)
+            .map_err(StorageError::from)
             .and_then(|()| unchanged(&self.dir, self.on_disk))
-            .and_then(|()| fs::rename(&temp, self.dir.join(MANIFEST)));
+            .and_then(|()| Ok(fs::rename(&temp, self.dir.join(MANIFEST))?));
         if let Err(e) = renamed {
             let _ = fs::remove_file(&temp);
             return Err(e);
@@ -792,6 +833,22 @@ impl CatalogStore {
         let synced = self.faults.sync().and_then(|()| sync_dir(&self.dir));
         self.note_sync(synced)
     }
+}
+
+/// What a [`CatalogStore::save`] did.
+#[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Saved {
+    /// The generation of the manifest the save wrote, which
+    /// [`CatalogStore::generation`] gives from now on.
+    pub generation: u64,
+    /// Files the manifest names that the one before it did not: the
+    /// segments and key files this save wrote, and the segment files that
+    /// merges wrote since the last save, which this one synced.
+    pub files_written: usize,
+    /// The bytes of those files.
+    pub bytes_written: u64,
 }
 
 impl Catalog {
@@ -816,7 +873,7 @@ impl Catalog {
     /// As [`Catalog::read_from`] for a manifest and every segment it names,
     /// plus any error opening or mapping a file, and a segment file that
     /// does not match the shape its manifest entry declares.
-    pub fn map_dir(dir: impl AsRef<Path>) -> Result<Catalog, SnapshotError> {
+    pub fn map_dir(dir: impl AsRef<Path>) -> Result<Catalog, StorageError> {
         load(dir.as_ref(), false).map(|(catalog, ..)| catalog)
     }
 
@@ -828,7 +885,7 @@ impl Catalog {
     ///
     /// As [`Catalog::map_dir`], except checksum mismatches in the segments
     /// and unsorted runs, which go unnoticed.
-    pub fn map_dir_trusted(dir: impl AsRef<Path>) -> Result<Catalog, SnapshotError> {
+    pub fn map_dir_trusted(dir: impl AsRef<Path>) -> Result<Catalog, StorageError> {
         load(dir.as_ref(), true).map(|(catalog, ..)| catalog)
     }
 }
@@ -858,7 +915,7 @@ impl MappedDir {
     ///
     /// As [`Catalog::map_dir`], and the same for a key file: missing,
     /// damaged, or holding records that contradict the catalog.
-    pub fn map(dir: impl AsRef<Path>) -> Result<Self, SnapshotError> {
+    pub fn map(dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         Self::load(dir.as_ref(), false)
     }
 
@@ -870,11 +927,11 @@ impl MappedDir {
     ///
     /// As [`MappedDir::map`], except what [`Catalog::map_dir_trusted`]
     /// leaves unchecked.
-    pub fn map_trusted(dir: impl AsRef<Path>) -> Result<Self, SnapshotError> {
+    pub fn map_trusted(dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         Self::load(dir.as_ref(), true)
     }
 
-    fn load(dir: &Path, trusted: bool) -> Result<Self, SnapshotError> {
+    fn load(dir: &Path, trusted: bool) -> Result<Self, StorageError> {
         let (catalog, manifest, keys) = load(dir, trusted)?;
         Ok(Self {
             catalog,
@@ -906,7 +963,7 @@ fn new_store_id() -> u128 {
 /// Read the manifest of `dir` and map its segments, starting over when a
 /// writer saved in between. The manifest keeps its bitmap, a bit per id;
 /// the catalog gets its own table of a byte per id.
-fn load(dir: &Path, trusted: bool) -> Result<(Catalog, Manifest, Keys), SnapshotError> {
+fn load(dir: &Path, trusted: bool) -> Result<(Catalog, Manifest, Keys), StorageError> {
     let mut gone = None;
     for _ in 0..RETRIES {
         let bytes = fs::read(dir.join(MANIFEST))?;
@@ -942,7 +999,7 @@ fn read_keys(
     dir: &Path,
     manifest: &Manifest,
     live: &[bool],
-) -> Result<Attempt<Keys>, SnapshotError> {
+) -> Result<Attempt<Keys>, StorageError> {
     let mut files = Vec::with_capacity(manifest.key_files.len());
     for key_file in &manifest.key_files {
         match attempt(fs::read(dir.join(key_file.file_name())))? {
@@ -979,10 +1036,10 @@ pub(crate) fn is_gone(e: &io::Error) -> bool {
 /// `attempt`'s error once every read that starts over found a segment
 /// file gone: `NotFound` with `what` for a missing file, and the error
 /// itself for any other, which was not a writer's doing after all.
-pub(crate) fn exhausted(gone: Option<io::Error>, what: &'static str) -> SnapshotError {
+pub(crate) fn exhausted(gone: Option<io::Error>, what: &'static str) -> StorageError {
     match gone {
         Some(e) if e.kind() != io::ErrorKind::NotFound => e.into(),
-        _ => SnapshotError::Io(io::Error::new(io::ErrorKind::NotFound, what)),
+        _ => StorageError::Io(io::Error::new(io::ErrorKind::NotFound, what)),
     }
 }
 
@@ -1003,7 +1060,7 @@ fn map_all(
     manifest: &Manifest,
     live: &[bool],
     trusted: bool,
-) -> Result<Attempt<Vec<Part>>, SnapshotError> {
+) -> Result<Attempt<Vec<Part>>, StorageError> {
     // Every file is looked at before any is mapped: a full check of the
     // ones before a missing or cut file would be wasted, and on a large
     // catalog it takes seconds. Segment files never change once named, so
@@ -1013,7 +1070,7 @@ fn map_all(
         match attempt(fs::metadata(&path))? {
             Ok(meta) if meta.len() == entry.bytes => {}
             Ok(_) => {
-                return Err(SnapshotError::Corrupt(
+                return Err(StorageError::Corrupt(
                     "a segment file is not the length its manifest entry declares",
                 ));
             }
@@ -1025,14 +1082,14 @@ fn map_all(
         let path = dir.join(manifest::segment_name(entry.file));
         let (segment, ids) = match map_segment(&path, trusted) {
             Ok(mapped) => mapped,
-            Err(SnapshotError::Io(e)) if is_gone(&e) => return Ok(Err(e)),
+            Err(StorageError::Io(e)) if is_gone(&e) => return Ok(Err(e)),
             Err(e) => return Err(e),
         };
-        let fits = segment.key_count() as u64 == entry.keys
+        let fits = segment.hash_count() as u64 == entry.keys
             && segment.len() as u64 == entry.postings
             && ids == entry.ids;
         if !fits {
-            return Err(SnapshotError::Corrupt(
+            return Err(StorageError::Corrupt(
                 "a segment does not match its manifest entry",
             ));
         }
@@ -1064,7 +1121,7 @@ fn disk_generation(dir: &Path) -> io::Result<Option<u64>> {
 
 /// Take the write lock of `dir`: an exclusive lock on its `LOCK` file,
 /// held for as long as the returned handle is.
-pub(crate) fn lock_dir(dir: &Path) -> Result<File, SnapshotError> {
+pub(crate) fn lock_dir(dir: &Path) -> Result<File, StorageError> {
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1073,10 +1130,7 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<File, SnapshotError> {
         .open(dir.join(LOCK))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(SnapshotError::Io(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "another store has this catalog directory open",
-        ))),
+        Err(TryLockError::WouldBlock) => Err(StorageError::Locked),
         Err(TryLockError::Error(e)) => Err(e.into()),
     }
 }
@@ -1085,7 +1139,7 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<File, SnapshotError> {
 /// does, unless the directory holds neither a lock file nor a manifest.
 /// Such a directory is no catalog and no store's, and is not given a lock
 /// file it never had: the error is the `NotFound` of its missing manifest.
-pub(crate) fn lock_catalog(dir: &Path) -> Result<File, SnapshotError> {
+pub(crate) fn lock_catalog(dir: &Path) -> Result<File, StorageError> {
     if !dir.join(LOCK).try_exists()? {
         fs::metadata(dir.join(MANIFEST))?;
     }
@@ -1105,12 +1159,12 @@ pub(crate) fn levels_to_make(dir: &Path) -> usize {
 /// store that never saved left: without a manifest there is no catalog here.
 /// `AlreadyExists` when a manifest is already in `dir`. The count is of the
 /// directories made, for [`sync_parents`].
-pub(crate) fn claim_new(dir: &Path) -> Result<(File, usize), SnapshotError> {
+pub(crate) fn claim_new(dir: &Path) -> Result<(File, usize), StorageError> {
     let made = levels_to_make(dir);
     fs::create_dir_all(dir)?;
     let lock = lock_dir(dir)?;
     if dir.join(MANIFEST).try_exists()? {
-        return Err(SnapshotError::Io(io::Error::new(
+        return Err(StorageError::Io(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "a catalog manifest is already in this directory",
         )));
@@ -1119,15 +1173,13 @@ pub(crate) fn claim_new(dir: &Path) -> Result<(File, usize), SnapshotError> {
     Ok((lock, made))
 }
 
-/// An error unless the manifest in `dir` is still at generation `on_disk`,
-/// the one this store last read or wrote.
-fn unchanged(dir: &Path, on_disk: Option<u64>) -> io::Result<()> {
+/// [`StorageError::Conflict`] unless the manifest in `dir` is still at
+/// generation `on_disk`, the one this store last read or wrote.
+fn unchanged(dir: &Path, on_disk: Option<u64>) -> Result<(), StorageError> {
     if disk_generation(dir)? == on_disk {
         Ok(())
     } else {
-        Err(io::Error::other(
-            "another writer saved this catalog directory",
-        ))
+        Err(StorageError::Conflict)
     }
 }
 
@@ -1199,20 +1251,17 @@ fn write_file(
 /// segment. Asked before a segment is written as well as before it takes
 /// the name, so that a merge of the whole catalog is not written only to
 /// be refused.
-fn free(name: &Path) -> io::Result<()> {
+fn free(name: &Path) -> Result<(), StorageError> {
     if name.try_exists()? {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "another writer wrote a segment file of this name",
-        ));
+        return Err(StorageError::Conflict);
     }
     Ok(())
 }
 
 /// Give the finished file `temp` its name. A file of that name is another
 /// writer's segment, which a rename would silently replace.
-fn publish(temp: &Path, name: &Path) -> io::Result<()> {
-    let renamed = free(name).and_then(|()| fs::rename(temp, name));
+fn publish(temp: &Path, name: &Path) -> Result<(), StorageError> {
+    let renamed = free(name).and_then(|()| Ok(fs::rename(temp, name)?));
     if renamed.is_err() {
         let _ = fs::remove_file(temp);
     }
@@ -1268,13 +1317,13 @@ struct DirMerger<'a> {
 }
 
 impl MergeParts for DirMerger<'_> {
-    type Error = io::Error;
+    type Error = StorageError;
 
     fn merge<F: Fn(u32) -> bool + Sync>(
         &mut self,
         sides: &[(&Segment, Option<&F>)],
         coding: RefCoding,
-    ) -> io::Result<Option<Part>> {
+    ) -> Result<Option<Part>, StorageError> {
         let total = sides
             .iter()
             .fold(0usize, |n, (segment, _)| n.saturating_add(segment.len()));
@@ -1305,7 +1354,7 @@ impl MergeParts for DirMerger<'_> {
         // The merge summed what it wrote and read the sum back, so the
         // file is mapped without another read of its postings. Its range
         // is the one the file holds, as for a merge in memory.
-        let (segment, held) = map_segment(&name, true).map_err(io::Error::other)?;
+        let (segment, held) = map_segment(&name, true)?;
         Ok(held.map(|held| Part {
             file,
             ..Part::new(segment, held)
@@ -1423,7 +1472,7 @@ mod tests {
 
     /// Open a directory without its lock, as a store on a file system that
     /// does not honour locks would.
-    fn open_unlocked(dir: &Path) -> Result<CatalogStore, SnapshotError> {
+    fn open_unlocked(dir: &Path) -> Result<CatalogStore, StorageError> {
         CatalogStore::open_with(dir, false, None)
     }
 
@@ -1628,7 +1677,7 @@ mod tests {
         );
         for (i, (a, b)) in got.segments().zip(want.segments()).enumerate() {
             assert_eq!(a.len(), b.len(), "{what}: segment {i} postings");
-            assert_eq!(a.key_count(), b.key_count(), "{what}: segment {i} keys");
+            assert_eq!(a.hash_count(), b.hash_count(), "{what}: segment {i} keys");
             assert_eq!(
                 a.postings().collect::<Vec<_>>(),
                 b.postings().collect::<Vec<_>>(),
@@ -1746,10 +1795,10 @@ mod tests {
             store.set_metadata(alloc::format!("{stop:?}"));
             store.faults.stop = Some(stop);
             let err = match store.save() {
-                Ok(()) => panic!("{stop:?}: the save does not stop"),
+                Ok(saved) => panic!("{stop:?}: the save does not stop: {saved:?}"),
                 Err(e) => e,
             };
-            assert_eq!(err.kind(), io::ErrorKind::Other, "{stop:?}");
+            assert!(matches!(err, StorageError::Io(_)), "{stop:?}: {err:?}");
             // What the directory opens as is the old catalog before the
             // rename and the new one after it. It is read, not opened: a
             // store that opens a directory takes it over.
@@ -1837,7 +1886,7 @@ mod tests {
                 _ => store.faults.write = Some(0),
             }
             let err = store.save().expect_err("the save fails");
-            assert_eq!(err.kind(), io::ErrorKind::Other, "fault {fault}");
+            assert!(matches!(err, StorageError::Io(_)), "fault {fault}: {err:?}");
             assert_eq!(state(store.catalog()), want, "fault {fault}: the store");
             assert_eq!(files(&dir), before_files, "fault {fault}: the files");
             assert_eq!(
@@ -1876,7 +1925,7 @@ mod tests {
                 store.faults.write = Some(8);
             }
             let err = store.compact().expect_err("the merge fails");
-            assert_eq!(err.kind(), io::ErrorKind::Other, "fault {fault}");
+            assert!(matches!(err, StorageError::Io(_)), "fault {fault}: {err:?}");
             assert_eq!(state(store.catalog()), want, "fault {fault}: the catalog");
             assert_eq!(files(&dir), before, "fault {fault}: the files");
             store.compact().expect("a compaction without the fault");
@@ -1923,7 +1972,7 @@ mod tests {
     }
 
     /// A manifest that is truncated, flipped, of a later version or of
-    /// another kind is a `SnapshotError`; so is a segment file that is gone
+    /// another kind is a `StorageError`; so is a segment file that is gone
     /// or does not fit its entry.
     #[test]
     fn corruption_is_an_error_and_never_a_panic() {
@@ -1987,7 +2036,7 @@ mod tests {
             assert!(mapped.is_err(), "{what}: mapped");
             if what == "missing segment" {
                 assert!(
-                    matches!(mapped, Err(SnapshotError::Io(e)) if e.kind() == io::ErrorKind::NotFound),
+                    matches!(mapped, Err(StorageError::Io(e)) if e.kind() == io::ErrorKind::NotFound),
                     "a missing file is reported as one"
                 );
             }
@@ -2019,12 +2068,10 @@ mod tests {
             ("builder", CatalogStore::builder(&dir).map(drop)),
         ];
         for (what, attempt) in attempts {
-            match attempt {
-                Err(SnapshotError::Io(e)) => {
-                    assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{what}");
-                }
-                other => panic!("{what}: {other:?}"),
-            }
+            assert!(
+                matches!(attempt, Err(StorageError::Locked)),
+                "{what}: {attempt:?}"
+            );
         }
         assert_eq!(files(&dir), unsaved, "the holder's files");
         first.save().expect("the holder saves");
@@ -2050,7 +2097,7 @@ mod tests {
         let before = files(&dir);
         first.add(rows(&mut rng, 30)).expect("an addition");
         let err = first.save().expect_err("the first store is stale");
-        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(matches!(err, StorageError::Conflict), "{err:?}");
         assert_eq!(files(&dir), before, "the directory");
         // And the directory is still the second store's catalog.
         let opened = open_unlocked(&dir).expect("the directory opens");
@@ -2086,7 +2133,7 @@ mod tests {
         let err = id
             .and_then(|_| first.compact())
             .expect_err("the name is taken");
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(matches!(err, StorageError::Conflict), "{err:?}");
         // Whichever of the two calls merged is the one that failed, and
         // that one changed nothing.
         let now = state(first.catalog());
@@ -2116,7 +2163,7 @@ mod tests {
         // A write that would fail at its first byte, were there one.
         store.faults.write = Some(0);
         let err = store.compact().expect_err("the name is taken");
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(matches!(err, StorageError::Conflict), "{err:?}");
         assert_eq!(store.faults.write, Some(0), "the merge wrote nothing");
         assert_eq!(state(store.catalog()), before, "the catalog");
         assert_eq!(files(&dir), taken, "the directory");
@@ -2183,9 +2230,9 @@ mod tests {
         let dir = scratch.0.join("plain");
         std::fs::create_dir_all(&dir).expect("a directory");
         std::fs::write(dir.join("notes.txt"), b"not a catalog").expect("a file");
-        let missing = |err: SnapshotError| {
+        let missing = |err: StorageError| {
             assert!(
-                matches!(&err, SnapshotError::Io(e) if e.kind() == io::ErrorKind::NotFound),
+                matches!(&err, StorageError::Io(e) if e.kind() == io::ErrorKind::NotFound),
                 "{err:?}"
             );
         };
@@ -2456,7 +2503,7 @@ mod tests {
         store.save().expect("the save");
         drop(store);
         let err = CatalogStore::create(&dir).expect_err("the catalog is there");
-        assert!(matches!(err, SnapshotError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists));
+        assert!(matches!(err, StorageError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists));
         CatalogStore::create_from(&dir, Catalog::new()).expect_err("and stays there");
     }
 
@@ -2611,6 +2658,83 @@ mod tests {
         assert_eq!(store.generation(), Some(1));
     }
 
+    /// A section of a later version that asks to be kept goes unchanged
+    /// into every manifest a store saves, and a replica copies it; a store
+    /// refuses a directory with one that does not ask to be kept, which a
+    /// mapping still reads; and one that is required is refused by all.
+    #[test]
+    fn a_store_keeps_the_sections_of_a_later_version() {
+        let mut rng = Rng(0x5EC7_1045);
+        let scratch = TempDir::new("sections");
+        let dir = scratch.0.join("store");
+        let mut store = CatalogStore::create(&dir).expect("a fresh directory");
+        store.add(rows(&mut rng, 30)).expect("an addition");
+        store.set_metadata(*b"offset 1");
+        store.save().expect("a save");
+        drop(store);
+        // What a later version would write: the manifest, with a section.
+        let later = |flags| {
+            let mut m = Manifest::read(&dir).expect("the manifest");
+            m.unknown = vec![Section {
+                tag: 99,
+                flags,
+                bytes: b"later".to_vec(),
+            }];
+            let mut bytes = Vec::new();
+            m.write(&mut bytes).expect("written");
+            std::fs::write(dir.join(MANIFEST), bytes).expect("written");
+            m
+        };
+
+        let kept = later(manifest::KEEP);
+        let mut store = CatalogStore::open(&dir).expect("the directory opens");
+        store.add(rows(&mut rng, 30)).expect("an addition");
+        store.save().expect("a save");
+        store.compact().expect("a compaction");
+        store.save().expect("a save");
+        let want = state(store.catalog());
+        drop(store);
+        let m = Manifest::read(&dir).expect("the manifest");
+        assert_eq!(m.unknown, kept.unknown);
+        assert_eq!(m.metadata(), b"offset 1");
+        assert_eq!(m.generation(), kept.generation() + 2);
+        assert_eq!(
+            state(&MappedDir::map(&dir).expect("a mapping").catalog),
+            want
+        );
+        let copy = scratch.0.join("copy");
+        crate::storage::replica::sync(&dir, &copy).expect("a copy");
+        assert_eq!(
+            Manifest::read(&copy).expect("the copy's manifest").unknown,
+            kept.unknown
+        );
+
+        later(0);
+        assert_eq!(
+            state(&MappedDir::map(&dir).expect("a mapping").catalog),
+            want
+        );
+        assert!(matches!(
+            CatalogStore::open(&dir),
+            Err(StorageError::UnsupportedFeature(99))
+        ));
+        later(manifest::REQUIRED | manifest::KEEP);
+        assert!(matches!(
+            MappedDir::map(&dir),
+            Err(StorageError::UnsupportedFeature(99))
+        ));
+        assert!(matches!(
+            CatalogStore::open(&dir),
+            Err(StorageError::UnsupportedFeature(99))
+        ));
+        assert!(matches!(
+            crate::storage::replica::sync(&dir, &copy),
+            Err(StorageError::UnsupportedFeature(99))
+        ));
+        // Refused before anything was swept: every file is still there.
+        assert_eq!(files(&dir).len(), files(&copy).len());
+    }
+
     /// A bulk build saves the metadata it was given.
     #[test]
     fn a_bulk_build_saves_its_metadata() {
@@ -2658,11 +2782,23 @@ mod tests {
             }
             store.faults.sync = true;
             let first = store.save().expect_err("the sync fails");
-            assert!(first.to_string().contains("sync"), "{first}");
+            let StorageError::SyncFailed(cause) = &first else {
+                panic!("merged {merged}: {first:?}");
+            };
+            assert_eq!(cause.to_string(), "the store could not sync a file");
             let again = store.save().expect_err("and the next save refuses");
             assert!(
                 again.to_string().contains("open the directory again"),
                 "{again}"
+            );
+            // The saves after it report the sync that failed.
+            let StorageError::SyncFailed(cause) = &again else {
+                panic!("merged {merged}: {again:?}");
+            };
+            assert!(
+                cause.to_string().contains("earlier save")
+                    && cause.to_string().contains("could not sync a file"),
+                "{cause}"
             );
             assert_eq!(
                 state(&Catalog::map_dir(&dir).expect("the directory")),
@@ -2676,6 +2812,57 @@ mod tests {
             store.save().expect("a save after opening again");
         }
     }
+    /// A save reports the generation of the manifest it wrote and the
+    /// files that manifest added to the catalog on disk.
+    #[test]
+    fn a_save_reports_what_it_wrote() {
+        let mut rng = Rng(0x5A7E_D001);
+        let scratch = TempDir::new("saved");
+        let dir = scratch.0.join("store");
+        let mut store = CatalogStore::create(&dir).expect("a fresh directory");
+        let mut named: Vec<String> = Vec::new();
+        for round in 0..4u64 {
+            match round {
+                0 => drop(store.add(rows(&mut rng, 30)).expect("an addition")),
+                // Nothing to write but the manifest.
+                1 => {}
+                2 => drop(
+                    store
+                        .upsert(key(round), 1, rows(&mut rng, 30))
+                        .expect("an upsert"),
+                ),
+                // Merges to files, which the save syncs and names.
+                _ => {
+                    store.set_spill_postings(0);
+                    store.add(rows(&mut rng, 30)).expect("an addition");
+                    store.compact().expect("a compaction");
+                }
+            }
+            let saved = store.save().expect("a save");
+            let m = Manifest::read(&dir).expect("the manifest");
+            let now: Vec<String> = m
+                .entries()
+                .iter()
+                .map(ManifestEntry::file_name)
+                .chain(m.key_files.iter().map(KeyFile::file_name))
+                .collect();
+            let new: Vec<&String> = now.iter().filter(|n| !named.contains(n)).collect();
+            let bytes = new
+                .iter()
+                .map(|n| std::fs::metadata(dir.join(n)).expect("a file").len())
+                .sum();
+            let want = Saved {
+                generation: m.generation(),
+                files_written: new.len(),
+                bytes_written: bytes,
+            };
+            assert_eq!(saved, want, "round {round}");
+            assert_eq!(store.generation(), Some(saved.generation));
+            assert_eq!(saved.files_written == 0, round == 1, "round {round}");
+            named = now;
+        }
+    }
+
     fn key(n: u64) -> Key {
         let mut key = [0u8; 16];
         key[..8].copy_from_slice(&n.to_le_bytes());

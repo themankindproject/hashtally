@@ -87,7 +87,7 @@ use crate::codec::simd::{self, Decoder, Pass};
 use crate::index::catalog::Removals;
 use crate::index::segment::MAX_POSTINGS;
 use crate::util::par::{lock, run_tasks, slots, threads};
-use crate::{Catalog, Segment, SnapshotError};
+use crate::{Catalog, Segment, StorageError};
 
 pub(crate) const SEGMENT_MAGIC: [u8; 4] = *b"AFIX";
 const CATALOG_MAGIC: [u8; 4] = *b"AFCT";
@@ -381,15 +381,15 @@ type Header = ((u32, u32), u64, u64);
 
 /// Read a header of `magic`; a segment header's reference range follows
 /// it.
-fn read_header<R: Read>(r: &mut R, magic: [u8; 4]) -> Result<Header, SnapshotError> {
+fn read_header<R: Read>(r: &mut R, magic: [u8; 4]) -> Result<Header, StorageError> {
     let mut head = [0u8; CATALOG_HEADER];
     r.read_exact(&mut head)?;
     if head[..4] != magic {
-        return Err(SnapshotError::BadMagic);
+        return Err(StorageError::BadMagic);
     }
     let version = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
     if version != VERSION {
-        return Err(SnapshotError::UnsupportedVersion(version));
+        return Err(StorageError::UnsupportedVersion(version));
     }
     let f0 = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
     let f1 = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
@@ -399,7 +399,7 @@ fn read_header<R: Read>(r: &mut R, magic: [u8; 4]) -> Result<Header, SnapshotErr
 }
 
 /// Read the reference range of a segment header.
-fn read_range<R: Read>(r: &mut R) -> Result<(u32, u32), SnapshotError> {
+fn read_range<R: Read>(r: &mut R) -> Result<(u32, u32), StorageError> {
     let mut buf = [0u8; 8];
     r.read_exact(&mut buf)?;
     let min = u32::from_le_bytes(buf[..4].try_into().expect("4 bytes"));
@@ -409,14 +409,14 @@ fn read_range<R: Read>(r: &mut R) -> Result<(u32, u32), SnapshotError> {
 
 /// Skip the padding after `pos` bytes; positions are 64-bit so a crafted
 /// count cannot wrap them on 32-bit targets.
-fn read_pad<R: Read>(r: &mut R, pos: u64) -> Result<u64, SnapshotError> {
+fn read_pad<R: Read>(r: &mut R, pos: u64) -> Result<u64, StorageError> {
     let pad = pad_len(pos);
     let mut buf = [0u8; 8];
     r.read_exact(&mut buf[..pad])?;
     Ok(pos + pad as u64)
 }
 
-fn read_u64<R: Read>(r: &mut R) -> Result<u64, SnapshotError> {
+fn read_u64<R: Read>(r: &mut R) -> Result<u64, StorageError> {
     let mut buf = [0u8; 8];
     r.read_exact(&mut buf)?;
     Ok(u64::from_le_bytes(buf))
@@ -437,7 +437,7 @@ fn read_values<R: Read, T, const N: usize>(
     r: &mut R,
     n: usize,
     value: fn([u8; N]) -> T,
-) -> Result<Vec<T>, SnapshotError> {
+) -> Result<Vec<T>, StorageError> {
     let mut out = Vec::new();
     let mut buf = vec![0u8; CHUNK];
     let mut remaining = n;
@@ -452,7 +452,7 @@ fn read_values<R: Read, T, const N: usize>(
 }
 
 /// Read `n` single bytes (the multiplicities).
-fn read_u8s<R: Read>(r: &mut R, n: usize) -> Result<Vec<u8>, SnapshotError> {
+fn read_u8s<R: Read>(r: &mut R, n: usize) -> Result<Vec<u8>, StorageError> {
     let mut out = Vec::new();
     let mut remaining = n;
     while remaining > 0 {
@@ -485,7 +485,7 @@ impl Index {
 /// as `layout` says, with the padding of each. Packed references have no
 /// offsets, stored or held: each run's is its first posting times the
 /// width.
-fn read_index<R: Read>(r: &mut R, n_keys: usize, layout: Layout) -> Result<Index, SnapshotError> {
+fn read_index<R: Read>(r: &mut R, n_keys: usize, layout: Layout) -> Result<Index, StorageError> {
     let keys = read_values(r, n_keys, u32::from_le_bytes)?;
     read_pad(r, 4 * n_keys as u64)?;
     let offsets = read_values(r, n_keys + 1, u64::from_le_bytes)?;
@@ -506,12 +506,12 @@ fn read_index<R: Read>(r: &mut R, n_keys: usize, layout: Layout) -> Result<Index
 
 /// Append exactly `n` bytes from `r` to `out`, which has room for them:
 /// the reader fills the spare capacity itself, with no buffer in between.
-fn read_into<R: Read>(r: &mut R, out: &mut Vec<u8>, n: usize) -> Result<(), SnapshotError> {
+fn read_into<R: Read>(r: &mut R, out: &mut Vec<u8>, n: usize) -> Result<(), StorageError> {
     let got = r.by_ref().take(n as u64).read_to_end(out)?;
     if got == n {
         Ok(())
     } else {
-        Err(SnapshotError::Truncated)
+        Err(StorageError::Truncated)
     }
 }
 
@@ -522,9 +522,9 @@ fn read_packed<R: Read>(
     n: usize,
     bits: u32,
     mut ck: Option<&mut WordSum>,
-) -> Result<Packed, SnapshotError> {
+) -> Result<Packed, StorageError> {
     if bits > u32::BITS {
-        return Err(SnapshotError::Corrupt("a width exceeds 32 bits"));
+        return Err(StorageError::Corrupt("a width exceeds 32 bits"));
     }
     let mut out = Vec::new();
     let mut remaining = Packed::data_len(n, bits);
@@ -546,11 +546,11 @@ fn read_packed<R: Read>(
         }
         remaining -= take;
     }
-    Packed::from_bytes(out, n, bits).ok_or(SnapshotError::Corrupt("packed array length"))
+    Packed::from_bytes(out, n, bits).ok_or(StorageError::Corrupt("packed array length"))
 }
 
-fn to_usize(n: u64) -> Result<usize, SnapshotError> {
-    usize::try_from(n).map_err(|_| SnapshotError::Corrupt("a count exceeds the address space"))
+fn to_usize(n: u64) -> Result<usize, StorageError> {
+    usize::try_from(n).map_err(|_| StorageError::Corrupt("a count exceeds the address space"))
 }
 
 /// Start a checksum with the header words it covers.
@@ -601,13 +601,13 @@ impl Head {
         out
     }
 
-    fn read<R: Read>(r: &mut R) -> Result<Self, SnapshotError> {
+    fn read<R: Read>(r: &mut R) -> Result<Self, StorageError> {
         let ((time_bits, refs), keys, postings) = read_header(r, SEGMENT_MAGIC)?;
         let range = read_range(r)?;
         let ref_bits = read_u64(r)?;
         let refs = layout_of_word(refs)?;
         if time_bits > u32::BITS {
-            return Err(SnapshotError::Corrupt("a width exceeds 32 bits"));
+            return Err(StorageError::Corrupt("a width exceeds 32 bits"));
         }
         Ok(Self {
             time_bits,
@@ -649,11 +649,11 @@ fn layout_word(layout: Layout) -> u32 {
 const GAPS: u32 = u32::MAX;
 
 /// The layout a header word names.
-fn layout_of_word(word: u32) -> Result<Layout, SnapshotError> {
+fn layout_of_word(word: u32) -> Result<Layout, StorageError> {
     match word {
         GAPS => Ok(Layout::Gaps),
         width if width <= u32::BITS => Ok(Layout::Packed(width)),
-        _ => Err(SnapshotError::Corrupt("an unknown reference layout")),
+        _ => Err(StorageError::Corrupt("an unknown reference layout")),
     }
 }
 
@@ -662,17 +662,13 @@ fn layout_of_word(word: u32) -> Result<Layout, SnapshotError> {
 ///
 /// Those two are the checks that read no posting, so a trusted load makes
 /// them too.
-fn read_footer<R: Read>(
-    r: &mut R,
-    head: &Head,
-    index: &Index,
-) -> Result<(u64, u64), SnapshotError> {
+fn read_footer<R: Read>(r: &mut R, head: &Head, index: &Index) -> Result<(u64, u64), StorageError> {
     let mut stored = [0u8; FOOTER];
     r.read_exact(&mut stored)?;
     let word = |i: usize| u64::from_le_bytes(stored[8 * i..8 * i + 8].try_into().expect("8 bytes"));
     let (times, refs) = (word(0), word(1));
     if !sums_match(&stored, &head.footer([times, refs, index.sum()])) {
-        return Err(SnapshotError::Checksum);
+        return Err(StorageError::Checksum);
     }
     Ok((times, refs))
 }
@@ -683,7 +679,7 @@ fn write_segment<W: Write>(seg: &Segment, w: &mut W) -> std::io::Result<()> {
     // run, in key order: where it and its references start, which the
     // offsets need, and its multiplicity. The segment keeps its reference
     // range.
-    let n_keys = seg.key_count();
+    let n_keys = seg.hash_count();
     let mut offsets = Vec::with_capacity(n_keys + 1);
     // Packed references store no offsets (see `stored_ref_offsets`).
     let gaps = seg.refs().layout() == Layout::Gaps;
@@ -719,20 +715,20 @@ fn write_segment<W: Write>(seg: &Segment, w: &mut W) -> std::io::Result<()> {
         w.write_all(&[0u8; 8][..pad_len(bytes.len() as u64)])?;
     }
     let stored = stored_ref_offsets(head.refs, &ref_offsets);
-    sums[2] = index_sum(seg.keys(), (&offsets, stored), &mults);
-    write_index(w, seg.keys(), (&offsets, stored), &mults)?;
+    sums[2] = index_sum(seg.hashes(), (&offsets, stored), &mults);
+    write_index(w, seg.hashes(), (&offsets, stored), &mults)?;
     w.write_all(&head.footer(sums))
 }
 
 /// The key and posting counts of a segment header as sizes, and the
 /// length and width of the array its references are held in, refused when
 /// implausible before anything is allocated.
-fn segment_counts(head: &Head) -> Result<(usize, usize, (usize, u32)), SnapshotError> {
+fn segment_counts(head: &Head) -> Result<(usize, usize, (usize, u32)), StorageError> {
     let (n_keys, n_post) = (head.keys, head.postings);
     let (ref_len, ref_width) = match head.refs {
         Layout::Packed(width) => {
             if head.ref_bits != n_post.saturating_mul(u64::from(width)) {
-                return Err(SnapshotError::Corrupt(
+                return Err(StorageError::Corrupt(
                     "the reference bits are not the postings' at their width",
                 ));
             }
@@ -740,7 +736,7 @@ fn segment_counts(head: &Head) -> Result<(usize, usize, (usize, u32)), SnapshotE
         }
         Layout::Gaps => {
             if head.ref_bits > refs::bound_bits(n_post, n_keys) {
-                return Err(SnapshotError::Corrupt(
+                return Err(StorageError::Corrupt(
                     "more references than the postings can code",
                 ));
             }
@@ -748,11 +744,11 @@ fn segment_counts(head: &Head) -> Result<(usize, usize, (usize, u32)), SnapshotE
         }
     };
     if n_post >= MAX_POSTINGS {
-        return Err(SnapshotError::Corrupt("too many postings for a segment"));
+        return Err(StorageError::Corrupt("too many postings for a segment"));
     }
     // Distinct `u32` keys: at most 2^32 of them.
     if n_keys > 1 << 32 {
-        return Err(SnapshotError::Corrupt("too many keys for a segment"));
+        return Err(StorageError::Corrupt("too many keys for a segment"));
     }
     // A run's postings are distinct (reference, time) pairs, so arrays this
     // narrow hold only so many a key. Arrays of no bits at all would
@@ -761,7 +757,7 @@ fn segment_counts(head: &Head) -> Result<(usize, usize, (usize, u32)), SnapshotE
     if let Layout::Packed(width) = head.refs {
         let bits = head.time_bits.saturating_add(width);
         if bits < 64 && u128::from(n_post) > u128::from(n_keys) << bits {
-            return Err(SnapshotError::Corrupt(
+            return Err(StorageError::Corrupt(
                 "more postings than the widths leave distinct pairs",
             ));
         }
@@ -769,16 +765,16 @@ fn segment_counts(head: &Head) -> Result<(usize, usize, (usize, u32)), SnapshotE
     let n_keys = to_usize(n_keys)?;
     let n_post = to_usize(n_post)?;
     if n_keys > n_post {
-        return Err(SnapshotError::Corrupt("more keys than postings"));
+        return Err(StorageError::Corrupt("more keys than postings"));
     }
     Ok((n_keys, n_post, (to_usize(ref_len)?, ref_width)))
 }
 
 /// Refuse a segment with a reference a catalog of `n_refs` ids cannot
 /// hold.
-fn check_id_space(ids: Ids, n_refs: usize) -> Result<(), SnapshotError> {
+fn check_id_space(ids: Ids, n_refs: usize) -> Result<(), StorageError> {
     if ids.is_some_and(|(_, max)| max as usize >= n_refs) {
-        return Err(SnapshotError::Corrupt(
+        return Err(StorageError::Corrupt(
             "a posting references an id outside the id space",
         ));
     }
@@ -800,7 +796,7 @@ enum Check {
 type Ids = Option<(u32, u32)>;
 
 /// Read a segment snapshot and report the range of its references.
-fn read_segment<R: Read>(r: &mut R, check: Check) -> Result<(Segment, Ids), SnapshotError> {
+fn read_segment<R: Read>(r: &mut R, check: Check) -> Result<(Segment, Ids), StorageError> {
     let head = Head::read(r)?;
     let (n_keys, n_post, (ref_len, ref_width)) = segment_counts(&head)?;
     let full = check == Check::Full;
@@ -812,7 +808,7 @@ fn read_segment<R: Read>(r: &mut R, check: Check) -> Result<(Segment, Ids), Snap
     let index = read_index(r, n_keys, head.refs)?;
     let stored = read_footer(r, &head, &index)?;
     if full && !sums_match(&stored, &(times_sum.finish(), refs_sum.finish())) {
-        return Err(SnapshotError::Checksum);
+        return Err(StorageError::Checksum);
     }
     // The arrays were summed as they were read, if at all.
     finish_segment(
@@ -854,7 +850,7 @@ fn finish_segment(
     (refs, times): (Refs, Packed),
     check: Check,
     checksum: impl FnOnce(&Refs, &Packed) -> bool + Send,
-) -> Result<(Segment, Ids), SnapshotError> {
+) -> Result<(Segment, Ids), StorageError> {
     let Index {
         keys,
         offsets,
@@ -890,7 +886,7 @@ fn finish_segment(
         }
     };
     if !summed {
-        return Err(SnapshotError::Checksum);
+        return Err(StorageError::Checksum);
     }
     checked?;
     let ids = match walk {
@@ -901,7 +897,7 @@ fn finish_segment(
         Some(walk) => {
             let (found_mults, found_ids) = walk?;
             if found_mults != mults || found_ids != stored {
-                return Err(SnapshotError::Corrupt(
+                return Err(StorageError::Corrupt(
                     "the stored multiplicities or reference range are not the runs'",
                 ));
             }
@@ -914,10 +910,10 @@ fn finish_segment(
 
 /// Check a stored reference range that no walk has confirmed: it must not
 /// be inverted, and a segment without postings has none.
-fn check_range(ids: Ids) -> Result<(), SnapshotError> {
+fn check_range(ids: Ids) -> Result<(), StorageError> {
     match ids {
         Some((min, max)) if min > max => {
-            Err(SnapshotError::Corrupt("the reference range is inverted"))
+            Err(StorageError::Corrupt("the reference range is inverted"))
         }
         _ => Ok(()),
     }
@@ -935,15 +931,15 @@ fn check_index(
     offsets: &[u64],
     ref_offsets: &[u64],
     (n_post, ref_bits, layout): (usize, u64, Layout),
-) -> Result<(), SnapshotError> {
+) -> Result<(), StorageError> {
     if !keys.windows(2).all(|w| w[0] < w[1]) {
-        return Err(SnapshotError::Corrupt("keys not strictly ascending"));
+        return Err(StorageError::Corrupt("keys not strictly ascending"));
     }
     if offsets.first() != Some(&0) || offsets.last().copied() != Some(n_post as u64) {
-        return Err(SnapshotError::Corrupt("offsets do not span the postings"));
+        return Err(StorageError::Corrupt("offsets do not span the postings"));
     }
     if !offsets.windows(2).all(|w| w[0] < w[1]) {
-        return Err(SnapshotError::Corrupt("offsets not strictly ascending"));
+        return Err(StorageError::Corrupt("offsets not strictly ascending"));
     }
     let spans = match layout {
         Layout::Packed(width) => (n_post as u64).checked_mul(u64::from(width)) == Some(ref_bits),
@@ -954,7 +950,7 @@ fn check_index(
         }
     };
     if !spans {
-        return Err(SnapshotError::Corrupt(
+        return Err(StorageError::Corrupt(
             "reference offsets do not span the references",
         ));
     }
@@ -973,7 +969,7 @@ fn check_index(
             }),
     };
     if !fits {
-        return Err(SnapshotError::Corrupt(
+        return Err(StorageError::Corrupt(
             "a run's references do not fit its postings",
         ));
     }
@@ -982,7 +978,7 @@ fn check_index(
 
 /// Each run's multiplicity and the range of the references, or the error
 /// of the first run in key order that fails the check.
-type Walk = Result<(Vec<u8>, Ids), SnapshotError>;
+type Walk = Result<(Vec<u8>, Ids), StorageError>;
 
 /// Walk every run with the pass `piece` makes for a range of keys (the
 /// range of their offsets, each key's start and the end of the last), and
@@ -1071,10 +1067,10 @@ struct CheckRuns<'a> {
     times: &'a Packed,
 }
 
-const UNSORTED: SnapshotError = SnapshotError::Corrupt("a run is not sorted by (reference, time)");
+const UNSORTED: StorageError = StorageError::Corrupt("a run is not sorted by (reference, time)");
 
 impl Pass for CheckRuns<'_> {
-    type Out = Result<(Vec<u8>, Ids), SnapshotError>;
+    type Out = Result<(Vec<u8>, Ids), StorageError>;
 
     /// A posting is compared with the one before it as one word that
     /// orders as `(reference, time)` does; the references come from the
@@ -1108,7 +1104,7 @@ impl Pass for CheckRuns<'_> {
                     first.get_or_insert(reference);
                     prev = Some(cur);
                 })
-                .map_err(SnapshotError::Corrupt)?;
+                .map_err(StorageError::Corrupt)?;
             if !sorted {
                 return Err(UNSORTED);
             }
@@ -1116,7 +1112,7 @@ impl Pass for CheckRuns<'_> {
             // Sorted, so the run's first reference is its smallest and its
             // last one its largest.
             let (Some(first), Some(last)) = (first, prev) else {
-                return Err(SnapshotError::Corrupt("a run has no postings"));
+                return Err(StorageError::Corrupt("a run has no postings"));
             };
             let last = (last >> 32) as u32;
             ids = Some(ids.map_or((first, last), |(min, max)| (min.min(first), max.max(last))));
@@ -1144,9 +1140,9 @@ impl Segment {
     ///
     /// # Errors
     ///
-    /// [`SnapshotError`] on a read failure, a wrong magic or version, a
+    /// [`StorageError`] on a read failure, a wrong magic or version, a
     /// checksum mismatch, or inconsistent arrays.
-    pub fn read_from<R: Read>(mut r: R) -> Result<Segment, SnapshotError> {
+    pub fn read_from<R: Read>(mut r: R) -> Result<Segment, StorageError> {
         read_segment(&mut r, Check::Full).map(|(seg, _)| seg)
     }
 
@@ -1158,7 +1154,7 @@ impl Segment {
     ///
     /// As [`Segment::read_from`], except checksum mismatches and unsorted
     /// runs, which go unnoticed.
-    pub fn read_from_trusted<R: Read>(mut r: R) -> Result<Segment, SnapshotError> {
+    pub fn read_from_trusted<R: Read>(mut r: R) -> Result<Segment, StorageError> {
         read_segment(&mut r, Check::Trusted).map(|(seg, _)| seg)
     }
 }
@@ -1199,10 +1195,10 @@ impl Catalog {
     ///
     /// # Errors
     ///
-    /// [`SnapshotError`] on a read failure, a wrong magic or version, a
+    /// [`StorageError`] on a read failure, a wrong magic or version, a
     /// checksum mismatch, or a segment that references an id outside the
     /// id space.
-    pub fn read_from<R: Read>(mut r: R) -> Result<Catalog, SnapshotError> {
+    pub fn read_from<R: Read>(mut r: R) -> Result<Catalog, StorageError> {
         read_catalog(&mut r, Check::Full)
     }
 
@@ -1223,12 +1219,12 @@ impl Catalog {
     ///
     /// As [`Catalog::read_from`], except checksum mismatches in the
     /// segments and unsorted runs, which go unnoticed.
-    pub fn read_from_trusted<R: Read>(mut r: R) -> Result<Catalog, SnapshotError> {
+    pub fn read_from_trusted<R: Read>(mut r: R) -> Result<Catalog, StorageError> {
         read_catalog(&mut r, Check::Trusted)
     }
 }
 
-fn read_catalog<R: Read>(r: &mut R, check: Check) -> Result<Catalog, SnapshotError> {
+fn read_catalog<R: Read>(r: &mut R, check: Check) -> Result<Catalog, StorageError> {
     let (live, n_segments, _, coding, base) = read_catalog_head(r)?;
     let mut segments = Vec::with_capacity(n_segments);
     for _ in 0..n_segments {
@@ -1249,11 +1245,11 @@ pub(crate) fn coding_flags(coding: RefCoding) -> u32 {
 }
 
 /// The coding such flags name; a flag this version does not know is refused.
-pub(crate) fn coding_of_flags(flags: u32) -> Result<RefCoding, SnapshotError> {
+pub(crate) fn coding_of_flags(flags: u32) -> Result<RefCoding, StorageError> {
     match flags {
         0 => Ok(RefCoding::Packed),
         1 => Ok(RefCoding::Gaps),
-        _ => Err(SnapshotError::Corrupt("a flag this version does not know")),
+        _ => Err(StorageError::Corrupt("a flag this version does not know")),
     }
 }
 
@@ -1282,14 +1278,14 @@ pub(crate) fn live_of_bitmap(bitmap: &[u8], n: usize) -> Vec<bool> {
 type CatalogHead = (Vec<bool>, usize, usize, RefCoding, Removals);
 
 /// The catalog header and liveness bitmap.
-fn read_catalog_head<R: Read>(r: &mut R) -> Result<CatalogHead, SnapshotError> {
+fn read_catalog_head<R: Read>(r: &mut R) -> Result<CatalogHead, StorageError> {
     let (fields, n_refs, n_segments) = read_header(r, CATALOG_MAGIC)?;
     let coding = coding_of_flags(fields.0)?;
     if n_refs > u64::from(u32::MAX) {
-        return Err(SnapshotError::Corrupt("id space exceeds u32"));
+        return Err(StorageError::Corrupt("id space exceeds u32"));
     }
     if n_segments > MAX_SEGMENTS {
-        return Err(SnapshotError::Corrupt("implausible segment count"));
+        return Err(StorageError::Corrupt("implausible segment count"));
     }
     let mut ck = checksum_of(fields, n_refs, n_segments);
     let n_refs = to_usize(n_refs)?;
@@ -1299,7 +1295,7 @@ fn read_catalog_head<R: Read>(r: &mut R) -> Result<CatalogHead, SnapshotError> {
     }
     let end = read_pad(r, (CATALOG_HEADER + bitmap.len()) as u64)?;
     if !sums_match(&read_u64(r)?, &ck.finish()) {
-        return Err(SnapshotError::Checksum);
+        return Err(StorageError::Checksum);
     }
     let live = live_of_bitmap(&bitmap, n_refs);
     Ok((
@@ -1324,7 +1320,7 @@ mod mapped {
     };
     use crate::codec::packed::Packed;
     use crate::codec::refs::Refs;
-    use crate::{Catalog, Segment, SnapshotError};
+    use crate::{Catalog, Segment, StorageError};
 
     /// Map `path` read-only, with its pages faulted in unless `populate`
     /// is false.
@@ -1332,7 +1328,7 @@ mod mapped {
         unsafe_code,
         reason = "mapping a file is the one operation the crate cannot do safely"
     )]
-    fn map_file(path: &Path, populate: bool) -> Result<Arc<Mmap>, SnapshotError> {
+    fn map_file(path: &Path, populate: bool) -> Result<Arc<Mmap>, StorageError> {
         let file = std::fs::File::open(path)?;
         let mut options = memmap2::MmapOptions::new();
         if populate {
@@ -1354,15 +1350,15 @@ mod mapped {
         n: usize,
         bits: u32,
         r: &mut &[u8],
-    ) -> Result<Packed, SnapshotError> {
+    ) -> Result<Packed, StorageError> {
         if bits > u32::BITS {
-            return Err(SnapshotError::Corrupt("a width exceeds 32 bits"));
+            return Err(StorageError::Corrupt("a width exceeds 32 bits"));
         }
         let packed =
-            Packed::mapped(Arc::clone(map), start, n, bits).ok_or(SnapshotError::Truncated)?;
+            Packed::mapped(Arc::clone(map), start, n, bits).ok_or(StorageError::Truncated)?;
         *r = r
             .get(packed.data().len()..)
-            .ok_or(SnapshotError::Truncated)?;
+            .ok_or(StorageError::Truncated)?;
         Ok(packed)
     }
 
@@ -1374,8 +1370,8 @@ mod mapped {
         map: &Arc<Mmap>,
         pos: usize,
         check: Check,
-    ) -> Result<(Segment, Ids, usize), SnapshotError> {
-        let mut r: &[u8] = map.get(pos..).ok_or(SnapshotError::Truncated)?;
+    ) -> Result<(Segment, Ids, usize), StorageError> {
+        let mut r: &[u8] = map.get(pos..).ok_or(StorageError::Truncated)?;
         let head = Head::read(&mut r)?;
         let (n_keys, n_post, (ref_len, ref_width)) = segment_counts(&head)?;
         // Where the reader stands in the file.
@@ -1406,7 +1402,7 @@ mod mapped {
         Ok((seg, ids, end))
     }
 
-    pub(super) fn catalog(path: &Path, check: Check) -> Result<Catalog, SnapshotError> {
+    pub(super) fn catalog(path: &Path, check: Check) -> Result<Catalog, StorageError> {
         let map = map_file(path, true)?;
         let mut head: &[u8] = &map;
         let (live, n_segments, mut pos, coding, base) = read_catalog_head(&mut head)?;
@@ -1424,13 +1420,11 @@ mod mapped {
     /// A file is one snapshot and nothing after it: a shorter snapshot
     /// written over a longer file without cutting it, or a file someone
     /// appended to, is refused rather than read as its first part.
-    fn at_end(map: &Mmap, end: usize) -> Result<(), SnapshotError> {
+    fn at_end(map: &Mmap, end: usize) -> Result<(), StorageError> {
         if end == map.len() {
             Ok(())
         } else {
-            Err(SnapshotError::Corrupt(
-                "bytes after the end of the snapshot",
-            ))
+            Err(StorageError::Corrupt("bytes after the end of the snapshot"))
         }
     }
 
@@ -1439,7 +1433,7 @@ mod mapped {
         path: &Path,
         check: Check,
         populate: bool,
-    ) -> Result<(Segment, Ids), SnapshotError> {
+    ) -> Result<(Segment, Ids), StorageError> {
         let map = map_file(path, populate)?;
         let (seg, ids, end) = read_segment_at(&map, 0, check)?;
         at_end(&map, end)?;
@@ -1470,7 +1464,7 @@ impl Catalog {
     ///
     /// As [`Catalog::read_from`], plus any error opening or mapping the
     /// file.
-    pub fn map_from(path: impl AsRef<std::path::Path>) -> Result<Catalog, SnapshotError> {
+    pub fn map_from(path: impl AsRef<std::path::Path>) -> Result<Catalog, StorageError> {
         mapped::catalog(path.as_ref(), Check::Full)
     }
 
@@ -1488,7 +1482,7 @@ impl Catalog {
     ///
     /// As [`Catalog::map_from`], except checksum mismatches in the
     /// segments and unsorted runs, which go unnoticed.
-    pub fn map_from_trusted(path: impl AsRef<std::path::Path>) -> Result<Catalog, SnapshotError> {
+    pub fn map_from_trusted(path: impl AsRef<std::path::Path>) -> Result<Catalog, StorageError> {
         mapped::catalog(path.as_ref(), Check::Trusted)
     }
 }
@@ -1503,7 +1497,7 @@ impl Segment {
     ///
     /// As [`Segment::read_from`], plus any error opening or mapping the
     /// file.
-    pub fn map_from(path: impl AsRef<std::path::Path>) -> Result<Segment, SnapshotError> {
+    pub fn map_from(path: impl AsRef<std::path::Path>) -> Result<Segment, StorageError> {
         mapped::segment_with(path.as_ref(), Check::Full, true).map(|(seg, _)| seg)
     }
 
@@ -1516,7 +1510,7 @@ impl Segment {
     ///
     /// As [`Segment::map_from`], except checksum mismatches and unsorted
     /// runs, which go unnoticed.
-    pub fn map_from_trusted(path: impl AsRef<std::path::Path>) -> Result<Segment, SnapshotError> {
+    pub fn map_from_trusted(path: impl AsRef<std::path::Path>) -> Result<Segment, StorageError> {
         mapped::segment_with(path.as_ref(), Check::Trusted, true).map(|(seg, _)| seg)
     }
 }
@@ -1527,7 +1521,7 @@ impl Segment {
 pub(crate) fn map_segment(
     path: &std::path::Path,
     trusted: bool,
-) -> Result<(Segment, Option<(u32, u32)>), SnapshotError> {
+) -> Result<(Segment, Option<(u32, u32)>), StorageError> {
     let check = if trusted { Check::Trusted } else { Check::Full };
     mapped::segment_with(path, check, false)
 }
@@ -1551,7 +1545,7 @@ mod tests {
 
     /// Structural checks sit behind the checksum, so corrupt-but-consistent
     /// snapshots are made by writing invalid arrays through the writer.
-    fn roundtrip(seg: &Segment) -> Result<Segment, SnapshotError> {
+    fn roundtrip(seg: &Segment) -> Result<Segment, StorageError> {
         let mut bytes = Vec::new();
         seg.write_to(&mut bytes).unwrap();
         Segment::read_from(bytes.as_slice())
@@ -1561,11 +1555,11 @@ mod tests {
     fn structural_validation_rejects_bad_arrays() {
         let bad_keys = Segment::from_arrays(&[5, 3], &[0, 1, 2], &[0, 0], &[0, 1]);
         assert!(
-            matches!(roundtrip(&bad_keys), Err(SnapshotError::Corrupt(m)) if m.contains("keys"))
+            matches!(roundtrip(&bad_keys), Err(StorageError::Corrupt(m)) if m.contains("keys"))
         );
         let bad_offsets = Segment::from_arrays(&[1, 2], &[0, 2, 2], &[0, 0], &[0, 1]);
         assert!(
-            matches!(roundtrip(&bad_offsets), Err(SnapshotError::Corrupt(m)) if m.contains("offsets"))
+            matches!(roundtrip(&bad_offsets), Err(StorageError::Corrupt(m)) if m.contains("offsets"))
         );
         // (A span mismatch cannot come from the writer: the last offset is
         // always the posting count; the reader's check is defence only.)
@@ -1573,9 +1567,9 @@ mod tests {
         // gap is never negative), so a run out of order is one whose times
         // are.
         let bad_run = Segment::from_arrays(&[1], &[0, 2], &[0, 0], &[1, 0]);
-        assert!(matches!(roundtrip(&bad_run), Err(SnapshotError::Corrupt(m)) if m.contains("run")));
+        assert!(matches!(roundtrip(&bad_run), Err(StorageError::Corrupt(m)) if m.contains("run")));
         let dup_run = Segment::from_arrays(&[1], &[0, 2], &[0, 0], &[3, 3]);
-        assert!(matches!(roundtrip(&dup_run), Err(SnapshotError::Corrupt(m)) if m.contains("run")));
+        assert!(matches!(roundtrip(&dup_run), Err(StorageError::Corrupt(m)) if m.contains("run")));
         let good = Segment::from_postings(vec![Posting::new(1, 0, 3), Posting::new(1, 1, 0)]);
         assert_eq!(roundtrip(&good).unwrap(), good);
         // A run coded wider than it needs: it decodes, but it is not the
@@ -1590,7 +1584,7 @@ mod tests {
         let wide = Refs::new(wide.finish(), Layout::Gaps);
         let wide = Segment::from_parts(vec![1], index, wide, times, Some((3, 3)));
         assert!(
-            matches!(roundtrip(&wide), Err(SnapshotError::Corrupt(m)) if m.contains("width")),
+            matches!(roundtrip(&wide), Err(StorageError::Corrupt(m)) if m.contains("width")),
             "{:?}",
             roundtrip(&wide)
         );
@@ -1626,14 +1620,14 @@ mod tests {
                 t[at] = t[at - 1] - 1;
                 let bad = Segment::from_arrays(&[4, 9], &offsets, &refs, &t);
                 assert!(
-                    matches!(roundtrip(&bad), Err(SnapshotError::Corrupt(m)) if m.contains("run")),
+                    matches!(roundtrip(&bad), Err(StorageError::Corrupt(m)) if m.contains("run")),
                     "time out of order at {at}"
                 );
                 // And repeated outright.
                 t[at] = t[at - 1];
                 let bad = Segment::from_arrays(&[4, 9], &offsets, &refs, &t);
                 assert!(
-                    matches!(roundtrip(&bad), Err(SnapshotError::Corrupt(m)) if m.contains("run")),
+                    matches!(roundtrip(&bad), Err(StorageError::Corrupt(m)) if m.contains("run")),
                     "posting repeated at {at}"
                 );
             }
@@ -1672,7 +1666,7 @@ mod tests {
             bad_times[at] = bad_times[at - 1];
             let bad = Segment::from_arrays(&keys, &offsets, &bad, &bad_times);
             assert!(
-                matches!(roundtrip(&bad), Err(SnapshotError::Corrupt(m)) if m.contains("run")),
+                matches!(roundtrip(&bad), Err(StorageError::Corrupt(m)) if m.contains("run")),
                 "unsorted run {k}"
             );
         }
@@ -1704,7 +1698,7 @@ mod tests {
         longer.push(0);
         std::fs::write(&path, &longer).unwrap();
         let got = Segment::map_from(&path);
-        assert!(matches!(got, Err(SnapshotError::Corrupt(_))), "{got:?}");
+        assert!(matches!(got, Err(StorageError::Corrupt(_))), "{got:?}");
         let mut catalog = Vec::new();
         crate::Catalog::from_segment(seg.clone())
             .write_to(&mut catalog)
@@ -1712,12 +1706,12 @@ mod tests {
         catalog.extend_from_slice(&[0; 8]);
         std::fs::write(&path, &catalog).unwrap();
         let got = crate::Catalog::map_from(&path);
-        assert!(matches!(got, Err(SnapshotError::Corrupt(_))), "{got:?}");
+        assert!(matches!(got, Err(StorageError::Corrupt(_))), "{got:?}");
         bytes[HEADER] ^= 0x10;
         std::fs::write(&path, &bytes).unwrap();
         let got = Segment::map_from(&path);
         std::fs::remove_file(&path).unwrap();
-        assert!(matches!(got, Err(SnapshotError::Checksum)), "{got:?}");
+        assert!(matches!(got, Err(StorageError::Checksum)), "{got:?}");
     }
 
     /// A trusted load finds the multiplicities and reference ranges a
@@ -1750,7 +1744,7 @@ mod tests {
             let (trusted, ids) = read_segment(&mut bytes.as_slice(), Check::Trusted).unwrap();
             assert_eq!(trusted, full);
             assert_eq!(ids, full_ids);
-            for &key in seg.keys() {
+            for &key in seg.hashes() {
                 assert_eq!(trusted.range_mult(key), full.range_mult(key), "key {key}");
             }
         }
@@ -1779,7 +1773,7 @@ mod tests {
         assert!(
             matches!(
                 loaded(&lying, Check::Full),
-                Err(SnapshotError::Corrupt(m)) if m.contains("stored")
+                Err(StorageError::Corrupt(m)) if m.contains("stored")
             ),
             "a wrong multiplicity"
         );
@@ -1803,7 +1797,7 @@ mod tests {
         assert!(
             matches!(
                 Segment::read_from(bytes.as_slice()),
-                Err(SnapshotError::Corrupt(m)) if m.contains("stored")
+                Err(StorageError::Corrupt(m)) if m.contains("stored")
             ),
             "a range that misses a reference"
         );
@@ -1819,7 +1813,7 @@ mod tests {
         bytes[36..40].copy_from_slice(&3u32.to_le_bytes());
         assert!(matches!(
             Segment::read_from_trusted(bytes.as_slice()),
-            Err(SnapshotError::Checksum)
+            Err(StorageError::Checksum)
         ));
         // An inverted range is refused without a posting read.
         bytes[36..40].copy_from_slice(&1u32.to_le_bytes());
@@ -1827,7 +1821,7 @@ mod tests {
         reseal(&mut bytes);
         assert!(matches!(
             Segment::read_from_trusted(bytes.as_slice()),
-            Err(SnapshotError::Corrupt(m)) if m.contains("inverted")
+            Err(StorageError::Corrupt(m)) if m.contains("inverted")
         ));
     }
 
@@ -1845,7 +1839,7 @@ mod tests {
         for check in [Check::Full, Check::Trusted] {
             let got = read_segment(&mut bytes.as_slice(), check);
             assert!(
-                matches!(got, Err(SnapshotError::Corrupt(m)) if m.contains("distinct pairs")),
+                matches!(got, Err(StorageError::Corrupt(m)) if m.contains("distinct pairs")),
                 "trusted {}: {got:?}",
                 check == Check::Trusted
             );
@@ -1867,10 +1861,10 @@ mod tests {
         assert!(roundtrip(&unsorted).is_err());
         assert_eq!(trusted(&unsorted).unwrap(), unsorted);
         let bad_keys = Segment::from_arrays(&[5, 3], &[0, 1, 2], &[0, 0], &[0, 1]);
-        assert!(matches!(trusted(&bad_keys), Err(SnapshotError::Corrupt(m)) if m.contains("keys")));
+        assert!(matches!(trusted(&bad_keys), Err(StorageError::Corrupt(m)) if m.contains("keys")));
         let bad_offsets = Segment::from_arrays(&[1, 2], &[0, 2, 2], &[0, 0], &[0, 1]);
         assert!(
-            matches!(trusted(&bad_offsets), Err(SnapshotError::Corrupt(m)) if m.contains("offsets"))
+            matches!(trusted(&bad_offsets), Err(StorageError::Corrupt(m)) if m.contains("offsets"))
         );
 
         let good = Segment::from_postings((0..50).map(|i| Posting::new(i % 7, i, i)).collect());
@@ -1881,7 +1875,7 @@ mod tests {
         flipped[HEADER] ^= 0x10;
         assert!(matches!(
             Segment::read_from(flipped.as_slice()),
-            Err(SnapshotError::Checksum)
+            Err(StorageError::Checksum)
         ));
         let loaded = Segment::read_from_trusted(flipped.as_slice()).unwrap();
         assert_eq!(loaded.len(), good.len());
@@ -1898,7 +1892,7 @@ mod tests {
             assert!(
                 matches!(
                     Segment::read_from_trusted(flipped.as_slice()),
-                    Err(SnapshotError::Checksum)
+                    Err(StorageError::Checksum)
                 ),
                 "byte {at}"
             );
@@ -1910,20 +1904,20 @@ mod tests {
             assert!(
                 matches!(
                     Segment::read_from_trusted(flipped.as_slice()),
-                    Err(SnapshotError::Checksum)
+                    Err(StorageError::Checksum)
                 ),
                 "checksum byte {at}"
             );
         }
         assert!(matches!(
             Segment::read_from_trusted(&bytes[..bytes.len() - 1]),
-            Err(SnapshotError::Truncated)
+            Err(StorageError::Truncated)
         ));
         let mut wrong = bytes.clone();
         wrong[4] = 9;
         assert!(matches!(
             Segment::read_from_trusted(wrong.as_slice()),
-            Err(SnapshotError::UnsupportedVersion(9))
+            Err(StorageError::UnsupportedVersion(9))
         ));
 
         #[cfg(feature = "mmap")]
@@ -1934,7 +1928,7 @@ mod tests {
             let full = Segment::map_from(&path);
             let mapped = Segment::map_from_trusted(&path);
             std::fs::remove_file(&path).unwrap();
-            assert!(matches!(full, Err(SnapshotError::Checksum)), "{full:?}");
+            assert!(matches!(full, Err(StorageError::Checksum)), "{full:?}");
             assert_eq!(mapped.unwrap(), loaded);
         }
     }
@@ -1966,11 +1960,11 @@ mod tests {
         cat.write_to(&mut bytes).unwrap();
         assert!(matches!(
             Catalog::read_from(bytes.as_slice()),
-            Err(SnapshotError::Corrupt(m)) if m.contains("id space")
+            Err(StorageError::Corrupt(m)) if m.contains("id space")
         ));
         assert!(matches!(
             Catalog::read_from_trusted(bytes.as_slice()),
-            Err(SnapshotError::Corrupt(m)) if m.contains("id space")
+            Err(StorageError::Corrupt(m)) if m.contains("id space")
         ));
     }
 

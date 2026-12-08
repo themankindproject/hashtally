@@ -328,7 +328,7 @@ fn main() {
             }
             let sizes: Vec<_> = catalog
                 .segments()
-                .map(|s| (s.len(), s.key_count()))
+                .map(|s| (s.len(), s.hash_count()))
                 .collect();
             println!("segment sizes: {sizes:?}");
             let mut rng = Rng::seeded(0xBEEF);

@@ -265,7 +265,7 @@ fn main() {
         eprintln!(
             "segment: {} postings, {} keys, bits per posting {:.2} + {:.2}, heap {:.2} GiB, built in {:.1} s",
             seg.len(),
-            seg.key_count(),
+            seg.hash_count(),
             ref_bits as f64 / seg.len().max(1) as f64,
             time_bits as f64 / seg.len().max(1) as f64,
             seg.heap_bytes() as f64 / f64::from(1u32 << 30),

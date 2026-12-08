@@ -102,7 +102,7 @@ pub fn exercise(catalog: &Catalog) {
             segment.heap_bytes(),
         );
         let _ = segment.postings().count();
-        for &key in segment.keys().iter().take(8) {
+        for &key in segment.hashes().iter().take(8) {
             if let Some(run) = segment.run(key) {
                 rows.extend(run.iter().take(4).map(|(_, t)| (key, t)));
             }

@@ -11,7 +11,7 @@ use crate::index::catalog::Part;
 use crate::index::segment::to_file::{Settings, merge_to_file};
 use crate::storage::manifest;
 use crate::storage::snapshot::map_segment;
-use crate::{Catalog, Posting, RefCoding, Segment, SnapshotError};
+use crate::{Catalog, Posting, RefCoding, Segment, StorageError};
 
 /// Rows a builder holds before it sorts them into a chunk file: 16 M, a
 /// few hundred megabytes while they are sorted.
@@ -92,9 +92,9 @@ impl CatalogStore {
     /// # Errors
     ///
     /// As [`CatalogStore::create`]: an I/O error, `AlreadyExists` when a
-    /// manifest is already in `dir`, and `WouldBlock` when a store or
-    /// another builder has the directory.
-    pub fn builder(dir: impl AsRef<Path>) -> Result<CatalogStoreBuilder, SnapshotError> {
+    /// manifest is already in `dir`, and [`StorageError::Locked`] when a
+    /// store or another builder has the directory.
+    pub fn builder(dir: impl AsRef<Path>) -> Result<CatalogStoreBuilder, StorageError> {
         let dir = dir.as_ref();
         let (lock, made) = claim_new(dir)?;
         Ok(CatalogStoreBuilder {
@@ -153,7 +153,7 @@ impl CatalogStoreBuilder {
     /// # Panics
     ///
     /// Panics once every id below `u32::MAX` has been assigned.
-    pub fn add(&mut self, rows: impl IntoIterator<Item = (u32, u32)>) -> io::Result<u32> {
+    pub fn add(&mut self, rows: impl IntoIterator<Item = (u32, u32)>) -> Result<u32, StorageError> {
         self.usable()?;
         let id = self.next;
         assert!(id < u32::MAX, "reference ids exhausted");
@@ -179,17 +179,15 @@ impl CatalogStoreBuilder {
     }
 
     /// The error of going on after a chunk was lost.
-    fn usable(&self) -> io::Result<()> {
+    fn usable(&self) -> Result<(), StorageError> {
         if self.failed {
-            return Err(io::Error::other(
-                "the builder lost a chunk to an earlier error",
-            ));
+            return Err(io::Error::other("the builder lost a chunk to an earlier error").into());
         }
         Ok(())
     }
 
     /// Sort the rows held into a segment and write it to a chunk file.
-    fn write_chunk(&mut self) -> io::Result<()> {
+    fn write_chunk(&mut self) -> Result<(), StorageError> {
         let segment = Segment::from_postings_coded(core::mem::take(&mut self.rows), self.coding);
         if segment.is_empty() {
             return Ok(());
@@ -213,7 +211,7 @@ impl CatalogStoreBuilder {
     ///
     /// Any error of writing, merging or saving. Nothing is left in the
     /// directory then: no manifest and none of the builder's files.
-    pub fn finish(mut self) -> io::Result<CatalogStore> {
+    pub fn finish(mut self) -> Result<CatalogStore, StorageError> {
         self.usable()?;
         self.write_chunk()?;
         while self.chunks.len() > 1 {
@@ -241,11 +239,9 @@ impl CatalogStoreBuilder {
             sync_file(&self.temp(file))?;
             publish(&self.temp(file), &name)?;
             self.chunks.clear();
-            let mapped = map_segment(&name, true).map_err(|e| {
+            let (segment, ids) = map_segment(&name, true).inspect_err(|_| {
                 let _ = fs::remove_file(&name);
-                io::Error::other(e)
-            });
-            let (segment, ids) = mapped?;
+            })?;
             if let Some(ids) = ids {
                 parts.push(Part {
                     file,
@@ -286,13 +282,13 @@ impl CatalogStoreBuilder {
     }
 
     /// Merge the chunk files `group` into one, and remove them.
-    fn merge(&mut self, group: &[u32]) -> io::Result<u32> {
+    fn merge(&mut self, group: &[u32]) -> Result<u32, StorageError> {
         if let [only] = group {
             return Ok(*only);
         }
         let mut segments = Vec::with_capacity(group.len());
         for &file in group {
-            let (segment, _) = map_segment(&self.temp(file), true).map_err(io::Error::other)?;
+            let (segment, _) = map_segment(&self.temp(file), true)?;
             segments.push(segment);
         }
         let sides: Vec<(&Segment, Option<&KeepAll>)> =
