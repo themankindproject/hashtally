@@ -106,11 +106,13 @@ pub use index::segment::{Postings, Run, Segment};
 pub use search::query::Query;
 pub use search::{Bin, Candidate, NoiseStats, Scratch, SearchOptions, Survivor, vote_floor};
 #[cfg(feature = "mmap")]
+pub use storage::keys::{Key, Keys, Upsert};
+#[cfg(feature = "mmap")]
 pub use storage::manifest::{Manifest, ManifestEntry};
 #[cfg(feature = "mmap")]
 #[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
 pub use storage::replica;
 #[cfg(feature = "mmap")]
-pub use storage::store::{CatalogStore, CatalogStoreBuilder};
+pub use storage::store::{CatalogStore, CatalogStoreBuilder, MappedDir};
 #[cfg(feature = "std")]
 pub use util::par::{set_max_threads, threads as max_threads};

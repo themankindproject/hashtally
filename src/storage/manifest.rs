@@ -8,15 +8,34 @@
 //! lets the old ones go.
 //!
 //! ```text
-//! 0   "AFCM"            4   version u32 = 1
+//! 0   "AFCM"            4   version u32 = 2
 //! 8   generation u64    16  reference_count u64
 //! 24  segment_count u64 32  next_file u32
 //! 36  flags u32         (bit 0: the catalog stores references as gaps)
-//! 40  live bitmap, one bit per id, LSB first, ceil(n / 8) bytes
+//! 40  store id, 16 bytes (a u128, little-endian)
+//! 56  metadata_len u32  60  key_file_count u32
+//! 64  live bitmap, one bit per id, LSB first, ceil(n / 8) bytes
 //!     (zero-padded to 8)
 //!     segment_count entries of 40 bytes, in catalog order (largest first)
+//!     key_file_count entries of 24 bytes, in id order
+//!     metadata, metadata_len bytes (zero-padded to 8)
 //!     checksum u64
 //! ```
+//!
+//! A key file entry is the file id (`u32`), the first id it holds a
+//! record of (`u32`), its record count (`u32`), a zero word and its length
+//! in bytes (`u64`); see [`crate::storage::keys`] for the file.
+//!
+//! Format 1, which hashtally 0.1 writes, has neither the store id nor the
+//! metadata: its bitmap starts at byte 40 and its entries are followed by
+//! the checksum. This version reads both formats and writes format 2,
+//! which 0.1 refuses as an unsupported version.
+//!
+//! The store id is drawn at random when a store is created (or when a
+//! store first saves a directory of format 1), so two directories created
+//! apart never share one, and a copy of a directory keeps it. The metadata
+//! is the store's owner's: saved with the catalog, atomically, and not
+//! read by this crate.
 //!
 //! An entry is the segment's file id (`u32`), its removals (`u32`), its
 //! length in bytes (`u64`), its key count (`u64`), its posting count
@@ -35,9 +54,13 @@
 //! from the word only narrows that, so a damaged one can delay or hasten
 //! a compaction and nothing else.
 //!
-//! A flag this version does not know is refused. The checksum folds the
-//! header words (the flags with `next_file`), the bitmap bytes as little-endian
-//! 64-bit words (the last one zero-padded) and then each entry's five
+//! A flag this version does not know is refused, and so is a key file
+//! entry whose zero word is not zero. The checksum folds the header words
+//! (the flags with `next_file`), in format 2 the store id's two halves and
+//! `metadata_len | key_file_count << 32`, the bitmap bytes as little-endian
+//! 64-bit words (the last one zero-padded), each segment entry's five
+//! words and, in format 2, each key file entry's three
+//! (`file | first << 32`, the count, the length) and the metadata bytes as
 //! words, as [`Checksum`] does elsewhere.
 //!
 //! The generation rises by one with every manifest written, and a store
@@ -53,20 +76,23 @@ use core::fmt;
 use std::io::Write;
 use std::path::Path;
 
-use crate::storage::snapshot::{
-    Checksum, coding_flags, coding_of_flags, live_bitmap, live_of_bitmap, pad_len, sums_match,
-};
+use crate::storage::keys::{self, KeyFile};
+use crate::storage::snapshot::{Checksum, coding_flags, coding_of_flags, pad_len, sums_match};
 use crate::{RefCoding, SnapshotError};
 
 /// The first bytes of a manifest.
 const MAGIC: &[u8; 4] = b"AFCM";
 
 /// Bytes before the liveness bitmap.
-const HEADER: usize = 40;
+const HEADER: usize = 64;
+/// Bytes before the liveness bitmap in format 1.
+const HEADER_1: usize = 40;
 /// Bytes of one segment entry.
 const ENTRY: usize = 40;
-/// Version of the manifest format.
-const VERSION: u32 = 1;
+/// Bytes of one key file entry.
+const KEY_ENTRY: usize = 24;
+/// Version of the manifest format this crate writes; it reads 1 as well.
+pub(super) const VERSION: u32 = 2;
 /// Name of the file that names the catalog.
 pub(super) const MANIFEST: &str = "MANIFEST";
 /// Name of a manifest being written.
@@ -110,6 +136,12 @@ pub struct ManifestEntry {
 #[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
 #[derive(Clone, PartialEq, Eq)]
 pub struct Manifest {
+    /// The format of the file read, or the one to write.
+    pub(super) version: u32,
+    /// Drawn at random when the store was created; zero in format 1.
+    pub(super) store_id: u128,
+    /// The bytes the store's owner saved with the catalog.
+    pub(super) metadata: Vec<u8>,
     pub(super) generation: u64,
     pub(super) reference_count: u64,
     /// The id the next segment file gets; ids are never reused.
@@ -117,8 +149,11 @@ pub struct Manifest {
     /// How the catalog stores the references of the segments it builds
     /// and merges.
     pub(super) ref_coding: RefCoding,
-    pub(super) live: Vec<bool>,
+    /// The liveness bitmap, one bit per id, as the file holds it.
+    pub(super) live: Vec<u8>,
     pub(super) entries: Vec<ManifestEntry>,
+    /// The key files, in id order; none in format 1.
+    pub(super) key_files: Vec<KeyFile>,
 }
 
 impl Manifest {
@@ -159,6 +194,35 @@ impl Manifest {
         self.generation
     }
 
+    /// The id of the store that wrote this manifest, drawn at random when
+    /// the store was created; `None` in a manifest of format 1, which
+    /// hashtally 0.1 wrote.
+    ///
+    /// A directory created again from nothing has another id, so
+    /// `(store_id, generation)` names one save of one catalog, where the
+    /// generation alone starts over at 1. A copy of a directory
+    /// ([`replica::sync`](crate::replica::sync)) keeps the id.
+    #[must_use]
+    pub fn store_id(&self) -> Option<u128> {
+        (self.version > 1).then_some(self.store_id)
+    }
+
+    /// The bytes the store's owner saved with this catalog
+    /// ([`CatalogStore::set_metadata`](crate::CatalogStore::set_metadata)),
+    /// typically the position in its source of truth that the catalog has
+    /// caught up to. Empty when none were set, and in format 1.
+    #[must_use]
+    pub fn metadata(&self) -> &[u8] {
+        &self.metadata
+    }
+
+    /// The version of the file's format: 2 for a manifest this version
+    /// wrote, 1 for one of hashtally 0.1.
+    #[must_use]
+    pub fn format_version(&self) -> u32 {
+        self.version
+    }
+
     /// Ids assigned so far, live or not, as
     /// [`Catalog::reference_count`](crate::Catalog::reference_count) of
     /// the catalog saved.
@@ -170,14 +234,25 @@ impl Manifest {
     /// References not removed.
     #[must_use]
     pub fn live_count(&self) -> usize {
-        self.live.iter().filter(|&&live| live).count()
+        let n = self.reference_count as usize;
+        let (whole, rest) = (n / 8, n % 8);
+        let full: usize = self.live[..whole]
+            .iter()
+            .map(|b| b.count_ones() as usize)
+            .sum();
+        // Bits past the last id are not ids, whatever the file holds there.
+        let last = self
+            .live
+            .get(whole)
+            .map_or(0, |&b| (b & ((1u8 << rest) - 1)).count_ones() as usize);
+        full + last
     }
 
     /// `true` if `id` was assigned and had not been removed when the
     /// catalog was saved.
     #[must_use]
     pub fn is_live(&self, id: u32) -> bool {
-        self.live.get(id as usize).copied().unwrap_or(false)
+        u64::from(id) < self.reference_count && self.live[id as usize / 8] & (1 << (id % 8)) != 0
     }
 
     /// How the catalog stores the references of the segments it builds.
@@ -205,8 +280,14 @@ impl Manifest {
             .fold(0u64, |n, e| n.saturating_add(e.postings))
     }
 
-    /// Write the manifest.
+    /// Write the manifest, in format 2 whatever format it was read from.
     pub(super) fn write(&self, w: &mut impl Write) -> std::io::Result<()> {
+        let metadata_len = u32::try_from(self.metadata.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the metadata is longer than 4 GiB",
+            )
+        })?;
         let mut ck = Checksum::new();
         w.write_all(MAGIC)?;
         w.write_all(&VERSION.to_le_bytes())?;
@@ -223,9 +304,19 @@ impl Manifest {
         ck.word(u64::from(self.next_file) | u64::from(flags) << 32);
         w.write_all(&self.next_file.to_le_bytes())?;
         w.write_all(&flags.to_le_bytes())?;
-        let bitmap = live_bitmap(&self.live);
-        ck.words(&bitmap);
-        w.write_all(&bitmap)?;
+        let id = self.store_id.to_le_bytes();
+        let (low, high) = id.split_at(8);
+        for half in [low, high] {
+            ck.word(u64::from_le_bytes(half.try_into().expect("8 bytes")));
+        }
+        w.write_all(&id)?;
+        let key_file_count = u32::try_from(self.key_files.len()).expect("fewer key files than ids");
+        ck.word(u64::from(metadata_len) | u64::from(key_file_count) << 32);
+        w.write_all(&metadata_len.to_le_bytes())?;
+        w.write_all(&key_file_count.to_le_bytes())?;
+        let bitmap = &self.live[..(self.reference_count as usize).div_ceil(8)];
+        ck.words(bitmap);
+        w.write_all(bitmap)?;
         let pad = pad_len((HEADER + bitmap.len()) as u64);
         w.write_all(&[0u8; 8][..pad])?;
         for entry in &self.entries {
@@ -241,6 +332,18 @@ impl Manifest {
             ck.word(u64::from(entry.file));
             ck.word(u64::from(min) | u64::from(max) << 32);
         }
+        for key_file in &self.key_files {
+            for word in [key_file.file, key_file.first, key_file.count, 0] {
+                w.write_all(&word.to_le_bytes())?;
+            }
+            w.write_all(&key_file.bytes.to_le_bytes())?;
+            ck.word(u64::from(key_file.file) | u64::from(key_file.first) << 32);
+            ck.word(u64::from(key_file.count));
+            ck.word(key_file.bytes);
+        }
+        ck.words(&self.metadata);
+        w.write_all(&self.metadata)?;
+        w.write_all(&[0u8; 8][..pad_len(self.metadata.len() as u64)])?;
         w.write_all(&ck.finish().to_le_bytes())?;
         w.flush()
     }
@@ -251,12 +354,16 @@ impl fmt::Debug for Manifest {
     /// per id.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Manifest")
+            .field("format_version", &self.version)
+            .field("store_id", &self.store_id().map(|id| format!("{id:032x}")))
+            .field("metadata_len", &self.metadata.len())
             .field("generation", &self.generation)
             .field("reference_count", &self.reference_count)
             .field("live_count", &self.live_count())
             .field("next_file", &self.next_file)
             .field("ref_coding", &self.ref_coding)
             .field("entries", &self.entries)
+            .field("key_files", &self.key_files.len())
             .finish_non_exhaustive()
     }
 }
@@ -306,17 +413,23 @@ pub(super) fn temp_name(file: u32) -> String {
 
 /// The id of the segment file called `name`, if that is a segment's name.
 pub(super) fn segment_id(name: &str) -> Option<u32> {
-    file_id(name, ".afs")
+    file_id(name, "seg-", ".afs")
+}
+
+/// The id of the segment or key file called `name`, if it is either: a
+/// file a manifest names.
+pub(super) fn named_id(name: &str) -> Option<u32> {
+    segment_id(name).or_else(|| file_id(name, "keys-", ".afk"))
 }
 
 /// Whether `name` is the name of a file being written.
 pub(super) fn is_temp(name: &str) -> bool {
-    name == MANIFEST_TEMP || file_id(name, ".tmp").is_some()
+    name == MANIFEST_TEMP || file_id(name, "seg-", ".tmp").is_some()
 }
 
-/// The id in `seg-<8 hex><suffix>`, as [`segment_name`] spells it.
-fn file_id(name: &str, suffix: &str) -> Option<u32> {
-    let digits = name.strip_prefix("seg-")?.strip_suffix(suffix)?;
+/// The id in `<prefix><8 hex><suffix>`, as [`segment_name`] spells it.
+fn file_id(name: &str, prefix: &str, suffix: &str) -> Option<u32> {
+    let digits = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
     let spelled = digits.len() == 8
         && digits
             .bytes()
@@ -337,13 +450,21 @@ pub(super) fn generation(head: &[u8; GENERATION_END]) -> Option<u64> {
 /// id and never reuses one, so an id at or past the next is not one of its
 /// own, and one file named twice would be mapped twice and its postings
 /// counted twice.
-fn check_files(entries: &[ManifestEntry], next_file: u32) -> Result<(), SnapshotError> {
-    if entries.iter().any(|e| e.file >= next_file) {
+fn check_files(
+    entries: &[ManifestEntry],
+    key_files: &[KeyFile],
+    next_file: u32,
+) -> Result<(), SnapshotError> {
+    let mut files: Vec<u32> = entries
+        .iter()
+        .map(|e| e.file)
+        .chain(key_files.iter().map(|k| k.file))
+        .collect();
+    if files.iter().any(|&file| file >= next_file) {
         return Err(SnapshotError::Corrupt(
             "a segment file id at or past the next one",
         ));
     }
-    let mut files: Vec<u32> = entries.iter().map(|e| e.file).collect();
     files.sort_unstable();
     if files.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(SnapshotError::Corrupt("a segment file named twice"));
@@ -354,53 +475,181 @@ fn check_files(entries: &[ManifestEntry], next_file: u32) -> Result<(), Snapshot
 /// A manifest as its file holds it, every check made: the liveness table
 /// is still the file's bitmap, a bit per id.
 struct Checked<'a> {
+    version: u32,
+    store_id: u128,
+    metadata: &'a [u8],
     generation: u64,
     reference_count: u64,
     next_file: u32,
     ref_coding: RefCoding,
     bitmap: &'a [u8],
     entries: Vec<ManifestEntry>,
+    key_files: Vec<KeyFile>,
 }
 
 /// Read a manifest from `bytes`, the whole file's contents.
 pub(super) fn read(bytes: &[u8]) -> Result<Manifest, SnapshotError> {
     let Checked {
+        version,
+        store_id,
+        metadata,
         generation,
         reference_count,
         next_file,
         ref_coding,
         bitmap,
         entries,
+        key_files,
     } = check(bytes)?;
     Ok(Manifest {
+        version,
+        store_id,
+        metadata: metadata.to_vec(),
         generation,
         reference_count,
         next_file,
         ref_coding,
-        live: live_of_bitmap(bitmap, reference_count as usize),
+        live: bitmap.to_vec(),
         entries,
+        key_files,
     })
 }
 
-/// The generation and the segments of the manifest in `bytes`, with every
-/// check of [`read`] and without its liveness table: a byte per id, which
-/// a copy of the directory has no use for.
-pub(super) fn read_segments(bytes: &[u8]) -> Result<(u64, Vec<ManifestEntry>), SnapshotError> {
+/// What a copy of a directory needs of its manifest: the generation, the
+/// store id ([`Manifest::store_id`]) and the files.
+pub(super) struct Segments {
+    pub(super) generation: u64,
+    pub(super) store_id: Option<u128>,
+    pub(super) entries: Vec<ManifestEntry>,
+    pub(super) key_files: Vec<KeyFile>,
+}
+
+/// The segments of the manifest in `bytes`, with every check of [`read`]
+/// and without copying its liveness bitmap or its metadata, which a copy
+/// of the directory has no use for.
+pub(super) fn read_segments(bytes: &[u8]) -> Result<Segments, SnapshotError> {
     let checked = check(bytes)?;
-    Ok((checked.generation, checked.entries))
+    Ok(Segments {
+        generation: checked.generation,
+        store_id: (checked.version > 1).then_some(checked.store_id),
+        entries: checked.entries,
+        key_files: checked.key_files,
+    })
+}
+
+/// The store id, the metadata length and the key file count of a format 2
+/// header `head`, folded into `ck`.
+fn read_extension(head: &[u8], ck: &mut Checksum) -> (u128, usize, usize) {
+    let id: [u8; 16] = head[40..56].try_into().expect("16 bytes");
+    let metadata_len = u32::from_le_bytes(head[56..60].try_into().expect("4 bytes"));
+    let key_file_count = u32::from_le_bytes(head[60..64].try_into().expect("4 bytes"));
+    let (low, high) = id.split_at(8);
+    for half in [low, high] {
+        ck.word(u64::from_le_bytes(half.try_into().expect("8 bytes")));
+    }
+    ck.word(u64::from(metadata_len) | u64::from(key_file_count) << 32);
+    (
+        u128::from_le_bytes(id),
+        metadata_len as usize,
+        key_file_count as usize,
+    )
+}
+
+/// Read the key file entries in `body`, fold them into `ck` and check
+/// them: in id order, each within the id space, none overlapping another
+/// and each of the length its count gives.
+fn read_key_files(
+    body: &[u8],
+    reference_count: u64,
+    ck: &mut Checksum,
+) -> Result<Vec<KeyFile>, SnapshotError> {
+    let mut key_files: Vec<KeyFile> = Vec::with_capacity(body.len() / KEY_ENTRY);
+    for entry in body.as_chunks::<KEY_ENTRY>().0 {
+        let word = |at: usize| u32::from_le_bytes(entry[at..at + 4].try_into().expect("4 bytes"));
+        let (file, first, count) = (word(0), word(4), word(8));
+        let bytes = u64::from_le_bytes(entry[16..24].try_into().expect("8 bytes"));
+        ck.word(u64::from(file) | u64::from(first) << 32);
+        ck.word(u64::from(count));
+        ck.word(bytes);
+        if word(12) != 0 {
+            return Err(SnapshotError::Corrupt(
+                "a key file entry's zero word is not zero",
+            ));
+        }
+        let key_file = KeyFile {
+            file,
+            first,
+            count,
+            bytes,
+        };
+        let after = key_files.last().map_or(0, KeyFile::end);
+        if count == 0
+            || bytes != keys::file_len(count)
+            || u64::from(first) < after
+            || key_file.end() > reference_count
+        {
+            return Err(SnapshotError::Corrupt(
+                "a key file entry out of order or outside the id space",
+            ));
+        }
+        key_files.push(key_file);
+    }
+    Ok(key_files)
+}
+
+/// Read one segment entry, fold it into `ck` and check it against the id
+/// space.
+fn read_entry(
+    entry: &[u8; ENTRY],
+    reference_count: u64,
+    ck: &mut Checksum,
+) -> Result<ManifestEntry, SnapshotError> {
+    let word = |at: usize| u64::from_le_bytes(entry[at..at + 8].try_into().expect("8 bytes"));
+    let file = u32::from_le_bytes(entry[0..4].try_into().expect("4 bytes"));
+    let removals = u32::from_le_bytes(entry[4..8].try_into().expect("4 bytes"));
+    let (bytes, keys, postings) = (word(8), word(16), word(24));
+    let min = u32::from_le_bytes(entry[32..36].try_into().expect("4 bytes"));
+    let max = u32::from_le_bytes(entry[36..40].try_into().expect("4 bytes"));
+    ck.word(bytes);
+    ck.word(keys);
+    ck.word(postings);
+    ck.word(u64::from(file));
+    ck.word(u64::from(min) | u64::from(max) << 32);
+    if postings == 0 && (min != 0 || max != 0) {
+        return Err(SnapshotError::Corrupt("a reference range without postings"));
+    }
+    if postings > 0 && min > max {
+        return Err(SnapshotError::Corrupt("an inverted reference range"));
+    }
+    if postings > 0 && u64::from(max) >= reference_count {
+        return Err(SnapshotError::Corrupt(
+            "a segment references an id outside the id space",
+        ));
+    }
+    Ok(ManifestEntry {
+        file,
+        bytes,
+        keys,
+        postings,
+        ids: (postings > 0).then_some((min, max)),
+        removals,
+    })
 }
 
 /// Check a manifest in `bytes`, the whole file's contents, and take it
 /// apart.
 fn check(bytes: &[u8]) -> Result<Checked<'_>, SnapshotError> {
-    let head = bytes.get(..HEADER).ok_or(SnapshotError::Truncated)?;
-    if head[..4] != *MAGIC {
+    let start = bytes.get(..8).ok_or(SnapshotError::Truncated)?;
+    if start[..4] != *MAGIC {
         return Err(SnapshotError::BadMagic);
     }
-    let version = u32::from_le_bytes(head[4..8].try_into().expect("4 bytes"));
-    if version != VERSION {
-        return Err(SnapshotError::UnsupportedVersion(version));
-    }
+    let version = u32::from_le_bytes(start[4..8].try_into().expect("4 bytes"));
+    let header = match version {
+        1 => HEADER_1,
+        VERSION => HEADER,
+        _ => return Err(SnapshotError::UnsupportedVersion(version)),
+    };
+    let head = bytes.get(..header).ok_or(SnapshotError::Truncated)?;
     let mut words = head[8..32].as_chunks::<8>().0.iter();
     let mut next_word = || words.next().map(|&w| u64::from_le_bytes(w));
     let generation = next_word().ok_or(SnapshotError::Truncated)?;
@@ -425,88 +674,88 @@ fn check(bytes: &[u8]) -> Result<Checked<'_>, SnapshotError> {
     ] {
         ck.word(word);
     }
+    let (store_id, metadata_len, key_file_count) = if version == 1 {
+        (0, 0, 0)
+    } else {
+        read_extension(head, &mut ck)
+    };
     let n_refs = reference_count as usize;
     let bitmap_len = n_refs.div_ceil(8);
     let bitmap = bytes
-        .get(HEADER..HEADER + bitmap_len)
+        .get(header..header + bitmap_len)
         .ok_or(SnapshotError::Truncated)?;
     ck.words(bitmap);
-    let after = HEADER + bitmap_len + pad_len((HEADER + bitmap_len) as u64);
-    let entries_len = (n_segments as usize)
-        .checked_mul(ENTRY)
-        .ok_or(SnapshotError::Corrupt(
-            "the segment count exceeds the address space",
-        ))?;
-    let end = after
-        .checked_add(entries_len)
-        .ok_or(SnapshotError::Corrupt(
-            "the segment count exceeds the address space",
-        ))?;
-    let body = bytes.get(after..end).ok_or(SnapshotError::Truncated)?;
-    let mut entries = Vec::with_capacity(n_segments as usize);
-    for entry in body.as_chunks::<ENTRY>().0 {
-        let word = |at: usize| u64::from_le_bytes(entry[at..at + 8].try_into().expect("8 bytes"));
-        let file = u32::from_le_bytes(entry[0..4].try_into().expect("4 bytes"));
-        let removals = u32::from_le_bytes(entry[4..8].try_into().expect("4 bytes"));
-        let (bytes, keys, postings) = (word(8), word(16), word(24));
-        let min = u32::from_le_bytes(entry[32..36].try_into().expect("4 bytes"));
-        let max = u32::from_le_bytes(entry[36..40].try_into().expect("4 bytes"));
-        ck.word(bytes);
-        ck.word(keys);
-        ck.word(postings);
-        ck.word(u64::from(file));
-        ck.word(u64::from(min) | u64::from(max) << 32);
-        if postings == 0 && (min != 0 || max != 0) {
-            return Err(SnapshotError::Corrupt("a reference range without postings"));
-        }
-        if postings > 0 && min > max {
-            return Err(SnapshotError::Corrupt("an inverted reference range"));
-        }
-        if postings > 0 && u64::from(max) >= reference_count {
-            return Err(SnapshotError::Corrupt(
-                "a segment references an id outside the id space",
-            ));
-        }
-        entries.push(ManifestEntry {
-            file,
-            bytes,
-            keys,
-            postings,
-            ids: (postings > 0).then_some((min, max)),
-            removals,
-        });
-    }
-    let stored = bytes.get(end..end + 8).ok_or(SnapshotError::Truncated)?;
+    let after = header + bitmap_len + pad_len((header + bitmap_len) as u64);
+    let (body, end) = section(bytes, after, n_segments as usize, ENTRY)?;
+    let entries = body
+        .as_chunks::<ENTRY>()
+        .0
+        .iter()
+        .map(|entry| read_entry(entry, reference_count, &mut ck))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (body, end) = section(bytes, end, key_file_count, KEY_ENTRY)?;
+    let key_files = read_key_files(body, reference_count, &mut ck)?;
+    let (metadata, metadata_end) = section(bytes, end, metadata_len, 1)?;
+    ck.words(metadata);
+    let end = metadata_end + pad_len(metadata_len as u64);
+    let stored = bytes
+        .get(end..end.saturating_add(8))
+        .ok_or(SnapshotError::Truncated)?;
     if !sums_match(
         &u64::from_le_bytes(stored.try_into().expect("8 bytes")),
         &ck.finish(),
     ) {
         return Err(SnapshotError::Checksum);
     }
-    check_files(&entries, next_file)?;
+    check_files(&entries, &key_files, next_file)?;
     Ok(Checked {
+        version,
+        store_id,
+        metadata,
         generation,
         reference_count,
         next_file,
         ref_coding,
         bitmap,
         entries,
+        key_files,
     })
+}
+
+/// The `count` items of `size` bytes each from `start` on, and where they
+/// end.
+fn section(
+    bytes: &[u8],
+    start: usize,
+    count: usize,
+    size: usize,
+) -> Result<(&[u8], usize), SnapshotError> {
+    let end = count
+        .checked_mul(size)
+        .and_then(|len| start.checked_add(len))
+        .ok_or(SnapshotError::Corrupt("a count exceeds the address space"))?;
+    let body = bytes.get(start..end).ok_or(SnapshotError::Truncated)?;
+    Ok((body, end))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::snapshot::live_bitmap;
 
     fn sample() -> Manifest {
         let mut live = alloc::vec![true; 5];
         live[2] = false;
         Manifest {
+            version: VERSION,
+            store_id: 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+            metadata: b"lsn 0/16B3748".to_vec(),
             generation: 7,
             reference_count: 5,
             next_file: 9,
             ref_coding: RefCoding::Gaps,
-            live,
+            live: live_bitmap(&live),
+            key_files: alloc::vec![KeyFile::new(2, 1, 3)],
             entries: alloc::vec![
                 ManifestEntry {
                     file: 3,
@@ -549,8 +798,15 @@ mod tests {
         assert_eq!(e.references(), Some((0, 4)));
         assert_eq!(m.entries()[1].references(), None);
         assert_eq!(Manifest::FILE_NAME, "MANIFEST");
+        assert_eq!(m.format_version(), 2);
+        assert_eq!(
+            m.store_id(),
+            Some(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210)
+        );
+        assert_eq!(m.metadata(), b"lsn 0/16B3748");
         let debug = alloc::format!("{m:?}");
         assert!(debug.contains("live_count: 4") && !debug.contains("true"));
+        assert!(debug.contains("0123456789abcdeffedcba9876543210"));
     }
 
     #[test]
@@ -558,7 +814,91 @@ mod tests {
         let mut bytes = Vec::new();
         sample().write(&mut bytes).unwrap();
         assert_eq!(read(&bytes).unwrap(), sample());
-        assert_eq!(bytes.len(), HEADER + 1 + 7 + 2 * ENTRY + 8);
+        assert_eq!(bytes.len(), HEADER + 1 + 7 + 2 * ENTRY + KEY_ENTRY + 16 + 8);
+        // Metadata of every length up to a word and past it, and none.
+        for len in [0, 1, 7, 8, 9, 1_000] {
+            let mut m = sample();
+            m.metadata = (0..len).map(|i| i as u8 ^ 0x5a).collect();
+            let mut bytes = Vec::new();
+            m.write(&mut bytes).unwrap();
+            assert_eq!(read(&bytes).unwrap(), m, "{len} bytes");
+            assert_eq!(bytes.len() % 8, 0, "{len} bytes");
+        }
+    }
+
+    /// A manifest of hashtally 0.1, format 1: no store id, no metadata.
+    #[test]
+    fn reads_format_1() {
+        let bytes = include_bytes!("../../tests/data/v1/store/MANIFEST");
+        let m = Manifest::from_bytes(bytes).unwrap();
+        assert_eq!(m.format_version(), 1);
+        assert_eq!(m.store_id(), None);
+        assert_eq!(m.metadata(), b"");
+        assert_eq!(
+            (m.generation(), m.reference_count(), m.live_count()),
+            (3, 34, 31)
+        );
+        assert!(!m.is_live(2) && m.is_live(3) && !m.is_live(34));
+        // Rewritten, it is format 2 and reads the same apart from the id.
+        let mut rewritten = Vec::new();
+        m.write(&mut rewritten).unwrap();
+        let back = Manifest::from_bytes(&rewritten).unwrap();
+        assert_eq!(back.format_version(), 2);
+        assert_eq!(back.store_id(), Some(0));
+        assert_eq!((back.live, back.entries), (m.live, m.entries));
+        assert_eq!(back.key_files.len(), 0);
+    }
+
+    #[test]
+    fn refuses_damaged_metadata_and_key_files() {
+        let mut bytes = Vec::new();
+        sample().write(&mut bytes).unwrap();
+        let metadata_at = bytes.len() - 8 - 16;
+        let key_file_at = metadata_at - KEY_ENTRY;
+        // The checks of an entry run as it is read, before the checksum:
+        // flipped here, its file id and first id still pass them.
+        for at in [41, metadata_at + 3, key_file_at, key_file_at + 4] {
+            let mut flipped = bytes.clone();
+            flipped[at] ^= 1;
+            assert!(
+                matches!(read(&flipped), Err(SnapshotError::Checksum)),
+                "byte {at}"
+            );
+        }
+        let mut longer = bytes.clone();
+        longer[56] = 200;
+        assert!(matches!(read(&longer), Err(SnapshotError::Truncated)));
+        let mut zero_word = bytes;
+        zero_word[key_file_at + 12] = 1;
+        assert!(
+            matches!(read(&zero_word), Err(SnapshotError::Corrupt(m)) if m.contains("zero word"))
+        );
+        // Key files out of order, past the id space, of the wrong length,
+        // or sharing an id with a segment.
+        for key_files in [
+            alloc::vec![KeyFile::new(2, 1, 3), KeyFile::new(4, 3, 1)],
+            alloc::vec![KeyFile::new(2, 3, 3)],
+            alloc::vec![KeyFile {
+                bytes: 7,
+                ..KeyFile::new(2, 1, 3)
+            }],
+            alloc::vec![KeyFile::new(2, 1, 0)],
+        ] {
+            let mut m = sample();
+            m.key_files = key_files;
+            let mut bytes = Vec::new();
+            m.write(&mut bytes).unwrap();
+            assert!(
+                matches!(read(&bytes), Err(SnapshotError::Corrupt(m)) if m.contains("key file")),
+                "{:?}",
+                read(&bytes)
+            );
+        }
+        let mut m = sample();
+        m.key_files = alloc::vec![KeyFile::new(3, 1, 3)];
+        let mut bytes = Vec::new();
+        m.write(&mut bytes).unwrap();
+        assert!(matches!(read(&bytes), Err(SnapshotError::Corrupt(m)) if m.contains("twice")));
     }
 
     #[test]
@@ -578,10 +918,10 @@ mod tests {
         bad_magic[0] = b'X';
         assert!(matches!(read(&bad_magic), Err(SnapshotError::BadMagic)));
         let mut later = bytes;
-        later[4] = 2;
+        later[4] = 3;
         assert!(matches!(
             read(&later),
-            Err(SnapshotError::UnsupportedVersion(2))
+            Err(SnapshotError::UnsupportedVersion(3))
         ));
         // A flag this version does not know.
         let mut flagged = sample();
@@ -636,6 +976,9 @@ mod tests {
         assert_eq!(segment_name(0x2a), "seg-0000002a.afs");
         assert_eq!(temp_name(0x2a), "seg-0000002a.tmp");
         for id in [0, 0x2a, u32::MAX] {
+            assert_eq!(named_id(&keys::key_file_name(id)), Some(id));
+            assert_eq!(segment_id(&keys::key_file_name(id)), None);
+            assert_eq!(named_id(&segment_name(id)), Some(id));
             assert_eq!(segment_id(&segment_name(id)), Some(id));
             assert_eq!(segment_id(&temp_name(id)), None);
             assert!(is_temp(&temp_name(id)));

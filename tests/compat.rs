@@ -1,6 +1,8 @@
 //! Files written by hashtally 0.1, kept in `tests/data/v1`: every later
-//! version must read them, find in them what 0.1 put there, and (until the
-//! format version changes) write the same bytes for the same catalog.
+//! version must read them and find in them what 0.1 put there. Snapshots
+//! and segment files are still written byte for byte as 0.1 wrote them;
+//! manifests are written in format 2, which holds what format 1 did and
+//! more.
 //!
 //! The catalog in the files is `fixture()`'s. To add the files of a new
 //! format version, write them into a directory of their own and keep the
@@ -132,7 +134,7 @@ fn a_segment_snapshot_of_0_1_reads() {
 #[cfg(feature = "mmap")]
 mod directory {
     use super::*;
-    use hashtally::{CatalogStore, Manifest, replica};
+    use hashtally::{CatalogStore, Manifest, MappedDir, replica};
 
     struct TempDir(PathBuf);
 
@@ -206,18 +208,35 @@ mod directory {
         let synced = replica::sync(&dir, &copy).unwrap();
         assert_eq!(synced.generation, 3);
         assert_eq!(content(&Catalog::map_dir(&copy).unwrap()), want);
+        assert_eq!(synced.store_id, None, "format 1 has no store id");
         let mut store = CatalogStore::open(&copy).unwrap();
         assert_eq!(content(store.catalog()), want);
+        assert_eq!(store.metadata(), b"");
+        assert_eq!(store.generation(), Some(3));
         assert_eq!(store.add(rows(99)).unwrap(), 34);
         store.compact().unwrap();
+        store.set_metadata(*b"after 0.1");
         store.save().unwrap();
+        let id = store.store_id();
         drop(store);
-        let reopened = Catalog::map_dir(&copy).unwrap();
+        // Its first save writes format 2, with the id the store drew.
+        let MappedDir {
+            catalog: reopened,
+            manifest,
+            ..
+        } = MappedDir::map(&copy).unwrap();
         assert_eq!(reopened.live_count(), 32);
+        assert_eq!(manifest.format_version(), 2);
+        assert_eq!(manifest.store_id(), Some(id));
+        assert_eq!(manifest.metadata(), b"after 0.1");
+        assert_eq!(manifest.generation(), 4);
+        assert_eq!(CatalogStore::open(&copy).unwrap().store_id(), id);
     }
 
+    /// The same calls write the same segment files as in 0.1, and a
+    /// manifest of format 2 that holds what 0.1's did.
     #[test]
-    fn a_store_writes_the_files_it_wrote_in_0_1() {
+    fn a_store_writes_the_catalog_it_wrote_in_0_1() {
         let scratch = TempDir::new("write");
         let dir = scratch.0.join("store");
         write_store(&dir);
@@ -225,7 +244,22 @@ mod directory {
         let names = |f: &[(String, Vec<u8>)]| f.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
         assert_eq!(names(&got), names(&want));
         for ((name, got), (_, want)) in got.iter().zip(&want) {
-            assert!(got == want, "{name}: the bytes written changed");
+            if name != Manifest::FILE_NAME {
+                assert!(got == want, "{name}: the bytes written changed");
+            }
+        }
+        let (got, want) = (
+            Manifest::read(&dir).unwrap(),
+            Manifest::read(data("store")).unwrap(),
+        );
+        assert_eq!((got.format_version(), want.format_version()), (2, 1));
+        assert!(got.store_id().is_some() && got.metadata().is_empty());
+        assert_eq!(got.generation(), want.generation());
+        assert_eq!(got.reference_count(), want.reference_count());
+        assert_eq!(got.ref_coding(), want.ref_coding());
+        assert_eq!(got.entries(), want.entries());
+        for id in 0..=want.reference_count() as u32 {
+            assert_eq!(got.is_live(id), want.is_live(id), "id {id}");
         }
     }
 }

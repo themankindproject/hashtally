@@ -31,11 +31,12 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::SnapshotError;
+use crate::storage::keys::{self, KeyFile, Keys};
 use crate::storage::manifest::{self, MANIFEST, MANIFEST_TEMP, ManifestEntry};
-use crate::storage::snapshot::{FOOTER, map_segment};
+use crate::storage::snapshot::{FOOTER, live_of_bitmap, map_segment};
 use crate::storage::store::{
-    Attempt, attempt, exhausted, levels_to_make, lock_catalog, lock_dir, sweep, sync_dir,
-    sync_file, sync_parents,
+    Attempt, attempt, exhausted, levels_to_make, lock_catalog, lock_dir, named_files, sweep,
+    sync_dir, sync_file, sync_parents,
 };
 
 /// Times a sync starts over because a segment file the source's manifest
@@ -49,6 +50,11 @@ const RETRIES: usize = 8;
 pub struct Synced {
     /// The generation of the manifest the replica now holds, the source's.
     pub generation: u64,
+    /// The store id of that manifest ([`Manifest::store_id`](crate::Manifest::store_id)),
+    /// `None` for a source of hashtally 0.1. A different id than at the
+    /// last sync means the source's catalog was created again from
+    /// nothing, and the generation started over with it.
+    pub store_id: Option<u128>,
     /// Segment files copied; the others were in the replica already.
     pub files_copied: usize,
     /// Bytes of the segment files copied.
@@ -116,20 +122,37 @@ pub fn sync(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<Synced, Snap
         let bytes = fs::read(src.join(MANIFEST))?;
         // Without the liveness table, a byte per id that a copy never
         // looks at.
-        let (generation, entries) = manifest::read_segments(&bytes)?;
-        let (files_copied, bytes_copied) = match copy_segments(src, dst, &entries)? {
+        let manifest::Segments {
+            generation,
+            store_id,
+            entries,
+            key_files,
+        } = manifest::read_segments(&bytes)?;
+        let named: alloc::vec::Vec<Named<'_>> = entries
+            .iter()
+            .map(Named::Segment)
+            .chain(key_files.iter().map(Named::Keys))
+            .collect();
+        let (files_copied, bytes_copied) = match copy_segments(src, dst, &named)? {
             Ok(copied) => copied,
             Err(e) => {
                 gone = Some(e);
                 continue;
             }
         };
-        // The renames of the segment files are made durable before a
-        // manifest names them.
+        // The renames of the files are made durable before a manifest
+        // names them.
         sync_dir(dst)?;
+        // Each key file was checked on its own; a new manifest is also
+        // checked against them, as a load does, so that a sync never leaves
+        // a replica that does not open.
+        if !key_files.is_empty() && !holds_manifest(dst, &bytes)? {
+            check_keys(dst, &bytes)?;
+        }
         let manifest_replaced = put_manifest(dst, &bytes, made)?;
         return Ok(Synced {
             generation,
+            store_id,
             files_copied,
             bytes_copied,
             manifest_replaced,
@@ -167,43 +190,119 @@ pub fn prune(dir: impl AsRef<Path>) -> Result<usize, SnapshotError> {
     let dir = dir.as_ref();
     // A directory that is no catalog is not given a lock file either.
     let _lock = lock_catalog(dir)?;
-    let (_, entries) = manifest::read_segments(&fs::read(dir.join(MANIFEST))?)?;
-    let keep: alloc::vec::Vec<u32> = entries.iter().map(|e| e.file).collect();
+    let segments = manifest::read_segments(&fs::read(dir.join(MANIFEST))?)?;
+    let keep = named_files(&segments.entries, &segments.key_files);
     Ok(sweep(dir, &keep))
 }
 
-/// Copy into `dst` every segment file of `entries`, a manifest's, that
-/// `dst` lacks, and return how many files and bytes were copied.
-/// `Ok(Err(_))` when a source file is gone: the source's writer saved
-/// after its manifest was read.
+/// Whether `dst`'s manifest is `bytes` already.
+fn holds_manifest(dst: &Path, bytes: &[u8]) -> io::Result<bool> {
+    match fs::read(dst.join(MANIFEST)) {
+        Ok(held) => Ok(held == bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Check the key files in `dst` against the manifest `bytes` as a load
+/// does: one live reference per key, the one of its latest record.
+fn check_keys(dst: &Path, bytes: &[u8]) -> Result<(), SnapshotError> {
+    let manifest = manifest::read(bytes)?;
+    let live = live_of_bitmap(&manifest.live, manifest.reference_count as usize);
+    let mut files = alloc::vec::Vec::with_capacity(manifest.key_files.len());
+    for key_file in &manifest.key_files {
+        let held = fs::read(dst.join(key_file.file_name()))?;
+        files.push((key_file.first, keys::read(&held, key_file)?));
+    }
+    Keys::from_files(files, &live).map(drop)
+}
+
+/// A file a manifest names, which a copy is checked against.
+#[derive(Clone, Copy)]
+enum Named<'a> {
+    Segment(&'a ManifestEntry),
+    Keys(&'a KeyFile),
+}
+
+impl Named<'_> {
+    fn file(self) -> u32 {
+        match self {
+            Named::Segment(entry) => entry.file,
+            Named::Keys(key_file) => key_file.file,
+        }
+    }
+
+    fn name(self) -> alloc::string::String {
+        match self {
+            Named::Segment(entry) => entry.file_name(),
+            Named::Keys(key_file) => key_file.file_name(),
+        }
+    }
+
+    /// The length the manifest declares.
+    fn bytes(self) -> u64 {
+        match self {
+            Named::Segment(entry) => entry.bytes,
+            Named::Keys(key_file) => key_file.bytes,
+        }
+    }
+
+    /// Check the copy at `path` fully and against the manifest's entry.
+    /// A segment is mapped and dropped again: Windows refuses to rename a
+    /// mapped file.
+    fn check(self, path: &Path) -> Result<(), SnapshotError> {
+        match self {
+            Named::Segment(entry) => {
+                let (segment, ids) = map_segment(path, false)?;
+                let fits = segment.key_count() as u64 == entry.keys
+                    && segment.len() as u64 == entry.postings
+                    && ids == entry.ids;
+                if !fits {
+                    return Err(SnapshotError::Corrupt(
+                        "a segment does not match its manifest entry",
+                    ));
+                }
+                Ok(())
+            }
+            Named::Keys(key_file) => keys::read(&fs::read(path)?, key_file).map(drop),
+        }
+    }
+}
+
+/// Copy into `dst` every file of `named`, a manifest's segment and key
+/// files, that `dst` lacks, and return how many files and bytes were
+/// copied. `Ok(Err(_))` when a source file is gone: the source's writer
+/// saved after its manifest was read.
 fn copy_segments(
     src: &Path,
     dst: &Path,
-    entries: &[ManifestEntry],
+    named: &[Named<'_>],
 ) -> Result<Attempt<(usize, u64)>, SnapshotError> {
     let (mut files, mut bytes) = (0, 0);
     let mut manifest_removed = false;
-    for entry in entries {
-        let name = entry.file_name();
+    for &entry in named {
+        let name = entry.name();
         let from = src.join(&name);
         // The length first: a file that is not the one its entry describes
         // is not copied whole to find that out.
         match attempt(fs::metadata(&from))? {
             Err(gone) => return Ok(Err(gone)),
-            Ok(meta) if meta.len() == entry.bytes => {}
+            Ok(meta) if meta.len() == entry.bytes() => {}
             Ok(_) => {
                 return Err(SnapshotError::Corrupt(
                     "a segment file is not the length its manifest entry declares",
                 ));
             }
         }
-        let source_tail = match attempt(tail(&from, entry.bytes))? {
+        let source_tail = match attempt(tail(&from, entry.bytes()))? {
             Ok(tail) => tail,
             Err(gone) => return Ok(Err(gone)),
         };
         let to = dst.join(&name);
         let held = match fs::metadata(&to) {
-            Ok(meta) => Some(meta.len() == entry.bytes && tail(&to, entry.bytes)? == source_tail),
+            Ok(meta) => {
+                Some(meta.len() == entry.bytes() && tail(&to, entry.bytes())? == source_tail)
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
@@ -222,42 +321,32 @@ fn copy_segments(
             return Ok(Err(gone));
         }
         files += 1;
-        bytes += entry.bytes;
+        bytes += entry.bytes();
     }
     Ok(Ok((files, bytes)))
 }
 
-/// Copy the segment file `from` to `dst` under a temporary name, check it
-/// fully and against `entry`, and rename it to `name`. `Ok(Err(_))` when
-/// the source file is gone.
+/// Copy the file `from` to `dst` under a temporary name, check it fully
+/// and against `entry`, and rename it to `name`. `Ok(Err(_))` when the
+/// source file is gone.
 fn copy_segment(
     from: &Path,
     dst: &Path,
     name: &str,
-    entry: &ManifestEntry,
+    entry: Named<'_>,
 ) -> Result<Attempt<()>, SnapshotError> {
-    let temp = dst.join(manifest::temp_name(entry.file));
+    let temp = dst.join(manifest::temp_name(entry.file()));
     let checked = (|| {
         let copied = match attempt(copy_synced(from, &temp))? {
             Ok(copied) => copied,
             Err(gone) => return Ok(Err(gone)),
         };
-        if copied != entry.bytes {
+        if copied != entry.bytes() {
             return Err(SnapshotError::Corrupt(
                 "a segment file is not the length its manifest entry declares",
             ));
         }
-        // The mapping goes before the rename, which Windows refuses while
-        // a file is mapped.
-        let (segment, ids) = map_segment(&temp, false)?;
-        let fits = segment.key_count() as u64 == entry.keys
-            && segment.len() as u64 == entry.postings
-            && ids == entry.ids;
-        if !fits {
-            return Err(SnapshotError::Corrupt(
-                "a segment does not match its manifest entry",
-            ));
-        }
+        entry.check(&temp)?;
         Ok(Ok(()))
     })();
     let renamed = match checked {
@@ -439,8 +528,10 @@ mod tests {
         let batch: Vec<_> = (0..6).map(|_| rows(&mut rng)).collect();
         store.add_many(batch).expect("a batch");
         store.save().expect("a save");
+        let first_id = store.store_id();
         drop(store);
-        sync(&src, &dst).expect("a sync");
+        let first = sync(&src, &dst).expect("a sync");
+        assert_eq!(first.store_id, Some(first_id));
         let old = segment_files(&dst);
 
         fs::remove_dir_all(&src).expect("the source gone");
@@ -452,8 +543,48 @@ mod tests {
         let synced = sync(&src, &dst).expect("a sync");
         assert_eq!(synced.files_copied, old.len());
         assert!(synced.manifest_replaced);
+        // The generation started over; the store id says why.
+        assert_eq!(synced.generation, first.generation);
+        assert_eq!(synced.store_id, Some(store.store_id()));
+        assert_ne!(synced.store_id, first.store_id);
         let mapped = Catalog::map_dir(&dst).expect("the replica");
         assert_eq!(state(&mapped), state(store.catalog()));
+    }
+
+    /// A source manifest whose liveness contradicts its key files (a
+    /// replaced reference marked live again) is refused before it is
+    /// written, so the replica keeps a catalog that opens.
+    #[test]
+    fn refuses_keys_that_contradict_the_manifest() {
+        let mut rng = Rng(0x4B45_5953_0006);
+        let (_scratch, src, dst) = dirs("replica-keys");
+        let mut store = CatalogStore::create(&src).expect("a store");
+        let key = [7u8; 16];
+        store.upsert(key, 1, rows(&mut rng)).expect("an upsert");
+        store.save().expect("a save");
+        sync(&src, &dst).expect("a sync");
+        let before = std::fs::read(dst.join(MANIFEST)).expect("the replica's manifest");
+        let crate::Upsert::Replaced { old, .. } =
+            store.upsert(key, 2, rows(&mut rng)).expect("an upsert")
+        else {
+            panic!("the key is replaced");
+        };
+        store.save().expect("a save");
+        drop(store);
+
+        // The replaced reference live again, under a valid checksum.
+        let mut manifest = Manifest::read(&src).expect("the manifest");
+        manifest.live[old as usize / 8] |= 1 << (old % 8);
+        let mut bytes = Vec::new();
+        manifest.write(&mut bytes).expect("a manifest");
+        std::fs::write(src.join(MANIFEST), bytes).expect("the manifest is replaced");
+        let err = sync(&src, &dst).expect_err("the sync refuses");
+        assert!(matches!(err, SnapshotError::Corrupt(m) if m.contains("later record")));
+        assert_eq!(
+            std::fs::read(dst.join(MANIFEST)).expect("the replica's manifest"),
+            before
+        );
+        crate::MappedDir::map_trusted(&dst).expect("the replica opens");
     }
 
     /// A damaged segment file of the source is refused before it gets its

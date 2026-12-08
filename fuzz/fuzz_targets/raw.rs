@@ -22,7 +22,17 @@ fuzz_target!(|data: &[u8]| {
     let _ = Catalog::read_from_trusted(data);
     let _ = Segment::read_from_trusted(data);
     if let Ok(manifest) = Manifest::from_bytes(data) {
-        let _ = (manifest.live_count(), manifest.posting_count(), format!("{manifest:?}"));
+        let _ = (
+            manifest.live_count(),
+            manifest.posting_count(),
+            manifest.store_id(),
+            manifest.metadata().len(),
+            manifest.format_version(),
+            format!("{manifest:?}"),
+        );
+        for id in [0, 1, 7, 8, u32::MAX] {
+            let _ = manifest.is_live(id);
+        }
         for entry in manifest.entries() {
             let _ = (entry.file_name(), entry.references());
         }

@@ -3,6 +3,8 @@
 //! replica that copies it.
 
 #[cfg(feature = "mmap")]
+pub(crate) mod keys;
+#[cfg(feature = "mmap")]
 pub(crate) mod manifest;
 #[cfg(feature = "mmap")]
 pub mod replica;

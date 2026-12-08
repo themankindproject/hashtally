@@ -4,6 +4,58 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `CatalogStore::set_metadata` and `metadata`: bytes of the caller's,
+  typically the position in its source of truth that the catalog has
+  caught up to, saved in the same manifest as the catalog and so in the
+  same atomic step. After a crash, `CatalogStore::open` gives back the
+  catalog of the last save that returned with the metadata saved with
+  it. `CatalogStoreBuilder::metadata` does the same for a bulk build,
+  and readers find them in `Manifest::metadata`.
+- A store id: 128 random bits drawn when a store is created and kept in
+  every manifest (`CatalogStore::store_id`, `Manifest::store_id`,
+  `Synced::store_id`). A directory created again from nothing has a new
+  one, so `(store_id, generation)` names one save of one catalog.
+- Keys of the caller's: `CatalogStore::upsert(key, version, rows)`
+  gives a reference a 16-byte key (a UUID or an integer id) and the
+  version of the change, and `remove_key(key, version)` removes it. A
+  change of a version the key already has, or an older one, is ignored
+  (`Upsert::Ignored`), so a change delivered twice or late leaves the
+  catalog as it was, and a reference re-indexed at a newer version
+  replaces the old one. `Keys` (`CatalogStore::keys`) turns a candidate's
+  reference id into the caller's key. The keys are saved with the catalog
+  in append-only key files that the manifest names, so a save writes only
+  the keys of the references added since the last one.
+- `MappedDir::map` and `map_trusted`: the catalog of a directory with
+  the manifest it was mapped from and the keys saved with it, so a reader
+  knows the generation, store id, metadata and keys of the very catalog
+  it mapped.
+- `CatalogStore::generation` and `Manifest::format_version`.
+- `replica::sync` and `prune` copy and keep the key files a manifest
+  names, checked in full as they land, and `sync` checks a new manifest
+  against them as a load does before it writes it.
+
+### Changed
+
+- Catalog directories are saved with manifest format 2, which adds the
+  store id, the metadata and the key files. Directories of format 1 open as before, and
+  a store's first save rewrites the manifest in format 2.
+  **hashtally 0.1 cannot read format 2**: upgrade the processes that read
+  a directory, and its replicas, before its writer. Snapshots and segment
+  files are written as before.
+
+### Fixed
+
+- A `CatalogStore` whose sync of a file a merge wrote, or of the
+  directory, failed refuses every later save. The next save used to sync
+  the same file again, and on Linux a sync after a failed one can succeed
+  with the data lost, so a manifest could name a file that never reached
+  the disk. Open the directory again to go on from the last save that
+  returned.
+
 ## [0.1.3] - 2026-12-08
 
 A fix to reading catalog directories on Windows while a writer saves.

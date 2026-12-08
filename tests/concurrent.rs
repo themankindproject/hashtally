@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-use hashtally::{Catalog, CatalogStore, Query, Scratch, SearchOptions, replica};
+use hashtally::{
+    Catalog, CatalogStore, Key, Keys, MappedDir, Query, Scratch, SearchOptions, replica,
+};
 
 struct Rng(u64);
 
@@ -51,11 +53,28 @@ fn rows(rng: &mut Rng) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// What tells two catalogs apart here: their counts and what a fixed
-/// query finds in them.
-type State = (usize, usize, usize, Vec<(u32, u32, i64, u32)>);
+/// What tells two catalogs apart here: their counts, what a fixed query
+/// finds in them, the metadata saved with them, and for each key the
+/// reference that has it and its version.
+type State = (
+    usize,
+    usize,
+    usize,
+    Vec<(u32, u32, i64, u32)>,
+    Vec<u8>,
+    Vec<(Option<u32>, Option<u64>)>,
+);
 
-fn state(catalog: &Catalog) -> State {
+/// The keys the writer uses.
+const KEYS: u64 = 60;
+
+fn key(n: u64) -> Key {
+    let mut key = [0u8; 16];
+    key[..8].copy_from_slice(&n.to_le_bytes());
+    key
+}
+
+fn state(catalog: &Catalog, metadata: &[u8], keys: &Keys) -> State {
     let query = Query::from_pairs((0..HASHES as u32).map(|h| (h, h % 50)), Some(8));
     let mut options = SearchOptions::default();
     options.min_total_votes = 1;
@@ -70,6 +89,10 @@ fn state(catalog: &Catalog) -> State {
             .iter()
             .map(|c| (c.reference, c.total_votes, c.delta, c.votes))
             .collect(),
+        metadata.to_vec(),
+        (0..KEYS)
+            .map(|n| (keys.id(&key(n)), keys.version(&key(n))))
+            .collect(),
     )
 }
 
@@ -83,7 +106,8 @@ struct Seen {
 
 fn reader(dir: &Path, done: &AtomicBool, seen: &Mutex<Seen>) {
     while !done.load(Relaxed) {
-        let read = Catalog::map_dir(dir).map(|catalog| state(&catalog));
+        let read = MappedDir::map(dir)
+            .map(|mapped| state(&mapped.catalog, mapped.manifest.metadata(), &mapped.keys));
         let mut seen = seen.lock().unwrap();
         seen.reads += 1;
         match read {
@@ -98,9 +122,10 @@ fn follower(src: &Path, dst: &Path, done: &AtomicBool, seen: &Mutex<Seen>) {
         let read = replica::sync(src, dst)
             .map_err(|e| format!("sync: {e:?}"))
             .and_then(|_| {
-                let catalog =
-                    Catalog::map_dir_trusted(dst).map_err(|e| format!("replica map: {e:?}"))?;
-                let state = state(&catalog);
+                let mapped =
+                    MappedDir::map_trusted(dst).map_err(|e| format!("replica map: {e:?}"))?;
+                let state = state(&mapped.catalog, mapped.manifest.metadata(), &mapped.keys);
+                let catalog = mapped.catalog;
                 drop(catalog);
                 replica::prune(dst).map_err(|e| format!("prune: {e:?}"))?;
                 Ok(state)
@@ -127,8 +152,15 @@ fn readers_see_only_saved_catalogs_while_a_writer_saves() {
     for _ in 0..10 {
         store.add(rows(&mut rng)).expect("an addition");
     }
+    store.set_metadata(*b"first");
     store.save().expect("the first save");
-    let saved = Arc::new(Mutex::new(vec![state(store.catalog())]));
+    let saved = Arc::new(Mutex::new(vec![state(
+        store.catalog(),
+        b"first",
+        store.keys(),
+    )]));
+    // The version each key's next change gets.
+    let mut versions = [1u64; KEYS as usize];
 
     let done = Arc::new(AtomicBool::new(false));
     let seen = Arc::new(Mutex::new(Seen::default()));
@@ -148,6 +180,30 @@ fn readers_see_only_saved_catalogs_while_a_writer_saves() {
         for _ in 0..=rng.below(2) {
             store.add(rows(&mut rng)).expect("an addition");
         }
+        // Keyed changes: new versions, retries of old ones, removals. The
+        // key files they write are merged and removed as the saves go.
+        for _ in 0..=rng.below(3) {
+            let n = rng.below(KEYS);
+            let version = &mut versions[n as usize];
+            match rng.below(5) {
+                0 => {
+                    store.remove_key(key(n), *version).expect("a removal");
+                    *version += 1;
+                }
+                1 => {
+                    let retry = version.saturating_sub(2);
+                    store
+                        .upsert(key(n), retry, rows(&mut rng))
+                        .expect("an upsert");
+                }
+                _ => {
+                    store
+                        .upsert(key(n), *version, rows(&mut rng))
+                        .expect("an upsert");
+                    *version += 1;
+                }
+            }
+        }
         if rng.below(3) == 0 {
             let id = rng.below(store.catalog().reference_count() as u64) as u32;
             store.remove(id);
@@ -157,8 +213,15 @@ fn readers_see_only_saved_catalogs_while_a_writer_saves() {
             24 => store.compact().expect("a full merge"),
             _ => {}
         }
+        // A watermark saved with each catalog: a reader must find the one
+        // of the catalog it mapped.
+        let watermark = format!("round {i}").into_bytes();
+        store.set_metadata(watermark.clone());
         store.save().expect("a save");
-        saved.lock().unwrap().push(state(store.catalog()));
+        saved
+            .lock()
+            .unwrap()
+            .push(state(store.catalog(), &watermark, store.keys()));
     }
     // Let the readers see the last generation, then stop them.
     std::thread::sleep(std::time::Duration::from_millis(50));

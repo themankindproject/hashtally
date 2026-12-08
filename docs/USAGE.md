@@ -223,6 +223,11 @@ impl Library {
 }
 ```
 
+A catalog in a directory can keep your keys for you: `CatalogStore::upsert`
+gives a reference a 16-byte key of yours and a version, saves them with
+the catalog, and ignores a retried or out-of-date change
+([section 13](#a-catalog-in-a-directory)).
+
 If your ids come from elsewhere (a database export), build a `Segment`
 with them and wrap it in `Catalog::from_segment`
 ([section 14](#14-working-with-segments-directly)): every id from `0` to the
@@ -1171,15 +1176,24 @@ pub fn directory_tour(dir: &Path) -> usize {
 The layout:
 
 ```text
-0   "AFCM"            4   version u32 = 1
+0   "AFCM"            4   version u32 = 2
 8   generation u64    16  reference_count u64
 24  segment_count u64 32  next_file u32
 36  flags u32         (bit 0: the catalog codes references as gaps)
-40  live bitmap, one bit per id, LSB first, ceil(n / 8) bytes
+40  store id, 16 bytes
+56  metadata_len u32  60  zero u32
+64  live bitmap, one bit per id, LSB first, ceil(n / 8) bytes
     (zero-padded to 8)
     segment_count entries of 40 bytes, in catalog order (largest first)
+    metadata, metadata_len bytes (zero-padded to 8)
     checksum u64
 ```
+
+hashtally 0.1 wrote format 1, without the store id and the metadata (the
+bitmap starts at byte 40, and the checksum follows the entries). Such a
+directory opens as before, and a store's first save rewrites its manifest
+in format 2, which 0.1 refuses as an unsupported version: **upgrade the
+processes that read a directory, and its replicas, before its writer.**
 
 Each entry is the segment's file id (`u32`), its removals word (as a
 catalog snapshot's, for each segment), its length in bytes, its key
@@ -1202,28 +1216,44 @@ manifest named and the new one does not. A crash at any point leaves the
 directory as the catalog of the last `save` that returned, and so does a
 `save` that returns an error before it has replaced the manifest: the
 segment files it finished stay, and the next `save` goes on from them.
-**What was added or removed since the last `save` is lost.** The id the next reference gets is
-`catalog().reference_count()` of that catalog, so a caller that needs to
-recover those changes keeps its own log of additions and replays it from
-there:
+**What was added or removed since the last `save` is lost.** The crate
+keeps no log of its own: the source of truth the catalog follows (a
+database, a queue) is the log. Before each save, record how far the
+catalog has caught up with it in the store's **metadata**, bytes the
+crate saves in the same manifest as the catalog and never reads:
+`set_metadata` sets them, the next `save` writes them, and after a crash
+`open` gives back the catalog of the last `save` that returned with the
+position it had reached. The caller replays its source from there:
 
 ```rust
 use hashtally::CatalogStore;
 use std::path::Path;
 
-/// Replay a log of additions from the last durable state.
+/// A change of the source of truth: a new reference's rows, at a
+/// position in the source's log.
+pub struct Change {
+    pub position: u64,
+    pub rows: Vec<(u32, u32)>,
+}
+
+/// Open the directory and replay the source from the position the last
+/// save recorded; `changes(from)` reads the source from `from` on.
 pub fn resume(
     dir: &Path,
-    log: &[Vec<(u32, u32)>],
+    changes: impl Fn(u64) -> Vec<Change>,
 ) -> Result<CatalogStore, Box<dyn std::error::Error>> {
     let mut store = CatalogStore::open(dir)?;
-    // The id the next reference gets is the id space of the catalog the
-    // last `save` wrote; the log names the rows of every reference in
-    // order, so it resumes from there.
-    let next = store.catalog().reference_count();
-    for rows in log.iter().skip(next) {
-        store.add(rows.iter().copied())?;
+    // Nothing was recorded before the first save.
+    let from = match store.metadata() {
+        [] => 0,
+        bytes => u64::from_le_bytes(bytes.try_into()?),
+    };
+    let mut caught_up = from;
+    for change in changes(from) {
+        store.add(change.rows)?;
+        caught_up = change.position + 1;
     }
+    store.set_metadata(caught_up.to_le_bytes());
     store.save()?;
     Ok(store)
 }
@@ -1231,7 +1261,86 @@ pub fn resume(
 
 The `SnapshotError` of `open` and the `io::Error` of `add` and `save`
 travel as one boxed error here; a caller that has to tell them apart
-matches on them instead.
+matches on them instead. A reader that maps the directory finds the
+metadata of the very catalog it mapped with `MappedDir::map`, which
+returns the manifest beside the catalog (its generation, its store id and
+its metadata) and the keys saved with it.
+
+**Your own keys.** Ids are dense and private to a directory; your source
+of truth has ids of its own. `upsert(key, version, rows)` takes a 16-byte
+key (a UUID, or an integer in its first bytes) and the version of the
+change in your source, for example the commit sequence of the row:
+
+- a key the store does not know gets `rows` added as a new reference
+  (`Upsert::Added`);
+- a key known at an older version gets `rows` as a new reference, and its
+  old reference is removed (`Upsert::Replaced`);
+- a key known at this version or a later one, or removed at one, is left
+  alone (`Upsert::Ignored`). A change delivered twice, retried after a
+  crash, or arriving after a newer one, changes nothing.
+
+`remove_key(key, version)` removes the key's reference and records the
+version, so an older upsert that arrives late stays ignored. With versions
+from the source, the catalog follows it whatever the order and the
+repetitions of the changes it is fed, so a queue that delivers at least
+once is enough. `store.keys()` (and `MappedDir::keys` for a reader)
+turns a candidate's `reference` into your key:
+
+```rust
+use hashtally::{CatalogStore, Query, Scratch, SearchOptions, Upsert};
+use std::path::Path;
+
+/// Index two recordings under their own ids, re-index one, and find it.
+pub fn keyed(dir: &Path) -> std::io::Result<()> {
+    let mut store = CatalogStore::create(dir).map_err(std::io::Error::other)?;
+    let (song, jingle) = (*b"song-0000000001\0", *b"jingle-000000002");
+    let rows: Vec<(u32, u32)> = (0..50).map(|i| (1_000 + i, 10 * i)).collect();
+    store.upsert(song, 1, rows.iter().copied())?;
+    store.upsert(jingle, 1, [(7, 0), (8, 4)])?;
+    // The same change again: ignored. A newer one: the reference replaced.
+    assert_eq!(store.upsert(song, 1, rows.iter().copied())?, Upsert::Ignored);
+    assert!(matches!(
+        store.upsert(song, 2, rows.iter().copied())?,
+        Upsert::Replaced { .. }
+    ));
+    store.save()?;
+
+    let query = Query::from_pairs(rows.iter().copied(), Some(64));
+    let mut options = SearchOptions::default();
+    options.min_total_votes = 10;
+    let found = store
+        .catalog()
+        .search(&query, &options, &mut Scratch::new())
+        .map_err(std::io::Error::other)?;
+    assert_eq!(store.keys().key(found[0].reference), Some(&song));
+    Ok(())
+}
+```
+
+The keys are saved append-only: each save writes the key and version of
+the references added since the last one to a small key file
+(`keys-<8 hex>.afk`, 24 bytes a reference), which the manifest names
+beside the segments, and joins it with the key file before once it is
+half that file's size or more. A save costs what changed, not the whole
+table, and a directory keeps a handful of key files. In memory the keys
+take about 32 bytes per id plus a table entry per key. A key's record
+outlives its removal, so that a late change stays ignored.
+
+**A failed sync stops the store.** When the sync of a file a merge wrote,
+or of the directory, fails, `save` returns the error and so does every
+later `save` of that store: the kernel may have dropped the pages it
+could not write, and a second sync would then succeed with the data gone.
+Drop the store and `open` the directory again, which gives back the
+catalog of the last `save` that returned, and replay from its metadata.
+A failure to write or sync a new segment or the manifest does not stop
+the store, since the next `save` writes those again from memory.
+
+**Each directory has an id.** A store draws a random 128-bit **store id**
+when it is created and records it in every manifest
+(`CatalogStore::store_id`, `Manifest::store_id`); a store that opens the
+directory keeps it, and a copy keeps it. The generation counts the saves
+of one store and starts over at 1 when a directory is created again, so
+`(store_id, generation)` is what names one save of one catalog.
 
 **A bulk build larger than memory.** `CatalogStore::builder` assigns ids
 as `CatalogBuilder` does, but sorts every `chunk_postings` rows
@@ -1239,7 +1348,9 @@ as `CatalogBuilder` does, but sorts every `chunk_postings` rows
 `finish` merges the files eight at a time, each merge written straight to
 a file, and saves the one segment left as the directory's catalog. The
 catalog is the one `CatalogBuilder` builds from the same calls. A build
-that fails or is dropped leaves nothing in the directory.
+that fails or is dropped leaves nothing in the directory. A build from a
+snapshot of the source of truth records the position of that snapshot
+with `builder.metadata(...)`, which `finish` saves with the catalog.
 
 ```rust
 use hashtally::CatalogStore;
@@ -1307,8 +1418,10 @@ old names, is copied again rather than mixed in. `replica::prune(dst)`
 removes the files the manifest no longer names, once the catalog mapped
 from the previous manifest is gone. A replica's directory is an ordinary
 one: `CatalogStore::open` on it promotes it to writer. `Manifest::read`
-reads a directory's manifest (its generation, id space and segment
-files) without mapping anything.
+reads a directory's manifest (its generation, store id, metadata, id
+space and segment files) without mapping anything. `sync` returns the
+store id it copied (`Synced::store_id`): a new one means the source was
+created again, and its generations started over.
 
 ```rust
 use hashtally::{Catalog, replica};
@@ -1574,9 +1687,13 @@ copies an array that grows where glibc remaps its pages.
 - **Write snapshots atomically** (temporary file, sync, rename) and
   compact first.
 - **Keep the id table** (id to recording) next to the snapshot, written in
-  the same step.
+  the same step, or let a `CatalogStore` keep your keys (`upsert`).
 - **Change on a copy and swap** ([section 11](#11-threads-and-serving));
   one writer.
+- **Save the source's position with each save** of a `CatalogStore`
+  (`set_metadata`), and replay from it after `open`; after a `save`
+  that failed to sync, drop the store and open the directory again
+  ([section 13](#a-catalog-in-a-directory)).
 - **Compact the deltas** when `segment_count()` passes about 10, and
   everything after large removals.
 - **Bound the work**: a proportional floor (`vote_floor`), `Some(64)` times

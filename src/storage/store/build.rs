@@ -58,6 +58,8 @@ pub struct CatalogStoreBuilder {
     next_file: u32,
     /// How the chunks and their merges store the references.
     coding: RefCoding,
+    /// The owner's bytes, saved with the catalog by `finish`.
+    metadata: Vec<u8>,
     settings: Settings,
     faults: Faults,
     /// Set once a chunk could not be written. Its rows are gone, so a
@@ -103,6 +105,7 @@ impl CatalogStore {
             chunks: Vec::new(),
             next_file: 0,
             coding: RefCoding::default(),
+            metadata: Vec::new(),
             settings: Settings::default(),
             faults: Faults::default(),
             failed: false,
@@ -126,6 +129,15 @@ impl CatalogStoreBuilder {
     /// unless set.
     pub fn ref_coding(&mut self, coding: RefCoding) -> &mut Self {
         self.coding = coding;
+        self
+    }
+
+    /// Set the bytes [`CatalogStoreBuilder::finish`] saves with the
+    /// catalog, as [`CatalogStore::set_metadata`] does for a save: for a
+    /// build from a snapshot of the source of truth, the position that
+    /// snapshot was taken at.
+    pub fn metadata(&mut self, metadata: impl Into<Vec<u8>>) -> &mut Self {
+        self.metadata = metadata.into();
         self
     }
 
@@ -256,6 +268,7 @@ impl CatalogStoreBuilder {
             self.lock.take(),
         );
         store.made = self.made;
+        store.metadata = core::mem::take(&mut self.metadata);
         store.settings = self.settings;
         store.faults = core::mem::take(&mut self.faults);
         if let Err(e) = store.save() {

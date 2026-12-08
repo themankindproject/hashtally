@@ -4,13 +4,17 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
-use hashtally::{Catalog, CatalogStore, Manifest, replica};
+use hashtally::{Catalog, CatalogStore, Manifest, MappedDir, replica};
 use hashtally_fuzz::{Edits, Shape, exercise, temp};
 use libfuzzer_sys::fuzz_target;
 
 #[derive(Arbitrary, Debug)]
 struct Input {
     shape: Shape,
+    metadata: Vec<u8>,
+    /// Upserts (key byte, version) and removals (key byte, version), in
+    /// order, so the directory has key files to damage.
+    upserts: Vec<(u8, u8, bool)>,
     file: u8,
     edits: Edits,
 }
@@ -19,6 +23,20 @@ fuzz_target!(|input: Input| {
     let dir = temp("store");
     let _ = std::fs::remove_dir_all(&dir);
     let mut store = CatalogStore::create_from(&dir, input.shape.catalog()).expect("a new store");
+    store.set_metadata(input.metadata.clone());
+    for (i, &(key, version, remove)) in input.upserts.iter().take(32).enumerate() {
+        let key = [key % 8; 16];
+        if remove {
+            store
+                .remove_key(key, u64::from(version))
+                .expect("a removal");
+        } else {
+            let rows = (0..4u32).map(|t| ((i as u32).wrapping_mul(0x9E37_79B1), t));
+            store
+                .upsert(key, u64::from(version), rows)
+                .expect("an upsert");
+        }
+    }
     store.save().expect("a save");
     drop(store);
 
@@ -41,7 +59,20 @@ fuzz_target!(|input: Input| {
         exercise(store.catalog());
     }
     let _ = Catalog::map_dir_trusted(&dir);
-    let _ = Manifest::read(&dir);
+    if let Ok(manifest) = Manifest::read(&dir) {
+        let _ = (
+            manifest.store_id(),
+            manifest.metadata().len(),
+            format!("{manifest:?}"),
+        );
+    }
+    if let Ok(mapped) = MappedDir::map(&dir) {
+        let _ = (
+            mapped.keys.len(),
+            mapped.keys.known(),
+            format!("{:?}", mapped.keys),
+        );
+    }
     // A sync checks every file it copies as a full load does, so what it
     // copied maps trusted and survives the same work.
     let copy = temp("store-replica");
