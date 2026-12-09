@@ -325,6 +325,24 @@ impl Part {
     pub(crate) fn file(&self) -> Option<u32> {
         (self.file != NO_FILE).then_some(self.file)
     }
+
+    /// Whether this part holds the very segment `other` does: one of them
+    /// is a clone of the other, or of a part that was.
+    #[cfg(feature = "mmap")]
+    pub(crate) fn shares(&self, other: &Part) -> bool {
+        Shared::ptr_eq(&self.segment, &other.segment)
+    }
+
+    /// Hold what `moved` holds: the mapping of the segment file that a
+    /// clone of this part was written to, in place of the segment on the
+    /// heap, as [`Part::move_to_file`] does for the part that was written.
+    #[cfg(feature = "mmap")]
+    pub(crate) fn adopt_file(&mut self, moved: &Part) {
+        debug_assert_eq!(moved.segment.len(), self.segment.len(), "the same segment");
+        self.segment = Shared::clone(&moved.segment);
+        self.ids = moved.ids;
+        self.file = moved.file;
+    }
 }
 
 impl Catalog {

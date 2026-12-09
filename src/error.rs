@@ -59,7 +59,9 @@ impl core::error::Error for SearchError {}
 /// a snapshot, a segment file, a manifest or a key file. The last three are
 /// about a [`CatalogStore`](crate::CatalogStore) and its directory, and
 /// each asks for its own answer: wait for the other store, stop writing,
-/// or open the directory again.
+/// or open the directory again. [`CheckpointInFlight`](Self::CheckpointInFlight)
+/// is about the store's own state, and asks for the checkpoint in flight
+/// to be finished or dropped.
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 #[derive(Debug)]
@@ -102,6 +104,11 @@ pub enum StorageError {
     /// lost), so the store refuses every later save: open the directory
     /// again, which goes on from the last save that returned.
     SyncFailed(std::io::Error),
+    /// A [`Checkpoint`](crate::Checkpoint) of this store is in flight: a
+    /// store has at most one, from [`CatalogStore::checkpoint`](crate::CatalogStore::checkpoint)
+    /// until its [`Written`](crate::Written) is finished, or it or the
+    /// `Written` is dropped. Nothing was changed; ask again then.
+    CheckpointInFlight,
 }
 
 #[cfg(feature = "std")]
@@ -127,6 +134,9 @@ impl fmt::Display for StorageError {
             Self::SyncFailed(_) => f.write_str(
                 "a sync failed, and a failed sync cannot be retried safely: open the directory again",
             ),
+            Self::CheckpointInFlight => {
+                f.write_str("a checkpoint of this store is in flight: finish or drop it first")
+            }
         }
     }
 }
@@ -151,9 +161,10 @@ impl From<StorageError> for std::io::Error {
         let kind = match e {
             StorageError::Io(e) => return e,
             StorageError::Truncated => ErrorKind::UnexpectedEof,
-            StorageError::Locked | StorageError::Conflict | StorageError::SyncFailed(_) => {
-                ErrorKind::Other
-            }
+            StorageError::Locked
+            | StorageError::Conflict
+            | StorageError::SyncFailed(_)
+            | StorageError::CheckpointInFlight => ErrorKind::Other,
             _ => ErrorKind::InvalidData,
         };
         Self::new(kind, e)
@@ -194,6 +205,7 @@ mod tests {
             ),
             (StorageError::Locked, io::ErrorKind::Other),
             (StorageError::Conflict, io::ErrorKind::Other),
+            (StorageError::CheckpointInFlight, io::ErrorKind::Other),
             (
                 StorageError::SyncFailed(io::Error::other("lost")),
                 io::ErrorKind::Other,

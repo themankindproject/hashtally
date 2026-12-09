@@ -118,6 +118,8 @@ pub use storage::manifest::{Manifest, ManifestEntry};
 #[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
 pub use storage::replica;
 #[cfg(feature = "mmap")]
-pub use storage::store::{CatalogStore, CatalogStoreBuilder, MappedDir, Saved};
+pub use storage::store::{
+    CatalogStore, CatalogStoreBuilder, Checkpoint, MappedDir, Saved, Written,
+};
 #[cfg(feature = "std")]
 pub use util::par::{set_max_threads, threads as max_threads};

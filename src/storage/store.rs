@@ -3,6 +3,7 @@
 //! files and their order of writing are described on the store; the
 //! manifest's layout is in [`crate::storage::manifest`].
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, BufWriter, Read, Write};
@@ -12,11 +13,14 @@ use crate::index::catalog::{MergeParts, NO_FILE, Part, Removals};
 use crate::index::segment::to_file::{Settings, merge_to_file};
 use crate::storage::keys::{self, Key, KeyFile, Keys, Upsert};
 use crate::storage::manifest::{self, LOCK, MANIFEST, Manifest, ManifestEntry, Section};
-use crate::storage::snapshot::{live_bitmap, live_of_bitmap, map_segment};
+use crate::storage::snapshot::{live_of_bitmap, map_segment};
 use crate::{Catalog, RefCoding, Segment, StorageError};
 
 mod build;
+mod checkpoint;
 pub use build::CatalogStoreBuilder;
+pub use checkpoint::{Checkpoint, Written};
+use checkpoint::Flight;
 
 /// Postings of input from which a merge is written to a file rather than
 /// built on the heap: 64 M, about 0.3 GiB of postings at the widths of a
@@ -118,6 +122,13 @@ pub struct CatalogStore {
     /// The segment files a merge wrote that no save has synced yet, all of
     /// them files of the catalog as it stands.
     unsynced: Vec<u32>,
+    /// The segment files of the checkpoint in flight that were the
+    /// catalog's when it froze: its manifest will name them, so a merge
+    /// that replaces their parts leaves them on disk. Only meaningful
+    /// while a checkpoint is in flight.
+    pinned: Vec<u32>,
+    /// What this store shares with the checkpoint it has in flight.
+    flight: Arc<Flight>,
     /// The directories made for this store, `dir` and the ones above it
     /// that were not there: the first save makes their entries durable.
     made: usize,
@@ -146,10 +157,9 @@ pub struct CatalogStore {
     /// kept: written back unchanged by every save.
     kept: Vec<Section>,
     /// The lock on the directory's `LOCK` file, held as long as the store
-    /// is; `None` only for a test of what stands in the way of a second
-    /// writer without it.
-    #[expect(dead_code, reason = "held for the lock, which goes with the handle")]
-    lock: Option<File>,
+    /// is and as long as a checkpoint of it is; `None` only for a test of
+    /// what stands in the way of a second writer without it.
+    lock: Option<Arc<File>>,
 }
 
 impl CatalogStore {
@@ -278,6 +288,8 @@ impl CatalogStore {
             next_file,
             named,
             unsynced: Vec::new(),
+            pinned: Vec::new(),
+            flight: Arc::default(),
             made: 0,
             spill: SPILL,
             settings: Settings::default(),
@@ -289,7 +301,7 @@ impl CatalogStore {
             key_files: Vec::new(),
             keys_saved: 0,
             kept: Vec::new(),
-            lock,
+            lock: lock.map(Arc::new),
         }
     }
 
@@ -553,8 +565,12 @@ impl CatalogStore {
             }
         } else if !(before.is_empty() && created.is_empty()) {
             let after = files_of(&self.catalog);
+            // A checkpoint in flight names the files of the parts it froze,
+            // whatever has become of them since.
+            let pinned: &[u32] = if self.flight.busy() { &self.pinned } else { &[] };
             for file in before {
-                if !after.contains(&file) && !self.named.contains(&file) {
+                if !after.contains(&file) && !self.named.contains(&file) && !pinned.contains(&file)
+                {
                     let _ = fs::remove_file(self.dir.join(manifest::segment_name(file)));
                 }
             }
@@ -584,123 +600,33 @@ impl CatalogStore {
     /// Returns what the save did: the generation of the manifest it wrote,
     /// and the files and bytes it added to the catalog on disk.
     ///
+    /// A save holds the store for all of it. A server that applies changes
+    /// on one thread and cannot stop for a save takes the three steps apart:
+    /// [`CatalogStore::checkpoint`] freezes the catalog, [`Checkpoint::write`]
+    /// writes it on any thread, and [`CatalogStore::finish`] renames the
+    /// manifest into place. `save` is those three in a row, with the same
+    /// errors.
+    ///
     /// # Errors
     ///
     /// - [`StorageError::Io`]: writing or renaming a file failed. The
     ///   catalog on disk is as it was and this store's catalog unchanged;
-    ///   the files the call finished stay for the next `save`, which does
-    ///   not write them again, and may be tried at once.
+    ///   the files the call wrote are removed or left for the next save to
+    ///   remove, and the next `save` writes the segments again. It may be
+    ///   tried at once.
     /// - [`StorageError::Conflict`]: the manifest on disk is not the one
     ///   this store read or wrote last, or a file of a name it was to write
     ///   is there: another writer has the directory. Stop this store.
     /// - [`StorageError::SyncFailed`]: a sync of a file a merge wrote or
     ///   of the directory failed, in this save or an earlier one, and this
     ///   store saves nothing more. Open the directory again.
+    /// - [`StorageError::CheckpointInFlight`]: a checkpoint of this store
+    ///   is neither finished nor dropped.
     pub fn save(&mut self) -> Result<Saved, StorageError> {
-        if let Some((kind, message)) = &self.sync_failed {
-            return Err(StorageError::SyncFailed(io::Error::new(
-                *kind,
-                format!("a sync failed in an earlier save of this store: {message}"),
-            )));
-        }
-        unchanged(&self.dir, self.on_disk)?;
-        self.sync_merged()?;
-        self.write_segments()?;
-        let key_files = self.write_keys()?;
-        // The renames of the segment and key files are made durable before
-        // a manifest names them.
-        let synced = self.faults.sync().and_then(|()| sync_dir(&self.dir));
-        self.note_sync(synced)?;
-        if self.on_disk.is_none() {
-            // A directory's first save also makes the directory's own entry
-            // durable, and those of the directories made above it, or a
-            // crash could lose the directory with its catalog.
-            let synced = sync_parents(&self.dir, self.made);
-            self.note_sync(synced)?;
-        }
-        let entries = self.entries()?;
-        // The files the last manifest did not name: what this save made
-        // part of the catalog on disk.
-        let new = entries
-            .iter()
-            .map(|entry| (entry.file, entry.bytes))
-            .chain(
-                key_files
-                    .iter()
-                    .map(|key_file| (key_file.file, key_file.bytes)),
-            )
-            .filter(|(file, _)| !self.named.contains(file));
-        let (files_written, bytes_written) =
-            new.fold((0, 0), |(files, bytes), (_, len)| (files + 1, bytes + len));
-        self.put_manifest(entries, key_files)?;
-        self.faults.stop_at(Stop::BeforeDeletions)?;
-        let mut keep = files_of(&self.catalog);
-        keep.extend(self.key_files.iter().map(|key_file| key_file.file));
-        sweep(&self.dir, &keep);
-        Ok(Saved {
-            generation: self.on_disk.expect("a manifest was written"),
-            files_written,
-            bytes_written,
-        })
-    }
-
-    /// Write the records of the ids added since the last save to key
-    /// files, one for each run of ids with records, and return the key
-    /// files the next manifest names. A run joins the key file before it
-    /// once it holds half as many records as that file or more, so the
-    /// files stay few and a record is written again a few times at most.
-    fn write_keys(&mut self) -> Result<Vec<KeyFile>, StorageError> {
-        let n = self.catalog.reference_count() as u32;
-        let mut files = self.key_files.clone();
-        let mut id = self.keys_saved;
-        while id < n {
-            if self.keys.record(id).is_none() {
-                id += 1;
-                continue;
-            }
-            let mut first = id;
-            while id < n && self.keys.record(id).is_some() {
-                id += 1;
-            }
-            while let Some(last) = files.last()
-                && last.end() == u64::from(first)
-                && u64::from(id - first) * 2 >= u64::from(last.count)
-            {
-                first = last.first;
-                files.pop();
-            }
-            files.push(self.write_key_file(first, id)?);
-        }
-        Ok(files)
-    }
-
-    /// Write the records of the ids `first..end` as a new key file.
-    fn write_key_file(&mut self, first: u32, end: u32) -> Result<KeyFile, StorageError> {
-        let file = self.next_file;
-        let key_file = KeyFile::new(file, first, end - first);
-        let name = self.dir.join(key_file.file_name());
-        let temp = self.dir.join(manifest::temp_name(file));
-        free(&name)?;
-        let records = self.keys.records(first, end);
-        write_file(&mut self.faults, &temp, true, |out| {
-            keys::write(out, first, &records)
-        })?;
-        publish(&temp, &name)?;
-        self.next_file = file + 1;
-        Ok(key_file)
-    }
-
-    /// Sync the segment files that merges wrote since the last save: a
-    /// manifest is about to name them. A file synced stays synced, so a
-    /// save that fails later does not sync it again.
-    fn sync_merged(&mut self) -> Result<(), StorageError> {
-        while let Some(&file) = self.unsynced.last() {
-            let path = self.dir.join(manifest::segment_name(file));
-            let synced = self.faults.sync().and_then(|()| sync_file(&path));
-            self.note_sync(synced)?;
-            self.unsynced.pop();
-        }
-        Ok(())
+        let written = self.checkpoint()?.write();
+        // What a write that failed synced, and a sync it saw fail.
+        self.absorb_flight();
+        self.finish(written?)
     }
 
     /// Pass on the outcome of syncing a file a merge wrote or a directory,
@@ -718,120 +644,6 @@ impl CatalogStore {
             self.sync_failed = Some((e.kind(), e.to_string()));
             StorageError::SyncFailed(e)
         })
-    }
-
-    /// Give every segment that has none a file of its own, and hold the
-    /// mapping of that file from then on instead of the segment on the
-    /// heap. A clone of the catalog keeps the heap's copy alive until it
-    /// goes.
-    fn write_segments(&mut self) -> Result<(), StorageError> {
-        for i in 0..self.catalog.parts().len() {
-            let part = &self.catalog.parts()[i];
-            if part.file().is_some() {
-                continue;
-            }
-            // A handle on the segment, so that writing it does not hold
-            // the catalog borrowed.
-            let segment = part.segment.clone();
-            let file = self.next_file;
-            let (mapped, ids) = self.write_segment(&segment, file)?;
-            self.next_file = file + 1;
-            self.catalog.parts_mut()[i].move_to_file(mapped, ids, file);
-        }
-        Ok(self.faults.stop_at(Stop::AfterSegments)?)
-    }
-
-    /// Write `segment` as segment file `file` and map it. The range is
-    /// the one the file holds, which can be narrower than the part's.
-    fn write_segment(
-        &mut self,
-        segment: &Segment,
-        file: u32,
-    ) -> Result<(Segment, Option<(u32, u32)>), StorageError> {
-        let name = self.dir.join(manifest::segment_name(file));
-        let temp = self.dir.join(manifest::temp_name(file));
-        free(&name)?;
-        write_file(&mut self.faults, &temp, true, |out| segment.write_to(out))?;
-        publish(&temp, &name)?;
-        // This process wrote the file a moment ago, so it is mapped
-        // without a second read of its postings.
-        map_segment(&name, true).inspect_err(|_| {
-            let _ = fs::remove_file(&name);
-        })
-    }
-
-    /// The manifest entries of the parts as they stand.
-    fn entries(&self) -> Result<Vec<ManifestEntry>, StorageError> {
-        let mut entries = Vec::with_capacity(self.catalog.parts().len());
-        for (part, removals) in self.catalog.parts().iter().zip(self.catalog.removals()) {
-            let Some(file) = part.file() else {
-                return Err(io::Error::other("a segment of the catalog has no file").into());
-            };
-            // The length is read here rather than remembered, so a file
-            // that someone removed stops the save before the manifest
-            // names it.
-            let meta = fs::metadata(self.dir.join(manifest::segment_name(file)))?;
-            entries.push(ManifestEntry {
-                file,
-                bytes: meta.len(),
-                keys: part.segment.hash_count() as u64,
-                postings: part.segment.len() as u64,
-                ids: (!part.segment.is_empty()).then_some(part.ids),
-                removals: removals.0,
-            });
-        }
-        Ok(entries)
-    }
-
-    /// Write the manifest of `entries` and `key_files`, rename it into place
-    /// and sync the directory.
-    fn put_manifest(
-        &mut self,
-        entries: Vec<ManifestEntry>,
-        key_files: Vec<KeyFile>,
-    ) -> Result<(), StorageError> {
-        let generation = match self.on_disk {
-            None => 1,
-            Some(g) => g
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("the manifest generation is exhausted"))?,
-        };
-        let manifest = Manifest {
-            version: manifest::VERSION,
-            store_id: self.store_id,
-            metadata: self.metadata.clone(),
-            generation,
-            reference_count: self.catalog.reference_count() as u64,
-            next_file: self.next_file,
-            ref_coding: self.catalog.ref_coding(),
-            live: live_bitmap(self.catalog.live_table()),
-            entries,
-            key_files,
-            unknown: self.kept.clone(),
-        };
-        let temp = self.dir.join(manifest::MANIFEST_TEMP);
-        write_file(&mut self.faults, &temp, true, |out| manifest.write(out))?;
-        // The generation is read again right before the rename: writing the
-        // segments can take long enough for another writer to save.
-        let renamed = self
-            .faults
-            .stop_at(Stop::AfterTempManifest)
-            .map_err(StorageError::from)
-            .and_then(|()| unchanged(&self.dir, self.on_disk))
-            .and_then(|()| Ok(fs::rename(&temp, self.dir.join(MANIFEST))?));
-        if let Err(e) = renamed {
-            let _ = fs::remove_file(&temp);
-            return Err(e);
-        }
-        // The rename is where a save takes effect: the catalog on disk is
-        // this store's from here on, whatever fails after it.
-        self.on_disk = Some(generation);
-        self.named = named_files(&manifest.entries, &manifest.key_files);
-        self.keys_saved = self.catalog.reference_count() as u32;
-        self.key_files = manifest.key_files;
-        self.faults.stop_at(Stop::AfterRename)?;
-        let synced = self.faults.sync().and_then(|()| sync_dir(&self.dir));
-        self.note_sync(synced)
     }
 }
 
@@ -1362,7 +1174,8 @@ impl MergeParts for DirMerger<'_> {
     }
 }
 
-/// A step of `save` after which a test stops it.
+/// A step of `save` after which a test stops it. The first two are steps of
+/// [`Checkpoint::write`], the others of [`CatalogStore::finish`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stop {
     /// Every segment file is written and renamed.
@@ -1418,6 +1231,15 @@ impl Faults {
             return Err(io::Error::other("the store stopped here"));
         }
         Ok(())
+    }
+
+    /// Take on the faults of `other` that this has none of: what a
+    /// checkpoint froze with the store's faults and its write did not use.
+    fn absorb(&mut self, other: Self) {
+        self.create |= other.create;
+        self.write = self.write.or(other.write);
+        self.stop = self.stop.or(other.stop);
+        self.sync |= other.sync;
     }
 }
 
@@ -2427,9 +2249,14 @@ mod tests {
         let mut store = small_store(&dir, &mut rng, 4, 30);
         store.save().expect("a save");
         let file = store.next_file;
-        store
-            .write_segment(&Segment::from_postings(Vec::new()), file)
-            .expect("a segment file without postings");
+        checkpoint::write_segment(
+            &dir,
+            &mut store.faults,
+            &Segment::from_postings(Vec::new()),
+            file,
+            &mut Vec::new(),
+        )
+        .expect("a segment file without postings");
         let name = manifest::segment_name(file);
         let bytes = std::fs::read(dir.join(MANIFEST)).expect("the manifest");
         let mut named = manifest::read(&bytes).expect("the manifest reads");
