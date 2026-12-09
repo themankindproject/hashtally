@@ -33,6 +33,16 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The best-bin pass runs on up to `SearchOptions::threads` threads when
+  it reads and casts enough (a quarter of a million postings and votes a
+  thread). The survivors are cut by reference into one group per thread,
+  and each thread reads only the postings of its group's references (a
+  packed run is halved to find them, a run coded as gaps is read by the
+  blocks that can hold them) into counters of its own, so the pass
+  shares nothing between threads. Candidates are as on one thread; the
+  only difference a thread count can make is to which survivors without a
+  best bin at the floor are binned, which `max_votes` counts. One thread
+  runs as it did.
 - A search with a best-bin floor on a catalog mapped without its pages
   faulted in (`Catalog::map_dir`, `map_dir_trusted`, the store's maps)
   asks the kernel for the times of every run it matches as soon as it has
