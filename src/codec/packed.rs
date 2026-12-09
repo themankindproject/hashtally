@@ -257,7 +257,7 @@ impl Packed {
             }
         }
         #[cfg(not(all(feature = "mmap", unix)))]
-        let _ = (lo, hi);
+        let _ = (self, lo, hi);
     }
 
     /// The values behind one borrow of the bytes, for loops that read many:
