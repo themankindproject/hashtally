@@ -1374,6 +1374,47 @@ catalog of the last `save` that returned, and replay from its metadata.
 A failure to write or sync a new segment or the manifest does not stop
 the store, since the next `save` writes those again from memory.
 
+**Saving without stopping the writer.** A `save` holds the store for all of
+its writing, which on a large catalog is seconds in which nothing can be
+added; a server that applies changes on one thread and acknowledges them
+after applying cannot afford that. `checkpoint`, `Checkpoint::write` and
+`finish` are the three steps of a `save` taken apart. `checkpoint` freezes
+the catalog in the time of a clone: a handle per segment, a byte per id and
+a copy of the key records not yet saved, with the metadata as it is, and it
+reserves the ids of the files to write. `write` takes no borrow of the
+store and can run anywhere: it writes and syncs the segment and key files
+and `MANIFEST.tmp`. `finish` renames the manifest into place, syncs the
+directory, swaps the heap segments that were written for their files where
+the catalog still holds them, and removes the files nothing names. The
+manifest is the catalog as it was when it froze, with the metadata set
+before then, so what was applied after the freeze is in the next one.
+Meanwhile `add`, `upsert`, `remove` and merges go on, merges that join
+frozen segments included: they leave the files of the segments the
+checkpoint froze, and the checkpoint keeps their postings alive until it is
+finished or dropped. A store has one checkpoint in flight
+(`StorageError::CheckpointInFlight` for a second one and for `save`).
+A checkpoint or a written one that is dropped changes nothing on disk that
+a reader sees; the next save removes its files. A write that fails removes
+its files and leaves the store as it was, and a sync that fails in a write
+stops the store as one in `save` does. A crash before `finish` renames the
+manifest leaves the last finished checkpoint, and one after it the new one.
+
+```rust
+use hashtally::{CatalogStore, StorageError};
+use std::thread;
+
+/// Save while this thread keeps changing the store.
+pub fn save_aside(store: &mut CatalogStore) -> Result<(), StorageError> {
+    let checkpoint = store.checkpoint()?;
+    let writer = thread::spawn(move || checkpoint.write());
+    // Changes made here are in the next checkpoint, not in this one.
+    store.add([(7u32, 10u32), (9, 4)])?;
+    let written = writer.join().expect("the writer does not panic")?;
+    store.finish(written)?;
+    Ok(())
+}
+```
+
 **Each directory has an id.** A store draws a random 128-bit **store id**
 when it is created and records it in every manifest
 (`CatalogStore::store_id`, `Manifest::store_id`); a store that opens the

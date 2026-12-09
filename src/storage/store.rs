@@ -20,7 +20,7 @@ mod build;
 mod checkpoint;
 pub use build::CatalogStoreBuilder;
 use checkpoint::Flight;
-pub use checkpoint::{Checkpoint, Written};
+pub use checkpoint::{Checkpoint, Leftovers, Written};
 
 /// Postings of input from which a merge is written to a file rather than
 /// built on the heap: 64 M, about 0.3 GiB of postings at the widths of a
@@ -1047,22 +1047,37 @@ fn files_of(catalog: &Catalog) -> Vec<u32> {
 /// A file that cannot be removed stays for the next sweep. Returns the
 /// number of files removed.
 pub(crate) fn sweep(dir: &Path, keep: &[u32]) -> usize {
+    remove_files(&unneeded(dir, keep))
+}
+
+/// The files of `dir` that [`sweep`] removes for `keep`, listed and not
+/// removed.
+pub(crate) fn unneeded(dir: &Path, keep: &[u32]) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
+        return Vec::new();
     };
-    let mut removed = 0;
+    let mut left = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let left = match manifest::named_id(name) {
+        let unneeded = match manifest::named_id(name) {
             Some(file) => !keep.contains(&file),
             None => manifest::is_temp(name),
         };
-        if left && fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
+        if unneeded {
+            left.push(entry.path());
         }
     }
-    removed
+    left
+}
+
+/// Remove `files`, each one that can be removed; the others stay for the
+/// next sweep. Returns the number removed.
+pub(crate) fn remove_files(files: &[PathBuf]) -> usize {
+    files
+        .iter()
+        .filter(|file| fs::remove_file(file).is_ok())
+        .count()
 }
 
 /// Create `path`, write it with `fill` and, when it must be `durable`,
@@ -3072,9 +3087,9 @@ mod tests {
         store.compact().expect("a compaction");
     }
 
-    /// Every file of `dir` but the lock is the manifest or a segment or key
-    /// file that the manifest or the store's catalog names.
-    fn assert_no_strays(dir: &Path, store: &CatalogStore, what: &str) {
+    /// The files of `dir` but the lock that are neither the manifest nor a
+    /// segment or key file that the manifest or the store's catalog names.
+    fn strays(dir: &Path, store: &CatalogStore) -> Vec<String> {
         let manifest = Manifest::read(dir).expect("the manifest");
         let mut named: Vec<String> = manifest
             .entries()
@@ -3088,9 +3103,19 @@ mod tests {
                 .map(manifest::segment_name),
         );
         named.push(MANIFEST.into());
-        for (name, _) in files(dir) {
-            assert!(named.contains(&name), "{what}: stray file {name}");
-        }
+        files(dir)
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| !named.contains(name))
+            .collect()
+    }
+
+    fn assert_no_strays(dir: &Path, store: &CatalogStore, what: &str) {
+        assert_eq!(
+            strays(dir, store),
+            Vec::<String>::new(),
+            "{what}: stray files"
+        );
     }
 
     /// A checkpoint's manifest is the catalog as it froze, with the
@@ -3633,6 +3658,50 @@ mod tests {
             assert_same(opened.catalog(), second.catalog(), "the second store's");
             assert_eq!(first.generation(), Some(1), "the first store did not move");
             assert!(first.checkpoint().is_ok(), "the slot is free");
+        }
+    }
+
+    /// `finish_deferred` leaves the files the new manifest replaces, and the
+    /// heap segments it wrote, to the caller: another thread clears them
+    /// while the store goes on, and a `Leftovers` that is dropped leaves its
+    /// files to the next save.
+    #[test]
+    fn a_finish_can_leave_its_clearing_to_another_thread() {
+        let mut rng = Rng(0xC4EC_000A);
+        let scratch = TempDir::new("checkpoint-leftovers");
+        let dir = scratch.0.join("store");
+        let mut store = small_store(&dir, &mut rng, 6, 40);
+        store.save().expect("the first save");
+        for round in 0..2 {
+            // A compaction replaces every file the manifest names.
+            store.add(rows(&mut rng, 40)).expect("an addition");
+            store.compact().expect("a compaction");
+            let written = store
+                .checkpoint()
+                .expect("a freeze")
+                .write()
+                .expect("a write");
+            let (saved, leftovers) = store.finish_deferred(written).expect("a finish");
+            assert_eq!(saved.generation, 2 + round, "round {round}");
+            let on_disk = Manifest::read(&dir).expect("the manifest");
+            assert_eq!(on_disk.generation(), saved.generation);
+            let left = strays(&dir, &store);
+            assert!(!left.is_empty(), "round {round}: the replaced files wait");
+            // The store goes on, with its slot free.
+            store.add(rows(&mut rng, 40)).expect("an addition");
+            assert!(store.checkpoint().is_ok());
+            if round == 0 {
+                let removed = std::thread::spawn(move || leftovers.clear())
+                    .join()
+                    .expect("the clearing does not panic");
+                assert_eq!(removed, left.len());
+                assert_no_strays(&dir, &store, "cleared");
+            } else {
+                drop(leftovers);
+                assert_eq!(strays(&dir, &store), left, "dropped: the files stay");
+                store.save().expect("a save lists them again");
+                assert_no_strays(&dir, &store, "the next save");
+            }
         }
     }
 }

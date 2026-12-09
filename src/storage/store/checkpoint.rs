@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::{
-    CatalogStore, Faults, Saved, Stop, files_of, free, named_files, publish, sweep, sync_dir,
-    sync_file, sync_parents, unchanged, write_file,
+    CatalogStore, Faults, Saved, Stop, files_of, free, named_files, publish, remove_files,
+    sync_dir, sync_file, sync_parents, unchanged, unneeded, write_file,
 };
 use crate::index::catalog::{Part, Removals};
 use crate::storage::keys::{self, Key, KeyFile, Keys};
@@ -237,13 +237,53 @@ impl fmt::Debug for Written {
     }
 }
 
-// A checkpoint is written on a thread of its own, and what it wrote goes
-// back to the store's.
+/// What a finished checkpoint left to clear: the files that neither the new
+/// manifest nor the catalog names, and the heap segments that the checkpoint
+/// wrote to files. [`CatalogStore::finish_deferred`] returns it, for a
+/// thread other than the store's to clear.
+///
+/// Clearing it removes files and frees memory, and takes time in proportion
+/// to both: unlinking a segment file of gigabytes, or freeing a segment of
+/// hundreds of megabytes, costs milliseconds. Dropping it without
+/// [`Leftovers::clear`] frees the segments and removes no file; the next
+/// save lists the files again.
+#[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
+#[must_use = "the files are removed by `clear`, or by the next save"]
+pub struct Leftovers {
+    files: Vec<PathBuf>,
+    /// The parts of the frozen catalog that held their segments on the
+    /// heap: the last handles on those segments, unless a reader holds one.
+    segments: Vec<Part>,
+}
+
+impl Leftovers {
+    /// Remove the files and free the segments. A file that cannot be removed
+    /// (Windows refuses while a mapping holds it) stays for the next save,
+    /// which lists it again. Returns the number of files removed.
+    #[must_use]
+    pub fn clear(self) -> usize {
+        // The segments go at the end of the call, with `self`.
+        remove_files(&self.files)
+    }
+}
+
+impl fmt::Debug for Leftovers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Leftovers")
+            .field("files", &self.files.len())
+            .field("segments", &self.segments.len())
+            .finish()
+    }
+}
+
+// A checkpoint is written on a thread of its own, what it wrote goes back to
+// the store's, and what it left is cleared on another.
 #[cfg(target_has_atomic = "ptr")]
 const _: () = {
     const fn assert_send<T: Send>() {}
     assert_send::<Checkpoint>();
     assert_send::<Written>();
+    assert_send::<Leftovers>();
 };
 
 impl CatalogStore {
@@ -332,8 +372,11 @@ impl CatalogStore {
     /// stands names (one that cannot be removed, because Windows refuses
     /// while a mapping holds it, is tried again by the next save). It reads
     /// the generation of the manifest on disk before it renames, and writes
-    /// no segment: the time it takes is that of two metadata operations, a
-    /// directory sync and a directory listing.
+    /// no segment. What it costs besides a rename and a directory sync is
+    /// in proportion to what the checkpoint made unneeded: unlinking the
+    /// files the new manifest replaces, and freeing the heap segments it
+    /// wrote to files; [`CatalogStore::finish_deferred`] leaves those to
+    /// another thread.
     ///
     /// A heap segment the checkpoint wrote becomes a mapping of its file
     /// in the store's catalog if the catalog still holds it; one that a
@@ -360,6 +403,27 @@ impl CatalogStore {
     ///   was; the files the checkpoint wrote stay for the next save to
     ///   remove.
     pub fn finish(&mut self, written: Written) -> Result<Saved, StorageError> {
+        let (saved, leftovers) = self.finish_deferred(written)?;
+        let _ = leftovers.clear();
+        Ok(saved)
+    }
+
+    /// [`CatalogStore::finish`] without the part of it that grows with the
+    /// data: it lists the files to remove and keeps the heap segments to free
+    /// in a [`Leftovers`], and leaves both to whoever calls
+    /// [`Leftovers::clear`], on any thread. What is left to the store's
+    /// thread is the generation check, a rename, a directory sync and a
+    /// directory listing.
+    ///
+    /// # Errors
+    ///
+    /// As [`CatalogStore::finish`]. A failure after the manifest was
+    /// renamed returns no `Leftovers`: the next save clears what it would
+    /// have held.
+    pub fn finish_deferred(
+        &mut self,
+        written: Written,
+    ) -> Result<(Saved, Leftovers), StorageError> {
         let Written { lease, done } = written;
         if !Arc::ptr_eq(&lease.flight, &self.flight) {
             return Err(io::Error::new(
@@ -402,12 +466,16 @@ impl CatalogStore {
         self.faults.stop_at(Stop::BeforeDeletions)?;
         let mut keep = files_of(&self.catalog);
         keep.extend_from_slice(&self.named);
-        sweep(&self.dir, &keep);
-        Ok(Saved {
+        let leftovers = Leftovers {
+            files: unneeded(&self.dir, &keep),
+            segments: done.moved.into_iter().map(|moved| moved.frozen).collect(),
+        };
+        let saved = Saved {
             generation: done.generation,
             files_written: done.files_written,
             bytes_written: done.bytes_written,
-        })
+        };
+        Ok((saved, leftovers))
     }
 
     /// Learn what writes of this store told it: files they synced, and a

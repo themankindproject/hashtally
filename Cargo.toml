@@ -86,3 +86,7 @@ required-features = ["std"]
 [[example]]
 name = "profile"
 required-features = ["mmap"]
+
+[[example]]
+name = "checkpoint"
+required-features = ["mmap"]

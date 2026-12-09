@@ -119,7 +119,7 @@ pub use storage::manifest::{Manifest, ManifestEntry};
 pub use storage::replica;
 #[cfg(feature = "mmap")]
 pub use storage::store::{
-    CatalogStore, CatalogStoreBuilder, Checkpoint, MappedDir, Saved, Written,
+    CatalogStore, CatalogStoreBuilder, Checkpoint, Leftovers, MappedDir, Saved, Written,
 };
 #[cfg(feature = "std")]
 pub use util::par::{set_max_threads, threads as max_threads};

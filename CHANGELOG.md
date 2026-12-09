@@ -19,6 +19,16 @@ follows [Semantic Versioning](https://semver.org/).
   total floor of 16, a floor of 16 here made searches 2 to 3 times faster.
   Default 0, which changes nothing.
 
+- `CatalogStore::checkpoint`, `Checkpoint::write` and
+  `CatalogStore::finish`: `save` taken apart, for a writer that cannot stop
+  while it writes. `checkpoint` freezes the catalog in the time of a
+  clone, `write` writes the segment and key files and the manifest on any
+  thread with no borrow of the store, and `finish` renames the manifest into
+  place. The manifest is the catalog as it froze, metadata included; changes
+  made in between are in the next one. A store has one checkpoint in flight,
+  and `StorageError::CheckpointInFlight` refuses a second. `save` is the
+  three in a row. `examples/checkpoint.rs` measures them.
+
 ### Changed
 
 - A search with a best-bin floor on a catalog mapped without its pages
