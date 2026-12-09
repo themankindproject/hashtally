@@ -8,6 +8,31 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `SearchOptions::min_best_votes`: a floor on the best bin. A search
+  leaves out the survivors none of whose bins reaches it, and finds them
+  without binning them where that pays: one more read of the runs counts
+  each survivor's votes into one-byte counters by a hash of reference and
+  Δ, every vote of one bin into the same counter, and only the survivors
+  that bring a counter to the floor are binned. On the real clips at a
+  total floor of 16, a floor of 16 here made searches 2 to 3 times faster.
+  Default 0, which changes nothing.
+
+### Changed
+
+- A search with a best-bin floor on a catalog mapped without its pages
+  faulted in (`Catalog::map_dir`, `map_dir_trusted`, the store's maps)
+  asks the kernel for the times of every run it matches as soon as it has
+  found them, so the disk reads them in parallel during the totals pass.
+  On a 13.8 GB catalog of 4 billion postings held to 10 GB of memory,
+  loose-tier searches went from 2.0 a second to 22.7 (24.1 in memory).
+- The totals pass counts in one byte per reference instead of four: a
+  total past 255 carries into a 32-bit array that only those references
+  touch, and the survivor scan reads those totals whole, so results,
+  totals and errors are as before. The counters a posting adds to now
+  stay in a core's cache past a million references: on a catalog of
+  four billion postings and 962,632 references a strict search ran 45 %
+  faster (38 % on eight threads), and 7 % on the real catalog of 120,329.
+
 - `CatalogStore::set_metadata` and `metadata`: bytes of the caller's,
   typically the position in its source of truth that the catalog has
   caught up to, saved in the same manifest as the catalog and so in the

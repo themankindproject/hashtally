@@ -1349,13 +1349,14 @@ mod mapped {
         start: usize,
         n: usize,
         bits: u32,
+        lazy: bool,
         r: &mut &[u8],
     ) -> Result<Packed, StorageError> {
         if bits > u32::BITS {
             return Err(StorageError::Corrupt("a width exceeds 32 bits"));
         }
         let packed =
-            Packed::mapped(Arc::clone(map), start, n, bits).ok_or(StorageError::Truncated)?;
+            Packed::mapped(Arc::clone(map), start, n, bits, lazy).ok_or(StorageError::Truncated)?;
         *r = r
             .get(packed.data().len()..)
             .ok_or(StorageError::Truncated)?;
@@ -1363,22 +1364,23 @@ mod mapped {
     }
 
     /// The segment snapshot at `pos` in `map`: keys, offsets and
-    /// multiplicities copied, the packed arrays left in the mapping.
-    /// Returns the segment, the range of its references, and the position
-    /// after it.
+    /// multiplicities copied, the packed arrays left in the mapping, which
+    /// `lazy` says was made without its pages faulted in. Returns the
+    /// segment, the range of its references, and the position after it.
     fn read_segment_at(
         map: &Arc<Mmap>,
         pos: usize,
         check: Check,
+        lazy: bool,
     ) -> Result<(Segment, Ids, usize), StorageError> {
         let mut r: &[u8] = map.get(pos..).ok_or(StorageError::Truncated)?;
         let head = Head::read(&mut r)?;
         let (n_keys, n_post, (ref_len, ref_width)) = segment_counts(&head)?;
         // Where the reader stands in the file.
         let at = |r: &[u8]| map.len() - r.len();
-        let times = map_packed(map, at(r), n_post, head.time_bits, &mut r)?;
+        let times = map_packed(map, at(r), n_post, head.time_bits, lazy, &mut r)?;
         read_pad(&mut r, times.data().len() as u64)?;
-        let refs = map_packed(map, at(r), ref_len, ref_width, &mut r)?;
+        let refs = map_packed(map, at(r), ref_len, ref_width, lazy, &mut r)?;
         read_pad(&mut r, refs.data().len() as u64)?;
         let index = read_index(&mut r, n_keys, head.refs)?;
         let stored = read_footer(&mut r, &head, &index)?;
@@ -1408,7 +1410,7 @@ mod mapped {
         let (live, n_segments, mut pos, coding, base) = read_catalog_head(&mut head)?;
         let mut segments = Vec::with_capacity(n_segments);
         for _ in 0..n_segments {
-            let (seg, ids, next) = read_segment_at(&map, pos, check)?;
+            let (seg, ids, next) = read_segment_at(&map, pos, check, false)?;
             check_id_space(ids, live.len())?;
             segments.push((seg, ids));
             pos = next;
@@ -1435,7 +1437,7 @@ mod mapped {
         populate: bool,
     ) -> Result<(Segment, Ids), StorageError> {
         let map = map_file(path, populate)?;
-        let (seg, ids, end) = read_segment_at(&map, 0, check)?;
+        let (seg, ids, end) = read_segment_at(&map, 0, check, !populate)?;
         at_end(&map, end)?;
         Ok((seg, ids))
     }

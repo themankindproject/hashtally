@@ -28,6 +28,10 @@ enum Bytes {
         map: alloc::sync::Arc<memmap2::Mmap>,
         start: usize,
         len: usize,
+        /// The mapping was made without its pages faulted in, so a read
+        /// may wait for the disk unless the pages are asked for first
+        /// ([`Packed::will_need`]).
+        lazy: bool,
     },
 }
 
@@ -37,7 +41,9 @@ impl Bytes {
         match self {
             Self::Owned(v) => v,
             #[cfg(feature = "mmap")]
-            Self::Mapped { map, start, len } => &map[*start..*start + *len],
+            Self::Mapped {
+                map, start, len, ..
+            } => &map[*start..*start + *len],
         }
     }
 
@@ -162,13 +168,15 @@ impl Packed {
 
     /// Wrap `len` values of `bits` whose data bytes (as written by
     /// [`Packed::data`]) start at `map[start]`; `None` if the width is
-    /// wrong or the data plus the slack runs past the mapping.
+    /// wrong or the data plus the slack runs past the mapping. `lazy` says
+    /// the mapping was made without its pages faulted in.
     #[cfg(feature = "mmap")]
     pub(crate) fn mapped(
         map: alloc::sync::Arc<memmap2::Mmap>,
         start: usize,
         len: usize,
         bits: u32,
+        lazy: bool,
     ) -> Option<Self> {
         if bits > u32::BITS {
             return None;
@@ -182,6 +190,7 @@ impl Packed {
                 map,
                 start,
                 len: window,
+                lazy,
             },
             len,
             bits,
@@ -213,6 +222,42 @@ impl Packed {
         let bytes = self.bytes.as_slice();
         let w = u64::from_le_bytes(bytes[byte..byte + 8].try_into().expect("8 bytes"));
         ((w >> (bit & 7)) & self.mask) as u32
+    }
+
+    /// Whether this array is a window of a mapping made without its pages
+    /// faulted in, whose reads may wait for the disk.
+    pub(crate) fn is_lazy(&self) -> bool {
+        match &self.bytes {
+            Bytes::Owned(_) => false,
+            #[cfg(feature = "mmap")]
+            Bytes::Mapped { lazy, .. } => *lazy,
+        }
+    }
+
+    /// Ask the kernel to start reading values `lo..hi` from the file, where
+    /// this array is a window of a mapping made without its pages faulted
+    /// in (`madvise(MADV_WILLNEED)`): the call returns at once and the
+    /// reads go on behind it, so that many asked for together are read in
+    /// parallel instead of one fault at a time. Nothing otherwise, and a
+    /// refusal is ignored: the values arrive when read either way.
+    pub(crate) fn will_need(&self, lo: usize, hi: usize) {
+        #[cfg(all(feature = "mmap", unix))]
+        if let Bytes::Mapped {
+            map,
+            start,
+            len,
+            lazy: true,
+        } = &self.bytes
+        {
+            let bits = u64::from(self.bits);
+            let first = (lo as u64 * bits / 8) as usize;
+            let last = ((hi as u64 * bits).div_ceil(8) as usize + Self::SLACK).min(*len);
+            if first < last {
+                let _ = map.advise_range(memmap2::Advice::WillNeed, start + first, last - first);
+            }
+        }
+        #[cfg(not(all(feature = "mmap", unix)))]
+        let _ = (lo, hi);
     }
 
     /// The values behind one borrow of the bytes, for loops that read many:

@@ -9,9 +9,9 @@ use core::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SearchError {
-    /// A live reference's vote total reached `u32::MAX`, the most the
-    /// 32-bit counters of the totals pass can hold. Detected at the end of that
-    /// pass; no histogram work was done.
+    /// A live reference's vote total reached `u32::MAX`, the most a vote
+    /// total can be. Detected at the end of the totals pass; no histogram
+    /// work was done.
     ///
     /// Cap the query's times per hash, lower the fanout, or split the query.
     TotalsOverflow {

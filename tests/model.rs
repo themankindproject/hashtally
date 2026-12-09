@@ -130,6 +130,9 @@ fn model(
                 best = k;
             }
         }
+        if list[best].1 < o.min_best_votes {
+            continue;
+        }
         let bd = list[best].0;
         let tol = u64::from(o.offset_tolerance);
         let noise: Vec<f64> = list
@@ -256,13 +259,23 @@ fn dedup(rows: &[Posting]) -> Vec<Posting> {
     v
 }
 
-fn option_sets() -> [SearchOptions; 5] {
+/// `o` with a floor on the best bin.
+fn with_best(mut o: SearchOptions, min_best_votes: u32) -> SearchOptions {
+    o.min_best_votes = min_best_votes;
+    o
+}
+
+fn option_sets() -> [SearchOptions; 9] {
     [
         options(Some(64), 1, 2, 10, usize::MAX),
         options(None, 0, 0, 0, usize::MAX),
         options(Some(1), 16, 5, 3, usize::MAX),
         options(Some(3), 40, 2, 10, usize::MAX),
         options(Some(64), 200, 2, 10, usize::MAX),
+        with_best(options(Some(64), 1, 2, 10, usize::MAX), 2),
+        with_best(options(None, 0, 0, 0, usize::MAX), 4),
+        with_best(options(Some(3), 40, 2, 10, usize::MAX), 3),
+        with_best(options(Some(64), 1, 2, 10, usize::MAX), 300),
     ]
 }
 

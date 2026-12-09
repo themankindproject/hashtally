@@ -1257,6 +1257,19 @@ impl Segment {
         }
     }
 
+    /// Whether the times are in a mapping made without its pages faulted
+    /// in, whose reads may wait for the disk.
+    pub(crate) fn times_lazy(&self) -> bool {
+        self.times.is_lazy()
+    }
+
+    /// Ask the kernel to start reading the times of postings `lo..hi`
+    /// from the file, where they are mapped without their pages faulted in
+    /// (see [`Packed::will_need`]); nothing otherwise.
+    pub(crate) fn will_need_times(&self, lo: usize, hi: usize) {
+        self.times.will_need(lo, hi);
+    }
+
     /// The arrays a search reads, with their bytes located once (see
     /// [`Reads`]).
     #[inline]

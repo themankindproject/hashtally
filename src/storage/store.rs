@@ -1605,6 +1605,42 @@ mod tests {
         }
     }
 
+    /// A search with a best-bin floor on a directory mapped without its
+    /// pages faulted in asks the kernel for its runs' times first, and finds
+    /// what filtering the bins of the same search without the floor finds.
+    #[test]
+    fn a_best_bin_search_on_a_lazy_map_finds_what_the_bins_say() {
+        let mut rng = Rng(0xB1_11A2);
+        let scratch = TempDir::new("lazy");
+        let dir = scratch.0.join("store");
+        let mut store = CatalogStore::create(&dir).expect("a fresh directory");
+        for _ in 0..300 {
+            store.add(rows(&mut rng, 40)).expect("an addition");
+        }
+        store.save().expect("a save");
+        let lazy = Catalog::map_dir_trusted(&dir).expect("a lazy map");
+        assert!(lazy.segments().any(Segment::times_lazy), "mapped lazily");
+        let query = Query::from_pairs(
+            (0..200).map(|_| (rng.below(40) as u32, rng.below(500) as u32)),
+            Some(64),
+        );
+        let mut s = Scratch::new();
+        let mut kept = 0;
+        for floor in [2, 3, 5] {
+            let mut o = SearchOptions {
+                min_total_votes: 2,
+                ..SearchOptions::default()
+            };
+            let all = lazy.search(&query, &o, &mut s).expect("a search");
+            o.min_best_votes = floor;
+            let got = lazy.search(&query, &o, &mut s).expect("a search");
+            let want: Vec<_> = all.into_iter().filter(|c| c.votes >= floor).collect();
+            assert_eq!(got, want, "floor {floor}");
+            kept += got.len();
+        }
+        assert!(kept > 0, "some candidates reach a floor");
+    }
+
     /// A segment file that a later merge replaces goes when it is replaced,
     /// unless the manifest on disk names it: between saves the directory
     /// holds the files of the catalog's parts and those of the last save,

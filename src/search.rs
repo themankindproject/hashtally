@@ -44,6 +44,32 @@ pub struct SearchOptions {
     /// become a survivor and get a histogram. `0` and `1` are equivalent.
     /// Default 1; see [`vote_floor`] for a query-proportional value.
     pub min_total_votes: u32,
+    /// Floor on the best bin: a survivor none of whose bins holds this many
+    /// votes is left out, by [`Catalog::search`] and
+    /// [`Catalog::search_with`] alike. `0` and `1` leave every survivor
+    /// in. Default 0.
+    ///
+    /// Set it to the fewest votes a match needs at one offset, which spares
+    /// binning the survivors that cannot match. That saves most where the
+    /// floor on the total is much lower than this one times the share of
+    /// votes a match puts in its best bin: a long query then turns up many
+    /// survivors whose votes are spread over many offsets. On the real
+    /// clips at a total floor of 16, a floor of 16 here made a search two
+    /// to three times faster.
+    ///
+    /// When the survivors' votes are many beside the postings the search
+    /// reads, a pass over those postings counts every survivor's votes
+    /// into one-byte counters by a hash of reference and Δ, which puts
+    /// every vote of one bin in the same counter, and only the survivors
+    /// that bring a counter to the floor are binned. Their bins then decide,
+    /// so the result is exactly the survivors whose best bin reaches the
+    /// floor. The pass runs on the calling thread, and holds a byte per
+    /// four survivor votes up to 64 MiB in the [`Scratch`]. When the votes
+    /// are few, binning them all costs less, and the floor is applied to
+    /// the bins. Either way the totals pass is the same, and so are its
+    /// errors; [`SearchOptions::max_votes`] applies to the survivors that
+    /// are binned.
+    pub min_best_votes: u32,
     /// Bins within `±offset_tolerance` of a candidate's best Δ are excluded
     /// from its noise statistics. Default 2.
     pub offset_tolerance: u32,
@@ -62,7 +88,8 @@ pub struct SearchOptions {
     /// postings counts them on up to this many threads, at most the
     /// hardware's, the calling thread among them. Results do not depend on
     /// it. Each thread beyond the first keeps counters of its own in the
-    /// [`Scratch`], four bytes per reference id. Default 1, which
+    /// [`Scratch`]: a byte per reference id, and four more per reference
+    /// whose total there passes 255. Default 1, which
     /// suits a server that already runs a search per core. Without `std`
     /// every search runs on the calling thread.
     pub threads: usize,
@@ -73,6 +100,7 @@ impl Default for SearchOptions {
         Self {
             fanout: Some(64),
             min_total_votes: 1,
+            min_best_votes: 0,
             offset_tolerance: 2,
             min_noise_bins: 10,
             max_votes: 1 << 26,
@@ -280,8 +308,10 @@ impl RunLoc {
 
 /// Per-thread buffers a search reuses.
 ///
-/// Holds one 32-bit counter, one bit and a sixty-fourth of a byte per
-/// reference id of the largest catalog searched (a bit for the survivor
+/// Holds a one-byte counter, a 32-bit word, one bit and a sixty-fourth of
+/// a byte per reference id of the largest catalog searched (the word for
+/// a total past 255 and for the survivor index of the histogram pass, so
+/// that most of its pages are never written; a bit for the survivor
 /// test of the histogram pass, and a byte per block of 64 counters, which
 /// a search that reads few postings sets as it writes a block so that its
 /// survivor scan can leave the others out), plus the run, group, vote and
@@ -299,9 +329,17 @@ impl RunLoc {
 /// before it counts.
 #[derive(Default)]
 pub struct Scratch {
-    /// Vote total per reference during the totals pass; survivor index
+    /// The high part of each reference's vote total during the totals
+    /// pass ([`Tally`]), written only for a total past 255; survivor index
     /// plus one per survivor during the histogram pass; zero otherwise.
     totals: Vec<u32>,
+    /// The low byte of each reference's vote total during the totals pass;
+    /// zero otherwise.
+    counts: Vec<u8>,
+    /// The references whose totals passed 255 in the totals pass, and the
+    /// survivors among them with their totals during the survivor scan.
+    carried: Vec<u32>,
+    carried_hits: Vec<(u32, u32)>,
     /// One byte per block of [`SCAN_BLOCK`] counters, set by the totals
     /// pass of a search that tracks and cleared by the survivor scan: the
     /// blocks that hold a counter to look at.
@@ -317,6 +355,12 @@ pub struct Scratch {
     cursor: Vec<usize>,
     votes: Vec<Vote>,
     bins: Vec<Bin>,
+    /// The one-byte counters of the best-bin pass
+    /// ([`SearchOptions::min_best_votes`]), zero between searches; the
+    /// survivors it found; and the times of the run it is reading.
+    bin_counts: Vec<u8>,
+    bin_flags: Vec<bool>,
+    run_times: Vec<u32>,
     /// Set while a search may have counters, marks or survivor bits
     /// written, cleared once it has reset them: still set at the next
     /// search only if a search stopped by panicking in between.
@@ -330,6 +374,12 @@ pub struct Scratch {
     /// own choice.
     #[cfg(test)]
     track: Option<bool>,
+    /// Tests force whether the best-bin pass runs, and its number of
+    /// counters (a power of two, at least two) so that bins share them.
+    #[cfg(test)]
+    bin_pass: Option<bool>,
+    #[cfg(test)]
+    bin_counters: Option<usize>,
 }
 
 impl Scratch {
@@ -357,6 +407,9 @@ impl Scratch {
         #[cfg(not(feature = "std"))]
         let workers = 0;
         self.totals.capacity() * size_of::<u32>()
+            + self.counts.capacity()
+            + self.carried.capacity() * size_of::<u32>()
+            + self.carried_hits.capacity() * size_of::<(u32, u32)>()
             + self.touched.capacity()
             + self.survivor_bits.capacity() * size_of::<u64>()
             + self.runs.capacity() * size_of::<RunLoc>()
@@ -367,6 +420,9 @@ impl Scratch {
             + self.cursor.capacity() * size_of::<usize>()
             + self.votes.capacity() * size_of::<Vote>()
             + self.bins.capacity() * size_of::<Bin>()
+            + self.bin_counts.capacity()
+            + self.bin_flags.capacity()
+            + self.run_times.capacity() * size_of::<u32>()
             + workers
     }
 
@@ -384,18 +440,24 @@ impl Scratch {
     fn fit_counters(&mut self, n_refs: usize) {
         if self.dirty {
             self.totals.fill(0);
+            self.counts.fill(0);
+            self.carried.clear();
             self.touched.fill(0);
             self.survivor_bits.fill(0);
+            self.bin_counts.fill(0);
             self.dirty = false;
         }
         if self.totals.len() < n_refs {
             if self.totals.is_empty() {
                 // Zeroed memory from the allocator: pages are taken as
                 // counters in them are first written, so a thread of a
-                // parallel search holds only the pages of its own range.
+                // parallel search holds only the pages of its own range,
+                // and the high parts only the pages of totals past 255.
                 self.totals = alloc::vec![0; n_refs];
+                self.counts = alloc::vec![0; n_refs];
             } else {
                 self.totals.resize(n_refs, 0);
+                self.counts.resize(n_refs, 0);
             }
             self.touched.resize(n_refs.div_ceil(SCAN_BLOCK), 0);
         }
@@ -507,6 +569,272 @@ fn scatter_phase(
         cursor.iter().zip(&slots[1..]).all(|(c, s)| c == s),
         "scatter count mismatch"
     );
+}
+
+/// Fewest and most one-byte counters of the best-bin pass, which takes a
+/// power of two of them between these by the survivors' votes. Past the
+/// most (64 MiB) the counters are shared by more bins, which lets more
+/// survivors through to be binned but leaves none out.
+const BIN_COUNTERS: (usize, usize) = (1 << 12, 1 << 26);
+
+/// Multiplier of the hash that spreads `(reference, Δ)` over the counters
+/// of the best-bin pass: the top bits of the product depend on every bit
+/// of the pair.
+const BIN_HASH: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// Postings of the runs the best-bin pass reads per vote of the survivors,
+/// at most: where there are more, the survivors are few, and binning their
+/// votes costs less than the pass.
+const BIN_PASS_POSTINGS: usize = 16;
+
+/// Leave out the survivors in `scratch` that have no bin of
+/// `options.min_best_votes` votes ([`SearchOptions::min_best_votes`]), or
+/// enough of them that binning the rest costs less than finding them.
+///
+/// A survivor with fewer votes in all than the floor goes first. If the
+/// others' votes are few beside the postings of the runs, they stay as
+/// they are, and their bins decide. Otherwise the best-bin pass
+/// ([`BinPass`]) counts their votes into one-byte counters by a hash of
+/// reference and Δ, and keeps the survivors one of whose votes brought a
+/// counter to the floor: every survivor with a bin that reaches it, and
+/// perhaps some whose bins share a counter, which their bins then show.
+/// The counters and the survivor bits are zero again at the end.
+#[inline(never)]
+fn best_bin_filter(
+    segments: &[Reads<'_>],
+    query: &Query,
+    options: &SearchOptions,
+    scratch: &mut Scratch,
+) {
+    let floor = options.min_best_votes;
+    #[cfg(test)]
+    let (forced_pass, forced_counters) = (scratch.bin_pass, scratch.bin_counters);
+    let Scratch {
+        totals,
+        survivor_bits,
+        runs,
+        survivors,
+        survivor_totals,
+        bin_counts,
+        bin_flags,
+        run_times,
+        dirty,
+        ..
+    } = scratch;
+    keep_survivors(survivors, survivor_totals, |_, total| total >= floor);
+    let votes = survivor_totals
+        .iter()
+        .fold(0usize, |v, &t| v.saturating_add(t as usize));
+    let worth = votes.saturating_mul(BIN_PASS_POSTINGS) >= postings_of(runs);
+    #[cfg(test)]
+    let worth = forced_pass.unwrap_or(worth);
+    if survivors.is_empty() || !worth {
+        return;
+    }
+    // A counter takes a quarter of the floor in votes on average, at most:
+    // few enough that votes of different bins rarely add up to the floor
+    // in one (at a floor of 16, about one counter in 150,000), and few
+    // counters enough to stay in a core's cache. A table of four times
+    // as many counters ran a sixth slower on the real clips, and one of
+    // half as many a seventh slower.
+    let (fewest, most) = BIN_COUNTERS;
+    let n_counts = (votes.saturating_mul(4) / floor as usize)
+        .checked_next_power_of_two()
+        .unwrap_or(most)
+        .clamp(fewest, most);
+    #[cfg(test)]
+    let n_counts = forced_counters.unwrap_or(n_counts);
+    if bin_counts.len() < n_counts {
+        bin_counts.resize(n_counts, 0);
+    }
+    let counts = &mut bin_counts[..n_counts];
+    bin_flags.clear();
+    bin_flags.resize(survivors.len(), false);
+    *dirty = true;
+    for (i, &r) in survivors.iter().enumerate() {
+        totals[r as usize] = i as u32 + 1;
+        survivor_bits[(r >> 6) as usize] |= 1u64 << (r & 63);
+    }
+    simd::run(BinPass {
+        segments,
+        query,
+        fanout: options.fanout,
+        runs,
+        survivor_bits,
+        index: totals,
+        counts: &mut *counts,
+        // A counter saturates at 255, which is then all it says of a
+        // floor above that.
+        reach: u8::try_from(floor).unwrap_or(u8::MAX),
+        found: bin_flags,
+        times: run_times,
+    });
+    counts.fill(0);
+    for &r in survivors.iter() {
+        totals[r as usize] = 0;
+        survivor_bits[(r >> 6) as usize] &= !(1u64 << (r & 63));
+    }
+    *dirty = false;
+    keep_survivors(survivors, survivor_totals, |i, _| bin_flags[i]);
+}
+
+/// Keep the survivors (and their totals) for which `keep`, given the
+/// survivor's index and total, holds, in their order.
+fn keep_survivors(
+    survivors: &mut Vec<u32>,
+    survivor_totals: &mut Vec<u32>,
+    mut keep: impl FnMut(usize, u32) -> bool,
+) {
+    let mut kept = 0;
+    for i in 0..survivors.len() {
+        if keep(i, survivor_totals[i]) {
+            survivors[kept] = survivors[i];
+            survivor_totals[kept] = survivor_totals[i];
+            kept += 1;
+        }
+    }
+    survivors.truncate(kept);
+    survivor_totals.truncate(kept);
+}
+
+/// The best-bin pass of [`best_bin_filter`]: every vote of a survivor is
+/// counted into one of `counts`, a power of two of one-byte counters
+/// (saturating), by a hash of its reference and its Δ, and a survivor is
+/// found once one of its votes leaves its counter at `reach` or past it.
+///
+/// Every vote of one bin goes to the same counter (a Δ is hashed as its
+/// low 32 bits, which are the same for every vote of the bin), so every
+/// survivor with a bin of `reach` votes is found. The runs are read in
+/// order, each with its times, as the totals pass reads them: a
+/// reference's postings past the fanout cast no votes here either.
+/// `survivor_bits` and `index` hold the survivors as for [`FindGroups`],
+/// and `found` gets a flag per survivor.
+///
+/// Most of the pass waits for counters to arrive from a table larger than
+/// a core's cache. Counting the votes in blocks of 32 KiB of counters
+/// instead, each vote held in its block's list until a megabyte of them
+/// had gathered, ran no faster on 962,632 references and 8 % slower on the
+/// real catalog: writing and reading the lists cost what the misses
+/// had.
+struct BinPass<'a> {
+    segments: &'a [Reads<'a>],
+    query: &'a Query,
+    fanout: Option<usize>,
+    runs: &'a [RunLoc],
+    survivor_bits: &'a [u64],
+    index: &'a [u32],
+    counts: &'a mut [u8],
+    reach: u8,
+    found: &'a mut [bool],
+    /// The times of the run being read.
+    times: &'a mut Vec<u32>,
+}
+
+impl Pass for BinPass<'_> {
+    type Out = ();
+
+    #[inline(always)]
+    fn run<D: Decoder>(self, decoder: D) {
+        let Self {
+            segments,
+            query,
+            fanout,
+            runs,
+            survivor_bits,
+            index,
+            counts,
+            reach,
+            found,
+            times,
+        } = self;
+        debug_assert!(counts.len().is_power_of_two(), "a power of two of counters");
+        let shift = 64 - counts.len().trailing_zeros();
+        let is_survivor = |r: u32| survivor_bits[(r >> 6) as usize] & (1u64 << (r & 63)) != 0;
+        let mut count = |r: u32, delta: u32| {
+            let pair = u64::from(r) << 32 | u64::from(delta);
+            let c = &mut counts[(pair.wrapping_mul(BIN_HASH) >> shift) as usize];
+            *c = c.saturating_add(1);
+            if *c >= reach {
+                found[index[r as usize] as usize - 1] = true;
+            }
+        };
+        // As in `count_run!`: the largest multiplicity that proves no
+        // reference of a run reaches the fanout.
+        let whole = fanout.map_or(0, |f| f.min(usize::from(u8::MAX) - 1));
+        let n = runs.len();
+        // Each batch of runs is loaded, references and times, while the
+        // batch before it is read.
+        let touch = |from: usize, to: usize| {
+            let acc = runs[from.min(n)..to.min(n)].iter().fold(0u32, |acc, run| {
+                let segment = &segments[run.segment as usize];
+                acc ^ segment.touch_refs(run.at, run.hi - run.lo, simd::WINDOW - 1)
+                    ^ segment.times().get(run.lo)
+            });
+            core::hint::black_box(acc);
+        };
+        touch(0, RUN_BATCH);
+        for k in (0..n).step_by(RUN_BATCH) {
+            touch(k + RUN_BATCH, k + 2 * RUN_BATCH);
+            for run in &runs[k..(k + RUN_BATCH).min(n)] {
+                times.clear();
+                segments[run.segment as usize].times().for_each_in(
+                    run.lo,
+                    run.hi,
+                    decoder,
+                    #[inline(always)]
+                    |t| times.push(t),
+                );
+                let times = &times[..];
+                let qts = query.times(run.hash as usize);
+                let refs = run.refs(segments);
+                match fanout {
+                    Some(f) if usize::from(run.mult) > whole => {
+                        let (mut last, mut streak) = (!refs.first(), 0usize);
+                        refs.for_each_in(
+                            decoder,
+                            #[inline(always)]
+                            |i, r| {
+                                streak = if r == last { streak + 1 } else { 0 };
+                                last = r;
+                                if streak < f && is_survivor(r) {
+                                    for &qt in qts {
+                                        count(r, times[i].wrapping_sub(qt));
+                                    }
+                                }
+                            },
+                        );
+                    }
+                    // Every posting votes, which on real catalogs is nearly
+                    // every run, and most hashes are at one query time.
+                    _ => {
+                        if let [qt] = *qts {
+                            refs.for_each_in(
+                                decoder,
+                                #[inline(always)]
+                                |i, r| {
+                                    if is_survivor(r) {
+                                        count(r, times[i].wrapping_sub(qt));
+                                    }
+                                },
+                            );
+                        } else {
+                            refs.for_each_in(
+                                decoder,
+                                #[inline(always)]
+                                |i, r| {
+                                    if is_survivor(r) {
+                                        for &qt in qts {
+                                            count(r, times[i].wrapping_sub(qt));
+                                        }
+                                    }
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Postings a search reads before it is cut across threads. Starting the
@@ -633,10 +961,70 @@ impl Marks for MarkBlocks {
 /// whichever way the pass counts.
 struct Counters<'a, M: Marks> {
     /// One vote total per reference.
-    totals: &'a mut [u32],
+    tally: Tally<'a>,
     /// What marks the blocks written: one byte per [`SCAN_BLOCK`]
     /// counters, or nothing.
     marks: M::Store<'a>,
+}
+
+/// The vote totals of the totals pass, each in two parts: its low byte in
+/// `low`, one per reference, which nearly every add touches alone, and the
+/// rest (the total shifted right by eight) in `high`, which only a total
+/// past 255 reaches. `carried` lists the references whose high part is
+/// not zero, in the order they first carried.
+///
+/// A byte per reference keeps the counters a posting adds to in a core's
+/// cache well past a million references, where a 32-bit total did not:
+/// adding up the references of the real clips over 962,632 references
+/// took 1.1 ns a posting in bytes and 2.5 ns in 32-bit totals, and the
+/// adds were two thirds of a search's time.
+struct Tally<'a> {
+    low: &'a mut [u8],
+    high: &'a mut [u32],
+    carried: &'a mut Vec<u32>,
+}
+
+impl Tally<'_> {
+    /// Add `votes` to reference `r`'s total, which must stay below 2³².
+    #[inline(always)]
+    fn add(&mut self, r: u32, votes: u32) {
+        let low = &mut self.low[r as usize];
+        let sum = u32::from(*low) + votes;
+        *low = sum as u8;
+        if sum > 0xFF {
+            self.carry(r, sum >> 8);
+        }
+    }
+
+    /// Add `votes` to `r`'s total, saturating: a total of `u32::MAX` or
+    /// more reads as `u32::MAX`, so an overflow is detectable afterwards.
+    #[inline]
+    fn add_saturating(&mut self, r: u32, votes: u32) {
+        let low = &mut self.low[r as usize];
+        let sum = u64::from(*low) + u64::from(votes);
+        *low = sum as u8;
+        if sum > 0xFF {
+            self.carry(r, u32::try_from(sum >> 8).unwrap_or(u32::MAX));
+        }
+    }
+
+    /// Add `high` to `r`'s high part, saturating, and list `r` if it had
+    /// none: out of line, as a total past 255 is rare.
+    #[cold]
+    #[inline(never)]
+    fn carry(&mut self, r: u32, high: u32) {
+        let h = &mut self.high[r as usize];
+        if *h == 0 {
+            self.carried.push(r);
+        }
+        *h = h.saturating_add(high);
+    }
+
+    /// `r`'s total, or `u32::MAX` for a total of that or more.
+    fn total(&self, r: u32) -> u32 {
+        let total = u64::from(self.high[r as usize]) << 8 | u64::from(self.low[r as usize]);
+        u32::try_from(total).unwrap_or(u32::MAX)
+    }
 }
 
 /// Totals pass: each run adds `query_times × min(count, fanout)` to each
@@ -717,7 +1105,7 @@ fn for_each_run(segments: &[Reads<'_>], runs: &[RunLoc], visit: impl FnMut(Coded
 /// `fanout` entries before it have its reference: a count of the streak
 /// so far answers that without a second read of the run.
 macro_rules! count_run {
-    ($decoder:expr, $fanout:expr, $totals:expr, $marks:expr, $each:expr) => {{
+    ($decoder:expr, $fanout:expr, $tally:expr, $marks:expr, $each:expr) => {{
         let fanout: Option<usize> = $fanout;
         // The largest multiplicity that proves no reference of a run
         // reaches the fanout. A saturated multiplicity is only a lower
@@ -727,7 +1115,7 @@ macro_rules! count_run {
         move |run: CodedRun<'_>, qc: u32, mult: u8| match fanout {
             // Every posting counts, which on real catalogs is nearly every
             // run.
-            Some(_) if usize::from(mult) <= whole => each(run, qc, &mut *$totals, &mut *$marks),
+            Some(_) if usize::from(mult) <= whole => each(run, qc, &mut *$tally, &mut *$marks),
             Some(f) => {
                 // Unlike the first reference, so the first entry starts a
                 // streak.
@@ -741,12 +1129,12 @@ macro_rules! count_run {
                     |_, r| {
                         streak = if r == last { streak + 1 } else { 0 };
                         last = r;
-                        $totals[r as usize] += qc * u32::from(streak < f);
+                        $tally.add(r, qc * u32::from(streak < f));
                         M::mark(&mut *$marks, r);
                     },
                 );
             }
-            None => each(run, qc, &mut *$totals, &mut *$marks),
+            None => each(run, qc, &mut *$tally, &mut *$marks),
         }
     }};
 }
@@ -777,9 +1165,12 @@ impl<M: Marks> Pass for CountPlain<'_, M> {
         if !D::BLOCKS {
             return count_plain(segments, fanout, runs, counters);
         }
-        let Counters { totals, mut marks } = counters;
-        let marks = &mut marks;
-        let each = |run: CodedRun<'_>, qc: u32, totals: &mut [u32], marks: &mut M::Store<'_>| {
+        let Counters {
+            mut tally,
+            mut marks,
+        } = counters;
+        let (tally, marks) = (&mut tally, &mut marks);
+        let each = |run: CodedRun<'_>, qc: u32, tally: &mut Tally<'_>, marks: &mut M::Store<'_>| {
             run.for_each_in(
                 decoder,
                 // Forced in with the block loop around it: outside the
@@ -787,7 +1178,7 @@ impl<M: Marks> Pass for CountPlain<'_, M> {
                 // costs calls.
                 #[inline(always)]
                 |_, r| {
-                    totals[r as usize] += qc;
+                    tally.add(r, qc);
                     M::mark(marks, r);
                 },
             );
@@ -797,7 +1188,7 @@ impl<M: Marks> Pass for CountPlain<'_, M> {
             segments,
             runs,
             simd::WINDOW - 1,
-            count_run!(decoder, fanout, totals, marks, each)
+            count_run!(decoder, fanout, tally, marks, each)
         );
     }
 }
@@ -809,18 +1200,21 @@ fn count_plain<M: Marks>(
     runs: &[RunLoc],
     counters: Counters<'_, M>,
 ) {
-    let Counters { totals, mut marks } = counters;
-    let marks = &mut marks;
-    let each = |run: CodedRun<'_>, qc: u32, totals: &mut [u32], marks: &mut M::Store<'_>| {
+    let Counters {
+        mut tally,
+        mut marks,
+    } = counters;
+    let (tally, marks) = (&mut tally, &mut marks);
+    let each = |run: CodedRun<'_>, qc: u32, tally: &mut Tally<'_>, marks: &mut M::Store<'_>| {
         run.for_each(|r| {
-            totals[r as usize] += qc;
+            tally.add(r, qc);
             M::mark(marks, r);
         });
     };
     for_each_run(
         segments,
         runs,
-        count_run!(Scalar, fanout, totals, marks, each),
+        count_run!(Scalar, fanout, tally, marks, each),
     );
 }
 
@@ -833,7 +1227,10 @@ fn count_direct<M: Marks>(
     runs: &[RunLoc],
     counters: Counters<'_, M>,
 ) {
-    let Counters { totals, mut marks } = counters;
+    let Counters {
+        mut tally,
+        mut marks,
+    } = counters;
     let marks = &mut marks;
     let f = fanout.unwrap_or(usize::MAX);
     for_each_run(segments, runs, |run, qc, _| {
@@ -842,8 +1239,7 @@ fn count_direct<M: Marks>(
             streak = if r == last { streak + 1 } else { 0 };
             last = r;
             let v = if streak < f { qc } else { 0 };
-            let t = &mut totals[r as usize];
-            *t = t.saturating_add(v);
+            tally.add_saturating(r, v);
             M::mark(marks, r);
         });
     });
@@ -1255,7 +1651,14 @@ impl Catalog {
         let segments: Vec<Reads<'_>> = self.segments().map(Segment::reads).collect();
         let segments: &[Reads<'_>] = &segments;
         scratch.fit(self.reference_count());
+        let best_floor = options.min_best_votes;
+        if best_floor > 1 {
+            self.prefetch_times(&scratch.runs);
+        }
         self.count_phase(segments, options, scratch)?;
+        if best_floor > 1 {
+            best_bin_filter(segments, query, options, scratch);
+        }
         if scratch.survivors.is_empty() {
             return Ok(());
         }
@@ -1267,6 +1670,11 @@ impl Catalog {
         for (sv, &r) in scratch.survivors.iter().enumerate() {
             let slot = scratch.slots[sv]..scratch.slots[sv + 1];
             bins_of(&mut scratch.votes[slot], narrow, &mut scratch.bins);
+            // The best-bin filter can let through a survivor without a
+            // bin at the floor; its bins say whether it has one.
+            if best_floor > 1 && scratch.bins.iter().all(|b| b.votes < best_floor) {
+                continue;
+            }
             visit(Survivor {
                 reference: r,
                 total_votes: scratch.survivor_totals[sv],
@@ -1274,6 +1682,22 @@ impl Catalog {
             });
         }
         Ok(())
+    }
+
+    /// Ask for the times of every run in `runs` that lies in a segment
+    /// mapped without its pages faulted in, so that the disk reads them
+    /// while the totals pass runs: the best-bin filter reads the times of
+    /// nearly every run, where a search without it reads those of a few
+    /// survivors. Nothing for a catalog in memory or mapped populated.
+    fn prefetch_times(&self, runs: &[RunLoc]) {
+        if !self.segments().any(Segment::times_lazy) {
+            return;
+        }
+        for run in runs {
+            if let Some(segment) = self.segment(run.segment as usize) {
+                segment.will_need_times(run.lo, run.hi);
+            }
+        }
     }
 
     /// The totals pass and the survivor scan over the runs `scratch` has
@@ -1296,6 +1720,9 @@ impl Catalog {
         let scratch_track = scratch.track;
         let Scratch {
             totals,
+            counts,
+            carried,
+            carried_hits,
             touched,
             runs,
             survivors,
@@ -1303,7 +1730,7 @@ impl Catalog {
             dirty,
             ..
         } = scratch;
-        let totals = &mut totals[..n_refs];
+        let (low, high) = (&mut counts[..n_refs], &mut totals[..n_refs]);
         let n_blocks = n_refs.div_ceil(SCAN_BLOCK);
         // The record costs a byte store per posting and spares the scan
         // the blocks nothing wrote. With as many postings as blocks or
@@ -1319,10 +1746,15 @@ impl Catalog {
         *dirty = true;
         // The path is chosen once, and the pass is compiled for it, so
         // marking a block costs no branch per posting.
+        let scan = SurvivorScan::new(survivors, survivor_totals, carried_hits);
         let taken = if track {
             totals_pass(
                 Counters::<MarkBlocks> {
-                    totals,
+                    tally: Tally {
+                        low: &mut *low,
+                        high: &mut *high,
+                        carried: &mut *carried,
+                    },
                     marks: &mut touched[..n_blocks],
                 },
                 segments,
@@ -1330,20 +1762,26 @@ impl Catalog {
                 runs,
             );
             self.take_touched(
-                totals,
+                Tally { low, high, carried },
                 &mut touched[..n_blocks],
                 floor,
-                survivors,
-                survivor_totals,
+                scan,
             )
         } else {
             totals_pass(
-                Counters::<ScanAll> { totals, marks: () },
+                Counters::<ScanAll> {
+                    tally: Tally {
+                        low: &mut *low,
+                        high: &mut *high,
+                        carried: &mut *carried,
+                    },
+                    marks: (),
+                },
                 segments,
                 fanout,
                 runs,
             );
-            self.take_survivors(totals, floor, survivors, survivor_totals)
+            self.take_survivors(Tally { low, high, carried }, floor, scan)
         };
         // The counters are clean again, whether or not the pass found an
         // overflow.
@@ -1381,6 +1819,9 @@ impl Catalog {
         }
         let Scratch {
             totals,
+            counts,
+            carried,
+            carried_hits,
             touched,
             runs,
             survivors,
@@ -1408,7 +1849,11 @@ impl Catalog {
         *dirty = true;
         // The scratch's own counters, for whichever thread takes share 0.
         let own = Mutex::new(Some(Counters::<MarkBlocks> {
-            totals: &mut totals[..n_refs],
+            tally: Tally {
+                low: &mut counts[..n_refs],
+                high: &mut totals[..n_refs],
+                carried: &mut *carried,
+            },
             marks: &mut touched[..n_blocks],
         }));
         run_tasks(threads, threads, |t| {
@@ -1424,7 +1869,11 @@ impl Catalog {
             worker.dirty = true;
             totals_pass(
                 Counters::<MarkBlocks> {
-                    totals: &mut worker.totals[..n_refs],
+                    tally: Tally {
+                        low: &mut worker.counts[..n_refs],
+                        high: &mut worker.totals[..n_refs],
+                        carried: &mut worker.carried,
+                    },
                     marks: &mut worker.touched[..n_blocks],
                 },
                 segments,
@@ -1432,41 +1881,17 @@ impl Catalog {
                 share,
             );
         });
-        let (totals, touched) = (&mut totals[..n_refs], &mut touched[..n_blocks]);
+        let mut tally = Tally {
+            low: &mut counts[..n_refs],
+            high: &mut totals[..n_refs],
+            carried,
+        };
+        let touched = &mut touched[..n_blocks];
         for worker in workers {
-            let mut worker = lock(worker);
-            let Scratch {
-                totals: theirs,
-                touched: marked,
-                dirty: their_dirty,
-                ..
-            } = &mut *worker;
-            // Eight marks to a word, read as in `take_touched`: a zero word
-            // passes over eight blocks.
-            let marked = &mut marked[..n_blocks];
-            let whole = n_blocks / 8 * 8;
-            let (words, rest) = marked.split_at_mut(whole);
-            for (w, word) in words.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-                let mut set = u64::from_le_bytes(*word);
-                if set == 0 {
-                    continue;
-                }
-                *word = [0; 8];
-                while set != 0 {
-                    let bit = set.trailing_zeros() as usize;
-                    set &= set - 1;
-                    add_block(w * 8 + bit / 8, totals, touched, theirs);
-                }
-            }
-            for (i, mark) in rest.iter_mut().enumerate() {
-                if *mark != 0 {
-                    *mark = 0;
-                    add_block(whole + i, totals, touched, theirs);
-                }
-            }
-            *their_dirty = false;
+            merge_worker(&mut tally, touched, &mut lock(worker), n_blocks);
         }
-        let taken = self.take_touched(totals, touched, floor, survivors, survivor_totals);
+        let scan = SurvivorScan::new(survivors, survivor_totals, carried_hits);
+        let taken = self.take_touched(tally, touched, floor, scan);
         *dirty = false;
         taken
     }
@@ -1474,24 +1899,24 @@ impl Catalog {
     /// Move the survivors out of the counters, reading every block: the
     /// references that were touched, are live and reach `floor`, in
     /// ascending order, each with its total. The scan also resets the
-    /// counters, so the scratch is clean from here on. A block's bitwise
-    /// OR decides whether it holds anything to look at: every counter is
-    /// at most the OR of its block, and the OR is zero exactly when the
-    /// block is all zero.
+    /// counters, so the scratch is clean from here on. The totals past 255
+    /// are taken first ([`Catalog::take_carried`]), and every other total
+    /// is its low byte. A block's bitwise OR decides whether it holds
+    /// anything to look at: every counter is at most the OR of its block,
+    /// and the OR is zero exactly when the block is all zero.
     fn take_survivors(
         &self,
-        totals: &mut [u32],
+        mut tally: Tally<'_>,
         floor: u32,
-        survivors: &mut Vec<u32>,
-        survivor_totals: &mut Vec<u32>,
+        mut scan: SurvivorScan<'_>,
     ) -> Result<(), SearchError> {
-        let mut scratch = SurvivorScan::new(survivors, survivor_totals);
-        let (blocks, rest) = totals.as_chunks_mut::<SCAN_BLOCK>();
+        self.take_carried(&mut tally, floor, &mut scan);
+        let (blocks, rest) = tally.low.as_chunks_mut::<SCAN_BLOCK>();
         for (b, block) in blocks.iter_mut().enumerate() {
-            self.drain_block(b, block, floor, &mut scratch);
+            self.drain_block(b, block, floor, &mut scan);
         }
-        self.drain_rest(blocks.len(), rest, floor, &mut scratch);
-        scratch.finish()
+        self.drain_rest(blocks.len(), rest, floor, &mut scan);
+        scan.finish()
     }
 
     /// Move the survivors out of the counters, reading the blocks the
@@ -1500,13 +1925,13 @@ impl Catalog {
     /// hold no survivor.
     fn take_touched(
         &self,
-        totals: &mut [u32],
+        mut tally: Tally<'_>,
         touched: &mut [u8],
         floor: u32,
-        survivors: &mut Vec<u32>,
-        survivor_totals: &mut Vec<u32>,
+        mut scan: SurvivorScan<'_>,
     ) -> Result<(), SearchError> {
-        let mut scratch = SurvivorScan::new(survivors, survivor_totals);
+        self.take_carried(&mut tally, floor, &mut scan);
+        let low = &mut *tally.low;
         // Eight mark bytes per word, read as one little-endian `u64`: a
         // zero word skips eight blocks, and `set` names the marked bytes
         // of a word that has any. A bit index names a byte, so a set bit
@@ -1522,7 +1947,7 @@ impl Catalog {
             while set != 0 {
                 let bit = set.trailing_zeros() as usize;
                 set &= set - 1;
-                self.scan_block(w * 8 + bit / 8, totals, floor, &mut scratch);
+                self.scan_block(w * 8 + bit / 8, low, floor, &mut scan);
             }
         }
         // The bytes after the last whole word are the blocks after it, one
@@ -1532,10 +1957,35 @@ impl Catalog {
                 continue;
             }
             *byte = 0;
-            self.scan_block(whole + w, totals, floor, &mut scratch);
+            self.scan_block(whole + w, low, floor, &mut scan);
         }
         debug_assert!(touched.iter().all(|&t| t == 0), "marks left behind");
-        scratch.finish()
+        scan.finish()
+    }
+
+    /// Take the references whose totals passed 255 out of `tally`, before
+    /// the blocks are scanned: each one's total is read whole and both its
+    /// parts are reset, and a live one is noted as a survivor or as an
+    /// overflow. The blocks then hold only totals below 256, which a byte
+    /// holds whole.
+    fn take_carried(&self, tally: &mut Tally<'_>, floor: u32, scan: &mut SurvivorScan<'_>) {
+        for &r in tally.carried.iter() {
+            let total = tally.total(r);
+            tally.high[r as usize] = 0;
+            tally.low[r as usize] = 0;
+            // A removed reference is skipped before anything else, as in
+            // the blocks.
+            if !self.is_live(r) {
+                continue;
+            }
+            if total == u32::MAX {
+                scan.overflow = Some(scan.overflow.map_or(r, |o| o.min(r)));
+            } else if total >= floor {
+                scan.hits.push((r, total));
+            }
+        }
+        tally.carried.clear();
+        scan.hits.sort_unstable();
     }
 
     /// Take and reset the survivors of block `b`, which the totals pass
@@ -1544,10 +1994,10 @@ impl Catalog {
     /// block past the counters is a wrong block number, not an empty
     /// block: the slice is taken from the counters' start, and only the
     /// end of the last block is cut to their length.
-    fn scan_block(&self, b: usize, totals: &mut [u32], floor: u32, scan: &mut SurvivorScan<'_>) {
+    fn scan_block(&self, b: usize, low: &mut [u8], floor: u32, scan: &mut SurvivorScan<'_>) {
         let lo = b * SCAN_BLOCK;
-        assert!(lo < totals.len(), "block {b} is past the counters");
-        let block = &mut totals[lo..];
+        assert!(lo < low.len(), "block {b} is past the counters");
+        let block = &mut low[lo..];
         match block.first_chunk_mut::<SCAN_BLOCK>() {
             Some(block) => self.drain_block(b, block, floor, scan),
             None => self.drain_rest(b, block, floor, scan),
@@ -1565,11 +2015,11 @@ impl Catalog {
     fn drain_block(
         &self,
         b: usize,
-        block: &mut [u32; SCAN_BLOCK],
+        block: &mut [u8; SCAN_BLOCK],
         floor: u32,
         scan: &mut SurvivorScan<'_>,
     ) {
-        let any = block.iter().fold(0u32, |m, &t| m | t);
+        let any = block.iter().fold(0u8, |m, &t| m | t);
         if any != 0 {
             self.collect_block(b, block, any, floor, scan);
             *block = [0; SCAN_BLOCK];
@@ -1580,81 +2030,164 @@ impl Catalog {
     /// block, fewer than [`SCAN_BLOCK`] and possibly none: once per scan
     /// at most, so it is kept out of the full blocks' code.
     #[inline(never)]
-    fn drain_rest(&self, b: usize, block: &mut [u32], floor: u32, scan: &mut SurvivorScan<'_>) {
-        let any = block.iter().fold(0u32, |m, &t| m | t);
+    fn drain_rest(&self, b: usize, block: &mut [u8], floor: u32, scan: &mut SurvivorScan<'_>) {
+        let any = block.iter().fold(0u8, |m, &t| m | t);
         if any != 0 {
             self.collect_block(b, block, any, floor, scan);
             block.fill(0);
         }
     }
 
-    /// Append the survivors of block `b`, whose counters OR to `any`.
+    /// Append the survivors of block `b`, whose low bytes OR to `any`
+    /// and are their totals whole.
     fn collect_block(
         &self,
         b: usize,
-        block: &mut [u32],
-        any: u32,
+        block: &mut [u8],
+        any: u8,
         floor: u32,
         scan: &mut SurvivorScan<'_>,
     ) {
-        if any < floor {
+        if u32::from(any) < floor {
             return;
         }
         for (i, &t) in block.iter().enumerate() {
-            if t >= floor {
+            if u32::from(t) >= floor {
                 let r = (b * SCAN_BLOCK + i) as u32;
                 // A removed reference is skipped before anything else: its
                 // postings are nobody's problem.
                 if !self.is_live(r) {
                     continue;
                 }
-                if t == u32::MAX {
-                    scan.overflow.get_or_insert(r);
-                } else {
-                    scan.survivors.push(r);
-                    scan.totals.push(t);
-                }
+                scan.survivors.push(r);
+                scan.totals.push(u32::from(t));
             }
         }
     }
 }
 
-/// Add block `b` of a worker's counters (`theirs`) into `totals`,
-/// saturating, mark it in `touched`, and zero it in `theirs`.
+/// Add a worker's counters into `tally`, marking in `touched` the blocks
+/// they were in, and leave the worker's clean: its high parts first, each
+/// a whole number of 256 votes, then the low bytes of its marked blocks.
 #[cfg(feature = "std")]
-fn add_block(b: usize, totals: &mut [u32], touched: &mut [u8], theirs: &mut [u32]) {
+fn merge_worker(tally: &mut Tally<'_>, touched: &mut [u8], worker: &mut Scratch, n_blocks: usize) {
+    let Scratch {
+        counts: theirs,
+        totals: their_high,
+        carried: their_carried,
+        touched: marked,
+        dirty: their_dirty,
+        ..
+    } = worker;
+    for &r in their_carried.iter() {
+        let high = core::mem::take(&mut their_high[r as usize]);
+        tally.carry(r, high);
+    }
+    their_carried.clear();
+    // Eight marks to a word, read as in `take_touched`: a zero word passes
+    // over eight blocks.
+    let marked = &mut marked[..n_blocks];
+    let whole = n_blocks / 8 * 8;
+    let (words, rest) = marked.split_at_mut(whole);
+    for (w, word) in words.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let mut set = u64::from_le_bytes(*word);
+        if set == 0 {
+            continue;
+        }
+        *word = [0; 8];
+        while set != 0 {
+            let bit = set.trailing_zeros() as usize;
+            set &= set - 1;
+            add_block(w * 8 + bit / 8, tally, touched, theirs);
+        }
+    }
+    for (i, mark) in rest.iter_mut().enumerate() {
+        if *mark != 0 {
+            *mark = 0;
+            add_block(whole + i, tally, touched, theirs);
+        }
+    }
+    *their_dirty = false;
+}
+
+/// Add block `b` of a worker's low bytes (`theirs`) into `tally`,
+/// saturating, mark it in `touched`, and zero it in `theirs`. Its high
+/// parts are added before.
+#[cfg(feature = "std")]
+fn add_block(b: usize, tally: &mut Tally<'_>, touched: &mut [u8], theirs: &mut [u8]) {
     touched[b] = 1;
     let lo = b * SCAN_BLOCK;
-    let hi = (lo + SCAN_BLOCK).min(totals.len());
-    for (sum, count) in totals[lo..hi].iter_mut().zip(&mut theirs[lo..hi]) {
-        *sum = sum.saturating_add(*count);
-        *count = 0;
+    let hi = (lo + SCAN_BLOCK).min(tally.low.len());
+    for (r, count) in (lo..).zip(&mut theirs[lo..hi]) {
+        let count = core::mem::take(count);
+        if count != 0 {
+            tally.add_saturating(r as u32, u32::from(count));
+        }
     }
 }
 
-/// The survivors of one scan, which starts from empty buffers, and the
-/// first reference whose counter overflowed.
+/// The survivors of one scan, which starts from empty buffers: those of
+/// the blocks, the carried ones (`hits`, ascending) to merge in at the
+/// end, and the first reference whose total overflowed.
 struct SurvivorScan<'a> {
     survivors: &'a mut Vec<u32>,
     totals: &'a mut Vec<u32>,
+    hits: &'a mut Vec<(u32, u32)>,
     overflow: Option<u32>,
 }
 
 impl<'a> SurvivorScan<'a> {
-    fn new(survivors: &'a mut Vec<u32>, totals: &'a mut Vec<u32>) -> Self {
+    fn new(
+        survivors: &'a mut Vec<u32>,
+        totals: &'a mut Vec<u32>,
+        hits: &'a mut Vec<(u32, u32)>,
+    ) -> Self {
         survivors.clear();
         totals.clear();
+        hits.clear();
         Self {
             survivors,
             totals,
+            hits,
             overflow: None,
         }
     }
 
+    /// The overflow, if any; otherwise the carried survivors merged in
+    /// among the others, so that all of them ascend.
     fn finish(self) -> Result<(), SearchError> {
-        self.overflow.map_or(Ok(()), |reference| {
-            Err(SearchError::TotalsOverflow { reference })
-        })
+        let Self {
+            survivors,
+            totals,
+            hits,
+            overflow,
+        } = self;
+        if let Some(reference) = overflow {
+            hits.clear();
+            return Err(SearchError::TotalsOverflow { reference });
+        }
+        // From the back: the block survivors move up past the carried ones
+        // above them. The two sets do not meet, as the carried totals were
+        // reset before the blocks were read.
+        let (n, k) = (survivors.len(), hits.len());
+        survivors.resize(n + k, 0);
+        totals.resize(n + k, 0);
+        let (mut i, mut j) = (n, k);
+        for w in (0..n + k).rev() {
+            if j == 0 {
+                break;
+            }
+            if i > 0 && survivors[i - 1] > hits[j - 1].0 {
+                i -= 1;
+                survivors[w] = survivors[i];
+                totals[w] = totals[i];
+            } else {
+                j -= 1;
+                (survivors[w], totals[w]) = hits[j];
+            }
+        }
+        hits.clear();
+        Ok(())
     }
 }
 
@@ -1852,6 +2385,7 @@ mod tests {
         let o = SearchOptions::default();
         assert_eq!(o.fanout, Some(64));
         assert_eq!(o.min_total_votes, 1);
+        assert_eq!(o.min_best_votes, 0);
         assert_eq!(o.offset_tolerance, 2);
         assert_eq!(o.min_noise_bins, 10);
         assert_eq!(o.max_votes, 1 << 26);
@@ -1984,16 +2518,20 @@ mod tests {
         assert_eq!(runs.len(), 48);
 
         for fanout in [Some(64), Some(3), Some(1), None] {
-            let (mut scalar, mut picked) = (vec![0u32; n_refs], vec![0u32; n_refs]);
-            let pass = |totals| CountPlain {
+            let (mut scalar, mut picked) = (OwnedTally::new(n_refs), OwnedTally::new(n_refs));
+            let pass = |tally| CountPlain {
                 segments: &segments,
                 fanout,
                 runs: &runs,
-                counters: Counters::<ScanAll> { totals, marks: () },
+                counters: Counters::<ScanAll> { tally, marks: () },
             };
-            pass(&mut scalar).run(Scalar);
-            simd::run(pass(&mut picked));
-            assert_eq!(scalar, picked, "totals, fanout {fanout:?}");
+            pass(scalar.tally()).run(Scalar);
+            simd::run(pass(picked.tally()));
+            assert_eq!(
+                scalar.totals(),
+                picked.totals(),
+                "totals, fanout {fanout:?}"
+            );
 
             for step in [1, 2, 7, 50, 400, n_refs] {
                 let survivors: Vec<u32> = (0..n_refs as u32).rev().step_by(step).rev().collect();
@@ -2063,21 +2601,143 @@ mod tests {
     fn block_or_at_the_floor_without_a_survivor() {
         let rows = vec![Posting::new(1, 0, 0), Posting::new(1, 1, 0)];
         let cat = Catalog::from_segment(Segment::from_postings(rows));
-        let mut totals = vec![16u32, 4];
-        let (mut survivors, mut survivor_totals) = (Vec::new(), Vec::new());
-        cat.take_survivors(&mut totals, 20, &mut survivors, &mut survivor_totals)
-            .expect("no counter overflows");
-        assert_eq!(survivors, Vec::<u32>::new());
-        assert_eq!(survivor_totals, Vec::<u32>::new());
-        assert_eq!(totals, [0, 0]);
-
+        assert_eq!(scan_all(&cat, &[16, 4], 20), Ok(vec![]));
         // The same block with one counter that reaches the floor keeps it.
-        let mut totals = vec![20u32, 4];
-        cat.take_survivors(&mut totals, 20, &mut survivors, &mut survivor_totals)
-            .expect("no counter overflows");
-        assert_eq!(survivors, [0]);
-        assert_eq!(survivor_totals, [20]);
-        assert_eq!(totals, [0, 0]);
+        assert_eq!(scan_all(&cat, &[20, 4], 20), Ok(vec![(0, 20)]));
+    }
+
+    /// A tally that owns its parts, for the tests that hand one to a pass
+    /// or a scan.
+    struct OwnedTally {
+        low: Vec<u8>,
+        high: Vec<u32>,
+        carried: Vec<u32>,
+    }
+
+    impl OwnedTally {
+        fn new(n: usize) -> Self {
+            Self {
+                low: vec![0; n],
+                high: vec![0; n],
+                carried: Vec::new(),
+            }
+        }
+
+        /// One holding `totals`, as a pass that added them leaves it.
+        fn from_totals(totals: &[u32]) -> Self {
+            let mut owned = Self::new(totals.len());
+            let mut tally = owned.tally();
+            for (r, &v) in totals.iter().enumerate() {
+                tally.add_saturating(r as u32, v);
+            }
+            owned
+        }
+
+        fn tally(&mut self) -> Tally<'_> {
+            Tally {
+                low: &mut self.low,
+                high: &mut self.high,
+                carried: &mut self.carried,
+            }
+        }
+
+        /// Every reference's total.
+        fn totals(&mut self) -> Vec<u32> {
+            let tally = self.tally();
+            (0..tally.low.len() as u32)
+                .map(|r| tally.total(r))
+                .collect()
+        }
+    }
+
+    /// The survivors, with their totals, that a scan of every block takes
+    /// out of `totals` at `floor`, or its error; the tally is checked to
+    /// be clean afterwards either way.
+    fn scan_all(cat: &Catalog, totals: &[u32], floor: u32) -> Result<Vec<(u32, u32)>, SearchError> {
+        let mut owned = OwnedTally::from_totals(totals);
+        let (mut survivors, mut survivor_totals, mut hits) = (Vec::new(), Vec::new(), Vec::new());
+        let taken = cat.take_survivors(
+            owned.tally(),
+            floor,
+            SurvivorScan::new(&mut survivors, &mut survivor_totals, &mut hits),
+        );
+        assert!(owned.low.iter().all(|&c| c == 0), "low bytes reset");
+        assert!(owned.high.iter().all(|&c| c == 0), "high parts reset");
+        assert!(owned.carried.is_empty(), "carried list cleared");
+        taken.map(|()| survivors.into_iter().zip(survivor_totals).collect())
+    }
+
+    /// Totals past a byte carry into the high part, and the scan reads
+    /// them whole: at the edges of a byte and of 16 bits, above and below
+    /// floors under and over 255, among totals a byte holds, with a
+    /// removed reference and with an overflow, which is the smallest
+    /// reference's that overflows.
+    #[test]
+    fn totals_past_a_byte_are_taken_whole() {
+        let n = 4 * SCAN_BLOCK + 5;
+        let mut cat = empty_catalog(n);
+        let mut totals = vec![0u32; n];
+        let set = [
+            (0, 255),
+            (1, 256),
+            (2, 257),
+            (3, 511),
+            (64, 65_535),
+            (65, 65_536),
+            (130, 20),
+            (131, 300),
+            (200, 1_000_000),
+        ];
+        for (r, t) in set {
+            totals[r] = t;
+        }
+        let want = |floor: u32| -> Vec<(u32, u32)> {
+            set.iter()
+                .filter(|&&(_, t)| t >= floor)
+                .map(|&(r, t)| (r as u32, t))
+                .collect()
+        };
+        for floor in [1, 20, 255, 256, 257, 300, 65_536, 1_000_001] {
+            assert_eq!(
+                scan_all(&cat, &totals, floor),
+                Ok(want(floor)),
+                "floor {floor}"
+            );
+        }
+        assert!(cat.remove(131));
+        let mut gone = want(20);
+        gone.retain(|&(r, _)| r != 131);
+        assert_eq!(scan_all(&cat, &totals, 20), Ok(gone));
+        totals[66] = u32::MAX;
+        totals[200] = u32::MAX - 1;
+        totals[201] = u32::MAX;
+        assert_eq!(
+            scan_all(&cat, &totals, 20),
+            Err(SearchError::TotalsOverflow { reference: 66 })
+        );
+    }
+
+    /// Adds that carry, one by one and in sums, saturating and not, leave
+    /// the totals the sums say.
+    #[test]
+    fn adds_carry_into_the_high_part() {
+        let mut owned = OwnedTally::new(4);
+        let mut tally = owned.tally();
+        for _ in 0..1_000 {
+            tally.add(0, 1);
+        }
+        tally.add(1, 255);
+        tally.add(1, 1);
+        tally.add(2, 70_000);
+        tally.add(2, 255);
+        tally.add_saturating(3, u32::MAX - 10);
+        tally.add_saturating(3, 9);
+        assert_eq!(owned.totals(), [1_000, 256, 70_255, u32::MAX - 1]);
+        assert_eq!(owned.carried, [0, 1, 2, 3], "each listed once, in order");
+        owned.tally().add_saturating(3, 1);
+        assert_eq!(owned.totals()[3], u32::MAX);
+        owned.tally().add_saturating(3, u32::MAX);
+        assert_eq!(owned.totals()[3], u32::MAX, "saturates");
     }
 
     /// [`Catalog::search`] with the block record forced on or off.
@@ -2198,21 +2858,21 @@ mod tests {
     fn marked(cat: &Catalog, query: &Query, options: &SearchOptions) -> (Vec<u32>, Vec<u8>) {
         let n = cat.reference_count();
         let blocks = n.div_ceil(SCAN_BLOCK);
-        let mut totals = alloc::vec![0u32; n];
+        let mut owned = OwnedTally::new(n);
         let mut touched = alloc::vec![0u8; blocks];
         let segments: Vec<Reads<'_>> = cat.segments().map(Segment::reads).collect();
         let mut runs = Vec::new();
         locate(cat.segments(), query, &mut runs);
         totals_pass(
             Counters::<MarkBlocks> {
-                totals: &mut totals,
+                tally: owned.tally(),
                 marks: &mut touched,
             },
             &segments,
             options.fanout,
             &runs,
         );
-        (totals, touched)
+        (owned.totals(), touched)
     }
 
     /// A catalog of 3,001 references in four segments whose searches mark
@@ -2492,15 +3152,24 @@ mod tests {
         let mut touched = alloc::vec![0u8; n_blocks];
         let want = mark_blocks(&mut totals, &mut touched, &marked, floor);
         // The survivors with their totals, or the error, of one scan.
+        // The totals go in as a tally and come back out of it.
         let take = |cat: &Catalog, totals: &mut [u32], touched: &mut [u8]| {
-            let (mut survivors, mut survivor_totals) = (Vec::new(), Vec::new());
-            cat.take_touched(totals, touched, floor, &mut survivors, &mut survivor_totals)
-                .map(|()| {
-                    survivors
-                        .into_iter()
-                        .zip(survivor_totals)
-                        .collect::<Vec<(u32, u32)>>()
-                })
+            let mut owned = OwnedTally::from_totals(totals);
+            let (mut survivors, mut survivor_totals, mut hits) =
+                (Vec::new(), Vec::new(), Vec::new());
+            let taken = cat.take_touched(
+                owned.tally(),
+                touched,
+                floor,
+                SurvivorScan::new(&mut survivors, &mut survivor_totals, &mut hits),
+            );
+            totals.copy_from_slice(&owned.totals());
+            taken.map(|()| {
+                survivors
+                    .into_iter()
+                    .zip(survivor_totals)
+                    .collect::<Vec<(u32, u32)>>()
+            })
         };
         // Every counter of a marked block is zero again.
         let assert_reset = |totals: &[u32]| {
@@ -2555,9 +3224,108 @@ mod tests {
     fn assert_scratch_clean(cat: &Catalog, scratch: &Scratch) {
         let n = cat.reference_count();
         assert_eq!(scratch.totals[..n], alloc::vec![0u32; n]);
+        assert_eq!(scratch.counts[..n], alloc::vec![0u8; n]);
+        assert!(scratch.carried.is_empty() && scratch.carried_hits.is_empty());
         let blocks = n.div_ceil(SCAN_BLOCK);
         assert_eq!(scratch.touched[..blocks], alloc::vec![0u8; blocks]);
         assert!(scratch.survivor_bits.iter().all(|&b| b == 0));
+        assert!(scratch.bin_counts.iter().all(|&c| c == 0));
+    }
+
+    /// A catalog whose references share a few hashes at times close
+    /// together, so that a query casts several votes into many of their
+    /// bins: references in several segments, with some removed.
+    fn dense_catalog(rng: &mut Rng, refs: usize) -> Catalog {
+        let mut catalog = Catalog::new();
+        let mut next = 0usize;
+        while next < refs {
+            let batch = (1 + rng.below(300) as usize).min(refs - next);
+            let rows: Vec<Vec<(u32, u32)>> = (0..batch)
+                .map(|_| {
+                    (0..=rng.below(40))
+                        .map(|_| (rng.below(12) as u32, rng.below(150) as u32))
+                        .collect()
+                })
+                .collect();
+            catalog.add_many(rows);
+            next += batch;
+        }
+        for _ in 0..refs / 30 {
+            let _ = catalog.remove(rng.below(refs as u64) as u32);
+        }
+        catalog
+    }
+
+    /// The best-bin floor leaves out exactly the candidates whose best bin
+    /// is below it, and changes nothing about the others: on catalogs whose
+    /// references get several votes in many bins, with the counters as a
+    /// search sizes them and with two counters, which every bin shares, and
+    /// with floors past what a one-byte counter holds. The scratch is clean
+    /// after every search.
+    #[test]
+    fn the_best_bin_floor_leaves_out_exactly_the_weaker_candidates() {
+        for seed in [0xB1_0001u64, 0xB1_0002, 0xB1_0003] {
+            let mut rng = Rng(seed);
+            let refs = 1_000 + rng.below(1_500) as usize;
+            let catalog = dense_catalog(&mut rng, refs);
+            let mut scratch = Scratch::new();
+            let mut kept = 0;
+            for _ in 0..20 {
+                let pairs: Vec<(u32, u32)> = (0..=rng.below(80))
+                    .map(|_| (rng.below(14) as u32, rng.below(150) as u32))
+                    .collect();
+                let query = Query::from_pairs(pairs, Some([64, 2][rng.below(2) as usize]));
+                let mut o = SearchOptions {
+                    min_total_votes: 1 + rng.below(6) as u32,
+                    fanout: [Some(64), Some(3), Some(1), None][rng.below(4) as usize],
+                    ..SearchOptions::default()
+                };
+                let all = catalog.search(&query, &o, &mut scratch).expect("search");
+                for floor in [2, 3, 5, 9, 300] {
+                    let want: Vec<Candidate> =
+                        all.iter().filter(|c| c.votes >= floor).copied().collect();
+                    o.min_best_votes = floor;
+                    for (pass, counters) in [
+                        (None, None),
+                        (Some(true), None),
+                        (Some(true), Some(2)),
+                        (Some(true), Some(1 << 4)),
+                        (Some(false), None),
+                    ] {
+                        scratch.bin_pass = pass;
+                        scratch.bin_counters = counters;
+                        let got = catalog.search(&query, &o, &mut scratch).expect("search");
+                        scratch.bin_pass = None;
+                        scratch.bin_counters = None;
+                        assert_scratch_clean(&catalog, &scratch);
+                        assert_eq!(
+                            got, want,
+                            "seed {seed:#x} floor {floor} pass {pass:?} counters {counters:?}"
+                        );
+                    }
+                    kept += want.len();
+                    o.min_best_votes = 0;
+                }
+            }
+            assert!(kept > 0, "some candidates reach a floor");
+        }
+    }
+
+    /// The floors `0` and `1` leave every survivor in, through the totals
+    /// pass.
+    #[test]
+    fn a_best_bin_floor_of_one_or_less_changes_nothing() {
+        let mut rng = Rng(0xB1_0100);
+        let catalog = dense_catalog(&mut rng, 800);
+        let query = Query::from_pairs((0..40).map(|i| (i % 12, i * 3)), None);
+        let mut s = Scratch::new();
+        let mut o = SearchOptions::default();
+        let all = catalog.search(&query, &o, &mut s).expect("search");
+        assert_ne!(all, []);
+        for floor in [0, 1] {
+            o.min_best_votes = floor;
+            assert_eq!(catalog.search(&query, &o, &mut s).expect("search"), all);
+        }
     }
 
     /// A search that panics in the totals pass, as one over a damaged
@@ -2597,6 +3365,43 @@ mod tests {
             .search(&query, &options, &mut scratch)
             .expect("search after the panic");
         assert_eq!(got, expected);
+    }
+
+    /// The shares of a search on several threads carry as one thread does:
+    /// a reference whose total passes 255 within one share, one that
+    /// passes it only once the shares are added, and one that stays below
+    /// it, each with the totals and bins one thread finds.
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_search_on_several_threads_carries_as_one_does() {
+        let mut catalog = Catalog::new();
+        // Reference 0 in all 400 hashes, 1 in every second, 2 in every
+        // tenth; at three query times a hash, 1,200, 600 and 120 votes.
+        catalog.add((0..400).map(|h| (h, h)));
+        catalog.add((0..400).step_by(2).map(|h| (h, h + 1)));
+        catalog.add((0..400).step_by(10).map(|h| (h, 7)));
+        let query = Query::from_pairs((0..400).flat_map(|h| [(h, h), (h, h + 1), (h, 2)]), None);
+        let one = catalog
+            .search(&query, &SearchOptions::default(), &mut Scratch::new())
+            .expect("one thread");
+        let totals: Vec<u32> = one.iter().map(|c| c.total_votes).collect();
+        assert_eq!(totals, [1_200, 600, 120]);
+        for threads in [2, 3, 4, 7] {
+            let o = SearchOptions {
+                threads,
+                ..SearchOptions::default()
+            };
+            let mut scratch = Scratch::new();
+            assert_eq!(
+                catalog.search(&query, &o, &mut scratch).expect("threads"),
+                one,
+                "{threads} threads"
+            );
+            assert_scratch_clean(&catalog, &scratch);
+            for worker in &scratch.workers {
+                assert_scratch_clean(&catalog, &crate::util::par::lock(worker));
+            }
+        }
     }
 
     /// A search on several threads hands out the survivors, totals and

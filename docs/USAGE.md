@@ -354,12 +354,23 @@ pub fn search_clip(
 2. **Totals pass.** For every run, each posting adds its query hash's
    number of kept times to its reference's counter, counting at most
    `fanout` postings per `(hash, reference)` (the first by time). The
-   counters are a dense array of one `u32` per reference id. Runs where no
-   reference has as many postings as the fanout skip the fanout test.
+   counters are a dense array of one byte per reference id; a total past
+   255 carries into a 32-bit array that only those references touch, so
+   the counters stay in a core's cache past a million references. Runs
+   where no reference has as many postings as the fanout skip the fanout
+   test.
 3. **Survivors.** One scan of the counters collects the references whose
    total reaches `min_total_votes`, skips removed references, and resets
    the counters. Two bounds are checked here, before any histogram work
-   ([section 15](#15-errors)).
+   ([section 15](#15-errors)); with a best-bin floor, the vote bound is
+   checked after the filter below, on the survivors it leaves.
+   **Best-bin filter** (only with `min_best_votes`). Survivors with fewer
+   votes in all than the floor go first. If the rest cast many votes
+   beside the postings of the runs, the runs are read once more, with
+   their times, and each survivor's votes are counted into one-byte
+   counters by a hash of reference and Δ; a survivor goes on only if one
+   of its votes brings a counter to the floor. Every vote of one bin lands
+   in the same counter, so no survivor with a bin at the floor is lost.
 4. **Histogram pass.** The runs are walked again; each vote of a survivor
    (query time, reference time) becomes `(Δ, query time)`, scattered by
    survivor with a counting sort, then sorted by Δ and merged into bins
@@ -399,10 +410,11 @@ fields.
 |---|---|---|---|
 | `fanout` | `Some(64)` | At most this many postings of one `(hash, reference)` vote: the first by time. `None`: all. `Some(0)`: none (the search finds nothing). | Bounds the votes one reference can collect from a hash it repeats (a sustained tone). Lower is faster on such runs; higher rarely changes results. |
 | `min_total_votes` | `1` | The vote floor: a reference needs this many votes in total to survive. `0` and `1` are equivalent. | The most important knob. Too low and chance matches pay for histograms (slow, many weak candidates); too high and short or noisy true matches are lost. Use `vote_floor`. |
+| `min_best_votes` | `0` | Floor on the best bin: a survivor none of whose bins has this many votes is left out. `0` and `1` leave every survivor in. | Set it to the fewest votes a match needs at one offset. It pays when the total floor is low beside it (a loose tier): on the real clips at a total floor of 16, a best-bin floor of 16 made searches 2 to 3 times faster. With a strict total floor it costs nothing: the filter skips itself when the survivors' votes are few. Holds a byte per four survivor votes in the scratch, up to 64 MiB. |
 | `offset_tolerance` | `2` | Bins within `±offset_tolerance` frames of the best Δ are left out of the noise statistics. | At 62.5 frames per second, 2 frames is ±32 ms. Raise it if true matches smear over neighbouring bins (resampling, slight drift). Does not change `votes`. |
 | `min_noise_bins` | `10` | With fewer noise bins than this, the noise mean, deviation and max are reported as `0`. | Avoids statistics from a handful of bins. `noise.bins` always counts them. |
 | `max_votes` | `1 << 26` | Most votes the survivors of one search may scatter; the histogram holds 8 bytes per vote and 32 per group, and in the worst case (every posting its own group) 40 bytes per vote: about 0.5 GiB at the default, up to 2.5 GiB. Exceeding it returns `TooManyVotes`. | A guard against a query with a floor so low that the histogram would exhaust memory. Lower it on small machines. |
-| `threads` | `1` | Threads one search may run on (`std`): a search that reads two million postings or more splits its runs between them, up to the hardware's thread count. Results do not change. | Leave it at 1 when the server already runs a search per core. Where cores sit idle, 4 took a third off the searches of 5 ms and more on the real clips and left the others as they were; each extra thread keeps its own counters in the scratch (4 bytes per id). |
+| `threads` | `1` | Threads one search may run on (`std`): a search that reads two million postings or more splits its runs between them, up to the hardware's thread count. Results do not change. | Leave it at 1 when the server already runs a search per core. Where cores sit idle, 4 took a third off the searches of 5 ms and more on the real clips and left the others as they were; each extra thread keeps its own counters in the scratch (1 byte per id, and 4 more per reference whose total passes 255). |
 
 Together, the query's `max_times_per_hash` and the `fanout` bound the
 votes one `(hash, reference)` pair can cast: `times × min(fanout,
@@ -832,7 +844,7 @@ caps it.
 | A posting | Its reference (17 bits packed on the real catalog, 12.5 coded as gaps) plus its time width, in bits (`Segment::bits`, `Segment::time_bits`) |
 | A distinct hash, per segment | 4 bytes of key plus about 20 of directory (27 over references coded as gaps), or plus about 48 (64) in a segment of fewer than 2<sup>20</sup> keys |
 | An id | 1 byte of liveness table |
-| A `Scratch`, per thread | 4 bytes and a bit per id of the largest catalog it searched, plus buffers that grow with the queries; a search on several threads adds 4 bytes per id for each thread beyond the first |
+| A `Scratch`, per thread | 5 bytes and a bit per id of the largest catalog it searched (4 of the bytes are written only for survivors and for totals past 255), plus buffers that grow with the queries; a search on several threads adds a byte per id (and 4 per total past 255) for each thread beyond the first |
 | A search's histogram | 8 bytes per survivor vote and 32 bytes per survivor group, while it runs |
 | Building with `CatalogBuilder` | 12 bytes per collected posting, about 20 while `build` runs |
 
@@ -1433,6 +1445,20 @@ straight after a trusted open; after 1.7 s of `warm_references` they took
 0.25 s, and 20 ms at worst, with 1.06 GB of the file in memory. A full
 `open` reads every posting to check it, which leaves the pages in the
 cache anyway.
+
+**A best-bin floor reads the times too.** A search with
+`min_best_votes` reads the times of nearly every run it matches, not only
+its survivors'. On a catalog mapped without its pages faulted in, it asks
+the kernel for those times as soon as it has found the runs
+(`madvise(MADV_WILLNEED)`), so the disk reads them in parallel while the
+totals pass runs instead of one fault at a time afterwards. On a catalog of
+4 billion postings (a 13.8 GB directory with gap-coded references, on
+NVMe) held to 10 GB of memory, loose-tier searches (total floor 16,
+best-bin floor 16) ran at 22.7 a second on one thread and 107 on eight,
+against 24.1 and 112 with the catalog in memory and 2.0 and 46 without
+the requests; held to 8 GB, 11.2 and 32. Strict-tier searches ran as fast
+under 8 GB as in memory. The requests cost a system call per run, about a
+tenth of a loose search whose pages are all in memory already.
 
 **Copies of a directory.** `hashtally::replica::sync(src, dst)` brings
 the directory `dst` up to the catalog of `src`: it copies the segment
