@@ -1385,7 +1385,9 @@ reserves the ids of the files to write. `write` takes no borrow of the
 store and can run anywhere: it writes and syncs the segment and key files
 and `MANIFEST.tmp`. `finish` renames the manifest into place, syncs the
 directory, swaps the heap segments that were written for their files where
-the catalog still holds them, and removes the files nothing names. The
+the catalog still holds them, and removes the files nothing names
+(`finish_deferred` leaves that removal, and the freeing of the segments
+it swapped out, to a `Leftovers` that any thread can `clear`). The
 manifest is the catalog as it was when it froze, with the metadata set
 before then, so what was applied after the freeze is in the next one.
 Meanwhile `add`, `upsert`, `remove` and merges go on, merges that join

@@ -27,7 +27,9 @@ follows [Semantic Versioning](https://semver.org/).
   place. The manifest is the catalog as it froze, metadata included; changes
   made in between are in the next one. A store has one checkpoint in flight,
   and `StorageError::CheckpointInFlight` refuses a second. `save` is the
-  three in a row. `examples/checkpoint.rs` measures them.
+  three in a row. `finish_deferred` leaves the unlinking of replaced files
+  and the freeing of the heap segments it wrote to a `Leftovers`, for
+  another thread to clear. `examples/checkpoint.rs` measures the steps.
 
 ### Changed
 
