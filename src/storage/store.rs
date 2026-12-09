@@ -19,8 +19,8 @@ use crate::{Catalog, RefCoding, Segment, StorageError};
 mod build;
 mod checkpoint;
 pub use build::CatalogStoreBuilder;
-pub use checkpoint::{Checkpoint, Written};
 use checkpoint::Flight;
+pub use checkpoint::{Checkpoint, Written};
 
 /// Postings of input from which a merge is written to a file rather than
 /// built on the heap: 64 M, about 0.3 GiB of postings at the widths of a
@@ -73,6 +73,33 @@ const RETRIES: usize = 8;
 /// replays its own log of additions from there.
 ///
 /// [`Catalog::map_dir`] reads such a directory without writing to it.
+///
+/// # Saving without stopping
+///
+/// A save holds the store for all of its writing, and writing a large
+/// catalog takes seconds, in which nothing can be added. A server that
+/// applies changes on one thread takes the save apart instead:
+/// [`CatalogStore::checkpoint`] freezes the catalog in the time of a clone,
+/// [`Checkpoint::write`] writes it on any thread while the store goes on
+/// adding, removing and merging, and [`CatalogStore::finish`] renames the
+/// manifest into place. The manifest describes the catalog as it froze,
+/// metadata set before then included; what changed after is in the next
+/// one. [`CatalogStore::save`] is the three in a row.
+///
+/// ```text
+/// checkpoint  nothing on disk changes; the ids of the files to write are reserved
+/// write       the new segment and key files, synced and named by no manifest;
+///             MANIFEST.tmp, synced; MANIFEST is still the last finished one
+/// finish      MANIFEST.tmp renamed over MANIFEST, the directory synced;
+///             then the files that neither the manifest nor the catalog names go
+/// ```
+///
+/// A crash before the rename leaves the previous checkpoint's catalog and
+/// one after it the new one, and the files of a checkpoint that never
+/// finished are removed by the next save or open. Merges after the freeze
+/// leave the files of the parts they replace if the checkpoint froze them,
+/// and the checkpoint holds their segments until it is gone. A store has
+/// one checkpoint in flight at a time.
 ///
 /// # Memory
 ///
@@ -567,7 +594,11 @@ impl CatalogStore {
             let after = files_of(&self.catalog);
             // A checkpoint in flight names the files of the parts it froze,
             // whatever has become of them since.
-            let pinned: &[u32] = if self.flight.busy() { &self.pinned } else { &[] };
+            let pinned: &[u32] = if self.flight.busy() {
+                &self.pinned
+            } else {
+                &[]
+            };
             for file in before {
                 if !after.contains(&file) && !self.named.contains(&file) && !pinned.contains(&file)
                 {
@@ -3014,5 +3045,594 @@ mod tests {
             std::fs::write(&path, &good).expect("the file is restored");
         }
         assert_eq!(MappedDir::map(&dir).expect("the directory").keys.len(), 5);
+    }
+
+    /// A store of `n` keyed references whose merges go where `spill` sends
+    /// them, not saved.
+    fn keyed_store(dir: &Path, rng: &mut Rng, spill: usize, n: u64) -> CatalogStore {
+        let mut store = CatalogStore::create(dir).expect("a fresh directory");
+        store.set_spill_postings(spill);
+        for k in 0..n {
+            store.upsert(key(k), 1, rows(rng, 40)).expect("an upsert");
+        }
+        store
+    }
+
+    /// Changes of every kind: a replaced key, a new one, a removal, a
+    /// reference without a key, a removal of a reference by its id, and a
+    /// compaction, which joins every part there is.
+    fn change_everything(store: &mut CatalogStore, rng: &mut Rng) {
+        store
+            .upsert(key(2), 2, rows(rng, 40))
+            .expect("a replacement");
+        store.upsert(key(50), 1, rows(rng, 40)).expect("a new key");
+        assert!(store.remove_key(key(3), 2).expect("a removal"));
+        store.add(rows(rng, 40)).expect("a reference without a key");
+        assert!(store.remove(0));
+        store.compact().expect("a compaction");
+    }
+
+    /// Every file of `dir` but the lock is the manifest or a segment or key
+    /// file that the manifest or the store's catalog names.
+    fn assert_no_strays(dir: &Path, store: &CatalogStore, what: &str) {
+        let manifest = Manifest::read(dir).expect("the manifest");
+        let mut named: Vec<String> = manifest
+            .entries()
+            .iter()
+            .map(ManifestEntry::file_name)
+            .chain(manifest.key_files.iter().map(KeyFile::file_name))
+            .collect();
+        named.extend(
+            files_of(store.catalog())
+                .into_iter()
+                .map(manifest::segment_name),
+        );
+        named.push(MANIFEST.into());
+        for (name, _) in files(dir) {
+            assert!(named.contains(&name), "{what}: stray file {name}");
+        }
+    }
+
+    /// A checkpoint's manifest is the catalog as it froze, with the
+    /// metadata set before then and the keys saved by then; what changes
+    /// before `finish` is in the store and in the next checkpoint's
+    /// manifest, and nothing is written twice.
+    #[test]
+    fn a_checkpoint_describes_the_catalog_as_it_froze() {
+        let mut rng = Rng(0xC4EC_0001);
+        let scratch = TempDir::new("checkpoint-frozen");
+        for spill in [0usize, usize::MAX] {
+            let dir = scratch.0.join(format!("spill-{spill}"));
+            let mut store = keyed_store(&dir, &mut rng, spill, 6);
+            store.set_metadata("frozen");
+            let frozen = state(store.catalog());
+            let frozen_keys = store.keys().clone();
+            let frozen_ids = store.catalog().reference_count() as u32;
+            let checkpoint = store.checkpoint().expect("a freeze");
+            change_everything(&mut store, &mut rng);
+            store.set_metadata("later");
+            let later = state(store.catalog());
+            assert_ne!(later, frozen, "spill {spill}: the changes");
+            let written = checkpoint.write().expect("a write");
+            assert!(
+                matches!(MappedDir::map(&dir), Err(StorageError::Io(_))),
+                "spill {spill}: no manifest until the finish"
+            );
+            let saved = store.finish(written).expect("a finish");
+            assert_eq!(saved.generation, 1, "spill {spill}");
+            assert_eq!(store.generation(), Some(1));
+            assert_eq!(store.keys_saved, frozen_ids, "spill {spill}: keys saved");
+            let on_disk = MappedDir::map(&dir).expect("the directory");
+            assert_eq!(
+                state(&on_disk.catalog),
+                frozen,
+                "spill {spill}: the catalog"
+            );
+            assert_eq!(on_disk.keys, frozen_keys, "spill {spill}: the keys");
+            assert_eq!(on_disk.manifest.metadata(), b"frozen", "spill {spill}");
+            assert_eq!(on_disk.manifest.generation(), 1);
+            assert_eq!(state(store.catalog()), later, "spill {spill}: the store");
+            assert_eq!(store.metadata(), b"later");
+
+            // The next checkpoint has what changed, and only that.
+            let heap = store.catalog().segment_count() - files_of(store.catalog()).len();
+            let saved = store.save().expect("the next save");
+            assert_eq!(saved.generation, 2);
+            assert!(saved.files_written >= heap, "spill {spill}: the heap parts");
+            let on_disk = MappedDir::map(&dir).expect("the directory");
+            assert_eq!(state(&on_disk.catalog), later, "spill {spill}: later");
+            assert_eq!(&on_disk.keys, store.keys(), "spill {spill}: later keys");
+            assert_eq!(on_disk.manifest.metadata(), b"later");
+            assert_no_strays(&dir, &store, &format!("spill {spill}"));
+        }
+    }
+
+    /// A part the checkpoint wrote that the catalog still holds is a mapping
+    /// of the file from `finish` on, and is not written again; one that a
+    /// merge replaced is gone, its file named by the manifest until the next
+    /// save, and the merge's own part is written by that save, once.
+    #[test]
+    fn a_part_is_written_once_whether_a_merge_replaced_it_or_not() {
+        let mut rng = Rng(0xC4EC_0002);
+        let scratch = TempDir::new("checkpoint-once");
+        let dir = scratch.0.join("store");
+        let mut store = CatalogStore::create(&dir).expect("a fresh directory");
+        store.set_spill_postings(usize::MAX);
+        for _ in 0..4 {
+            store.add(rows(&mut rng, 40)).expect("an addition");
+        }
+        let parts = store.catalog().segment_count();
+        assert!(files_of(store.catalog()).is_empty(), "all on the heap");
+
+        // No merge in between: every part moves to its file.
+        let checkpoint = store.checkpoint().expect("a freeze");
+        let written = checkpoint.write().expect("a write");
+        let saved = store.finish(written).expect("a finish");
+        assert_eq!(saved.files_written, parts);
+        assert_eq!(
+            files_of(store.catalog()).len(),
+            parts,
+            "every part is mapped"
+        );
+        let again = store.save().expect("a save of the same catalog");
+        assert_eq!(again.files_written, 0, "nothing is written twice");
+
+        // A merge between the freeze and the finish replaces every part. The
+        // new one is too small to merge into the tail by itself.
+        store.add((0..5).map(|h| (h, h))).expect("a small addition");
+        assert!(store.catalog().segment_count() >= 2);
+        let checkpoint = store.checkpoint().expect("a freeze");
+        let frozen = state(store.catalog());
+        store.compact().expect("a compaction");
+        assert_eq!(store.catalog().segment_count(), 1);
+        let written = checkpoint.write().expect("a write");
+        let saved = store.finish(written).expect("a finish");
+        assert!(saved.files_written > 0);
+        assert!(
+            files_of(store.catalog()).is_empty(),
+            "the merge is on the heap"
+        );
+        assert_eq!(
+            state(&Catalog::map_dir(&dir).expect("the directory")),
+            frozen,
+            "the frozen catalog is on disk"
+        );
+        let held = files(&dir)
+            .into_iter()
+            .filter(|(name, _)| manifest::segment_id(name).is_some())
+            .count();
+        assert!(held > 1, "the files of the frozen parts stay: {held}");
+        let last = store.save().expect("the next save");
+        assert_eq!(last.files_written, 1, "the merge's part, once");
+        assert_no_strays(&dir, &store, "after the next save");
+        assert_eq!(
+            files(&dir)
+                .iter()
+                .filter(|(name, _)| name.starts_with("seg-"))
+                .count(),
+            1
+        );
+    }
+
+    /// A checkpoint stopped at each step of its write or its finish, while
+    /// the store keeps changing and merging on its own thread: the
+    /// directory opens as the last checkpoint that finished, which is the
+    /// one before it or the frozen one once the manifest was renamed, and
+    /// the store goes on.
+    #[test]
+    fn a_checkpoint_stopped_at_any_step_leaves_the_last_finished_one() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut rng = Rng(0xC4EC_0003);
+        let scratch = TempDir::new("checkpoint-crash");
+        for (stop, written, new) in [
+            (Stop::AfterSegments, false, false),
+            (Stop::AfterTempManifest, false, false),
+            (Stop::AfterRename, true, true),
+            (Stop::BeforeDeletions, true, true),
+        ] {
+            let dir = scratch.0.join(format!("{stop:?}"));
+            // Every merge goes to a file, so that the checkpoint freezes
+            // files of merges that no save has synced.
+            let mut store = keyed_store(&dir, &mut rng, 0, 8);
+            store.save().expect("the first save");
+            let before = state(store.catalog());
+            let before_keys = store.keys().clone();
+            for k in 20..30 {
+                store
+                    .upsert(key(k), 1, rows(&mut rng, 40))
+                    .expect("an upsert");
+            }
+            assert!(!store.unsynced.is_empty(), "{stop:?}: files to sync");
+            store.set_metadata(format!("{stop:?}"));
+            let frozen = state(store.catalog());
+            let frozen_keys = store.keys().clone();
+            store.faults.stop = Some(stop);
+            let checkpoint = store.checkpoint().expect("a freeze");
+
+            // Merges that join frozen parts, then more while the write runs
+            // on another thread.
+            store.compact().expect("a compaction");
+            let done = AtomicBool::new(false);
+            let outcome = std::thread::scope(|scope| {
+                let done = &done;
+                let writer = scope.spawn(move || {
+                    let outcome = checkpoint.write();
+                    done.store(true, Ordering::Release);
+                    outcome
+                });
+                let mut k = 100;
+                while !(k >= 110 && done.load(Ordering::Acquire)) {
+                    store
+                        .upsert(key(k), 1, rows(&mut rng, 40))
+                        .expect("an upsert");
+                    if k % 5 == 0 {
+                        store.compact_deltas().expect("a compaction");
+                    }
+                    k += 1;
+                }
+                writer.join().expect("the writer does not panic")
+            });
+            let later = state(store.catalog());
+            let finished = match outcome {
+                Ok(w) => {
+                    assert!(written, "{stop:?}: the write does not stop");
+                    store.finish(w)
+                }
+                Err(e) => {
+                    assert!(!written, "{stop:?}: the write stops");
+                    Err(e)
+                }
+            };
+            let err = finished.expect_err("the step stops");
+            assert!(matches!(err, StorageError::Io(_)), "{stop:?}: {err:?}");
+
+            let on_disk = MappedDir::map(&dir).expect("the directory opens");
+            let (want, want_keys) = if new {
+                (&frozen, &frozen_keys)
+            } else {
+                (&before, &before_keys)
+            };
+            assert_eq!(
+                &state(&on_disk.catalog),
+                want,
+                "{stop:?}: the catalog on disk"
+            );
+            assert_eq!(&on_disk.keys, want_keys, "{stop:?}: the keys on disk");
+            let metadata = if new {
+                format!("{stop:?}")
+            } else {
+                String::new()
+            };
+            assert_eq!(on_disk.manifest.metadata(), metadata.as_bytes(), "{stop:?}");
+            assert_eq!(on_disk.manifest.generation(), if new { 2 } else { 1 });
+            // The store has everything and was not stopped.
+            assert_eq!(state(store.catalog()), later, "{stop:?}: the store");
+            assert_eq!(store.generation(), Some(on_disk.manifest.generation()));
+
+            // The next save writes the store's catalog, and a store that
+            // opens the directory after it finds that.
+            store.save().expect("a save after the stop");
+            assert_eq!(
+                state(&Catalog::map_dir(&dir).expect("the directory")),
+                later,
+                "{stop:?}: saved"
+            );
+            assert_no_strays(&dir, &store, &format!("{stop:?}"));
+            drop(store);
+            let reopened = CatalogStore::open(&dir).expect("the directory opens");
+            assert_eq!(state(reopened.catalog()), later, "{stop:?}: reopened");
+        }
+    }
+
+    /// A crash at a step of the write, as a failed file: the files the
+    /// write made are removed, the store is as it was, and the next
+    /// checkpoint writes everything again.
+    #[test]
+    fn a_failed_write_removes_what_it_wrote() {
+        let mut rng = Rng(0xC4EC_0004);
+        let scratch = TempDir::new("checkpoint-failed");
+        let dir = scratch.0.join("store");
+        let mut store = keyed_store(&dir, &mut rng, usize::MAX, 6);
+        store.save().expect("the first save");
+        for k in 10..16 {
+            store
+                .upsert(key(k), 1, rows(&mut rng, 40))
+                .expect("an upsert");
+        }
+        for fault in 0..4 {
+            let want = state(store.catalog());
+            let before = files(&dir);
+            let reserved = store.next_file;
+            match fault {
+                0 => store.faults.create = true,
+                1 => store.faults.write = Some(16),
+                // The segments are written, and then the write stops.
+                2 => store.faults.stop = Some(Stop::AfterSegments),
+                _ => store.faults.stop = Some(Stop::AfterTempManifest),
+            }
+            let checkpoint = store.checkpoint().expect("a freeze");
+            assert!(
+                store.next_file > reserved,
+                "fault {fault}: ids are reserved"
+            );
+            let err = checkpoint.write().expect_err("the write fails");
+            assert!(matches!(err, StorageError::Io(_)), "fault {fault}: {err:?}");
+            assert_eq!(files(&dir), before, "fault {fault}: the files");
+            assert_eq!(state(store.catalog()), want, "fault {fault}: the store");
+        }
+        // The slot is free, and the ids of the failed writes are not reused.
+        let reserved = store.next_file;
+        let saved = store.save().expect("a save without a fault");
+        assert!(saved.files_written > 0);
+        assert!(store.next_file > reserved);
+        assert_eq!(
+            state(&Catalog::map_dir(&dir).expect("the directory")),
+            state(store.catalog())
+        );
+        assert_no_strays(&dir, &store, "after the save");
+    }
+
+    /// A checkpoint or a written checkpoint that is dropped leaves the
+    /// directory's catalog as it was and frees the store's slot; the
+    /// files a dropped one wrote go with the next save.
+    #[test]
+    fn a_dropped_checkpoint_leaves_the_directory_as_it_was() {
+        let mut rng = Rng(0xC4EC_0005);
+        let scratch = TempDir::new("checkpoint-dropped");
+        let dir = scratch.0.join("store");
+        let mut store = keyed_store(&dir, &mut rng, usize::MAX, 6);
+        store.save().expect("the first save");
+        let saved = state(store.catalog());
+        for k in 10..14 {
+            store
+                .upsert(key(k), 1, rows(&mut rng, 40))
+                .expect("an upsert");
+        }
+        let heap = store.catalog().segment_count() - files_of(store.catalog()).len();
+        assert!(heap > 0);
+
+        // Dropped before the write: nothing was read or written.
+        let before = files(&dir);
+        drop(store.checkpoint().expect("a freeze"));
+        assert_eq!(files(&dir), before, "a dropped checkpoint");
+
+        // Dropped after the write: the files are there, and no manifest
+        // names them.
+        let written = store
+            .checkpoint()
+            .expect("a freeze after a drop")
+            .write()
+            .expect("a write");
+        drop(written);
+        let after_drop = files(&dir);
+        assert!(after_drop.len() > before.len(), "the write made files");
+        assert!(
+            after_drop
+                .iter()
+                .any(|(name, _)| name == manifest::MANIFEST_TEMP)
+        );
+        assert_eq!(Manifest::read(&dir).expect("the manifest").generation(), 1);
+        assert_eq!(
+            state(&Catalog::map_dir(&dir).expect("the directory")),
+            saved,
+            "the catalog on disk"
+        );
+        assert_eq!(store.generation(), Some(1));
+        assert!(
+            files_of(store.catalog()).len() < store.catalog().segment_count(),
+            "the parts are still on the heap"
+        );
+
+        // The next save writes them, and removes what the dropped one wrote.
+        let extra: Vec<&String> = after_drop
+            .iter()
+            .map(|(name, _)| name)
+            .filter(|name| !before.iter().any(|(b, _)| &b == name))
+            .collect();
+        let again = store.save().expect("the next save");
+        assert_eq!(again.generation, 2);
+        assert!(again.files_written >= heap);
+        for name in extra {
+            assert!(!dir.join(name).exists(), "{name} is gone");
+        }
+        assert_no_strays(&dir, &store, "after the next save");
+        assert_eq!(
+            state(&Catalog::map_dir(&dir).expect("the directory")),
+            state(store.catalog())
+        );
+    }
+
+    /// A store has one checkpoint in flight: a second one, and a save, are
+    /// refused from the freeze until the written checkpoint is finished or
+    /// either is dropped, and the store changes meanwhile as it did.
+    #[test]
+    fn a_second_checkpoint_is_refused_while_one_is_in_flight() {
+        let mut rng = Rng(0xC4EC_0006);
+        let scratch = TempDir::new("checkpoint-one");
+        let dir = scratch.0.join("store");
+        let mut store = small_store(&dir, &mut rng, 5, 30);
+        let refused = |store: &mut CatalogStore, what: &str| {
+            let err = store.checkpoint().expect_err(what);
+            assert!(
+                matches!(err, StorageError::CheckpointInFlight),
+                "{what}: {err:?}"
+            );
+            let err = store.save().expect_err(what);
+            assert!(
+                matches!(err, StorageError::CheckpointInFlight),
+                "{what}: {err:?}"
+            );
+        };
+        let checkpoint = store.checkpoint().expect("a freeze");
+        refused(&mut store, "frozen");
+        store.add(rows(&mut rng, 30)).expect("a change in flight");
+        let written = checkpoint.write().expect("a write");
+        refused(&mut store, "written");
+        store.finish(written).expect("a finish");
+        let checkpoint = store.checkpoint().expect("a freeze after a finish");
+        refused(&mut store, "frozen again");
+        drop(checkpoint);
+        let written = store
+            .checkpoint()
+            .expect("a freeze after a drop")
+            .write()
+            .expect("a write");
+        refused(&mut store, "written again");
+        drop(written);
+        store.save().expect("a save after a drop");
+
+        // A written checkpoint of another store is refused, and the slot of
+        // the store that wrote it is free again.
+        let mut other = small_store(&scratch.0.join("other"), &mut rng, 3, 30);
+        let foreign = other
+            .checkpoint()
+            .expect("a freeze")
+            .write()
+            .expect("a write");
+        let err = store.finish(foreign).expect_err("not this store's");
+        assert!(
+            matches!(&err, StorageError::Io(e) if e.kind() == io::ErrorKind::InvalidInput),
+            "{err:?}"
+        );
+        other.save().expect("the other store saves");
+        store.save().expect("and this one still does");
+    }
+
+    /// A checkpoint keeps the directory locked until it is gone, even when
+    /// the store is dropped first: nothing else sweeps or reuses its files.
+    #[test]
+    fn a_checkpoint_keeps_the_directory_locked() {
+        let mut rng = Rng(0xC4EC_0007);
+        let scratch = TempDir::new("checkpoint-lock");
+        let dir = scratch.0.join("store");
+        let mut store = small_store(&dir, &mut rng, 5, 30);
+        store.save().expect("a save");
+        store.add(rows(&mut rng, 30)).expect("an addition");
+        let checkpoint = store.checkpoint().expect("a freeze");
+        drop(store);
+        assert!(matches!(
+            CatalogStore::open(&dir),
+            Err(StorageError::Locked)
+        ));
+        let written = checkpoint.write().expect("a write");
+        assert!(matches!(
+            CatalogStore::open(&dir),
+            Err(StorageError::Locked)
+        ));
+        drop(written);
+        let store = CatalogStore::open(&dir).expect("the directory opens");
+        assert_eq!(store.generation(), Some(1));
+        assert_no_strays(&dir, &store, "reopened");
+    }
+
+    /// A sync that fails in a write on another thread stops the store the
+    /// way one that fails in a save does: no checkpoint or save after it,
+    /// and the directory is the last finished checkpoint's.
+    #[test]
+    fn a_sync_that_fails_in_a_write_stops_the_store() {
+        let mut rng = Rng(0xC4EC_0008);
+        let scratch = TempDir::new("checkpoint-sync");
+        for merged in [true, false] {
+            let dir = scratch.0.join(format!("store-{merged}"));
+            let mut store = small_store(&dir, &mut rng, 5, 30);
+            store.save().expect("the first save");
+            let saved = state(store.catalog());
+            for _ in 0..3 {
+                store.add(rows(&mut rng, 30)).expect("an addition");
+            }
+            if merged {
+                store.compact_deltas().expect("a merge to a file");
+                assert!(
+                    !store.unsynced.is_empty(),
+                    "the merge left its file unsynced"
+                );
+            } else {
+                store.set_spill_postings(usize::MAX);
+            }
+            store.faults.sync = true;
+            let checkpoint = store.checkpoint().expect("a freeze");
+            let first = std::thread::spawn(move || checkpoint.write())
+                .join()
+                .expect("no panic")
+                .expect_err("the sync fails");
+            let StorageError::SyncFailed(cause) = &first else {
+                panic!("merged {merged}: {first:?}");
+            };
+            assert_eq!(cause.to_string(), "the store could not sync a file");
+            // The store learns of it at its next call, however the error
+            // was handled.
+            for err in [
+                store.checkpoint().expect_err("refused"),
+                store.save().expect_err("refused"),
+            ] {
+                let StorageError::SyncFailed(cause) = &err else {
+                    panic!("merged {merged}: {err:?}");
+                };
+                assert!(
+                    cause.to_string().contains("earlier save")
+                        && cause.to_string().contains("could not sync a file"),
+                    "{cause}"
+                );
+            }
+            assert_eq!(
+                state(&Catalog::map_dir(&dir).expect("the directory")),
+                saved,
+                "merged {merged}: the catalog on disk"
+            );
+            drop(store);
+            let mut store = CatalogStore::open(&dir).expect("the directory opens");
+            store.add(rows(&mut rng, 30)).expect("an addition");
+            store.save().expect("a save after opening again");
+        }
+    }
+
+    /// Another writer that saves after the freeze makes the checkpoint fail,
+    /// at the write if it saved before, at the finish if it saved after, and
+    /// the directory stays the other writer's, with no manifest of this
+    /// one's left.
+    #[test]
+    fn a_second_writer_makes_the_checkpoint_fail() {
+        let mut rng = Rng(0xC4EC_0009);
+        let scratch = TempDir::new("checkpoint-conflict");
+        for at_write in [true, false] {
+            let dir = scratch.0.join(format!("store-{at_write}"));
+            let mut first = small_store(&dir, &mut rng, 5, 30);
+            first.save().expect("the first save");
+            // Without the lock, as on a file system that does not honour it.
+            let mut second = open_unlocked(&dir).expect("a second store");
+            first.add(rows(&mut rng, 30)).expect("an addition");
+            let checkpoint = first.checkpoint().expect("a freeze");
+            // A save that writes no segment, so that no file name is taken.
+            let mut save_second = || {
+                assert!(second.remove(0));
+                second.save().expect("the second store saves");
+            };
+            let err = if at_write {
+                save_second();
+                checkpoint.write().expect_err("the write sees the save")
+            } else {
+                let written = checkpoint.write().expect("a write");
+                save_second();
+                first.finish(written).expect_err("the finish sees the save")
+            };
+            assert!(matches!(err, StorageError::Conflict), "{err:?}");
+            assert!(
+                files(&dir)
+                    .iter()
+                    .all(|(name, _)| name != manifest::MANIFEST_TEMP),
+                "at_write {at_write}: no temporary manifest"
+            );
+            if at_write {
+                assert!(
+                    files(&dir).iter().all(|(name, _)| !manifest::is_temp(name)),
+                    "the write made no file"
+                );
+            }
+            assert_eq!(Manifest::read(&dir).expect("the manifest").generation(), 2);
+            let opened = open_unlocked(&dir).expect("the directory opens");
+            assert_same(opened.catalog(), second.catalog(), "the second store's");
+            assert_eq!(first.generation(), Some(1), "the first store did not move");
+            assert!(first.checkpoint().is_ok(), "the slot is free");
+        }
     }
 }

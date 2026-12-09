@@ -63,8 +63,7 @@ impl Flight {
     fn note_sync(&self, synced: io::Result<()>) -> Result<(), StorageError> {
         synced.map_err(|e| {
             let mut told = self.told.lock().expect("lock poisoned");
-            told.sync_failed
-                .get_or_insert((e.kind(), e.to_string()));
+            told.sync_failed.get_or_insert((e.kind(), e.to_string()));
             StorageError::SyncFailed(e)
         })
     }
@@ -186,6 +185,15 @@ impl fmt::Debug for Checkpoint {
     }
 }
 
+/// A part of the frozen catalog and the part it became when it was written
+/// to a segment file.
+struct Moved {
+    /// The part as it was frozen, which holds the segment on the heap.
+    frozen: Part,
+    /// The same part, holding the mapping of its file.
+    written: Part,
+}
+
 /// What a write made, apart from the lease.
 struct Done {
     /// The generation of the manifest, which `finish` renames into place.
@@ -196,10 +204,10 @@ struct Done {
     key_files: Vec<KeyFile>,
     /// The files the manifest names.
     named: Vec<u32>,
-    /// The parts written to files, each with the part of the frozen catalog
-    /// it was written from: the store's catalog may still hold that one, and
-    /// then holds the file's mapping from `finish` on.
-    moved: Vec<(Part, Part)>,
+    /// The parts written to files: the store's catalog may still hold the
+    /// part that was written, and then holds the file's mapping from
+    /// `finish` on.
+    moved: Vec<Moved>,
     files_written: usize,
     bytes_written: u64,
     /// The faults the write did not use, for the steps of `finish`.
@@ -263,8 +271,8 @@ impl CatalogStore {
     ///   generation are used up.
     pub fn checkpoint(&mut self) -> Result<Checkpoint, StorageError> {
         self.refuse_after_failed_sync()?;
-        let lease = Lease::take(&self.flight, self.lock.clone())
-            .ok_or(StorageError::CheckpointInFlight)?;
+        let lease =
+            Lease::take(&self.flight, self.lock.clone()).ok_or(StorageError::CheckpointInFlight)?;
         let catalog = self.catalog.clone();
         let first_file = self.next_file;
         let without_file = catalog
@@ -378,14 +386,14 @@ impl CatalogStore {
         self.named = done.named;
         self.pinned = Vec::new();
         self.absorb_flight();
-        for (frozen, moved) in &done.moved {
+        for Moved { frozen, written } in &done.moved {
             let held = self
                 .catalog
                 .parts_mut()
                 .iter_mut()
                 .find(|part| part.shares(frozen));
             if let Some(part) = held {
-                part.adopt_file(moved);
+                part.adopt_file(written);
             }
         }
         self.faults.stop_at(Stop::AfterRename)?;
@@ -554,7 +562,7 @@ impl Frozen {
     fn write_segments(
         &mut self,
         created: &mut Vec<PathBuf>,
-    ) -> Result<(Vec<Part>, Vec<(Part, Part)>), StorageError> {
+    ) -> Result<(Vec<Part>, Vec<Moved>), StorageError> {
         let mut parts = self.catalog.parts().to_vec();
         let mut moved = Vec::new();
         let mut file = self.first_file;
@@ -566,7 +574,10 @@ impl Frozen {
             let (mapped, ids) =
                 write_segment(&self.dir, &mut self.faults, &part.segment, file, created)?;
             part.move_to_file(mapped, ids, file);
-            moved.push((frozen, part.clone()));
+            moved.push(Moved {
+                frozen,
+                written: part.clone(),
+            });
             file += 1;
         }
         Ok((parts, moved))
