@@ -121,5 +121,8 @@ pub use storage::replica;
 pub use storage::store::{
     CatalogStore, CatalogStoreBuilder, Checkpoint, Leftovers, MappedDir, Saved, Written,
 };
+#[cfg(feature = "mmap")]
+#[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
+pub use storage::verify;
 #[cfg(feature = "std")]
 pub use util::par::{set_max_threads, threads as max_threads};

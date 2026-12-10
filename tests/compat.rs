@@ -201,6 +201,12 @@ mod directory {
         assert_eq!(manifest.live_count(), 31);
         assert_eq!(content(&Catalog::map_dir(&dir).unwrap()), want);
         assert_eq!(content(&Catalog::map_dir_trusted(&dir).unwrap()), want);
+        let report = hashtally::verify::dir(&dir);
+        assert!(report.is_clean(), "{:?}", report.faults);
+        assert_eq!(
+            report.manifest.as_ref().map(Manifest::format_version),
+            Some(1)
+        );
 
         // A store opens a copy (it takes the directory's lock) and goes on.
         let scratch = TempDir::new("open");
@@ -208,6 +214,8 @@ mod directory {
         let synced = replica::sync(&dir, &copy).unwrap();
         assert_eq!(synced.generation, 3);
         assert_eq!(content(&Catalog::map_dir(&copy).unwrap()), want);
+        let report = hashtally::verify::dir(&copy);
+        assert!(report.is_clean(), "{:?}", report.faults);
         assert_eq!(synced.store_id, None, "format 1 has no store id");
         let mut store = CatalogStore::open(&copy).unwrap();
         assert_eq!(content(store.catalog()), want);

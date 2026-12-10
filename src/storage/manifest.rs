@@ -101,7 +101,9 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::storage::keys::{self, KeyFile};
-use crate::storage::snapshot::{Checksum, coding_flags, coding_of_flags, pad_len, sums_match};
+use crate::storage::snapshot::{
+    Checksum, SegmentShape, coding_flags, coding_of_flags, pad_len, sums_match,
+};
 use crate::{RefCoding, StorageError};
 
 /// The first bytes of a manifest.
@@ -481,6 +483,41 @@ impl ManifestEntry {
     pub fn references(&self) -> Option<(u32, u32)> {
         self.ids
     }
+
+    /// What the segment file of this entry holds that the entry does not
+    /// declare, or `None` when it is the segment the entry describes.
+    pub(super) fn mismatch(&self, shape: SegmentShape) -> Option<String> {
+        let range = |ids: Option<(u32, u32)>| {
+            ids.map_or_else(
+                || String::from("no references"),
+                |(min, max)| format!("references {min} to {max}"),
+            )
+        };
+        let SegmentShape {
+            hashes,
+            postings,
+            ids,
+        } = shape;
+        if hashes != self.keys {
+            Some(format!(
+                "holds {hashes} hashes, its manifest entry declares {}",
+                self.keys
+            ))
+        } else if postings != self.postings {
+            Some(format!(
+                "holds {postings} postings, its manifest entry declares {}",
+                self.postings
+            ))
+        } else if ids != self.ids {
+            Some(format!(
+                "holds {}, its manifest entry declares {}",
+                range(ids),
+                range(self.ids)
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 /// The file name of segment `file`.
@@ -568,10 +605,30 @@ struct Checked<'a> {
     entries: Vec<ManifestEntry>,
     key_files: Vec<KeyFile>,
     unknown: Vec<Section>,
+    /// Bytes the manifest takes, up to the end of its checksum.
+    len: usize,
 }
 
 /// Read a manifest from `bytes`, the whole file's contents.
 pub(super) fn read(bytes: &[u8]) -> Result<Manifest, StorageError> {
+    Ok(manifest_of(check(bytes)?))
+}
+
+/// Read a manifest from `bytes` as [`read`] does, and refuse bytes after
+/// its checksum, which a load ignores: a manifest this crate writes has
+/// none, and what follows one is a file that was written over without being
+/// cut, or appended to.
+pub(super) fn read_whole(bytes: &[u8]) -> Result<Manifest, StorageError> {
+    let checked = check(bytes)?;
+    if checked.len != bytes.len() {
+        return Err(StorageError::Corrupt("bytes after the end of the manifest"));
+    }
+    Ok(manifest_of(checked))
+}
+
+/// The manifest that `checked` describes, with its own copy of the bitmap
+/// and the metadata.
+fn manifest_of(checked: Checked<'_>) -> Manifest {
     let Checked {
         version,
         store_id,
@@ -584,8 +641,9 @@ pub(super) fn read(bytes: &[u8]) -> Result<Manifest, StorageError> {
         entries,
         key_files,
         unknown,
-    } = check(bytes)?;
-    Ok(Manifest {
+        len: _,
+    } = checked;
+    Manifest {
         version,
         store_id,
         metadata: metadata.to_vec(),
@@ -597,7 +655,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<Manifest, StorageError> {
         entries,
         key_files,
         unknown,
-    })
+    }
 }
 
 /// What a copy of a directory needs of its manifest: the generation, the
@@ -857,6 +915,8 @@ fn check(bytes: &[u8]) -> Result<Checked<'_>, StorageError> {
         entries,
         key_files,
         unknown,
+        // The checksum was read from the eight bytes at `end`.
+        len: end + 8,
     })
 }
 

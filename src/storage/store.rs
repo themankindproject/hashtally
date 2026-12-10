@@ -13,7 +13,7 @@ use crate::index::catalog::{MergeParts, NO_FILE, Part, Removals};
 use crate::index::segment::to_file::{Settings, merge_to_file};
 use crate::storage::keys::{self, Key, KeyFile, Keys, Upsert};
 use crate::storage::manifest::{self, LOCK, MANIFEST, Manifest, ManifestEntry, Section};
-use crate::storage::snapshot::{live_of_bitmap, map_segment};
+use crate::storage::snapshot::{SegmentShape, live_of_bitmap, map_segment};
 use crate::{Catalog, RefCoding, Segment, StorageError};
 
 mod build;
@@ -928,10 +928,7 @@ fn map_all(
             Err(StorageError::Io(e)) if is_gone(&e) => return Ok(Err(e)),
             Err(e) => return Err(e),
         };
-        let fits = segment.hash_count() as u64 == entry.keys
-            && segment.len() as u64 == entry.postings
-            && ids == entry.ids;
-        if !fits {
+        if entry.mismatch(SegmentShape::of(&segment, ids)).is_some() {
             return Err(StorageError::Corrupt(
                 "a segment does not match its manifest entry",
             ));

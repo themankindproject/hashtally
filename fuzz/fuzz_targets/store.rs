@@ -1,10 +1,10 @@
 //! A saved catalog directory with one of its files changed, mapped,
-//! opened, and copied to a replica.
+//! opened, verified, and copied to a replica.
 
 #![no_main]
 
 use arbitrary::Arbitrary;
-use hashtally::{Catalog, CatalogStore, Manifest, MappedDir, replica};
+use hashtally::{Catalog, CatalogStore, Manifest, MappedDir, replica, verify};
 use hashtally_fuzz::{Edits, Shape, exercise, temp};
 use libfuzzer_sys::fuzz_target;
 
@@ -72,6 +72,15 @@ fuzz_target!(|input: Input| {
             mapped.keys.known(),
             format!("{:?}", mapped.keys),
         );
+    }
+    // The verifier names every fault without a panic, and a directory it
+    // calls clean maps.
+    let report = verify::dir(&dir);
+    for fault in &report.faults {
+        let _ = fault.to_string();
+    }
+    if report.is_clean() {
+        MappedDir::map(&dir).expect("a directory that verifies maps");
     }
     // A sync checks every file it copies as a full load does, so what it
     // copied maps trusted and survives the same work.

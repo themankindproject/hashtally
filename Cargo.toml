@@ -90,3 +90,7 @@ required-features = ["mmap"]
 [[example]]
 name = "checkpoint"
 required-features = ["mmap"]
+
+[[example]]
+name = "verify"
+required-features = ["mmap"]

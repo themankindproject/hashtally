@@ -829,21 +829,9 @@ const PARALLEL_MIN: usize = 1 << 22;
 #[cfg(test)]
 const PARALLEL_MIN: usize = 1 << 10;
 
-/// Check that the arrays describe a valid segment (keys ascending, offsets
-/// consistent, each run coded as [`crate::codec::refs`] codes it and sorted by
-/// `(reference, time)` without duplicates) and assemble it, with each
-/// run's multiplicity for its directory slot and the range of the
-/// references.
-///
-/// The file stores both, so a trusted load takes them as they are and
-/// reads no posting: it checks only that the range is not inverted (see
-/// [`check_range`]). A full load walks the runs ([`CheckRuns`]) and
-/// refuses a file whose stored multiplicities or range differ from what
-/// the runs hold.
-///
-/// `checksum` checks the two arrays, unless the caller already has (it
-/// then returns `true`); a mismatch is reported before anything else,
-/// though the runs are checked while it runs.
+/// Check that the arrays describe a valid segment (see [`check_segment`])
+/// and assemble it, with each run's multiplicity for its directory slot and
+/// the range of the references.
 fn finish_segment(
     head: &Head,
     index: Index,
@@ -851,6 +839,39 @@ fn finish_segment(
     check: Check,
     checksum: impl FnOnce(&Refs, &Packed) -> bool + Send,
 ) -> Result<(Segment, Ids), StorageError> {
+    let ids = check_segment(head, &index, (&refs, &times), check, checksum)?;
+    let Index {
+        keys,
+        offsets,
+        ref_offsets,
+        mults,
+        ..
+    } = index;
+    let segment = Segment::from_parts(keys, (&offsets, &ref_offsets, &mults), refs, times, ids);
+    Ok((segment, ids))
+}
+
+/// Check that the arrays describe a valid segment (keys ascending, offsets
+/// consistent, each run coded as [`crate::codec::refs`] codes it and sorted by
+/// `(reference, time)` without duplicates), and return the range of its
+/// references.
+///
+/// The file stores each run's multiplicity and the range, so a trusted load
+/// takes them as they are and reads no posting: it checks only that the
+/// range is not inverted (see [`check_range`]). A full load walks the runs
+/// ([`CheckRuns`]) and refuses a file whose stored multiplicities or range
+/// differ from what the runs hold.
+///
+/// `checksum` checks the two arrays, unless the caller already has (it
+/// then returns `true`); a mismatch is reported before anything else,
+/// though the runs are checked while it runs.
+fn check_segment(
+    head: &Head,
+    index: &Index,
+    (refs, times): (&Refs, &Packed),
+    check: Check,
+    checksum: impl FnOnce(&Refs, &Packed) -> bool + Send,
+) -> Result<Ids, StorageError> {
     let Index {
         keys,
         offsets,
@@ -859,12 +880,12 @@ fn finish_segment(
         ..
     } = index;
     let checked = check_index(
-        &keys,
-        &offsets,
-        &ref_offsets,
+        keys,
+        offsets,
+        ref_offsets,
         (times.len(), refs.bit_len(), refs.layout()),
     );
-    let side = || checksum(&refs, &times);
+    let side = || checksum(refs, times);
     // A segment without postings has no reference range.
     let stored = (head.postings > 0).then_some(head.range);
     // The walk relies on the index, so it runs only once that holds.
@@ -872,13 +893,13 @@ fn finish_segment(
         (_, false) | (Check::Trusted, true) => (side(), None),
         (Check::Full, true) => {
             let (summed, walk) = walk_runs(
-                &offsets,
+                offsets,
                 |keys| CheckRuns {
                     offsets: &offsets[keys.clone()],
                     // None to slice for packed references.
                     ref_offsets: ref_offsets.get(keys).unwrap_or_default(),
-                    refs: &refs,
-                    times: &times,
+                    refs,
+                    times,
                 },
                 side,
             );
@@ -896,7 +917,7 @@ fn finish_segment(
         }
         Some(walk) => {
             let (found_mults, found_ids) = walk?;
-            if found_mults != mults || found_ids != stored {
+            if found_mults != *mults || found_ids != stored {
                 return Err(StorageError::Corrupt(
                     "the stored multiplicities or reference range are not the runs'",
                 ));
@@ -904,8 +925,7 @@ fn finish_segment(
             found_ids
         }
     };
-    let segment = Segment::from_parts(keys, (&offsets, &ref_offsets, &mults), refs, times, ids);
-    Ok((segment, ids))
+    Ok(ids)
 }
 
 /// Check a stored reference range that no walk has confirmed: it must not
@@ -1315,8 +1335,8 @@ mod mapped {
     use memmap2::Mmap;
 
     use super::{
-        Check, Head, Ids, check_id_space, finish_segment, packed_sum, read_catalog_head,
-        read_footer, read_index, read_pad, segment_counts,
+        Check, Head, Ids, Index, SegmentShape, check_id_space, check_segment, finish_segment,
+        packed_sum, read_catalog_head, read_footer, read_index, read_pad, segment_counts,
     };
     use crate::codec::packed::Packed;
     use crate::codec::refs::Refs;
@@ -1363,16 +1383,23 @@ mod mapped {
         Ok(packed)
     }
 
-    /// The segment snapshot at `pos` in `map`: keys, offsets and
-    /// multiplicities copied, the packed arrays left in the mapping, which
-    /// `lazy` says was made without its pages faulted in. Returns the
-    /// segment, the range of its references, and the position after it.
-    fn read_segment_at(
-        map: &Arc<Mmap>,
-        pos: usize,
-        check: Check,
-        lazy: bool,
-    ) -> Result<(Segment, Ids, usize), StorageError> {
+    /// A segment snapshot at some position of a mapping, read and not
+    /// checked: the keys, offsets and multiplicities are copied, and the
+    /// packed arrays are left in the mapping.
+    struct Parsed {
+        head: Head,
+        index: Index,
+        refs: Refs,
+        times: Packed,
+        /// The checksums of the two packed arrays, as the file stores them.
+        stored: (u64, u64),
+        /// The position after the snapshot.
+        end: usize,
+    }
+
+    /// Read the segment snapshot at `pos` in `map`, which `lazy` says was
+    /// made without its pages faulted in.
+    fn parse_at(map: &Arc<Mmap>, pos: usize, lazy: bool) -> Result<Parsed, StorageError> {
         let mut r: &[u8] = map.get(pos..).ok_or(StorageError::Truncated)?;
         let head = Head::read(&mut r)?;
         let (n_keys, n_post, (ref_len, ref_width)) = segment_counts(&head)?;
@@ -1384,24 +1411,79 @@ mod mapped {
         read_pad(&mut r, refs.data().len() as u64)?;
         let index = read_index(&mut r, n_keys, head.refs)?;
         let stored = read_footer(&mut r, &head, &index)?;
-        let end = at(r);
-        // The two arrays are nearly all of the bytes: they are summed on a
-        // core of their own while the runs are checked.
-        let sum = move |refs: &Refs, times: &Packed| {
+        let refs = Refs::new(refs, head.refs);
+        Ok(Parsed {
+            head,
+            index,
+            refs,
+            times,
+            stored,
+            end: at(r),
+        })
+    }
+
+    /// The check of the two packed arrays against their stored sums, for
+    /// `check`. The arrays are nearly all of the bytes: they are summed on
+    /// a core of their own while the runs are checked.
+    fn summing(stored: (u64, u64), check: Check) -> impl FnOnce(&Refs, &Packed) -> bool + Send {
+        move |refs, times| {
             check == Check::Trusted
                 || super::sums_match(
                     &stored,
                     &(packed_sum(times.data()), packed_sum(refs.data())),
                 )
-        };
-        let (seg, ids) = finish_segment(
-            &head,
+        }
+    }
+
+    /// The segment snapshot at `pos` in `map`: keys, offsets and
+    /// multiplicities copied, the packed arrays left in the mapping, which
+    /// `lazy` says was made without its pages faulted in. Returns the
+    /// segment, the range of its references, and the position after it.
+    fn read_segment_at(
+        map: &Arc<Mmap>,
+        pos: usize,
+        check: Check,
+        lazy: bool,
+    ) -> Result<(Segment, Ids, usize), StorageError> {
+        let Parsed {
+            head,
             index,
-            (Refs::new(refs, head.refs), times),
-            check,
-            sum,
-        )?;
+            refs,
+            times,
+            stored,
+            end,
+        } = parse_at(map, pos, lazy)?;
+        let (seg, ids) =
+            finish_segment(&head, index, (refs, times), check, summing(stored, check))?;
         Ok((seg, ids, end))
+    }
+
+    /// Check the segment file at `path` in full, as [`segment_with`] does
+    /// for a full load, without building the segment: no directory is made
+    /// and no array is kept, which is what a check of a large file wants.
+    pub(super) fn shape(path: &Path) -> Result<SegmentShape, StorageError> {
+        let map = map_file(path, false)?;
+        let Parsed {
+            head,
+            index,
+            refs,
+            times,
+            stored,
+            end,
+        } = parse_at(&map, 0, true)?;
+        at_end(&map, end)?;
+        let ids = check_segment(
+            &head,
+            &index,
+            (&refs, &times),
+            Check::Full,
+            summing(stored, Check::Full),
+        )?;
+        Ok(SegmentShape {
+            hashes: index.keys.len() as u64,
+            postings: times.len() as u64,
+            ids,
+        })
     }
 
     pub(super) fn catalog(path: &Path, check: Check) -> Result<Catalog, StorageError> {
@@ -1515,6 +1597,38 @@ impl Segment {
     pub fn map_from_trusted(path: impl AsRef<std::path::Path>) -> Result<Segment, StorageError> {
         mapped::segment_with(path.as_ref(), Check::Trusted, true).map(|(seg, _)| seg)
     }
+}
+
+/// What a segment file holds, as a manifest entry declares it.
+#[cfg(feature = "mmap")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SegmentShape {
+    /// Distinct hashes.
+    pub(crate) hashes: u64,
+    /// Postings.
+    pub(crate) postings: u64,
+    /// The range of the references, `None` without postings.
+    pub(crate) ids: Ids,
+}
+
+#[cfg(feature = "mmap")]
+impl SegmentShape {
+    /// What `segment` holds, with the range of its references `ids`.
+    pub(crate) fn of(segment: &Segment, ids: Ids) -> Self {
+        Self {
+            hashes: segment.hash_count() as u64,
+            postings: segment.len() as u64,
+            ids,
+        }
+    }
+}
+
+/// Check the segment snapshot at `path` in full, as `map_segment` does for
+/// a full map, and say what it holds. Nothing is kept: the file is read
+/// through a mapping that is dropped on return.
+#[cfg(feature = "mmap")]
+pub(crate) fn check_segment_file(path: &std::path::Path) -> Result<SegmentShape, StorageError> {
+    mapped::shape(path)
 }
 
 /// Map the segment snapshot at `path`, its pages not faulted in. A trusted

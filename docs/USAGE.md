@@ -1149,7 +1149,8 @@ heap, for a catalog larger than memory:
 ```text
 <dir>/MANIFEST           which segments make the catalog, the id space, the removals
 <dir>/seg-<8 hex>.afs    one segment snapshot per segment, immutable
-<dir>/seg-<8 hex>.tmp    a segment being written
+<dir>/keys-<8 hex>.afk   the caller's keys of some references, immutable
+<dir>/seg-<8 hex>.tmp    a segment or key file being written
 <dir>/MANIFEST.tmp       a manifest being written
 ```
 
@@ -1542,6 +1543,59 @@ pub fn refresh(primary: &Path, local: &Path) -> Result<Option<Catalog>, hashtall
     Ok(Some(catalog))
 }
 ```
+
+**Checking a directory.** `hashtally::verify::dir(dir)` checks a catalog
+directory without opening it, for a directory that arrived from somewhere
+(a checkpoint copied from a peer, a restore from an archive) and is about
+to be installed. It reads the manifest and every file the manifest names,
+checks every checksum and the structure of every run, and checks that the
+files agree with each other: each segment holds the hashes, postings and
+references its entry declares, the key files hold the ids theirs declare and
+agree with the manifest's liveness, and no segment, key or temporary file
+of a write that did not finish lies in the directory unnamed. It does not
+stop at the first fault: the `Report` lists them all, each a `Fault` that
+names the file (`MANIFEST`, `seg-00000003.afs`, or `.` for the directory as
+a whole) and what is wrong with it (`FaultKind`: missing, unreadable, the
+wrong length, a checksum, an invalid or disagreeing file, an unnamed file, a
+leftover), with the manifest it read and how many files and bytes passed. A
+file has at most one fault, the first of its checks that fails, and a check
+that needs a file that failed is not made. It takes no lock and writes
+nothing, so it can run on a directory that a store holds open; run it on one
+that no store is saving to, since a writer that removes a file after the
+manifest naming it was read makes the report call the file missing. A
+directory it calls clean is one that `Catalog::map_dir`,
+`MappedDir::map` and `CatalogStore::open` read.
+
+```rust
+use hashtally::verify;
+use std::path::Path;
+
+/// Check a directory before installing it; the bytes verified, or the first
+/// fault and how many more there were.
+pub fn check_before_install(dir: &Path) -> Result<u64, String> {
+    let report = verify::dir(dir);
+    if let Some(fault) = report.faults.first() {
+        let more = report.faults.len() - 1;
+        return Err(format!("{fault} (and {more} more)"));
+    }
+    Ok(report.bytes_verified)
+}
+```
+
+The checks are those of a full `map_dir`, which reads every posting, without
+its result: no directory is built and no array kept, so a file is read once
+through a mapping the kernel can drop again, and the heap holds about 14
+bytes for each distinct hash of the segment being checked (22 with
+references coded as gaps) and about 32 for each reference's key. A segment's
+checks run on every core (`set_max_threads` caps them). On a generated
+directory of one segment, 900 million postings, 16.7 million hashes and
+300,000 references, 4.38 GB, on eight vCPUs shared with other work, with the
+page cache warm, it took 1.6 s (2.6 GB/s) and 236 MB of heap, where
+`map_dir` took 2.2 to 2.6 s and 756 MB; on four threads 2.0 s, on two 2.7 s,
+on one 4.0 s (1.1 GB/s). At that rate a 9 GB directory is checked in about
+3.5 s. With the cache empty the disk sets the rate, and a disk that reads
+at 1 GB/s checks 9 GB in 9 s at best. `examples/verify.rs` runs it on any
+directory and prints the rate.
 
 ---
 

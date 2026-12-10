@@ -11,3 +11,5 @@ pub mod replica;
 pub(crate) mod snapshot;
 #[cfg(feature = "mmap")]
 pub(crate) mod store;
+#[cfg(feature = "mmap")]
+pub mod verify;

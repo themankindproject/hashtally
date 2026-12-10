@@ -33,7 +33,7 @@ use std::path::Path;
 use crate::StorageError;
 use crate::storage::keys::{self, KeyFile, Keys};
 use crate::storage::manifest::{self, MANIFEST, MANIFEST_TEMP, ManifestEntry};
-use crate::storage::snapshot::{FOOTER, live_of_bitmap, map_segment};
+use crate::storage::snapshot::{FOOTER, SegmentShape, live_of_bitmap, map_segment};
 use crate::storage::store::{
     Attempt, attempt, exhausted, levels_to_make, lock_catalog, lock_dir, named_files, sweep,
     sync_dir, sync_file, sync_parents,
@@ -254,10 +254,7 @@ impl Named<'_> {
         match self {
             Named::Segment(entry) => {
                 let (segment, ids) = map_segment(path, false)?;
-                let fits = segment.hash_count() as u64 == entry.keys
-                    && segment.len() as u64 == entry.postings
-                    && ids == entry.ids;
-                if !fits {
+                if entry.mismatch(SegmentShape::of(&segment, ids)).is_some() {
                     return Err(StorageError::Corrupt(
                         "a segment does not match its manifest entry",
                     ));
@@ -510,8 +507,21 @@ mod tests {
         // The old files stay until a prune, which removes only those.
         assert!(segment_files(&dst).len() >= segment_files(&src).len());
         let stale = segment_files(&dst).len() - segment_files(&src).len();
+        // The verifier names them, and nothing else, until they are pruned.
+        let report = crate::verify::dir(&dst);
+        assert_eq!(report.faults.len(), stale, "{:?}", report.faults);
+        assert!(
+            report
+                .faults
+                .iter()
+                .all(|fault| fault.kind == crate::verify::FaultKind::Unnamed),
+            "{:?}",
+            report.faults
+        );
         assert_eq!(prune(&dst).expect("a prune"), stale);
         assert_eq!(segment_files(&dst), segment_files(&src));
+        let report = crate::verify::dir(&dst);
+        assert!(report.is_clean(), "{:?}", report.faults);
         assert_eq!(
             state(&Catalog::map_dir(&dst).expect("the replica")),
             state(&mapped)

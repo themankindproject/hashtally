@@ -19,6 +19,22 @@ follows [Semantic Versioning](https://semver.org/).
   total floor of 16, a floor of 16 here made searches 2 to 3 times faster.
   Default 0, which changes nothing.
 
+- `verify::dir`: checks a catalog directory without opening it, for one
+  that is about to be installed (a checkpoint copied from a peer, a restore
+  from an archive). It reads the manifest and every file it names, checks
+  every checksum and the structure of every run, that each file is the one
+  its manifest entry describes, that the key files agree with the manifest's
+  liveness, and that no segment, key or temporary file lies unnamed in the
+  directory, and returns a `Report` of every fault, not the first: each
+  `Fault` names the file and a `FaultKind` says what is wrong, beside the
+  manifest it read and the files and bytes that passed. It takes no lock and
+  changes nothing. The checks are those of a full `Catalog::map_dir`, which
+  a directory it calls clean passes, without building the segment's
+  directory or keeping its arrays: on a 4.38 GB segment of 900 million
+  postings it took 1.6 s (2.6 GB/s) and 236 MB of heap on eight shared vCPUs
+  with the page cache warm, where `map_dir` took 2.2 to 2.6 s and 756 MB.
+  `examples/verify.rs` runs it on a directory and prints the rate.
+
 - `CatalogStore::checkpoint`, `Checkpoint::write` and
   `CatalogStore::finish`: `save` taken apart, for a writer that cannot stop
   while it writes. `checkpoint` freezes the catalog in the time of a
