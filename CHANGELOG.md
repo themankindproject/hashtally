@@ -66,14 +66,26 @@ follows [Semantic Versioning](https://semver.org/).
 
 - The best-bin pass runs on up to `SearchOptions::threads` threads when
   it reads and casts enough (a quarter of a million postings and votes a
-  thread). The survivors are cut by reference into one group per thread,
-  and each thread reads only the postings of its group's references (a
-  packed run is halved to find them, a run coded as gaps is read by the
-  blocks that can hold them) into counters of its own, so the pass
-  shares nothing between threads. Candidates are as on one thread; the
-  only difference a thread count can make is to which survivors without a
-  best bin at the floor are binned, which `max_votes` counts. One thread
-  runs as it did.
+  thread). The references are cut into blocks (at most 256), each block
+  that holds survivors has counters of its own, sized by its survivors'
+  votes, and each thread takes neighbouring blocks that cast about the
+  same votes and reads only the postings of their references (a packed
+  run is halved to find them, a run coded as gaps is read by the blocks
+  that can hold them), so the pass shares nothing between threads. A bin
+  shares a counter only with bins of its own block, so the survivors the
+  pass lets through, which `max_votes` counts, are the same on one thread
+  and on any number: a search near `max_votes` is refused or not alike at
+  every thread count, with the same error. A vote that finds its counter
+  one short of the floor flags its survivor and no longer writes the
+  counter, which saves the saturating add. On a synthetic catalog of 60
+  million postings (200,000 references, loose searches with a total and a
+  best-bin floor of 16, the old and the new code searching each query in
+  turn, the best of 30 runs of each query), the two ran within a percent or
+  two of each other with `simd` (the new code 1.8 % faster to 0.6 % slower
+  over three runs, on one thread and on four), and the new code ran 1.2 to
+  1.4 % slower on one thread without `simd`. A block's counters are a power
+  of two, as the whole table's were, so the table holds about as many
+  counters as before.
 - A search with a best-bin floor on a catalog mapped without its pages
   faulted in (`Catalog::map_dir`, `map_dir_trusted`, the store's maps)
   asks the kernel for the times of every run it matches as soon as it has

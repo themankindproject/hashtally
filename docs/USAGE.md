@@ -371,9 +371,13 @@ pub fn search_clip(
    counters by a hash of reference and Δ; a survivor goes on only if one
    of its votes brings a counter to the floor. Every vote of one bin lands
    in the same counter, so no survivor with a bin at the floor is lost.
-   With `threads` above 1 a filter with much to do cuts the survivors by
-   reference into one group per thread, each thread reading only the
-   postings of its group's references into counters of its own.
+   The counters are laid out by blocks of reference ids, each block that
+   holds survivors with counters of its own, so a bin shares a counter
+   only with bins of its block. With `threads` above 1 a filter with much
+   to do cuts the blocks into one group per thread, each thread reading
+   only the postings of its group's references. Which survivors get
+   through, and so whether `max_votes` refuses the search, are the same on
+   every number of threads.
 4. **Histogram pass.** The runs are walked again; each vote of a survivor
    (query time, reference time) becomes `(Δ, query time)`, scattered by
    survivor with a counting sort, then sorted by Δ and merged into bins
@@ -416,8 +420,8 @@ fields.
 | `min_best_votes` | `0` | Floor on the best bin: a survivor none of whose bins has this many votes is left out. `0` and `1` leave every survivor in. | Set it to the fewest votes a match needs at one offset. It pays when the total floor is low beside it (a loose tier): on the real clips at a total floor of 16, a best-bin floor of 16 made searches 2 to 3 times faster. With a strict total floor it costs nothing: the filter skips itself when the survivors' votes are few. Holds a byte per four survivor votes in the scratch, up to 64 MiB. |
 | `offset_tolerance` | `2` | Bins within `±offset_tolerance` frames of the best Δ are left out of the noise statistics. | At 62.5 frames per second, 2 frames is ±32 ms. Raise it if true matches smear over neighbouring bins (resampling, slight drift). Does not change `votes`. |
 | `min_noise_bins` | `10` | With fewer noise bins than this, the noise mean, deviation and max are reported as `0`. | Avoids statistics from a handful of bins. `noise.bins` always counts them. |
-| `max_votes` | `1 << 26` | Most votes the survivors of one search may scatter; the histogram holds 8 bytes per vote and 32 per group, and in the worst case (every posting its own group) 40 bytes per vote: about 0.5 GiB at the default, up to 2.5 GiB. Exceeding it returns `TooManyVotes`. | A guard against a query with a floor so low that the histogram would exhaust memory. Lower it on small machines. |
-| `threads` | `1` | Threads one search may run on (`std`): a search that reads two million postings or more splits its runs between them, up to the hardware's thread count, and a best-bin filter that reads and casts a quarter of a million postings and votes a thread has splits its survivors between them. Results do not change. | Leave it at 1 when the server already runs a search per core. Where cores sit idle, 4 took a third off the searches of 5 ms and more on the real clips and left the others as they were; each extra thread keeps its own counters in the scratch (1 byte per id, and 4 more per reference whose total passes 255). |
+| `max_votes` | `1 << 26` | Most votes the survivors of one search may scatter; the histogram holds 8 bytes per vote and 32 per group, and in the worst case (every posting its own group) 40 bytes per vote: about 0.5 GiB at the default, up to 2.5 GiB. Exceeding it returns `TooManyVotes`. With a best-bin floor it counts the survivors the filter lets through, which are those with a bin at the floor and a few that share a counter with others, the same ones on every number of threads. | A guard against a query with a floor so low that the histogram would exhaust memory. Lower it on small machines. |
+| `threads` | `1` | Threads one search may run on (`std`): a search that reads two million postings or more splits its runs between them, up to the hardware's thread count, and a best-bin filter that reads and casts a quarter of a million postings and votes a thread has splits its references between them. Results do not change, and neither does whether `max_votes` refuses the search. | Leave it at 1 when the server already runs a search per core. Where cores sit idle, 4 took a third off the searches of 5 ms and more on the real clips and left the others as they were; each extra thread keeps its own counters in the scratch (1 byte per id, and 4 more per reference whose total passes 255). |
 
 Together, the query's `max_times_per_hash` and the `fanout` bound the
 votes one `(hash, reference)` pair can cast: `times × min(fanout,

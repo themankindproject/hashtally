@@ -7,6 +7,8 @@ pub(crate) mod query;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 use core::fmt;
+#[cfg(feature = "std")]
+use core::ops::Range;
 
 use crate::codec::packed::{Packed, View};
 use crate::codec::refs::{Coded, Run as CodedRun};
@@ -66,16 +68,17 @@ pub struct SearchOptions {
     /// floor. The pass holds a byte per four survivor votes up to 64 MiB in
     /// the [`Scratch`]. A pass with much to do runs on up to
     /// [`SearchOptions::threads`] threads, each counting the votes of its
-    /// own range of references into counters of its own, which leaves the
-    /// result as it is. When the votes are few, binning them all costs
-    /// less, and the floor is applied to the bins. Either way the totals
-    /// pass is the same, and so are its errors;
-    /// [`SearchOptions::max_votes`] applies to the survivors that are
-    /// binned. Those include survivors without a bin at the floor whose
-    /// bins share a counter with others', and which they are depends on how
-    /// the counters are shared, so on the threads: a search whose binned
-    /// votes come within those survivors' votes of `max_votes` can fail on
-    /// one number of threads and not on another.
+    /// own range of references, which leaves the result as it is. When the
+    /// votes are few, binning them all costs less, and the floor is applied
+    /// to the bins. Either way the totals pass is the same, and so are its
+    /// errors; [`SearchOptions::max_votes`] applies to the survivors that
+    /// are binned. Those include survivors without a bin at the floor whose
+    /// bins share a counter with others'. The counters are laid out by
+    /// ranges of reference ids that only the survivors decide, and a bin
+    /// shares a counter only with the bins of its own range, so which
+    /// survivors those are, and whether `max_votes` refuses the search, are
+    /// the same on every number of threads. They may differ from one
+    /// version of this crate to the next.
     pub min_best_votes: u32,
     /// Bins within `±offset_tolerance` of a candidate's best Δ are excluded
     /// from its noise statistics. Default 2.
@@ -95,8 +98,8 @@ pub struct SearchOptions {
     /// postings counts them on up to this many threads, at most the
     /// hardware's, the calling thread among them, and so does the pass of a
     /// [best-bin floor](SearchOptions::min_best_votes) that has much to
-    /// do. Results do not depend on it (but see `min_best_votes` for
-    /// `max_votes`). Each thread beyond the first keeps counters of its own
+    /// do. Neither the results nor whether `max_votes` refuses a search
+    /// depend on it. Each thread beyond the first keeps counters of its own
     /// in the [`Scratch`]: a byte per reference id, and four more per
     /// reference whose total there passes 255, and a buffer for the times of
     /// the longest run the best-bin pass reads. Default 1, which suits a
@@ -385,14 +388,14 @@ pub struct Scratch {
     #[cfg(test)]
     track: Option<bool>,
     /// Tests force whether the best-bin pass runs, and its number of
-    /// counters per thread (a power of two, at least two) so that bins share
-    /// them.
+    /// counters for each block of references that has survivors (at least
+    /// two) so that bins share them.
     #[cfg(test)]
     bin_pass: Option<bool>,
     #[cfg(test)]
     bin_counters: Option<usize>,
-    /// Tests force the number of threads (and so groups of survivors) of the
-    /// best-bin pass.
+    /// Tests force the number of threads (and so groups of blocks of
+    /// references) of the best-bin pass.
     #[cfg(test)]
     bin_threads: Option<usize>,
 }
@@ -586,11 +589,18 @@ fn scatter_phase(
     );
 }
 
-/// Fewest and most one-byte counters of the best-bin pass in all, which
-/// takes a power of two of them between these by the survivors' votes. Past
-/// the most (64 MiB) the counters are shared by more bins, which lets more
-/// survivors through to be binned but leaves none out.
-const BIN_COUNTERS: (usize, usize) = (1 << 12, 1 << 26);
+/// Most one-byte counters the best-bin pass has in all (64 MiB), give or
+/// take the fewest of a block. Past it the counters are shared by more bins,
+/// which lets more survivors through to be binned but leaves none out.
+const BIN_COUNTERS_MOST: usize = 1 << 26;
+
+/// Fewest counters of a block of references that has survivors: few enough
+/// that a search of a few survivors holds next to none.
+const BIN_BLOCK_COUNTERS: usize = 16;
+
+/// Most blocks the best-bin pass cuts the references into (a power of two,
+/// so that a block's index needs no bounds check).
+const BIN_BLOCKS: usize = 256;
 
 /// Multiplier of the hash that spreads `(reference, Δ)` over the counters
 /// of the best-bin pass: the top bits of the product depend on every bit
@@ -634,6 +644,191 @@ impl Share {
     }
 }
 
+/// The counters of the best-bin pass for one block of references: a power
+/// of two of them from `base`, which `shift` says how many (`64 - shift` is
+/// their base-2 logarithm), so that the top bits of a hash index them.
+#[derive(Clone, Copy, Default)]
+struct BinBlock {
+    base: u32,
+    shift: u32,
+}
+
+/// How the best-bin pass lays out its counters, which the survivors, their
+/// totals and the floor decide and nothing else does.
+///
+/// The references are cut into blocks of `1 << span`, the fewest that reach
+/// the last survivor with at most [`BIN_BLOCKS`] blocks, and every block that
+/// holds survivors has counters of its own, one to every quarter of the
+/// floor in its survivors' votes. A bin's counter is one of its block's,
+/// so a bin shares a counter only with bins of its own block: which
+/// survivors without a bin at the floor the pass flags is the same however
+/// the blocks are shared out between threads.
+#[cfg_attr(test, derive(Clone))]
+struct BinLayout {
+    /// The references of a block are those that agree on every bit from
+    /// this one up.
+    span: u32,
+    /// The blocks up to the last survivor's.
+    #[cfg(feature = "std")]
+    len: usize,
+    /// The votes of each block's survivors.
+    votes: [usize; BIN_BLOCKS],
+    blocks: [BinBlock; BIN_BLOCKS],
+    /// The counters of all the blocks.
+    counters: usize,
+}
+
+impl BinLayout {
+    /// The blocks that hold `survivors` (ascending, not empty) and their
+    /// votes, given the survivors' `totals`; no counters yet.
+    fn new(survivors: &[u32], totals: &[u32]) -> Self {
+        let last = survivors.last().copied().unwrap_or(0);
+        let span = (u32::BITS - last.leading_zeros()).saturating_sub(BIN_BLOCKS.ilog2());
+        let mut votes = [0usize; BIN_BLOCKS];
+        for (&r, &total) in survivors.iter().zip(totals) {
+            let block = &mut votes[(r >> span) as usize % BIN_BLOCKS];
+            *block = block.saturating_add(total as usize);
+        }
+        Self {
+            span,
+            #[cfg(feature = "std")]
+            len: (last >> span) as usize + 1,
+            votes,
+            blocks: [BinBlock::default(); BIN_BLOCKS],
+            counters: 0,
+        }
+    }
+
+    /// The votes of every survivor, saturating.
+    fn votes(&self) -> usize {
+        self.votes.iter().fold(0, |n, &v| n.saturating_add(v))
+    }
+
+    /// The blocks that hold survivors.
+    #[cfg(any(feature = "std", test))]
+    fn used(&self) -> usize {
+        self.votes.iter().filter(|&&v| v > 0).count()
+    }
+
+    /// Give each block with votes its counters, one after another, a power
+    /// of two to each. A counter takes a quarter of the floor in votes on
+    /// average, at most: few enough that votes of different bins rarely add
+    /// up to the floor in one (at a floor of 16, about one counter in
+    /// 150,000), and few counters enough to stay in a core's cache. A table
+    /// of four times as many counters ran a sixth slower on the real clips,
+    /// and one of half as many a seventh slower. Past [`BIN_COUNTERS_MOST`]
+    /// in all every block has fewer, in proportion. Tests set `forced`
+    /// counters for every block, so that bins share them.
+    fn size(&mut self, floor: u32, forced: Option<usize>) {
+        // The base-2 logarithm of each block's counters.
+        let mut logs = [0u8; BIN_BLOCKS];
+        for (log, &votes) in logs.iter_mut().zip(&self.votes) {
+            if votes > 0 {
+                let wanted = match forced {
+                    Some(n) => n.max(2),
+                    None => (votes.saturating_mul(4) / floor as usize).max(BIN_BLOCK_COUNTERS),
+                };
+                *log = wanted.next_power_of_two().ilog2() as u8;
+            }
+        }
+        let counters = |logs: &[u8; BIN_BLOCKS]| {
+            logs.iter()
+                .zip(&self.votes)
+                .filter(|&(_, &votes)| votes > 0)
+                .fold(0usize, |n, (&log, _)| n.saturating_add(1 << log))
+        };
+        if forced.is_none() {
+            // Halve the counters of every block that has more than its
+            // fewest until all fit.
+            let fewest = BIN_BLOCK_COUNTERS.ilog2() as u8;
+            while counters(&logs) > BIN_COUNTERS_MOST {
+                for log in logs.iter_mut().filter(|log| **log > fewest) {
+                    *log -= 1;
+                }
+            }
+        }
+        let mut base = 0u32;
+        for ((block, &votes), &log) in self.blocks.iter_mut().zip(&self.votes).zip(&logs) {
+            *block = if votes > 0 {
+                BinBlock {
+                    base,
+                    shift: u64::BITS - u32::from(log),
+                }
+            } else {
+                // No survivor casts a vote in this block.
+                BinBlock {
+                    base,
+                    shift: u64::BITS - 1,
+                }
+            };
+            if votes > 0 {
+                base += 1 << log;
+            }
+        }
+        self.counters = base as usize;
+    }
+
+    /// The first counter of block `b`, or the end of them all for the block
+    /// after the last.
+    #[cfg(feature = "std")]
+    fn base(&self, b: usize) -> usize {
+        if b < self.len {
+            self.blocks[b].base as usize
+        } else {
+            self.counters
+        }
+    }
+
+    /// Cut the blocks into at most `threads` groups of neighbouring blocks
+    /// whose survivors cast about the same votes, and make the base of each
+    /// block the offset in its own group's counters.
+    #[cfg(feature = "std")]
+    fn split(&mut self, survivors: &[u32], threads: usize) -> Vec<BinGroup> {
+        // Group `t` starts at the block where the votes before it reach its
+        // share.
+        let votes = self.votes();
+        let mut cuts = Vec::with_capacity(threads + 1);
+        cuts.push(0);
+        let (mut next, mut seen) = (0, 0usize);
+        for t in 1..threads {
+            let share = votes / threads * t;
+            while next < self.len && seen < share {
+                seen = seen.saturating_add(self.votes[next]);
+                next += 1;
+            }
+            cuts.push(next);
+        }
+        cuts.push(self.len);
+        let first_survivor =
+            |block: usize| survivors.partition_point(|&r| ((r >> self.span) as usize) < block);
+        let groups: Vec<BinGroup> = cuts
+            .windows(2)
+            .filter(|cut| cut[0] < cut[1])
+            .map(|cut| BinGroup {
+                blocks: cut[0]..cut[1],
+                counters: self.base(cut[0])..self.base(cut[1]),
+                survivors: first_survivor(cut[0])..first_survivor(cut[1]),
+            })
+            .collect();
+        for group in &groups {
+            let from = group.counters.start as u32;
+            for block in &mut self.blocks[group.blocks.clone()] {
+                block.base -= from;
+            }
+        }
+        groups
+    }
+}
+
+/// What one thread of the best-bin pass counts: the references of a run of
+/// blocks, with the counters and the survivors that are theirs.
+#[cfg(feature = "std")]
+struct BinGroup {
+    blocks: Range<usize>,
+    counters: Range<usize>,
+    survivors: Range<usize>,
+}
+
 /// Leave out the survivors in `scratch` that have no bin of
 /// `options.min_best_votes` votes ([`SearchOptions::min_best_votes`]), or
 /// enough of them that binning the rest costs less than finding them.
@@ -645,8 +840,10 @@ impl Share {
 /// reference and Δ, and keeps the survivors one of whose votes brought a
 /// counter to the floor: every survivor with a bin that reaches it, and
 /// perhaps some whose bins share a counter, which their bins then show.
-/// A search that reads many postings cuts the survivors by reference into
-/// one group per thread, each with counters of its own
+/// The counters are laid out by blocks of references ([`BinLayout`]), so
+/// the survivors kept are the same on every number of threads, and so is
+/// their count of votes, which `options.max_votes` bounds. A search that
+/// reads many postings cuts the blocks into one group per thread
 /// ([`BinWork::run_parallel`]). The counters and the survivor bits are zero
 /// again at the end.
 #[inline(never)]
@@ -675,21 +872,23 @@ fn best_bin_filter(
         ..
     } = scratch;
     keep_survivors(survivors, survivor_totals, |_, total| total >= floor);
-    let votes = survivor_totals
-        .iter()
-        .fold(0usize, |v, &t| v.saturating_add(t as usize));
+    if survivors.is_empty() {
+        return;
+    }
+    let mut layout = BinLayout::new(survivors, survivor_totals);
+    let votes = layout.votes();
     let worth = votes.saturating_mul(BIN_PASS_POSTINGS) >= postings_of(runs);
     #[cfg(test)]
     let worth = forced_pass.unwrap_or(worth);
-    if survivors.is_empty() || !worth {
+    if !worth {
         return;
     }
-    // The threads the pass runs on, one group of survivors each.
+    // The threads the pass runs on, one group of blocks each.
     #[cfg(feature = "std")]
     let threads = bin_threads(
         options,
         postings_of(runs).saturating_add(votes),
-        survivors.len(),
+        layout.used(),
     );
     #[cfg(not(feature = "std"))]
     let threads = 1;
@@ -697,29 +896,18 @@ fn best_bin_filter(
     #[cfg(test)]
     let threads = forced_threads.map_or(threads, |t| {
         if cfg!(feature = "std") {
-            t.clamp(1, survivors.len())
+            t.clamp(1, layout.used())
         } else {
             1
         }
     });
-    // A counter takes a quarter of the floor in votes on average, at most:
-    // few enough that votes of different bins rarely add up to the floor
-    // in one (at a floor of 16, about one counter in 150,000), and few
-    // counters enough to stay in a core's cache. A table of four times
-    // as many counters ran a sixth slower on the real clips, and one of
-    // half as many a seventh slower. Each thread's group has a table of
-    // its own, sized by its share of the votes, so that all the tables
-    // together are as many as one thread's would be.
-    let (fewest, most) = BIN_COUNTERS;
-    let most = (1 << (most / threads).max(fewest).ilog2()).max(fewest);
-    let counters = (votes.div_ceil(threads).saturating_mul(4) / floor as usize)
-        .checked_next_power_of_two()
-        .unwrap_or(most)
-        .clamp(fewest, most);
     #[cfg(test)]
-    let counters = forced_counters.unwrap_or(counters);
-    if bin_counts.len() < threads * counters {
-        bin_counts.resize(threads * counters, 0);
+    let forced = forced_counters;
+    #[cfg(not(test))]
+    let forced = None;
+    layout.size(floor, forced);
+    if bin_counts.len() < layout.counters {
+        bin_counts.resize(layout.counters, 0);
     }
     bin_flags.clear();
     bin_flags.resize(survivors.len(), false);
@@ -728,6 +916,14 @@ fn best_bin_filter(
         totals[r as usize] = i as u32 + 1;
         survivor_bits[(r >> 6) as usize] |= 1u64 << (r & 63);
     }
+    #[cfg(feature = "std")]
+    let groups = if threads > 1 {
+        layout.split(survivors, threads)
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(feature = "std"))]
+    debug_assert_eq!(threads, 1, "one thread without `std`");
     let pass = BinWork {
         segments,
         query,
@@ -735,20 +931,15 @@ fn best_bin_filter(
         runs,
         survivor_bits,
         index: totals,
-        // A counter saturates at 255, which is then all it says of a
+        blocks: &layout.blocks,
+        span: layout.span,
+        // A counter counts to 255 at most, which is then all it says of a
         // floor above that.
         reach: u8::try_from(floor).unwrap_or(u8::MAX),
     };
-    let counts = &mut bin_counts[..threads * counters];
+    let counts = &mut bin_counts[..layout.counters];
     #[cfg(feature = "std")]
-    if threads > 1 {
-        let groups = BinGroups {
-            survivors,
-            totals: survivor_totals,
-            votes,
-            threads,
-            counters,
-        };
+    if groups.len() > 1 {
         pass.run_parallel(&groups, counts, bin_flags, run_times, workers);
     } else {
         pass.run_share(Share::ALL, 0, counts, bin_flags, run_times);
@@ -790,19 +981,11 @@ struct BinWork<'a> {
     runs: &'a [RunLoc],
     survivor_bits: &'a [u64],
     index: &'a [u32],
+    /// The counters of each block of references (see [`BinLayout`]), as
+    /// offsets in the counters of the thread that has the block.
+    blocks: &'a [BinBlock; BIN_BLOCKS],
+    span: u32,
     reach: u8,
-}
-
-/// What a pass of the best-bin filter on several threads cuts into groups:
-/// the survivors, their totals and the votes those add up to, and the
-/// threads with the counters of each.
-#[cfg(feature = "std")]
-struct BinGroups<'a> {
-    survivors: &'a [u32],
-    totals: &'a [u32],
-    votes: usize,
-    threads: usize,
-    counters: usize,
 }
 
 impl BinWork<'_> {
@@ -826,6 +1009,8 @@ impl BinWork<'_> {
             survivor_bits: self.survivor_bits,
             index: self.index,
             share,
+            blocks: self.blocks,
+            span: self.span,
             counts: &mut *counts,
             reach: self.reach,
             found,
@@ -835,24 +1020,20 @@ impl BinWork<'_> {
         counts.fill(0);
     }
 
-    /// [`BinWork::run_share`] on `threads` threads, one group of survivors
-    /// each: the survivors are cut into groups that cast about the same
-    /// votes, each with `counters` counters of its own, and a group's
-    /// references are those from its first survivor to the one before the
-    /// next group's. A thread reads only the postings of its references.
-    /// Group 0 is the calling thread's, with the scratch's own buffer for
-    /// times; the others take the buffer of a worker scratch. The groups
-    /// have counters and flags of their own, so the threads share nothing
-    /// they write.
+    /// [`BinWork::run_share`] on a thread for each of `groups`: a group
+    /// has the references of a run of blocks, and a thread reads only the
+    /// postings of those (a packed run is halved to find them, a run coded
+    /// as gaps is read by the blocks that can hold them). The first group is
+    /// the calling thread's, with the scratch's own buffer for times; the
+    /// others take the buffer of a worker scratch. The groups have counters
+    /// and flags of their own, so the threads share nothing they write.
     ///
-    /// A counter is shared by the bins of its own group's survivors only,
-    /// so the survivors found can differ from those of one thread in
-    /// which survivors without a bin at the floor are among them; their
-    /// bins are looked at all the same.
+    /// A counter is shared by the bins of one block only, whichever thread
+    /// has it, so the survivors found are those of one thread.
     #[cfg(feature = "std")]
     fn run_parallel(
         &self,
-        groups: &BinGroups<'_>,
+        groups: &[BinGroup],
         counts: &mut [u8],
         found: &mut [bool],
         times: &mut Vec<u32>,
@@ -860,69 +1041,50 @@ impl BinWork<'_> {
     ) {
         use crate::util::par::{lock, run_tasks};
         use std::sync::Mutex;
-        let BinGroups {
-            survivors,
-            totals,
-            votes,
-            threads,
-            counters,
-        } = *groups;
+        let threads = groups.len();
         while workers.len() < threads - 1 {
             workers.push(Mutex::new(Scratch::default()));
         }
         let workers = &workers[..threads - 1];
-        // Group `t` starts at survivor `cuts[t]`, where the votes before it
-        // reach its share.
-        let mut cuts = Vec::with_capacity(threads + 1);
-        cuts.push(0);
-        let (mut next, mut seen) = (0, 0usize);
-        for t in 1..threads {
-            let share = votes / threads * t;
-            while next < survivors.len() && seen < share {
-                seen += totals[next] as usize;
-                next += 1;
-            }
-            cuts.push(next);
-        }
-        cuts.push(survivors.len());
-        // The references of group `t` are `bounds[t]..bounds[t + 1]`.
-        let bounds: Vec<u64> = (0..=threads)
-            .map(|t| match (t, survivors.get(cuts[t])) {
-                (0, _) => 0,
-                (_, Some(&r)) => u64::from(r),
-                (_, None) => Share::ALL.hi,
-            })
-            .collect();
         let (mut counts, mut found, mut times) = (counts, found, Some(times));
         let mut tasks = Vec::with_capacity(threads);
-        for t in 0..threads {
-            let (mine, rest) = counts.split_at_mut(counters);
+        for group in groups {
+            let (mine, rest) = counts.split_at_mut(group.counters.len());
             counts = rest;
-            let (flags, rest) = found.split_at_mut(cuts[t + 1] - cuts[t]);
+            let (flags, rest) = found.split_at_mut(group.survivors.len());
             found = rest;
             tasks.push(Mutex::new(Some((mine, flags, times.take()))));
         }
         run_tasks(threads, threads, |t| {
             let (counts, found, own) = lock(&tasks[t]).take().expect("a task is run once");
+            let group = &groups[t];
             let share = Share {
-                lo: bounds[t],
-                hi: bounds[t + 1],
+                lo: (group.blocks.start as u64) << self.span,
+                hi: (group.blocks.end as u64) << self.span,
             };
             if let Some(times) = own {
-                self.run_share(share, cuts[t], counts, found, times);
+                self.run_share(share, group.survivors.start, counts, found, times);
             } else {
                 let mut worker = lock(&workers[t - 1]);
-                self.run_share(share, cuts[t], counts, found, &mut worker.run_times);
+                self.run_share(
+                    share,
+                    group.survivors.start,
+                    counts,
+                    found,
+                    &mut worker.run_times,
+                );
             }
         });
     }
 }
 
 /// The best-bin pass of [`best_bin_filter`]: every vote of a survivor
-/// whose reference `share` holds is counted into one of `counts`, a power
-/// of two of one-byte counters (saturating), by a hash of its reference
-/// and its Δ, and a survivor is found once one of its votes leaves its
-/// counter at `reach` or past it.
+/// whose reference `share` holds is counted into one of `counts`, one-byte
+/// counters, by a hash of its reference and its Δ within the counters of
+/// its reference's block, and a survivor is found once one of its votes
+/// brings its counter to `reach` or past it. A counter stops at one short
+/// of `reach`, so that a vote that finds it there is the one that brings it
+/// to the floor, and so is every vote after it.
 ///
 /// Every vote of one bin goes to the same counter (a Δ is hashed as its
 /// low 32 bits, which are the same for every vote of the bin), so every
@@ -951,6 +1113,8 @@ struct BinPass<'a> {
     survivor_bits: &'a [u64],
     index: &'a [u32],
     share: Share,
+    blocks: &'a [BinBlock; BIN_BLOCKS],
+    span: u32,
     counts: &'a mut [u8],
     reach: u8,
     found: &'a mut [bool],
@@ -1070,21 +1234,27 @@ impl Pass for BinPass<'_> {
             survivor_bits,
             index,
             share,
+            blocks,
+            span,
             counts,
             reach,
             found,
             first,
             times,
         } = self;
-        debug_assert!(counts.len().is_power_of_two(), "a power of two of counters");
-        let shift = 64 - counts.len().trailing_zeros();
         let is_survivor = |r: u32| survivor_bits[(r >> 6) as usize] & (1u64 << (r & 63)) != 0;
         let mut count = |r: u32, delta: u32| {
             let pair = u64::from(r) << 32 | u64::from(delta);
-            let c = &mut counts[(pair.wrapping_mul(BIN_HASH) >> shift) as usize];
-            *c = c.saturating_add(1);
-            if *c >= reach {
+            let block = blocks[(r >> span) as usize % BIN_BLOCKS];
+            let c = &mut counts
+                [block.base as usize + (pair.wrapping_mul(BIN_HASH) >> block.shift) as usize];
+            // A counter stops one short of `reach`: the vote that finds it
+            // there brings it to the floor, as does every one after it.
+            let n = *c + 1;
+            if n >= reach {
                 found[index[r as usize] as usize - 1 - first] = true;
+            } else {
+                *c = n;
             }
         };
         // As in `count_run!`: the largest multiplicity that proves no
@@ -3728,7 +3898,7 @@ mod tests {
                     let want: Vec<Candidate> =
                         all.iter().filter(|c| c.votes >= floor).copied().collect();
                     scratch.bin_pass = Some(true);
-                    for counters in [2, 1 << 4, 1 << 20] {
+                    for counters in [2, 1 << 4, 1 << 12] {
                         scratch.bin_counters = Some(counters);
                         for threads in [1, 2, 3, 8] {
                             scratch.bin_threads = Some(threads);
@@ -3796,7 +3966,7 @@ mod tests {
             };
             let mut scratch = Scratch::new();
             scratch.bin_pass = Some(true);
-            scratch.bin_counters = Some(1 << 20);
+            scratch.bin_counters = Some(1 << 12);
             for threads in [1, 2, 3, 5, 8] {
                 scratch.bin_threads = Some(threads);
                 assert_eq!(
@@ -3825,6 +3995,220 @@ mod tests {
                 "{coding:?}"
             );
         }
+    }
+
+    /// `layout` cut for `threads` threads: neighbouring groups that cover
+    /// every block, counter and survivor once, each survivor in a block of
+    /// its group, and the counters of each block inside its group's.
+    #[cfg(feature = "std")]
+    fn check_split(layout: &BinLayout, survivors: &[u32], threads: usize, context: &str) {
+        let mut split = layout.clone();
+        let groups = split.split(survivors, threads);
+        assert!(!groups.is_empty() && groups.len() <= threads, "{context}");
+        let (mut block, mut counter, mut survivor) = (0, 0, 0);
+        for group in &groups {
+            assert_eq!(group.blocks.start, block, "{context}");
+            assert_eq!(group.counters.start, counter, "{context}");
+            assert_eq!(group.survivors.start, survivor, "{context}");
+            for &r in &survivors[group.survivors.clone()] {
+                let b = (r >> split.span) as usize;
+                assert!(group.blocks.contains(&b), "{context}");
+            }
+            for b in group.blocks.clone() {
+                let (was, now) = (layout.blocks[b], split.blocks[b]);
+                assert_eq!(was.shift, now.shift, "{context}");
+                assert_eq!(
+                    was.base as usize - group.counters.start,
+                    now.base as usize,
+                    "{context}"
+                );
+                if layout.votes[b] > 0 {
+                    let size = 1usize << (u64::BITS - now.shift);
+                    assert!(
+                        now.base as usize + size <= group.counters.len(),
+                        "{context}"
+                    );
+                }
+            }
+            (block, counter, survivor) =
+                (group.blocks.end, group.counters.end, group.survivors.end);
+        }
+        assert_eq!(block, layout.len, "{context}");
+        assert_eq!(counter, layout.counters, "{context}");
+        assert_eq!(survivor, survivors.len(), "{context}");
+    }
+
+    /// The layout of the best-bin pass puts each survivor's votes in its own
+    /// block, gives each block with votes a power of two of counters (a quarter
+    /// of the floor in votes at least, the fewest at least, and all of them
+    /// no more than the most), and cuts into groups of neighbouring blocks
+    /// that cover every block, counter and survivor once, with the counters
+    /// of each block inside its group's.
+    #[cfg(feature = "std")]
+    #[test]
+    fn the_best_bin_layout_fits_its_counters_and_its_groups() {
+        let mut rng = Rng(0xB1_0501);
+        for (n_refs, count, heavy) in [
+            (10u32, 3usize, false),
+            (300, 120, false),
+            (50_000, 4_000, false),
+            (1 << 24, 1_000, true),
+            (u32::MAX, 500, true),
+        ] {
+            let mut survivors: Vec<u32> = (0..count)
+                .map(|_| rng.below(u64::from(n_refs)) as u32)
+                .collect();
+            survivors.sort_unstable();
+            survivors.dedup();
+            let totals: Vec<u32> = survivors
+                .iter()
+                .map(|_| 1 + rng.below(if heavy { 1 << 31 } else { 500 }) as u32)
+                .collect();
+            let mut layout = BinLayout::new(&survivors, &totals);
+            for (b, &votes) in layout.votes.iter().enumerate() {
+                let want: usize = survivors
+                    .iter()
+                    .zip(&totals)
+                    .filter(|&(&r, _)| (r >> layout.span) as usize == b)
+                    .map(|(_, &t)| t as usize)
+                    .sum();
+                assert_eq!(votes, want, "{n_refs} references: block {b}");
+            }
+            let last = survivors.last().copied().expect("a survivor");
+            assert_eq!(layout.len, (last >> layout.span) as usize + 1);
+            assert!(layout.len <= BIN_BLOCKS, "{n_refs} references");
+            for floor in [2u32, 16, 255, 1_000] {
+                layout.size(floor, None);
+                let mut next = 0;
+                for (b, &votes) in layout.votes.iter().enumerate() {
+                    let block = layout.blocks[b];
+                    assert_eq!(
+                        block.base as usize, next,
+                        "block {b} follows the one before"
+                    );
+                    if votes == 0 {
+                        continue;
+                    }
+                    let size = 1usize << (u64::BITS - block.shift);
+                    assert!(
+                        size >= BIN_BLOCK_COUNTERS,
+                        "{n_refs} references, floor {floor}"
+                    );
+                    if layout.counters < BIN_COUNTERS_MOST / 2 {
+                        assert!(
+                            size >= votes.saturating_mul(4) / floor as usize,
+                            "{n_refs} references, floor {floor}: block {b} has {size} counters for {votes} votes"
+                        );
+                    }
+                    next += size;
+                }
+                assert_eq!(layout.counters, next);
+                assert!(
+                    layout.counters <= BIN_COUNTERS_MOST,
+                    "{n_refs} references, floor {floor}: {} counters",
+                    layout.counters
+                );
+                for threads in 1..=8 {
+                    let context = format!("{n_refs} references, floor {floor}, {threads} threads");
+                    check_split(&layout, &survivors, threads, &context);
+                }
+            }
+        }
+    }
+
+    /// [`flagged`] with the votes of the survivors it leaves, which is
+    /// what `max_votes` counts.
+    #[cfg(feature = "std")]
+    fn flagged_votes(
+        cat: &Catalog,
+        query: &Query,
+        options: &SearchOptions,
+        scratch: &mut Scratch,
+    ) -> (Vec<u32>, usize) {
+        let survivors = flagged(cat, query, options, scratch);
+        let votes = scratch.survivor_totals.iter().map(|&t| t as usize).sum();
+        (survivors, votes)
+    }
+
+    /// A search is refused by `max_votes` or not, with the same error, on
+    /// every thread count from one to eight, at the bound and one vote
+    /// under it: over references packed and coded as gaps, with counters
+    /// that every bin shares and counters that few do, so that the pass
+    /// flags survivors without a bin at the floor. The votes of the
+    /// survivors it flags, which `max_votes` counts, are the same on every
+    /// thread count.
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_search_near_max_votes_is_refused_alike_on_every_thread_count() {
+        use crate::RefCoding;
+        let (mut refused, mut let_through) = (0, 0);
+        for (seed, coding) in [
+            (0xB1_0401u64, RefCoding::Packed),
+            (0xB1_0402, RefCoding::Gaps),
+        ] {
+            let mut rng = Rng(seed);
+            let refs = 1_200 + rng.below(500) as usize;
+            let catalog = dense_catalog_coded(&mut rng, refs, coding);
+            let mut scratch = Scratch::new();
+            scratch.bin_pass = Some(true);
+            for _ in 0..4 {
+                let pairs: Vec<(u32, u32)> = (0..=rng.below(80))
+                    .map(|_| (rng.below(14) as u32, rng.below(150) as u32))
+                    .collect();
+                let query = Query::from_pairs(pairs, Some(64));
+                let mut o = SearchOptions {
+                    min_total_votes: 2,
+                    fanout: [Some(64), Some(3), None][rng.below(3) as usize],
+                    ..SearchOptions::default()
+                };
+                for floor in [3u32, 9] {
+                    o.min_best_votes = floor;
+                    for counters in [Some(2), Some(1 << 4), None] {
+                        scratch.bin_counters = counters;
+                        scratch.bin_threads = Some(1);
+                        o.threads = 1;
+                        let all = catalog.search(&query, &o, &mut scratch).expect("search");
+                        let (one, bound) = flagged_votes(&catalog, &query, &o, &mut scratch);
+                        if bound == 0 {
+                            continue;
+                        }
+                        for threads in 1..=8 {
+                            scratch.bin_threads = Some(threads);
+                            o.threads = threads;
+                            let context = format!(
+                                "{coding:?} seed {seed:#x} floor {floor}, {counters:?} counters, {threads} threads"
+                            );
+                            for max in [bound - 1, bound] {
+                                o.max_votes = max;
+                                let got = catalog.search(&query, &o, &mut scratch);
+                                assert_scratch_clean(&catalog, &scratch);
+                                if max < bound {
+                                    let err = SearchError::TooManyVotes {
+                                        votes: bound as u64,
+                                        max,
+                                    };
+                                    assert_eq!(got, Err(err), "{context}: max {max}");
+                                    refused += 1;
+                                } else {
+                                    assert_eq!(got.as_ref(), Ok(&all), "{context}: max {max}");
+                                    let_through += 1;
+                                }
+                            }
+                            o.max_votes = SearchOptions::default().max_votes;
+                            assert_eq!(
+                                flagged_votes(&catalog, &query, &o, &mut scratch),
+                                (one.clone(), bound),
+                                "{context}: the survivors flagged and their votes"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            refused > 0 && let_through > 0,
+            "searches at the bound and just under it: {refused} refused, {let_through} let through"
+        );
     }
 
     /// The floors `0` and `1` leave every survivor in, through the totals
@@ -3989,24 +4373,7 @@ mod tests {
                     let one_err = collect(&options, &query, &mut one).expect_err("too many");
                     options.threads = 4;
                     let many_err = collect(&options, &query, &mut many).expect_err("too many");
-                    if best > 1 {
-                        // The votes of the survivors binned include those
-                        // of survivors the pass let through without a bin
-                        // at the floor, and which they are depends on the
-                        // counters, so on the threads.
-                        assert!(
-                            matches!(
-                                (&one_err, &many_err),
-                                (
-                                    SearchError::TooManyVotes { max: a, .. },
-                                    SearchError::TooManyVotes { max: b, .. },
-                                ) if a == b
-                            ),
-                            "{one_err:?} and {many_err:?}"
-                        );
-                    } else {
-                        assert_eq!(one_err, many_err);
-                    }
+                    assert_eq!(one_err, many_err, "query {q}, best bin {best}");
                 }
             }
         }
