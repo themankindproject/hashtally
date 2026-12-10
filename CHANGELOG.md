@@ -6,18 +6,7 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-10
-
 ### Added
-
-- `SearchOptions::min_best_votes`: a floor on the best bin. A search
-  leaves out the survivors none of whose bins reaches it, and finds them
-  without binning them where that pays: one more read of the runs counts
-  each survivor's votes into one-byte counters by a hash of reference and
-  Δ, every vote of one bin into the same counter, and only the survivors
-  that bring a counter to the floor are binned. On the real clips at a
-  total floor of 16, a floor of 16 here made searches 2 to 3 times faster.
-  Default 0, which changes nothing.
 
 - `verify::dir`: checks a catalog directory without opening it, for one
   that is about to be installed (a checkpoint copied from a peer, a restore
@@ -73,7 +62,6 @@ follows [Semantic Versioning](https://semver.org/).
   0.9 %, and `top_k = Some(10)` ran 4.4 to 4.9 % faster than the full
   list. Reducing one survivor to a candidate took, with both extras on,
   about 10 ns more over 8 bins, 12 over 30 and 35 over 100.
-
 - `CatalogStore::checkpoint`, `Checkpoint::write` and
   `CatalogStore::finish`: `save` taken apart, for a writer that cannot stop
   while it writes. `checkpoint` freezes the catalog in the time of a
@@ -110,6 +98,22 @@ follows [Semantic Versioning](https://semver.org/).
   1.4 % slower on one thread without `simd`. A block's counters are a power
   of two, as the whole table's were, so the table holds about as many
   counters as before.
+
+## [0.2.0] - 2026-12-10
+
+### Added
+
+- `SearchOptions::min_best_votes`: a floor on the best bin. A search
+  leaves out the survivors none of whose bins reaches it, and finds them
+  without binning them where that pays: one more read of the runs counts
+  each survivor's votes into one-byte counters by a hash of reference and
+  Δ, every vote of one bin into the same counter, and only the survivors
+  that bring a counter to the floor are binned. On the real clips at a
+  total floor of 16, a floor of 16 here made searches 2 to 3 times faster.
+  Default 0, which changes nothing.
+
+### Changed
+
 - A search with a best-bin floor on a catalog mapped without its pages
   faulted in (`Catalog::map_dir`, `map_dir_trusted`, the store's maps)
   asks the kernel for the times of every run it matches as soon as it has
