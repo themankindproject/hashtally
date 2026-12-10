@@ -49,6 +49,30 @@ follows [Semantic Versioning](https://semver.org/).
   names is written down (`CatalogStore`, USAGE.md) and tested: through a
   long run of changes, merges, saves, checkpoints and reopens, no file a
   manifest has named changes, and a name that was removed never returns.
+- Scoring extras, each an opt-in field of `SearchOptions` and off by
+  default. `near_bins: Option<u32>` reports in `Candidate::near_votes` the
+  votes in the bins within `±near_bins` of the best Δ, the best bin
+  included (`Some(1)` is the three bins around it). `second_peak: bool`
+  reports in `Candidate::second_peak` the bin with the most votes among
+  those more than `offset_tolerance` from the best Δ, ties to the smaller Δ.
+  `top_k: Option<usize>` makes `Catalog::search` return only the `top_k`
+  candidates with the most votes in their best bin, most first, ties to
+  the smaller reference, and reduce to a candidate only the survivors that
+  make the cut; `search_with` still hands out every survivor. They are
+  worked out for survivors only, from their bins. With all three off the
+  candidates are those of the release before field for field and bit for
+  bit, which a differential run checked on 1,440 random searches and 36 of
+  a catalog of 15 million postings, and the model of `tests/model.rs`
+  checks each extra against a scan of all the bins. A `Candidate` is now
+  104 bytes where it was 64 and a `SearchOptions` 80 where it was 56.
+  `Candidate::from_bins` takes the three from its options, as it takes the
+  tolerance. On a synthetic catalog of 60 million postings with 8,300
+  survivors a search, one thread, the best of 30 runs of each query: with
+  the options off the search took the same time as before (-0.9 to +0.5 %
+  over three runs), `near_bins = Some(1)` with `second_peak` added 0.5 to
+  0.9 %, and `top_k = Some(10)` ran 4.4 to 4.9 % faster than the full
+  list. Reducing one survivor to a candidate took, with both extras on,
+  about 10 ns more over 8 bins, 12 over 30 and 35 over 100.
 
 - `CatalogStore::checkpoint`, `Checkpoint::write` and
   `CatalogStore::finish`: `save` taken apart, for a writer that cannot stop

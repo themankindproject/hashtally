@@ -7,7 +7,9 @@
 //! `(posting, query time)` at `Δ = time − query_time`; bins per
 //! `(reference, Δ)` with first and last query time; references below the
 //! floor or removed are dropped; the best bin and noise statistics follow
-//! `Candidate::from_bins`.
+//! `Candidate::from_bins`. The scoring extras are read off the same bins
+//! by scanning them all: the votes within `near_bins` of the best Δ, the
+//! best of the bins past the tolerance, and the `top_k` by votes.
 
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -15,6 +17,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use hashtally::{
     Candidate, Catalog, Posting, Query, RefCoding, Scratch, SearchError, SearchOptions, Segment,
 };
+
+/// A bin as the model keeps it: `(Δ, votes, first query time, last query
+/// time)`.
+type ModelBin = (i64, u32, u32, u32);
 
 /// What the model predicts for one candidate. The engine's `Candidate` is
 /// `#[non_exhaustive]`, so it is compared field by field.
@@ -30,6 +36,8 @@ struct Expected {
     noise_mean: f64,
     noise_std_dev: f64,
     noise_max: u32,
+    near_votes: Option<u32>,
+    second_peak: Option<ModelBin>,
 }
 
 /// `SearchOptions` from its fields (the type cannot be built with a
@@ -75,6 +83,29 @@ fn group(pairs: &[(u32, u32)], cap: Option<usize>) -> Vec<(u32, Vec<u32>)> {
         .into_iter()
         .map(|(h, ts)| (h, ts.into_iter().take(cap.unwrap_or(usize::MAX)).collect()))
         .collect()
+}
+
+/// The scoring extras of the bins `list` whose best bin is at `best`, by
+/// scanning every bin: the votes within
+/// `near_bins` of it, and the bin with the most votes past the tolerance,
+/// the one with the smaller Δ of those that tie.
+fn extras(list: &[ModelBin], best: i64, o: &SearchOptions) -> (Option<u32>, Option<ModelBin>) {
+    let near_votes = o.near_bins.map(|k| {
+        list.iter()
+            .filter(|x| x.0.abs_diff(best) <= u64::from(k))
+            .map(|x| x.1)
+            .sum()
+    });
+    let mut second_peak: Option<ModelBin> = None;
+    if o.second_peak {
+        let tol = u64::from(o.offset_tolerance);
+        for x in list.iter().filter(|x| x.0.abs_diff(best) > tol) {
+            if second_peak.is_none_or(|s| x.1 > s.1 || (x.1 == s.1 && x.0 < s.0)) {
+                second_peak = Some(*x);
+            }
+        }
+    }
+    (near_votes, second_peak)
 }
 
 fn model(
@@ -152,6 +183,7 @@ fn model(
             } else {
                 (0.0, 0.0, 0)
             };
+        let (near_votes, second_peak) = extras(&list, bd, o);
         out.push(Expected {
             reference: r,
             total_votes: total as u32,
@@ -163,7 +195,13 @@ fn model(
             noise_mean,
             noise_std_dev,
             noise_max,
+            near_votes,
+            second_peak,
         });
+    }
+    if let Some(k) = o.top_k {
+        out.sort_by(|a, b| b.votes.cmp(&a.votes).then(a.reference.cmp(&b.reference)));
+        out.truncate(k);
     }
     out
 }
@@ -196,6 +234,18 @@ fn assert_same(got: &[Candidate], want: &[Expected], what: &str) {
                 w.noise_bins,
                 w.noise_max
             ),
+            "{what}: reference {}",
+            w.reference
+        );
+        assert_eq!(
+            g.near_votes, w.near_votes,
+            "{what}: reference {}",
+            w.reference
+        );
+        assert_eq!(
+            g.second_peak
+                .map(|b| (b.delta, b.votes, b.first_time, b.last_time)),
+            w.second_peak,
             "{what}: reference {}",
             w.reference
         );
@@ -265,7 +315,20 @@ fn with_best(mut o: SearchOptions, min_best_votes: u32) -> SearchOptions {
     o
 }
 
-fn option_sets() -> [SearchOptions; 9] {
+/// `o` with the scoring extras.
+fn with_extras(
+    mut o: SearchOptions,
+    near_bins: Option<u32>,
+    second_peak: bool,
+    top_k: Option<usize>,
+) -> SearchOptions {
+    o.near_bins = near_bins;
+    o.second_peak = second_peak;
+    o.top_k = top_k;
+    o
+}
+
+fn option_sets() -> [SearchOptions; 15] {
     [
         options(Some(64), 1, 2, 10, usize::MAX),
         options(None, 0, 0, 0, usize::MAX),
@@ -276,6 +339,17 @@ fn option_sets() -> [SearchOptions; 9] {
         with_best(options(None, 0, 0, 0, usize::MAX), 4),
         with_best(options(Some(3), 40, 2, 10, usize::MAX), 3),
         with_best(options(Some(64), 1, 2, 10, usize::MAX), 300),
+        with_extras(options(Some(1), 16, 5, 3, usize::MAX), Some(2), false, None),
+        with_extras(options(Some(64), 1, 2, 10, usize::MAX), None, true, None),
+        with_extras(options(None, 0, 0, 0, usize::MAX), Some(0), true, None),
+        with_extras(options(Some(3), 2, 1, 10, usize::MAX), None, false, Some(3)),
+        with_extras(options(None, 1, 0, 0, usize::MAX), Some(1), true, Some(1)),
+        with_extras(
+            with_best(options(Some(64), 1, 2, 10, usize::MAX), 3),
+            Some(1),
+            true,
+            Some(1_000),
+        ),
     ]
 }
 
@@ -283,6 +357,9 @@ fn option_sets() -> [SearchOptions; 9] {
 fn matches_the_model_on_random_catalogs() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut scratch = Scratch::new();
+    // That the extras are there to be checked: second peaks, windows wider
+    // than the best bin, and searches that fill their top k.
+    let (mut seconds, mut wider, mut full) = (0, 0, 0);
     for case in 0..60 {
         let spread = case % 2 == 1;
         let refs = 1 + rng.below(40) as u32;
@@ -342,9 +419,19 @@ fn matches_the_model_on_random_catalogs() {
             ] {
                 let got = cat.search(&query, o, &mut scratch).unwrap();
                 assert_same(&got, &want, &format!("case {case} options {oi} {name}"));
+                seconds += got.iter().filter(|c| c.second_peak.is_some()).count();
+                wider += got
+                    .iter()
+                    .filter(|c| c.near_votes.is_some_and(|n| n > c.votes))
+                    .count();
+                full += usize::from(o.top_k.is_some_and(|k| k > 0 && got.len() == k));
             }
         }
     }
+    assert!(
+        seconds > 0 && wider > 0 && full > 0,
+        "{seconds} {wider} {full}"
+    );
 }
 
 #[test]
@@ -374,6 +461,11 @@ fn search_with_hands_out_the_bins_the_candidates_came_from() {
             visited.push(s.candidate(o));
         })
         .unwrap();
+        // `search_with` hands out every survivor; `top_k` is for `search`.
+        if let Some(k) = o.top_k {
+            visited.sort_by(|a, b| b.votes.cmp(&a.votes).then(a.reference.cmp(&b.reference)));
+            visited.truncate(k);
+        }
         assert_eq!(direct, visited);
     }
 }

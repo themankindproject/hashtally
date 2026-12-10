@@ -422,6 +422,9 @@ fields.
 | `min_noise_bins` | `10` | With fewer noise bins than this, the noise mean, deviation and max are reported as `0`. | Avoids statistics from a handful of bins. `noise.bins` always counts them. |
 | `max_votes` | `1 << 26` | Most votes the survivors of one search may scatter; the histogram holds 8 bytes per vote and 32 per group, and in the worst case (every posting its own group) 40 bytes per vote: about 0.5 GiB at the default, up to 2.5 GiB. Exceeding it returns `TooManyVotes`. With a best-bin floor it counts the survivors the filter lets through, which are those with a bin at the floor and a few that share a counter with others, the same ones on every number of threads. | A guard against a query with a floor so low that the histogram would exhaust memory. Lower it on small machines. |
 | `threads` | `1` | Threads one search may run on (`std`): a search that reads two million postings or more splits its runs between them, up to the hardware's thread count, and a best-bin filter that reads and casts a quarter of a million postings and votes a thread has splits its references between them. Results do not change, and neither does whether `max_votes` refuses the search. | Leave it at 1 when the server already runs a search per core. Where cores sit idle, 4 took a third off the searches of 5 ms and more on the real clips and left the others as they were; each extra thread keeps its own counters in the scratch (1 byte per id, and 4 more per reference whose total passes 255). |
+| `near_bins` | `None` | Scoring extra: report in `Candidate::near_votes` the votes in the bins within `±near_bins` frames of the best Δ, the best bin included. `Some(0)` is the best bin's own votes, `Some(1)` the three bins around it. | For a copy that drifts a frame now and then, which spreads its votes over neighbouring bins. Read off the best bin's neighbours: 5 to 14 ns a candidate over 8 to 400 bins. `None` costs nothing. |
+| `second_peak` | `false` | Scoring extra: report in `Candidate::second_peak` the bin with the most votes among those more than `offset_tolerance` frames from the best Δ (ties to the smaller Δ). | For a matcher that takes the ratio of the two peaks as a measure of ambiguity. A scan of the bins that stops at the peak: about 4 ns a candidate over 8 bins, 12 over 30, 35 over 100. `false` costs nothing. |
+| `top_k` | `None` | Scoring extra: `Catalog::search` returns only the `top_k` candidates with the most votes in their best bin, most first (ties to the smaller reference id), instead of every survivor in ascending reference order. `search_with` still hands out every survivor. | For a matcher that takes the best few. A search holds `top_k` candidates at a time and reduces only the survivors that make the cut, which with 8,300 survivors and `top_k = 10` was 4 to 5 % faster than the whole list. |
 
 Together, the query's `max_times_per_hash` and the `fanout` bound the
 votes one `(hash, reference)` pair can cast: `times × min(fanout,
@@ -464,6 +467,8 @@ hash's 74 postings).
 | `first_time`, `last_time` | Smallest and largest query time among the best bin's votes |
 | `noise.bins` | Bins outside `±offset_tolerance` of the best Δ |
 | `noise.mean`, `noise.std_dev`, `noise.max` | Votes per noise bin: mean, population standard deviation, largest (zero below `min_noise_bins`) |
+| `near_votes` | With `near_bins`: the votes in the bins within `±near_bins` of the best Δ, the best bin included; otherwise `None` |
+| `second_peak` | With `second_peak`: the `Bin` with the most votes among those more than `offset_tolerance` from the best Δ, or `None` when no bin lies that far out; otherwise `None` |
 
 ### Where the clip is
 
@@ -508,6 +513,50 @@ the best bin), `votes` against the clip's row count (a density), and
 matched). When several candidates come back, rank them by `votes`; two
 strong candidates usually mean the same audio is in two references
 (re-releases, compilations).
+
+### Scoring extras
+
+Three options, all off by default, add what a matcher otherwise works out
+from `search_with`'s bins. With them off a candidate has the same fields
+with the same values as it always had, and the two new ones are `None`.
+
+- `near_bins = Some(k)` puts the votes in the bins within `±k` of the best
+  Δ in `near_votes`, the best bin included. A copy that drifts by a frame
+  puts its votes in two or three neighbouring bins; `Some(1)` adds them
+  up.
+- `second_peak = true` puts the bin with the most votes outside
+  `±offset_tolerance` of the best Δ in `second_peak`, with its Δ, votes and
+  query times. The ratio of its votes to `votes` says how much of an
+  outlier the best bin is.
+- `top_k = Some(k)` makes `search` return only the `k` candidates with the
+  most votes in their best bin, most first, ties to the smaller reference
+  id. It applies to `search` only: `search_with` hands out every survivor.
+
+```rust
+use hashtally::{Catalog, Query, Scratch, SearchError, SearchOptions};
+
+/// The second peak's votes over the best bin's, for the candidate with
+/// the most votes: near `0.0` for a clean match, near `1.0` for an
+/// ambiguous one. `None` without a candidate, or when the candidate has
+/// no bin outside the tolerance.
+pub fn ambiguity(
+    catalog: &Catalog,
+    query: &Query,
+    scratch: &mut Scratch,
+) -> Result<Option<f64>, SearchError> {
+    let mut options = SearchOptions::default();
+    options.min_total_votes = 16;
+    options.second_peak = true;
+    options.top_k = Some(1);
+    let best = catalog.search(query, &options, scratch)?;
+    Ok(best
+        .first()
+        .and_then(|c| c.second_peak.map(|p| f64::from(p.votes) / f64::from(c.votes))))
+}
+```
+
+A `Candidate` with the extras is 104 bytes where it was 64, whether they
+are on or not, and a `SearchOptions` 80 where it was 56.
 
 ---
 
@@ -557,9 +606,10 @@ pub fn windowed_votes(
 }
 ```
 
-Other uses: keeping only the top N survivors by votes without building
-every candidate, writing bins to your own store for offline analysis,
-or scoring with weights per Δ.
+Other uses: writing bins to your own store for offline analysis, or
+scoring with weights per Δ. The votes near the best bin, the second peak and
+the top N by votes need no closure: they are options
+([section 8](#scoring-extras)).
 
 ---
 
@@ -1964,7 +2014,7 @@ the segment files ([SCALING.md](SCALING.md)).
 | No candidates for a clip that should match | Different fingerprinter settings or sample rate on the two sides; times in different units; floor too high for the clip length | Fingerprint both with the same config at the same rate; check `query.len()` and a candidate's `total_votes` with a floor of 1 |
 | Many weak candidates | Floor too low | `vote_floor(rows, 16, 0.02)` or higher; calibrate on labelled clips |
 | The right reference, wrong Δ | Times not in frames, or a time origin that differs per row | Index the fingerprinter's frame indices as they are |
-| Votes smeared over neighbouring Δ | A slight speed difference | `search_with` with a window ([section 9](#9-your-own-scoring-search_with)), a larger `offset_tolerance` |
+| Votes smeared over neighbouring Δ | A slight speed difference | `near_bins` ([section 8](#scoring-extras)), `search_with` with a window ([section 9](#9-your-own-scoring-search_with)), a larger `offset_tolerance` |
 | Slow searches | Hashes that appear everywhere; many segments; a floor so low that chance matches get histograms; no huge pages | Drop common hashes ([section 14](#14-working-with-segments-directly)); `compact_deltas`; raise the floor; `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`; the `simd` feature |
 | `TooManyVotes` | Floor far too low, or a query full of common hashes | Raise the floor; drop common hashes; lower the fanout |
 | Memory above the estimate | Removed references not yet compacted; one long reference widening a segment's times; a scratch kept large by one huge query | `compact`; split long recordings into chunks; `Scratch::shrink_to_fit` |

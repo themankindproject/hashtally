@@ -4,6 +4,7 @@
 
 pub(crate) mod query;
 
+use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 use core::fmt;
@@ -106,6 +107,33 @@ pub struct SearchOptions {
     /// server that already runs a search per core. Without `std` every
     /// search runs on the calling thread.
     pub threads: usize,
+    /// Scoring extra: report in each [`Candidate`] the votes in the bins
+    /// within `±near_bins` of its best Δ, the best bin included, as
+    /// [`Candidate::near_votes`]. `Some(0)` reports the best bin's own
+    /// votes and `Some(1)` the three bins around it, which is what a
+    /// matcher that tolerates a frame of drift scores. `None` reports
+    /// nothing and costs nothing. Default `None`.
+    ///
+    /// Taken from the survivor's bins, one pass over them for each survivor
+    /// that is reduced to a candidate.
+    pub near_bins: Option<u32>,
+    /// Scoring extra: report in each [`Candidate`] its second peak, the bin
+    /// with the most votes among those more than `offset_tolerance` from
+    /// its best Δ, as [`Candidate::second_peak`]. A matcher that takes the
+    /// ratio of the two peaks as a measure of ambiguity needs it. Default
+    /// `false`, which reports nothing and costs nothing.
+    ///
+    /// Taken from the survivor's bins, one pass over them for each survivor
+    /// that is reduced to a candidate.
+    pub second_peak: bool,
+    /// Scoring extra: [`Catalog::search`] returns only the `top_k`
+    /// candidates with the most votes in their best bin, most first, ties
+    /// to the smaller reference id, instead of every survivor in ascending
+    /// reference order. `Some(0)` returns none. A search that has many
+    /// survivors keeps only `top_k` candidates at a time and reduces only
+    /// the survivors that make the cut. [`Catalog::search_with`] hands out
+    /// every survivor whatever this says. Default `None`.
+    pub top_k: Option<usize>,
 }
 
 impl Default for SearchOptions {
@@ -118,6 +146,9 @@ impl Default for SearchOptions {
             min_noise_bins: 10,
             max_votes: 1 << 26,
             threads: 1,
+            near_bins: None,
+            second_peak: false,
+            top_k: None,
         }
     }
 }
@@ -185,11 +216,22 @@ pub struct Candidate {
     pub last_time: u32,
     /// Statistics over the other bins.
     pub noise: NoiseStats,
+    /// Votes in the bins within `±`[`SearchOptions::near_bins`] of the best
+    /// Δ, the best bin included; `None` unless that option is set.
+    pub near_votes: Option<u32>,
+    /// The bin with the most votes among those more than
+    /// [`SearchOptions::offset_tolerance`] from the best Δ (ties go to the
+    /// smaller Δ): the second peak. `None` unless
+    /// [`SearchOptions::second_peak`] is set, and when no bin lies that far
+    /// from the best.
+    pub second_peak: Option<Bin>,
 }
 
 impl Candidate {
-    /// Reduce a survivor's bins (sorted by Δ ascending) to a candidate.
-    /// `None` if `bins` is empty.
+    /// Reduce a survivor's bins (sorted by Δ ascending, each Δ once) to a
+    /// candidate. `None` if `bins` is empty. The votes near the best bin
+    /// (`options.near_bins`) are read off its neighbours, so they are
+    /// unspecified for bins out of order.
     #[must_use]
     pub fn from_bins(
         reference: u32,
@@ -207,6 +249,11 @@ impl Candidate {
             sum += f64::from(x.votes);
             max = max.max(x.votes);
         }
+        let (near_votes, second_peak) = if options.near_bins.is_some() || options.second_peak {
+            scoring_extras(bins, &best, tol, max, options)
+        } else {
+            (None, None)
+        };
         let noise = if n > 0 && n >= options.min_noise_bins {
             let mean = sum / n as f64;
             let var = noise()
@@ -236,8 +283,53 @@ impl Candidate {
             first_time: best.first_time,
             last_time: best.last_time,
             noise,
+            near_votes,
+            second_peak,
         })
     }
+}
+
+/// The scoring extras of a survivor whose best bin is `best` and whose bins
+/// more than `tol` from its Δ have at most `max` votes: the votes near the
+/// best bin and the second peak, the first of those bins with `max` votes
+/// (the one with the smaller Δ, for bins in order). Out of line, so that a
+/// search that asks for neither does not carry it.
+#[cold]
+#[inline(never)]
+fn scoring_extras(
+    bins: &[Bin],
+    best: &Bin,
+    tol: u64,
+    max: u32,
+    options: &SearchOptions,
+) -> (Option<u32>, Option<Bin>) {
+    let near_votes = options.near_bins.map(|k| votes_near(bins, best, k));
+    let second_peak = if options.second_peak {
+        bins.iter()
+            .find(|b| b.votes == max && b.delta.abs_diff(best.delta) > tol)
+            .copied()
+    } else {
+        None
+    };
+    (near_votes, second_peak)
+}
+
+/// The votes in the bins within `k` of `best`'s Δ, `best` included, read
+/// off its neighbours in `bins` (sorted by Δ ascending); added up without
+/// overflowing.
+fn votes_near(bins: &[Bin], best: &Bin, k: u32) -> u32 {
+    let k = u64::from(k);
+    let at = bins.partition_point(|b| b.delta < best.delta);
+    let below = bins[..at]
+        .iter()
+        .rev()
+        .take_while(|b| best.delta.abs_diff(b.delta) <= k);
+    let above = bins[at..]
+        .iter()
+        .take_while(|b| b.delta.abs_diff(best.delta) <= k);
+    below
+        .chain(above)
+        .fold(0u32, |n, b| n.saturating_add(b.votes))
 }
 
 /// A reference that reached the vote floor, as [`Catalog::search_with`]
@@ -2116,9 +2208,47 @@ where
     }
 }
 
+/// A candidate on the heap of a search that keeps its `top_k`: ordered
+/// from the one to keep first to the one to drop first, by the votes in its
+/// best bin, most first, and then by its reference, smallest first.
+struct Ranked {
+    votes: u32,
+    candidate: Candidate,
+}
+
+impl Ranked {
+    fn key(&self) -> (Reverse<u32>, u32) {
+        (Reverse(self.votes), self.candidate.reference)
+    }
+}
+
+// Two candidates of one search never share a reference, so the key is a
+// total order.
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for Ranked {}
+
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
 impl Catalog {
     /// Search for references that reach the vote floor and return one
-    /// [`Candidate`] per survivor, in ascending reference order.
+    /// [`Candidate`] per survivor, in ascending reference order; with
+    /// [`SearchOptions::top_k`], only the candidates with the most votes in
+    /// their best bin, most first.
     ///
     /// # Errors
     ///
@@ -2131,9 +2261,48 @@ impl Catalog {
         options: &SearchOptions,
         scratch: &mut Scratch,
     ) -> Result<Vec<Candidate>, SearchError> {
+        if let Some(k) = options.top_k {
+            return self.search_top(query, options, scratch, k);
+        }
         let mut out = Vec::new();
         self.search_with(query, options, scratch, |s| out.push(s.candidate(options)))?;
         Ok(out)
+    }
+
+    /// [`Catalog::search`] for the `k` candidates with the most votes in
+    /// their best bin: a heap of `k` holds the best so far, and a survivor
+    /// is reduced to a candidate only when it beats the worst of them.
+    fn search_top(
+        &self,
+        query: &Query,
+        options: &SearchOptions,
+        scratch: &mut Scratch,
+        k: usize,
+    ) -> Result<Vec<Candidate>, SearchError> {
+        let mut heap = BinaryHeap::with_capacity(k.min(1 << 10));
+        self.search_with(query, options, scratch, |s| {
+            // The best bin's votes, which `Candidate::votes` will say.
+            let votes = s.bins.iter().map(|b| b.votes).max().unwrap_or(0);
+            let key = (Reverse(votes), s.reference);
+            if heap.len() < k {
+                heap.push(Ranked {
+                    votes,
+                    candidate: s.candidate(options),
+                });
+            } else if let Some(mut worst) = heap.peek_mut()
+                && key < worst.key()
+            {
+                *worst = Ranked {
+                    votes,
+                    candidate: s.candidate(options),
+                };
+            }
+        })?;
+        Ok(heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|r| r.candidate)
+            .collect())
     }
 
     /// Like [`Catalog::search`], but hand each [`Survivor`] to `visit`
@@ -2910,6 +3079,104 @@ mod tests {
         assert_eq!(o.offset_tolerance, 2);
         assert_eq!(o.min_noise_bins, 10);
         assert_eq!(o.max_votes, 1 << 26);
+        assert_eq!(o.near_bins, None);
+        assert!(!o.second_peak);
+        assert_eq!(o.top_k, None);
+    }
+
+    /// The scoring extras: the votes within `near_bins` of the best Δ, the
+    /// best bin included, and the second peak, the bin with the most votes
+    /// more than the tolerance from the best Δ, ties to the smaller Δ.
+    /// Nothing else about the candidate changes, and nothing is reported
+    /// unless asked for.
+    #[test]
+    fn the_scoring_extras_come_from_the_bins() {
+        let bins = [
+            Bin::new(-5, 4, 40, 41),
+            Bin::new(-1, 6, 10, 11),
+            Bin::new(0, 9, 20, 29),
+            Bin::new(1, 7, 12, 13),
+            Bin::new(2, 2, 14, 15),
+            Bin::new(6, 8, 50, 58),
+            Bin::new(7, 8, 51, 57),
+            Bin::new(30, 1, 60, 60),
+        ];
+        let off = SearchOptions::default();
+        let plain = Candidate::from_bins(3, 45, &bins, &off).unwrap();
+        assert_eq!((plain.near_votes, plain.second_peak), (None, None));
+        let with = |near_bins, second_peak, offset_tolerance| SearchOptions {
+            offset_tolerance,
+            near_bins,
+            second_peak,
+            ..off
+        };
+        for (k, want) in [
+            (0, 9),
+            (1, 22),
+            (2, 24),
+            (5, 28),
+            (6, 36),
+            (30, 45),
+            (u32::MAX, 45),
+        ] {
+            let c = Candidate::from_bins(3, 45, &bins, &with(Some(k), false, 2)).unwrap();
+            assert_eq!(c.near_votes, Some(want), "near_bins {k}");
+            assert_eq!(c.second_peak, None);
+            assert_eq!(
+                Candidate {
+                    near_votes: None,
+                    ..c
+                },
+                plain
+            );
+        }
+        for (tolerance, want) in [
+            (0, Some(bins[5])),
+            (2, Some(bins[5])),
+            (6, Some(bins[6])),
+            (7, Some(bins[7])),
+            (30, None),
+        ] {
+            let c = Candidate::from_bins(3, 45, &bins, &with(None, true, tolerance)).unwrap();
+            assert_eq!(c.second_peak, want, "tolerance {tolerance}");
+            assert_eq!(c.near_votes, None);
+            assert_eq!(
+                Candidate {
+                    second_peak: None,
+                    ..c
+                }
+                .near_votes,
+                None
+            );
+        }
+        let both = Candidate::from_bins(3, 45, &bins, &with(Some(1), true, 2)).unwrap();
+        assert_eq!(
+            (both.near_votes, both.second_peak),
+            (Some(22), Some(bins[5]))
+        );
+        assert_eq!(
+            Candidate {
+                near_votes: None,
+                second_peak: None,
+                ..both
+            },
+            plain
+        );
+        // A lone bin has no second peak and is all of its own window.
+        let lone =
+            Candidate::from_bins(0, 5, &[Bin::new(9, 5, 1, 2)], &with(Some(0), true, 2)).unwrap();
+        assert_eq!((lone.near_votes, lone.second_peak), (Some(5), None));
+        // Votes add up without overflowing, and Δs at the ends of `i64` are
+        // as far apart as they are.
+        let huge = [bin(0, u32::MAX), bin(1, 5)];
+        let c = Candidate::from_bins(0, u32::MAX, &huge, &with(Some(1), true, 0)).unwrap();
+        assert_eq!(
+            (c.near_votes, c.second_peak),
+            (Some(u32::MAX), Some(huge[1]))
+        );
+        let ends = [bin(i64::MIN, 3), bin(i64::MAX, 2)];
+        let c = Candidate::from_bins(0, 5, &ends, &with(Some(u32::MAX), true, 2)).unwrap();
+        assert_eq!((c.near_votes, c.second_peak), (Some(3), Some(ends[1])));
     }
 
     /// Totals through every path of the plain pass: the fixed ring, a
@@ -4226,6 +4493,58 @@ mod tests {
             o.min_best_votes = floor;
             assert_eq!(catalog.search(&query, &o, &mut s).expect("search"), all);
         }
+    }
+
+    /// `top_k` keeps the candidates with the most votes in their best bin,
+    /// most first and ties to the smaller reference, whatever the options
+    /// that shape the candidates: they are the candidates of a search
+    /// without it, ranked and cut, with their extras. A search that errs
+    /// errs as it did, and the scratch is clean.
+    #[test]
+    fn a_search_keeps_the_top_k_by_votes() {
+        let mut rng = Rng(0xB1_0701);
+        let catalog = dense_catalog(&mut rng, 900);
+        let mut scratch = Scratch::new();
+        let (mut cut, mut ties, mut refused) = (0, 0, 0);
+        for _ in 0..12 {
+            let pairs: Vec<(u32, u32)> = (0..=rng.below(60))
+                .map(|_| (rng.below(14) as u32, rng.below(150) as u32))
+                .collect();
+            let query = Query::from_pairs(pairs, Some(64));
+            let mut o = SearchOptions {
+                min_total_votes: 1 + rng.below(4) as u32,
+                min_best_votes: [0, 3][rng.below(2) as usize],
+                fanout: [Some(64), Some(3), None][rng.below(3) as usize],
+                near_bins: [None, Some(1)][rng.below(2) as usize],
+                second_peak: rng.below(2) == 0,
+                threads: 1 + rng.below(3) as usize,
+                ..SearchOptions::default()
+            };
+            let all = catalog.search(&query, &o, &mut scratch).expect("search");
+            let mut ranked = all.clone();
+            ranked.sort_by_key(|c| (Reverse(c.votes), c.reference));
+            ties += ranked
+                .windows(2)
+                .filter(|w| w[0].votes == w[1].votes)
+                .count();
+            for k in [0, 1, 2, 5, all.len(), all.len() + 3] {
+                o.top_k = Some(k);
+                let got = catalog.search(&query, &o, &mut scratch).expect("top k");
+                assert_scratch_clean(&catalog, &scratch);
+                assert_eq!(got, ranked[..k.min(ranked.len())], "k {k} of {}", all.len());
+                cut += usize::from(k < all.len());
+            }
+            o.top_k = Some(3);
+            o.max_votes = 1;
+            let err = catalog.search(&query, &o, &mut scratch);
+            o.top_k = None;
+            assert_eq!(err, catalog.search(&query, &o, &mut scratch));
+            assert_scratch_clean(&catalog, &scratch);
+            refused += usize::from(err.is_err());
+        }
+        assert!(cut > 0, "some searches have more candidates than k");
+        assert!(ties > 0, "some candidates tie on their votes");
+        assert!(refused > 0, "some searches are refused");
     }
 
     /// A search that panics in the totals pass, as one over a damaged

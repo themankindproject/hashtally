@@ -69,7 +69,9 @@
 //! a **survivor**. Its votes are merged into [`Bin`]s by Δ and reduced to a
 //! [`Candidate`], in ascending reference order and deterministically.
 //! [`Catalog::search_with`] hands each [`Survivor`] with its bins to a
-//! closure instead, for callers with their own scoring.
+//! closure instead, for callers with their own scoring. Three opt-in
+//! options of [`SearchOptions`] add the votes near the best bin, the second
+//! peak and a top k by votes to the candidates, from the survivors' bins.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
