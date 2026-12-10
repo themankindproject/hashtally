@@ -1544,6 +1544,74 @@ pub fn refresh(primary: &Path, local: &Path) -> Result<Option<Catalog>, hashtall
 }
 ```
 
+**Segment and key files never change.** A segment file and a key file is
+written once, under a temporary name, and takes its own name by a rename
+when it is finished. From then on its bytes never change, however much the
+store merges, compacts, saves or is opened again: a change makes new
+files, and a file is only ever removed, by the save or the open that finds
+that neither the manifest nor the catalog names it. File ids are never
+reused, so no two files that a manifest has named have one name: a name a
+manifest has named is the same bytes for as long as the directory has one
+store id. (A crash can leave files that no manifest named, which the next
+open removes, and their ids are given again; a directory created again from
+nothing starts over at the first ids with another store id.) The manifest is
+the one name that is reused, and it too is never modified: a save writes the
+next one to `MANIFEST.tmp` and renames it over the last, which unnames the
+old file and leaves its bytes as they were.
+
+That is what makes a copy cheap and a mapping safe. A hard link to such a
+file is a consistent copy of it that nothing the store does afterwards
+touches, and a catalog mapped from a directory never has a file modified
+under it, which is the condition `map_from` puts on every writer. The
+contract is tested: through a long run of changes, merges, saves,
+checkpoints with changes between their freeze and their finish, and
+reopens, every file a manifest has named is checked after each step to be
+as it was, and a name that was removed never to come back. The names are
+the store's own; a program that has to handle a catalog's files without
+knowing them reads the manifest, or leaves it to `replica::link` and
+`replica::sync`.
+
+**Pinning a checkpoint.** `hashtally::replica::link(src, dst)` pins the
+catalog the directory `src` holds. It reads the manifest, hard-links every
+segment and key file it names into `dst` (made if it is not there) under the
+same names, syncs the directory, and writes the manifest last, through a
+temporary name and a rename: `dst` holds the whole catalog or none, and
+stays that catalog whatever happens to `src`. The files a later merge
+replaces are removed from `src` by the store's next save, and stay on disk,
+held by the pin, until the pin is removed (`std::fs::remove_dir_all`). A
+link costs a system call per file and reads no byte of it, so a catalog of
+tens of files and gigabytes is pinned in milliseconds; the manifest is a
+copy, not a link. A pin is an ordinary directory: `replica::sync` copies
+it out, `CatalogStore::open` takes it over, and `verify::dir` checks it.
+The source need not be quiet: a writer that saves between the read of the
+manifest and the links removes a file the manifest names, and `link` starts
+over from the newer manifest (the `Linked` it returns names the generation
+it ended with, and the manifest of `dst` holds the metadata that goes with
+it). It never copies in place of a link: where the file system has no hard
+links, or `dst` is on another file system than `src`, it fails with the
+error of `std::fs::hard_link` (`CrossesDevices`, `Unsupported`,
+`PermissionDenied`) and leaves no manifest and no link, and the caller
+decides whether to pay for a `replica::sync`.
+
+```rust
+use hashtally::{CatalogStore, StorageError, replica};
+use std::path::Path;
+
+/// Finish a checkpoint and pin it: the directory `pin` holds the catalog
+/// as it froze, for as long as it is kept.
+pub fn checkpoint_and_pin(
+    store: &mut CatalogStore,
+    dir: &Path,
+    pin: &Path,
+) -> Result<u64, StorageError> {
+    let written = store.checkpoint()?.write()?;
+    store.finish(written)?;
+    // Nothing here needs to know what the files are called.
+    let linked = replica::link(dir, pin)?;
+    Ok(linked.generation)
+}
+```
+
 **Checking a directory.** `hashtally::verify::dir(dir)` checks a catalog
 directory without opening it, for a directory that arrived from somewhere
 (a checkpoint copied from a peer, a restore from an archive) and is about

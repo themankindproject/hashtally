@@ -7,7 +7,9 @@
 //! never changes once its id has it, and ids only grow, so the records are
 //! saved append-only: each save writes the records of the ids added since
 //! the last one to a key file of their own, and the manifest names the
-//! key files of the catalog as it names its segments.
+//! key files of the catalog as it names its segments. A key file never
+//! changes once it has its name, as a segment file never does (see
+//! [`CatalogStore`](crate::CatalogStore#files-that-never-change)).
 //!
 //! ```text
 //! 0   "AFCK"            4   version u32 = 1

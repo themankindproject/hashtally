@@ -131,6 +131,47 @@ const RETRIES: usize = 8;
 /// store last read or wrote (it reads the generation when it starts and
 /// again right before the manifest's rename), and no segment file is ever
 /// written over another.
+///
+/// # Files that never change
+///
+/// A segment file (`seg-<id>.afs`) and a key file (`keys-<id>.afk`) is
+/// written once, under a temporary name, and takes its own name by a
+/// rename when it is finished. From then on its bytes never change, however
+/// much the store merges, compacts, saves or is opened again: a change makes
+/// new files, and the files it replaces are only ever removed, by the save
+/// or the open that finds neither the manifest nor the catalog naming them.
+/// Ids are never reused, so no two files that a manifest has named have one
+/// name: a name a manifest has named is the same bytes for as long as the
+/// directory has one store id ([`CatalogStore::store_id`]). (A file that no
+/// manifest named when a crash stopped the store is removed by the next open,
+/// and its id is given again. A directory created again from nothing starts
+/// over at the first ids with another store id, and other bytes under the
+/// old names.)
+///
+/// The manifest is the one file whose name is reused, and it too is never
+/// modified: a save writes the next one to `MANIFEST.tmp` and renames it
+/// over the last, which unnames the old file and leaves its bytes as they
+/// were.
+///
+/// What a caller can build on:
+///
+/// - A hard link to one of these files is a consistent copy of it that no
+///   later change of the directory touches, for the cost of a system call.
+///   [`replica::link`](crate::replica::link) pins the catalog of a
+///   directory this way, the manifest last, and a directory so pinned
+///   opens, verifies ([`verify::dir`](crate::verify::dir)) and copies like
+///   any other.
+/// - A mapping of a file ([`Catalog::map_dir`]) never sees it change, which
+///   is the condition [`Catalog::map_from`] puts on every writer of the
+///   file: the store is the directory's one writer and keeps it.
+/// - A file the manifest named is on disk until a save replaces that
+///   manifest, so a process that reads the manifest and then the files
+///   (as [`replica::sync`](crate::replica::sync) does) can tell a writer's
+///   save from a damaged directory: a file gone is a newer manifest to read.
+///
+/// The names are the store's: a caller that has to name a catalog's files
+/// reads them from the manifest or leaves them to [`replica::link`](crate::replica::link)
+/// and [`replica::sync`](crate::replica::sync).
 #[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
 #[derive(Debug)]
 pub struct CatalogStore {
@@ -709,7 +750,9 @@ impl Catalog {
     ///
     /// As with [`Catalog::map_from`], nothing in the directory may be
     /// modified or truncated while this catalog, a clone of it or a
-    /// catalog sharing one of its segments is alive.
+    /// catalog sharing one of its segments is alive. A store keeps that
+    /// condition for its own files: they never change once written (see
+    /// [`CatalogStore`](crate::CatalogStore#files-that-never-change)).
     ///
     /// # Errors
     ///
@@ -2044,6 +2087,112 @@ mod tests {
         second.save().expect("the second store saves");
         let opened = Catalog::map_dir(&dir).expect("the directory opens");
         assert_same(&opened, second.catalog(), "the second store's");
+    }
+
+    /// The contract in the docs: a file that a manifest has named never
+    /// changes, and once it is removed its name does not come back, through
+    /// any run of changes, merges, saves, checkpoints with changes in
+    /// between, and reopens.
+    #[test]
+    fn a_file_a_manifest_named_never_changes() {
+        let mut rng = Rng(0x1AAB_1E01);
+        let scratch = TempDir::new("immutable");
+        let dir = scratch.0.join("store");
+        // Each file a manifest has named, as it was when it was first seen.
+        let mut seen: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+        let mut removed: Vec<String> = Vec::new();
+        let mut check = |what: &str| {
+            for (name, first) in &seen {
+                match fs::read(dir.join(name)) {
+                    Ok(now) => {
+                        assert!(
+                            now == *first && !removed.contains(name),
+                            "{what}: {name} changed or came back"
+                        );
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        if !removed.contains(name) {
+                            removed.push(name.clone());
+                        }
+                    }
+                    Err(e) => panic!("{what}: {name}: {e}"),
+                }
+            }
+            let manifest = Manifest::read(&dir).expect("the manifest");
+            let named = manifest
+                .entries()
+                .iter()
+                .map(ManifestEntry::file_name)
+                .chain(manifest.key_files.iter().map(KeyFile::file_name));
+            for name in named {
+                let bytes = fs::read(dir.join(&name)).expect("a file the manifest names");
+                seen.entry(name).or_insert(bytes);
+            }
+        };
+        let mut store = CatalogStore::create(&dir).expect("a fresh directory");
+        let mut version = 0u64;
+        for step in 0..70u64 {
+            store.set_spill_postings(if rng.below(3) == 0 { usize::MAX } else { 0 });
+            for _ in 0..=rng.below(3) {
+                version += 1;
+                match rng.below(6) {
+                    0..=2 => {
+                        let n = rng.below(25);
+                        store
+                            .upsert(key(n), version, rows(&mut rng, 30))
+                            .expect("an upsert");
+                    }
+                    3 => {
+                        let n = rng.below(25);
+                        store.remove_key(key(n), version).expect("a removal");
+                    }
+                    4 => {
+                        store.add(rows(&mut rng, 30)).expect("an addition");
+                    }
+                    _ => match rng.below(3) {
+                        0 => store.compact_deltas().expect("a compaction"),
+                        1 => store.compact().expect("a compaction"),
+                        _ => {
+                            store.remove(rng.below(8) as u32);
+                        }
+                    },
+                }
+                if store.generation().is_some() {
+                    check("after a change");
+                }
+            }
+            match step % 5 {
+                0 | 1 => {
+                    store.save().expect("a save");
+                }
+                2 => {
+                    // Changes between the freeze and the finish.
+                    let checkpoint = store.checkpoint().expect("a checkpoint");
+                    version += 1;
+                    store
+                        .upsert(key(30), version, rows(&mut rng, 30))
+                        .expect("an upsert");
+                    store.compact_deltas().expect("a compaction");
+                    let written = checkpoint.write().expect("a write");
+                    if store.generation().is_some() {
+                        check("after a write");
+                    }
+                    store.finish(written).expect("a finish");
+                }
+                3 => {
+                    // A reopen: what was not saved goes, and so do its files.
+                    store.save().expect("a save");
+                    drop(store);
+                    store = CatalogStore::open(&dir).expect("a reopen");
+                }
+                _ => {}
+            }
+            if store.generation().is_some() {
+                check(&format!("step {step}"));
+            }
+        }
+        assert!(seen.len() > 12, "{} files seen", seen.len());
+        assert!(!removed.is_empty(), "files were replaced");
     }
 
     /// A merge to a file asks whether its name is free before it writes

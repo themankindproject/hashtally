@@ -217,6 +217,13 @@ mod directory {
         let report = hashtally::verify::dir(&copy);
         assert!(report.is_clean(), "{:?}", report.faults);
         assert_eq!(synced.store_id, None, "format 1 has no store id");
+        // A pin of a directory of 0.1 is one too: it verifies and reads.
+        let pin = scratch.0.join("pin");
+        let linked = replica::link(&copy, &pin).unwrap();
+        assert_eq!((linked.generation, linked.store_id), (3, None));
+        let report = hashtally::verify::dir(&pin);
+        assert!(report.is_clean(), "{:?}", report.faults);
+        assert_eq!(content(&Catalog::map_dir(&pin).unwrap()), want);
         let mut store = CatalogStore::open(&copy).unwrap();
         assert_eq!(content(store.catalog()), want);
         assert_eq!(store.metadata(), b"");

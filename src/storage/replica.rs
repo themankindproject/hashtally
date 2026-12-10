@@ -1,6 +1,7 @@
 //! Copies of a catalog directory (`mmap`): [`sync`] brings a replica's
-//! directory up to a source directory, and [`prune`] removes the segment files
-//! its manifest no longer names.
+//! directory up to a source directory, [`prune`] removes the segment files
+//! its manifest no longer names, and [`link`] pins a catalog by hard-linking
+//! its files into another directory.
 //!
 //! A replica serves searches from its own directory, mapped with
 //! [`Catalog::map_dir_trusted`](crate::Catalog::map_dir_trusted), and refreshes
@@ -25,10 +26,29 @@
 //!
 //! A replica's directory is an ordinary catalog directory: promoting a
 //! replica to writer is [`CatalogStore::open`](crate::CatalogStore::open) on it.
+//!
+//! A segment or key file never changes once it has its name (see
+//! [`CatalogStore`](crate::CatalogStore#files-that-never-change)), so a
+//! directory can be kept as it was by linking its files rather than copying
+//! them. [`link`] does it, and a finished checkpoint is pinned this way before
+//! it is copied out of band or installed:
+//!
+//! ```no_run
+//! # fn main() -> Result<(), hashtally::StorageError> {
+//! use hashtally::{replica, verify};
+//!
+//! // The store's directory and a directory for the pin, which holds the
+//! // catalog as it stood whatever the store does to its own afterwards.
+//! let linked = replica::link("/var/lib/hashtally/catalog", "/var/lib/hashtally/pins/7")?;
+//! assert!(verify::dir("/var/lib/hashtally/pins/7").is_clean());
+//! println!("pinned generation {}", linked.generation);
+//! # Ok(())
+//! # }
+//! ```
 
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::StorageError;
 use crate::storage::keys::{self, KeyFile, Keys};
@@ -162,6 +182,213 @@ pub fn sync(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<Synced, Stor
         gone,
         "a segment file the source's manifest names is missing",
     ))
+}
+
+/// What [`link`] did.
+#[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Linked {
+    /// The generation of the manifest the directory now holds, the
+    /// source's.
+    pub generation: u64,
+    /// The store id of that manifest ([`Manifest::store_id`](crate::Manifest::store_id)),
+    /// `None` for a source of hashtally 0.1.
+    pub store_id: Option<u128>,
+    /// Segment and key files linked: every file the manifest names.
+    pub files_linked: usize,
+    /// The bytes of those files. A link takes no space of its own; these
+    /// are the bytes the directory keeps on disk once the source has
+    /// removed its names for them.
+    pub bytes_linked: u64,
+}
+
+/// Pin the catalog the directory `src` holds: hard-link its files into
+/// `dst`, making `dst` if it does not exist, and write its manifest last.
+///
+/// The manifest of `src` is read, every segment and key file it names is
+/// hard-linked into `dst` under its own name, and the manifest is written to
+/// `dst` last: the directory entries of the links are synced, then the
+/// manifest goes to a temporary name, is synced and renamed, and the
+/// directory is synced again. A crash at any point leaves `dst` without a
+/// manifest, which is no catalog, or with the whole of this one.
+///
+/// A segment or key file never changes once it has its name (see
+/// [`CatalogStore`](crate::CatalogStore#files-that-never-change)), so a link
+/// is a consistent copy of it for the cost of a system call, and `dst` stays
+/// the catalog it was whatever becomes of `src`: a store that merges and
+/// saves afterwards removes the names of the files it replaces from `src`,
+/// and the files stay on disk, held by `dst`, until `dst` is removed. A
+/// finished checkpoint ([`CatalogStore::finish`](crate::CatalogStore::finish))
+/// is pinned by linking the store's own directory, and the program that
+/// pins it never needs to know a file's name. A pinned directory is an
+/// ordinary catalog directory: copy it out with [`sync`], whose source may
+/// be the pin, open it with
+/// [`CatalogStore::open`](crate::CatalogStore::open), or check it with
+/// [`verify::dir`](crate::verify::dir). Remove it with
+/// [`std::fs::remove_dir_all`] when it is no longer needed.
+///
+/// The manifest is a copy, not a link: it is small, and a file that a
+/// caller may write in place must not share its bytes with the source's.
+///
+/// `src` may be a directory its writer is saving to. A segment file that its
+/// manifest named and the writer removed before the link makes the call
+/// start over from the newer manifest, a few times, and remove the links it
+/// made; the manifest it ends with is the one it links, so the
+/// [`Linked::generation`] may be later than the one that was current when
+/// the call began. `src` is not locked, and nothing in it is changed.
+/// `dst`'s lock is held while the call runs, as [`sync`] holds it.
+///
+/// # Cost
+///
+/// A link for each file (one system call, no byte of the file read or
+/// written), a copy of the manifest, and a few syncs (of `dst`, of the
+/// manifest and of `dst` again). A catalog of tens of files is linked in
+/// milliseconds, whatever its size. `dst` gets a `LOCK` file, as a store's
+/// directory has.
+///
+/// # No hard links
+///
+/// The call does not copy where it cannot link: a copy of a large catalog
+/// costs the time and the space the link was chosen to save, and the caller
+/// decides whether to pay it ([`sync`] copies). A link the file system
+/// refuses fails the call with the error of [`std::fs::hard_link`], and
+/// nothing is left in `dst`: `ErrorKind::CrossesDevices` when `dst` is on
+/// another file system than `src`, and `Unsupported` or `PermissionDenied`
+/// (some file systems answer so) when the file system has no hard links.
+///
+/// # Errors
+///
+/// - [`StorageError::Io`]: any error reading `src` or writing `dst`.
+///   `AlreadyExists` when `dst` already holds a manifest, or a file of a
+///   name to be linked: nothing in `dst` is replaced. `NotFound` when a
+///   file the manifest names is missing, and stays so after a few starts
+///   over. The kinds of a link the file system refuses are above.
+/// - [`StorageError::Locked`]: a store or a sync holds `dst`'s lock.
+/// - The errors of [`Manifest::from_bytes`](crate::Manifest::from_bytes) for
+///   a manifest that does not read, and [`StorageError::Corrupt`] for a
+///   file that is not the length its entry declares.
+///
+/// A call that fails leaves no manifest in `dst` and removes the links it
+/// made; `dst` and its lock file stay. It reads no byte of the files: run
+/// [`verify::dir`](crate::verify::dir) on `dst` to check them.
+#[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
+pub fn link(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<Linked, StorageError> {
+    link_with(src.as_ref(), dst.as_ref(), |from, to| {
+        fs::hard_link(from, to)
+    })
+}
+
+/// [`link`] with the system call that makes a link given, so that a test can
+/// make it fail, or change the source before it runs.
+fn link_with(
+    src: &Path,
+    dst: &Path,
+    link: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<Linked, StorageError> {
+    let made = levels_to_make(dst);
+    fs::create_dir_all(dst)?;
+    let _lock = lock_dir(dst)?;
+    if dst.join(MANIFEST).try_exists()? {
+        return Err(StorageError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "a catalog manifest is already in this directory",
+        )));
+    }
+    let mut gone = None;
+    for _ in 0..RETRIES {
+        let bytes = fs::read(src.join(MANIFEST))?;
+        let manifest::Segments {
+            generation,
+            store_id,
+            entries,
+            key_files,
+        } = manifest::read_segments(&bytes)?;
+        let named: alloc::vec::Vec<Named<'_>> = entries
+            .iter()
+            .map(Named::Segment)
+            .chain(key_files.iter().map(Named::Keys))
+            .collect();
+        // What this attempt linked: removed again unless the manifest goes
+        // in, whether the attempt stopped on an error or starts over.
+        let mut links = Links::default();
+        let bytes_linked = match link_files(src, dst, &named, &link, &mut links)? {
+            Ok(bytes_linked) => bytes_linked,
+            Err(e) => {
+                gone = Some(e);
+                continue;
+            }
+        };
+        // The links are made durable before a manifest names them.
+        sync_dir(dst)?;
+        if let Err(e) = put_manifest(dst, &bytes, made) {
+            // The rename may have gone through before a sync failed, and a
+            // manifest must not outlive the links it names.
+            let _ = fs::remove_file(dst.join(MANIFEST));
+            return Err(e.into());
+        }
+        links.keep();
+        return Ok(Linked {
+            generation,
+            store_id,
+            files_linked: named.len(),
+            bytes_linked,
+        });
+    }
+    Err(exhausted(
+        gone,
+        "a segment file the source's manifest names is missing",
+    ))
+}
+
+/// The links an attempt has made, removed when it is dropped.
+#[derive(Default)]
+struct Links(alloc::vec::Vec<PathBuf>);
+
+impl Links {
+    /// The attempt went through: the links stay.
+    fn keep(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for Links {
+    fn drop(&mut self) {
+        // Removing a name removes no file the source holds a name for.
+        for path in &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Link every file of `named` from `src` into `dst`, and return the bytes
+/// of the files. `Ok(Err(_))` when a source file is gone: its writer saved
+/// after the manifest was read.
+fn link_files(
+    src: &Path,
+    dst: &Path,
+    named: &[Named<'_>],
+    link: &impl Fn(&Path, &Path) -> io::Result<()>,
+    links: &mut Links,
+) -> Result<Attempt<u64>, StorageError> {
+    let mut bytes = 0;
+    for &entry in named {
+        let name = entry.name();
+        let to = dst.join(&name);
+        match attempt(link(&src.join(&name), &to))? {
+            Ok(()) => links.0.push(to.clone()),
+            Err(gone) => return Ok(Err(gone)),
+        }
+        // The file is the source's, and a source file that is not the
+        // length its entry declares is not pinned.
+        if fs::metadata(&to)?.len() != entry.bytes() {
+            return Err(StorageError::Corrupt(
+                "a segment file is not the length its manifest entry declares",
+            ));
+        }
+        bytes += entry.bytes();
+    }
+    Ok(Ok(bytes))
 }
 
 /// Remove from the catalog directory `dir` every segment file its manifest
@@ -721,5 +948,314 @@ mod tests {
         assert_eq!(id, 4);
         promoted.save().expect("a save");
         assert_eq!(Manifest::read(&dst).expect("a manifest").generation(), 2);
+    }
+
+    /// A keyed store of ten references, in several segment files, saved.
+    fn keyed_store(src: &Path, rng: &mut Rng) -> CatalogStore {
+        let mut store = CatalogStore::create(src).expect("a store");
+        store.set_spill_postings(0);
+        for n in 0..10u8 {
+            store.upsert([n; 16], 1, rows(rng)).expect("an upsert");
+        }
+        store.set_metadata(b"position 10".to_vec());
+        store.save().expect("a save");
+        store
+    }
+
+    /// The segment and key files the manifest of `dir` names.
+    fn named(dir: &Path) -> Vec<String> {
+        let manifest = Manifest::read(dir).expect("the manifest");
+        let mut names: Vec<String> = manifest
+            .entries()
+            .iter()
+            .map(crate::ManifestEntry::file_name)
+            .chain(manifest.key_files.iter().map(keys::KeyFile::file_name))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The files of `dir` that belong to a catalog: segment and key files,
+    /// temporary files and the manifest, not the lock file.
+    fn catalog_files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("the directory")
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| manifest::named_id(n).is_some() || manifest::is_temp(n) || n == MANIFEST)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The service's way to pin a checkpoint: a finished one is linked, and
+    /// the link outlives what the store does to its directory afterwards.
+    #[test]
+    fn links_a_finished_checkpoint_and_the_link_outlives_its_source() {
+        let mut rng = Rng(0x71B4_ED01);
+        let (_scratch, src, dst) = dirs("replica-link");
+        let mut store = keyed_store(&src, &mut rng);
+        // A checkpoint, with a change between its freeze and its finish
+        // that is not in it.
+        for n in 0..4u8 {
+            store
+                .upsert([n; 16], 2, rows(&mut rng))
+                .expect("a replacement");
+        }
+        store.set_metadata(b"position 14".to_vec());
+        let checkpoint = store.checkpoint().expect("a checkpoint");
+        let (frozen, frozen_keys) = (state(store.catalog()), store.keys().clone());
+        store
+            .upsert([99u8; 16], 1, rows(&mut rng))
+            .expect("a later upsert");
+        let written = checkpoint.write().expect("a write");
+        let saved = store.finish(written).expect("a finish");
+
+        let linked = link(&src, &dst).expect("a link");
+        let files = named(&src);
+        assert_eq!(linked.generation, saved.generation);
+        assert_eq!(linked.store_id, Some(store.store_id()));
+        assert_eq!(linked.files_linked, files.len());
+        let bytes: u64 = files
+            .iter()
+            .map(|name| fs::metadata(src.join(name)).expect("a file").len())
+            .sum();
+        assert_eq!(linked.bytes_linked, bytes);
+        assert_eq!(named(&dst), files);
+        assert_eq!(
+            catalog_files(&dst).len(),
+            files.len() + 1,
+            "and the manifest"
+        );
+        // The manifest is the source's, in a file of its own.
+        assert_eq!(
+            fs::read(dst.join(MANIFEST)).expect("the pin's manifest"),
+            fs::read(src.join(MANIFEST)).expect("the source's manifest")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            for name in &files {
+                let (from, to) = (
+                    fs::metadata(src.join(name)).expect("a file"),
+                    fs::metadata(dst.join(name)).expect("a link"),
+                );
+                assert_eq!((from.dev(), from.ino()), (to.dev(), to.ino()), "{name}");
+                assert!(to.nlink() >= 2, "{name}");
+            }
+            let (from, to) = (
+                fs::metadata(src.join(MANIFEST)).expect("the manifest"),
+                fs::metadata(dst.join(MANIFEST)).expect("the copy"),
+            );
+            assert_ne!(from.ino(), to.ino(), "the manifest is not a link");
+        }
+        let report = crate::verify::dir(&dst);
+        assert!(report.is_clean(), "{:?}", report.faults);
+        let pinned = crate::MappedDir::map(&dst).expect("the pin maps");
+        assert_eq!(state(&pinned.catalog), frozen, "the catalog as it froze");
+        assert_eq!(pinned.keys, frozen_keys);
+        assert_eq!(pinned.manifest.metadata(), b"position 14");
+
+        // The source goes on: everything is merged and saved, which removes
+        // the files the pin's manifest names from the source.
+        store.compact().expect("a compaction");
+        store.save().expect("a save");
+        let gone: Vec<&String> = files.iter().filter(|n| !src.join(n).exists()).collect();
+        assert!(!gone.is_empty(), "the save removed files");
+        for name in &gone {
+            assert!(dst.join(name).exists(), "{name} is held by the pin");
+        }
+        let report = crate::verify::dir(&dst);
+        assert!(report.is_clean(), "{:?}", report.faults);
+        assert_eq!(
+            state(&crate::Catalog::map_dir(&dst).expect("the pin")),
+            frozen
+        );
+        // A catalog mapped from the pin is not disturbed either.
+        let mapped = crate::Catalog::map_dir(&dst).expect("the pin");
+        drop(store);
+        fs::remove_dir_all(&src).expect("the source is gone");
+        assert_eq!(state(&mapped), frozen);
+        let report = crate::verify::dir(&dst);
+        assert!(report.is_clean(), "{:?}", report.faults);
+        let reopened = CatalogStore::open(&dst).expect("a store opens the pin");
+        assert_eq!(state(reopened.catalog()), frozen);
+        assert_eq!(reopened.keys(), &frozen_keys);
+        assert_eq!(reopened.metadata(), b"position 14");
+    }
+
+    /// Every link is made before the manifest, which is the last thing
+    /// written.
+    #[test]
+    fn writes_the_manifest_last() {
+        let mut rng = Rng(0x71B4_ED02);
+        let (_scratch, src, dst) = dirs("replica-link-last");
+        let store = keyed_store(&src, &mut rng);
+        let calls = std::cell::Cell::new(0);
+        let linked = link_with(&src, &dst, |from, to| {
+            assert!(!dst.join(MANIFEST).exists(), "the manifest before a link");
+            assert!(!dst.join(MANIFEST_TEMP).exists());
+            calls.set(calls.get() + 1);
+            fs::hard_link(from, to)
+        })
+        .expect("a link");
+        assert_eq!(calls.get(), linked.files_linked);
+        assert!(linked.files_linked > 2);
+        assert!(dst.join(MANIFEST).exists());
+        assert!(!dst.join(MANIFEST_TEMP).exists());
+        drop(store);
+    }
+
+    /// A writer that saves between the read of the manifest and the links
+    /// removes files the manifest names: the call starts over from the new
+    /// manifest and leaves no link of the old.
+    #[test]
+    fn starts_over_when_the_source_saves_meanwhile() {
+        let mut rng = Rng(0x71B4_ED03);
+        let (_scratch, src, dst) = dirs("replica-link-race");
+        let store = std::cell::RefCell::new(keyed_store(&src, &mut rng));
+        let first = named(&src);
+        let more = rows(&mut rng);
+        let saving = std::cell::Cell::new(true);
+        let linked = link_with(&src, &dst, |from, to| {
+            if saving.replace(false) {
+                let mut store = store.borrow_mut();
+                store.upsert([3u8; 16], 2, more.clone()).expect("an upsert");
+                store.compact().expect("a compaction");
+                store.save().expect("a save");
+            }
+            fs::hard_link(from, to)
+        })
+        .expect("a link");
+        let store = store.into_inner();
+        assert_eq!(linked.generation, 2, "the manifest the call ended with");
+        // Every segment file the first manifest named is gone from the
+        // source; its key files stay named by the second.
+        let segments = |names: Vec<String>| -> Vec<String> {
+            names
+                .into_iter()
+                .filter(|n| n.starts_with("seg-"))
+                .collect()
+        };
+        assert!(segments(named(&src)).iter().all(|n| !first.contains(n)));
+        assert!(segments(first).iter().all(|n| !src.join(n).exists()));
+        assert_eq!(named(&dst), named(&src));
+        let report = crate::verify::dir(&dst);
+        assert!(
+            report.is_clean(),
+            "no link of the first manifest stays: {:?}",
+            report.faults
+        );
+        assert_eq!(
+            state(&crate::Catalog::map_dir(&dst).expect("the pin")),
+            state(store.catalog())
+        );
+    }
+
+    /// A link the file system refuses, or a source that is not a catalog,
+    /// leaves no manifest and no link, and the call can be made again.
+    #[test]
+    fn a_failed_link_leaves_nothing_behind() {
+        let mut rng = Rng(0x71B4_ED04);
+        let (scratch, src, dst) = dirs("replica-link-fail");
+        let store = keyed_store(&src, &mut rng);
+        let files = named(&src);
+        assert!(files.len() > 3);
+        for kind in [
+            io::ErrorKind::Unsupported,
+            io::ErrorKind::CrossesDevices,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            let calls = std::cell::Cell::new(0);
+            let err = link_with(&src, &dst, |from, to| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 3 {
+                    return Err(io::Error::from(kind));
+                }
+                fs::hard_link(from, to)
+            })
+            .expect_err("the third link fails");
+            assert!(
+                matches!(&err, StorageError::Io(e) if e.kind() == kind),
+                "{kind}: {err}"
+            );
+            assert_eq!(catalog_files(&dst), Vec::<String>::new(), "{kind}");
+        }
+        // The same call, with links that work.
+        let linked = link(&src, &dst).expect("a link");
+        assert_eq!(linked.files_linked, files.len());
+        assert_eq!(catalog_files(&dst).len(), files.len() + 1);
+
+        // A file of a source that is gone: the call looks again, then says
+        // which file.
+        let (lost_src, lost_dst) = (scratch.0.join("lost-src"), scratch.0.join("lost-dst"));
+        sync(&src, &lost_src).expect("a copy of the source");
+        fs::remove_file(lost_src.join(&files[1])).expect("a file goes");
+        let err = link(&lost_src, &lost_dst).expect_err("a missing file");
+        assert!(
+            matches!(&err, StorageError::Io(e) if e.kind() == io::ErrorKind::NotFound),
+            "{err}"
+        );
+        assert_eq!(catalog_files(&lost_dst), Vec::<String>::new());
+
+        // A file that is not the length its entry declares.
+        let (cut_src, cut_dst) = (scratch.0.join("cut-src"), scratch.0.join("cut-dst"));
+        sync(&src, &cut_src).expect("a copy of the source");
+        let path = cut_src.join(&files[0]);
+        let bytes = fs::read(&path).expect("a file");
+        fs::write(&path, &bytes[..bytes.len() - 8]).expect("a cut file");
+        let err = link(&cut_src, &cut_dst).expect_err("a cut file");
+        assert!(matches!(err, StorageError::Corrupt(what) if what.contains("length")));
+        assert_eq!(catalog_files(&cut_dst), Vec::<String>::new());
+        // Nothing of the source was changed by any of it.
+        assert_eq!(named(&src), files);
+
+        // A source with no catalog.
+        let err =
+            link(scratch.0.join("nothing"), scratch.0.join("nowhere")).expect_err("no manifest");
+        assert!(
+            matches!(&err, StorageError::Io(e) if e.kind() == io::ErrorKind::NotFound),
+            "{err}"
+        );
+        drop(store);
+    }
+
+    /// A catalog already in the destination, or a file of a name to be
+    /// linked, is not replaced.
+    #[test]
+    fn replaces_nothing_in_the_destination() {
+        let mut rng = Rng(0x71B4_ED05);
+        let (scratch, src, dst) = dirs("replica-link-exists");
+        let store = keyed_store(&src, &mut rng);
+        let exists = |err: StorageError| matches!(&err, StorageError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists);
+        link(&src, &dst).expect("a link");
+        let before = fs::read(dst.join(MANIFEST)).expect("the manifest");
+        assert!(exists(link(&src, &dst).expect_err("a second link")));
+        assert_eq!(fs::read(dst.join(MANIFEST)).expect("the manifest"), before);
+        assert_eq!(named(&dst), named(&src));
+        // The source's own directory holds a manifest too, and is held by
+        // its store while the store lives.
+        assert!(matches!(link(&src, &src), Err(StorageError::Locked)));
+        drop(store);
+        assert!(exists(link(&src, &src).expect_err("a link into itself")));
+
+        // A file of the name of one to be linked, and no manifest: it stays
+        // as it is, and so does nothing else.
+        let other = scratch.0.join("other");
+        fs::create_dir_all(&other).expect("a directory");
+        let files = named(&src);
+        let mine = other.join(&files[files.len() - 1]);
+        fs::write(&mine, b"not the source's").expect("a file");
+        assert!(exists(link(&src, &other).expect_err("a file in the way")));
+        assert_eq!(fs::read(&mine).expect("the file"), b"not the source's");
+        assert_eq!(catalog_files(&other), [files[files.len() - 1].clone()]);
+
+        // A store holding the destination keeps the link out.
+        let held = CatalogStore::create(scratch.0.join("held")).expect("a store");
+        assert!(matches!(
+            link(&src, scratch.0.join("held")),
+            Err(StorageError::Locked)
+        ));
+        drop(held);
     }
 }

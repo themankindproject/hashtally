@@ -34,6 +34,21 @@ follows [Semantic Versioning](https://semver.org/).
   postings it took 1.6 s (2.6 GB/s) and 236 MB of heap on eight shared vCPUs
   with the page cache warm, where `map_dir` took 2.2 to 2.6 s and 756 MB.
   `examples/verify.rs` runs it on a directory and prints the rate.
+- `replica::link` and `Linked`: pins the catalog of a directory by
+  hard-linking its segment and key files into another, with the manifest
+  written last, so that a program that pins a finished checkpoint (and
+  copies it out, or installs it) never needs to know a file's name. A link
+  costs a system call and reads no byte; the pin stays the catalog it was
+  when the source's store merges, saves and removes the files it replaced.
+  It starts over from a newer manifest when the source saves meanwhile,
+  replaces nothing in the destination, and never falls back to a copy: where
+  there are no hard links, or the two directories are on different file
+  systems, it fails with the error of `std::fs::hard_link` and leaves
+  nothing behind, and `replica::sync` is the copy.
+- The contract that segment and key files never change once they have their
+  names is written down (`CatalogStore`, USAGE.md) and tested: through a
+  long run of changes, merges, saves, checkpoints and reopens, no file a
+  manifest has named changes, and a name that was removed never returns.
 
 - `CatalogStore::checkpoint`, `Checkpoint::write` and
   `CatalogStore::finish`: `save` taken apart, for a writer that cannot stop

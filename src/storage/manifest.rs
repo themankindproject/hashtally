@@ -4,8 +4,10 @@
 //! per segment (see [`crate::CatalogStore`] for the names and the order
 //! they are written in). The manifest says which segments make the catalog
 //! and what the catalog knows of its references; the segments are
-//! immutable, so a change writes new segment files and a new manifest and
-//! lets the old ones go.
+//! immutable (see
+//! [`CatalogStore`](crate::CatalogStore#files-that-never-change)), so a
+//! change writes new segment files and a new manifest and lets the old ones
+//! go.
 //!
 //! ```text
 //! 0   "AFCM"            4   version u32 = 2

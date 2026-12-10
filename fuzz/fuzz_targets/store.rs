@@ -1,5 +1,5 @@
 //! A saved catalog directory with one of its files changed, mapped,
-//! opened, verified, and copied to a replica.
+//! opened, verified, and copied or linked to a replica.
 
 #![no_main]
 
@@ -82,6 +82,14 @@ fuzz_target!(|input: Input| {
     if report.is_clean() {
         MappedDir::map(&dir).expect("a directory that verifies maps");
     }
+    // A link shares the files of the directory, damaged or not, and checks
+    // no byte of them.
+    let pin = temp("store-pin");
+    let _ = std::fs::remove_dir_all(&pin);
+    if replica::link(&dir, &pin).is_ok() {
+        let _ = verify::dir(&pin);
+    }
+    let _ = std::fs::remove_dir_all(&pin);
     // A sync checks every file it copies as a full load does, so what it
     // copied maps trusted and survives the same work.
     let copy = temp("store-replica");
