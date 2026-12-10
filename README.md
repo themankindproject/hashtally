@@ -60,7 +60,7 @@ Perfect for:
 
 ```toml
 [dependencies]
-hashtally = { version = "0.1", features = ["mmap", "simd"] }
+hashtally = { version = "0.2", features = ["mmap", "simd"] }
 ```
 
 ### Feature Flags
@@ -74,7 +74,7 @@ hashtally = { version = "0.1", features = ["mmap", "simd"] }
 Minimal build (`no_std + alloc`):
 ```toml
 [dependencies]
-hashtally = { version = "0.1", default-features = false }
+hashtally = { version = "0.2", default-features = false }
 ```
 
 `Arc`-shared segments need a target with atomic pointers; elsewhere `Rc`

@@ -1690,7 +1690,7 @@ all work; snapshots need `std`.
 
 ```toml
 [dependencies]
-hashtally = { version = "0.1", default-features = false }
+hashtally = { version = "0.2", default-features = false }
 ```
 
 Segments are shared through `Arc` on targets with atomic pointers and
