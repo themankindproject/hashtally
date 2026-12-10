@@ -1,0 +1,197 @@
+//! A search node for hashtally catalogs.
+//!
+//! One process serves one catalog, a directory or a snapshot, over HTTP:
+//!
+//! - `POST /search`: the body is a clip's `(hash, time)` rows as
+//!   little-endian `u32` pairs; the answer is the candidates as JSON.
+//! - `GET /healthz`, `GET /readyz`, `GET /status`, `GET /metrics`.
+//!
+//! Searches run on a fixed set of threads, each with its own
+//! [`hashtally::Scratch`], behind a bounded queue; the async runtime only
+//! reads requests and writes answers. A new catalog is loaded beside the
+//! one served and swapped in, so a search never waits for a reload.
+
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::Relaxed;
+
+use arc_swap::ArcSwap;
+use axum::Router;
+use tokio::sync::watch;
+
+mod config;
+mod http;
+mod metrics;
+mod pool;
+mod source;
+
+pub use config::{Config, Source, USAGE};
+
+use metrics::Metrics;
+use pool::Pool;
+use source::{Loaded, Reloader};
+
+/// What the routes share.
+#[derive(Debug)]
+pub(crate) struct App {
+    pub(crate) config: Config,
+    pub(crate) current: Arc<ArcSwap<Loaded>>,
+    pub(crate) pool: Pool,
+    pub(crate) metrics: Arc<Metrics>,
+    /// A catalog is loaded and the server is not draining.
+    pub(crate) ready: AtomicBool,
+}
+
+/// A running node: its catalog, search threads and reload task, without
+/// the listener, so that a test can drive its router directly.
+#[derive(Debug)]
+pub struct Node {
+    app: Arc<App>,
+    stop: watch::Sender<bool>,
+    reload: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Node {
+    /// Load the catalog (after a first sync when the directory copies
+    /// another), start the search threads and the reload task. Fails when
+    /// there is no catalog to serve. Must run inside a Tokio runtime.
+    pub async fn start(config: Config) -> Result<Self, String> {
+        let (source, verify) = (config.source.clone(), config.verify);
+        let loaded = tokio::task::spawn_blocking(move || source::first(&source, verify))
+            .await
+            .map_err(|e| e.to_string())??;
+        eprintln!(
+            "hashtally-server: loaded version 1 (generation {}): {} postings, {} references",
+            loaded
+                .generation
+                .map_or_else(|| "-".to_owned(), |g| g.to_string()),
+            loaded.catalog.posting_count(),
+            loaded.catalog.live_count(),
+        );
+        let current = Arc::new(ArcSwap::from_pointee(loaded));
+        let metrics = Arc::new(Metrics::default());
+        let pool = Pool::start(
+            config.search_threads,
+            config.queue,
+            config.scratch_limit,
+            &current,
+            &metrics,
+        )
+        .map_err(|e| format!("search threads: {e}"))?;
+        let reloader = Arc::new(Reloader {
+            source: config.source.clone(),
+            verify: config.verify,
+            current: current.clone(),
+            metrics: metrics.clone(),
+            failed: Mutex::new(None),
+        });
+        let (stop, mut stopped) = watch::channel(false);
+        let every = config.poll;
+        let reload = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep(every) => {}
+                    _ = stopped.changed() => return,
+                }
+                let reloader = reloader.clone();
+                let _ = tokio::task::spawn_blocking(move || reloader.check()).await;
+            }
+        });
+        let app = Arc::new(App {
+            config,
+            current,
+            pool,
+            metrics,
+            ready: AtomicBool::new(true),
+        });
+        Ok(Self {
+            app,
+            stop,
+            reload: Mutex::new(Some(reload)),
+        })
+    }
+
+    /// The routes, for `axum::serve` or a test.
+    pub fn router(&self) -> Router {
+        http::router(self.app.clone())
+    }
+
+    /// Whether `/readyz` answers ready and searches are taken.
+    pub fn is_ready(&self) -> bool {
+        self.app.ready.load(Relaxed)
+    }
+
+    /// Report not ready and refuse new searches, as a drain does.
+    pub fn set_ready(&self, ready: bool) {
+        self.app.ready.store(ready, Relaxed);
+    }
+
+    /// Stop the reload task and the search threads, after the searches
+    /// queued are answered.
+    pub async fn stop(self) {
+        self.set_ready(false);
+        let _ = self.stop.send(true);
+        let reload = self.reload.lock().map(|mut r| r.take()).unwrap_or_default();
+        if let Some(reload) = reload {
+            let _ = reload.await;
+        }
+        let app = self.app.clone();
+        let _ = tokio::task::spawn_blocking(move || app.pool.stop()).await;
+    }
+}
+
+/// Serve `config` until SIGINT or SIGTERM: load, listen, then on a signal
+/// report not ready, keep answering for the drain period, finish the
+/// requests in flight and stop.
+pub async fn run(config: Config) -> Result<(), String> {
+    use axum::serve::ListenerExt;
+
+    let listen = config.listen;
+    let drain = config.drain;
+    let node = Node::start(config).await?;
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .map_err(|e| format!("listen on {listen}: {e}"))?
+        .tap_io(|tcp| {
+            // Answers are small; Nagle's delay would only hold them back.
+            let _ = tcp.set_nodelay(true);
+        });
+    eprintln!("hashtally-server: listening on {listen}");
+    let app = node.app.clone();
+    let draining = async move {
+        shutdown_signal().await;
+        app.ready.store(false, Relaxed);
+        eprintln!("hashtally-server: draining for {} ms", drain.as_millis());
+        tokio::time::sleep(drain).await;
+    };
+    axum::serve(listener, node.router())
+        .with_graceful_shutdown(draining)
+        .await
+        .map_err(|e| e.to_string())?;
+    node.stop().await;
+    eprintln!("hashtally-server: stopped");
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

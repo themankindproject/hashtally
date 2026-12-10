@@ -1,5 +1,7 @@
 target/
 Cargo.lock
+# The server is a binary: its lockfile is kept.
+!/server/Cargo.lock
 *.swp
 *.swo
 .DS_Store
@@ -8,3 +10,5 @@ Cargo.lock
 *.afx
 # Files written by released versions, which every later one must read.
 !/tests/data/**
+# Local planning (wayfinder maps), never published.
+.scratch/

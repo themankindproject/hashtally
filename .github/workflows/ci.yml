@@ -134,3 +134,28 @@ jobs:
       - run: cargo check --lib --no-default-features --target thumbv7em-none-eabi
       - run: cargo check --lib --no-default-features --target wasm32-unknown-unknown
       - run: cargo check --lib --target wasm32-unknown-unknown
+
+  # The search server, its own crate and workspace (`server/`). Not on
+  # Windows: its tests rename a snapshot over the one a server maps, which
+  # Windows refuses while the file is mapped.
+  server:
+    name: server (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked
+      - run: cargo test --locked
+      - run: cargo run --release --locked --example overhead -- 2000 300 50000 100 500

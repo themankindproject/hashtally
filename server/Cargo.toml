@@ -1,0 +1,45 @@
+[package]
+name         = "hashtally-server"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.89"
+description  = "A search node for hashtally catalogs over HTTP: binary queries, a bounded search pool, hot reloads"
+license      = "MIT"
+publish      = false
+
+[dependencies]
+hashtally  = { path = "..", features = ["mmap", "simd"] }
+# HTTP/1.1 on hyper and tokio, without the default tracing, form and
+# matched-path layers: the routes are four fixed paths.
+axum       = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json"] }
+tokio      = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync", "time", "macros"] }
+arc-swap   = "1"
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tower          = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+# Its own workspace, so the library's builds, lockfile and minimum Rust
+# version never see the server's dependencies.
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all      = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cast_possible_truncation = "allow"
+cast_precision_loss      = "allow"
+cast_sign_loss           = "allow"
+module_name_repetitions  = "allow"
+must_use_candidate       = "allow"
+missing_errors_doc       = "allow"
+missing_panics_doc       = "allow"
+
+[profile.release]
+lto           = "fat"
+codegen-units = 1
