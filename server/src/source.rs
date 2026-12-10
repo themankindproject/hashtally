@@ -3,6 +3,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -11,6 +12,7 @@ use arc_swap::ArcSwap;
 use hashtally::{Catalog, Keys, Manifest, MappedDir, replica};
 
 use crate::config::Source;
+use crate::log::Log;
 use crate::metrics::Metrics;
 
 /// How long a replaced catalog may stay in use by searches that started on
@@ -181,6 +183,20 @@ pub(crate) fn first(source: &Source, verify: bool, allow_keyless: bool) -> Resul
     load(source, verify, allow_keyless, 1)
 }
 
+/// Log that `loaded` is the catalog served.
+pub(crate) fn log_loaded(log: &Log, loaded: &Loaded) {
+    log.info(
+        "loaded",
+        &[
+            ("version", loaded.version.into()),
+            ("generation", loaded.generation.into()),
+            ("postings", loaded.catalog.posting_count().into()),
+            ("references", loaded.catalog.live_count().into()),
+            ("keys", loaded.keys.len().into()),
+        ],
+    );
+}
+
 /// Looks at the source for a new catalog and swaps it in.
 #[derive(Debug)]
 pub(crate) struct Reloader {
@@ -189,18 +205,32 @@ pub(crate) struct Reloader {
     pub(crate) allow_keyless: bool,
     pub(crate) current: Arc<ArcSwap<Loaded>>,
     pub(crate) metrics: Arc<Metrics>,
+    pub(crate) log: Log,
     /// The watched file as it was at the last load that failed, so that a
     /// broken catalog is not loaded again at every check.
     pub(crate) failed: Mutex<Option<Stamp>>,
+    /// The last sync failed: a source that stays unreachable is logged
+    /// once, and again when it is reachable.
+    pub(crate) sync_failing: AtomicBool,
 }
 
 impl Reloader {
     /// One check: sync, compare, load, swap, and retire the catalog
     /// replaced. Blocks; runs off the async threads.
     pub(crate) fn check(&self) {
-        if let Err(e) = sync(&self.source) {
-            self.metrics.sync_errors.fetch_add(1, Relaxed);
-            eprintln!("hashtally-server: {e}");
+        match sync(&self.source) {
+            Ok(()) => {
+                if self.sync_failing.swap(false, Relaxed) {
+                    self.log.info("sync_recovered", &[]);
+                }
+            }
+            Err(e) => {
+                self.metrics.sync_errors.fetch_add(1, Relaxed);
+                if !self.sync_failing.swap(true, Relaxed) {
+                    self.log
+                        .error("sync_failed", &[("error", e.as_str().into())]);
+                }
+            }
         }
         let Ok(now) = stamp(&watched(&self.source)) else {
             return;
@@ -226,23 +256,22 @@ impl Reloader {
                 if self.current.load().rows_counted() {
                     loaded.rows_of(0);
                 }
-                eprintln!(
-                    "hashtally-server: loaded version {version} (generation {}): {} postings, {} references, {} keys",
-                    loaded
-                        .generation
-                        .map_or_else(|| "-".to_owned(), |g| g.to_string()),
-                    loaded.catalog.posting_count(),
-                    loaded.catalog.live_count(),
-                    loaded.keys.len(),
-                );
-                let old = self.current.swap(Arc::new(loaded));
+                let loaded = Arc::new(loaded);
+                let old = self.current.swap(loaded.clone());
                 self.metrics.reloads.fetch_add(1, Relaxed);
+                log_loaded(&self.log, &loaded);
                 self.retire(old);
             }
             Err(e) => {
                 *failed = Some(now);
                 self.metrics.reload_errors.fetch_add(1, Relaxed);
-                eprintln!("hashtally-server: keeping version {}: {e}", version - 1);
+                self.log.error(
+                    "reload_failed",
+                    &[
+                        ("kept_version", (version - 1).into()),
+                        ("error", e.as_str().into()),
+                    ],
+                );
             }
         }
     }
@@ -262,8 +291,14 @@ impl Reloader {
         {
             match replica::prune(path) {
                 Ok(0) => {}
-                Ok(n) => eprintln!("hashtally-server: pruned {n} segment files"),
-                Err(e) => eprintln!("hashtally-server: prune {}: {e}", path.display()),
+                Ok(n) => self.log.info("pruned", &[("files", n.into())]),
+                Err(e) => self.log.error(
+                    "prune_failed",
+                    &[
+                        ("path", path.to_string_lossy().as_ref().into()),
+                        ("error", e.to_string().as_str().into()),
+                    ],
+                ),
             }
         }
     }
@@ -319,7 +354,9 @@ mod tests {
             allow_keyless: false,
             current: current.clone(),
             metrics: Arc::new(Metrics::default()),
+            log: Log::off(),
             failed: Mutex::new(None),
+            sync_failing: AtomicBool::new(false),
         };
         store.upsert([9; 16], 2, rows(7, 3)).expect("an upsert");
         store.save().expect("a save");

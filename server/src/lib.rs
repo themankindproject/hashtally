@@ -25,6 +25,7 @@ use tokio::sync::watch;
 
 mod config;
 mod http;
+mod log;
 mod metrics;
 mod pool;
 mod preset;
@@ -32,6 +33,7 @@ mod source;
 mod uuid;
 
 pub use config::{Config, Source, USAGE};
+pub use log::Log;
 pub use preset::{DEFAULT_PRESET, Floor, Preset, Presets};
 
 use metrics::Metrics;
@@ -47,6 +49,15 @@ pub(crate) struct App {
     pub(crate) metrics: Arc<Metrics>,
     /// A catalog is loaded and the server is not draining.
     pub(crate) ready: AtomicBool,
+}
+
+impl App {
+    /// Change whether the server is ready, and log it when that is a change.
+    pub(crate) fn set_ready(&self, ready: bool) {
+        if self.ready.swap(ready, Relaxed) != ready {
+            self.config.log.info("ready", &[("ready", ready.into())]);
+        }
+    }
 }
 
 /// A running node: its catalog, search threads and reload task, without
@@ -68,15 +79,7 @@ impl Node {
         let loaded = tokio::task::spawn_blocking(move || source::first(&source, verify, keyless))
             .await
             .map_err(|e| e.to_string())??;
-        eprintln!(
-            "hashtally-server: loaded version 1 (generation {}): {} postings, {} references, {} keys",
-            loaded
-                .generation
-                .map_or_else(|| "-".to_owned(), |g| g.to_string()),
-            loaded.catalog.posting_count(),
-            loaded.catalog.live_count(),
-            loaded.keys.len(),
-        );
+        source::log_loaded(&config.log, &loaded);
         let current = Arc::new(ArcSwap::from_pointee(loaded));
         let metrics = Arc::new(Metrics::default());
         let pool = Pool::start(
@@ -93,7 +96,9 @@ impl Node {
             allow_keyless: config.allow_keyless,
             current: current.clone(),
             metrics: metrics.clone(),
+            log: config.log.clone(),
             failed: Mutex::new(None),
+            sync_failing: AtomicBool::new(false),
         });
         let (stop, mut stopped) = watch::channel(false);
         let every = config.poll;
@@ -112,8 +117,9 @@ impl Node {
             current,
             pool,
             metrics,
-            ready: AtomicBool::new(true),
+            ready: AtomicBool::new(false),
         });
+        app.set_ready(true);
         Ok(Self {
             app,
             stop,
@@ -133,7 +139,7 @@ impl Node {
 
     /// Report not ready and refuse new searches, as a drain does.
     pub fn set_ready(&self, ready: bool) {
-        self.app.ready.store(ready, Relaxed);
+        self.app.set_ready(ready);
     }
 
     /// Stop the reload task and the search threads, after the searches
@@ -147,17 +153,29 @@ impl Node {
         }
         let app = self.app.clone();
         let _ = tokio::task::spawn_blocking(move || app.pool.stop()).await;
+        self.app.config.log.info("stopped", &[]);
     }
 }
 
 /// Serve `config` until SIGINT or SIGTERM: load, listen, then on a signal
 /// report not ready, keep answering for the drain period, finish the
-/// requests in flight and stop.
+/// requests in flight and stop. A failure is logged as an `error` event
+/// named `failed` as well as returned.
 pub async fn run(config: Config) -> Result<(), String> {
-    use axum::serve::ListenerExt;
+    let log = config.log.clone();
+    let served = serve(config).await;
+    if let Err(e) = &served {
+        log.error("failed", &[("error", e.as_str().into())]);
+    }
+    served
+}
+
+async fn serve(config: Config) -> Result<(), String> {
+    use axum::serve::{Listener, ListenerExt};
 
     let listen = config.listen;
     let drain = config.drain;
+    let log = config.log.clone();
     let node = Node::start(config).await?;
     let listener = tokio::net::TcpListener::bind(listen)
         .await
@@ -166,12 +184,28 @@ pub async fn run(config: Config) -> Result<(), String> {
             // Answers are small; Nagle's delay would only hold them back.
             let _ = tcp.set_nodelay(true);
         });
-    eprintln!("hashtally-server: listening on {listen}");
+    // Not `listen`: the address asked for may have port 0.
+    let bound = listener
+        .local_addr()
+        .map_or_else(|_| listen.to_string(), |addr| addr.to_string());
+    log.info(
+        "listening",
+        &[
+            ("addr", bound.as_str().into()),
+            ("server_version", env!("CARGO_PKG_VERSION").into()),
+        ],
+    );
     let app = node.app.clone();
     let draining = async move {
         shutdown_signal().await;
-        app.ready.store(false, Relaxed);
-        eprintln!("hashtally-server: draining for {} ms", drain.as_millis());
+        app.set_ready(false);
+        app.config.log.info(
+            "draining",
+            &[(
+                "drain_ms",
+                u64::try_from(drain.as_millis()).unwrap_or(u64::MAX).into(),
+            )],
+        );
         tokio::time::sleep(drain).await;
     };
     axum::serve(listener, node.router())
@@ -179,7 +213,6 @@ pub async fn run(config: Config) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     node.stop().await;
-    eprintln!("hashtally-server: stopped");
     Ok(())
 }
 

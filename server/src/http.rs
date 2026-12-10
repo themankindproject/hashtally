@@ -19,7 +19,7 @@ use tokio::time::error::Elapsed;
 
 use crate::App;
 use crate::metrics::Outcome;
-use crate::pool::{Answer, Job};
+use crate::pool::{Answer, Job, Reply};
 use crate::preset::{Preset, Settings};
 use crate::source::Loaded;
 use crate::uuid::Uuid;
@@ -171,23 +171,25 @@ async fn wrong_method() -> Response {
 }
 
 /// A search request that passed every check made before the queue.
-struct Accepted {
+struct Accepted<'a> {
     body: Bytes,
     /// How long it may take from its arrival.
     budget: Duration,
     /// The preset it names, or the default, with the options the request
     /// sets itself.
     preset: Preset,
+    /// The name of that preset as the configuration has it.
+    name: &'a str,
 }
 
 /// Check what a search request says. The error is the status and message
 /// of the first thing wrong with it.
-fn accept(
-    app: &App,
+fn accept<'a>(
+    app: &'a App,
     params: Result<UrlQuery<Params>, QueryRejection>,
     headers: &HeaderMap,
     body: Result<Bytes, BytesRejection>,
-) -> Result<Accepted, (StatusCode, String)> {
+) -> Result<Accepted<'a>, (StatusCode, String)> {
     let UrlQuery(params) = params.map_err(|e| (StatusCode::BAD_REQUEST, e.body_text()))?;
     let body = body.map_err(|e| match e.status() {
         StatusCode::PAYLOAD_TOO_LARGE => (
@@ -218,10 +220,10 @@ fn accept(
         },
     };
     let presets = &app.config.presets;
-    let mut preset = match params.preset.as_deref() {
-        None => *presets.default_preset().1,
+    let (name, preset) = match params.preset.as_deref() {
+        None => presets.default_preset(),
         Some(name) => match presets.get(name) {
-            Some((_, preset)) => *preset,
+            Some(found) => found,
             None => {
                 return Err((
                     StatusCode::BAD_REQUEST,
@@ -233,18 +235,37 @@ fn accept(
             }
         },
     };
+    let mut preset = *preset;
     preset.apply(&params.settings());
     Ok(Accepted {
         body,
         budget,
         preset,
+        name,
     })
 }
 
 /// How a search that was queued ended, and the answer to give.
-fn answered(answer: Result<Result<Answer, RecvError>, Elapsed>) -> (Outcome, Response) {
+struct Answered {
+    outcome: Outcome,
+    response: Response,
+    /// The search on its thread; zero if it never ran.
+    search: Duration,
+    candidates: usize,
+}
+
+fn answered(answer: Result<Result<Reply, RecvError>, Elapsed>) -> Answered {
+    let ended = |outcome, response| Answered {
+        outcome,
+        response,
+        search: Duration::ZERO,
+        candidates: 0,
+    };
     match answer {
-        Ok(Ok(Answer::Done { candidates, loaded })) => {
+        Ok(Ok(Reply {
+            answer: Answer::Done { candidates, loaded },
+            took,
+        })) => {
             let found = Found {
                 lsn: None,
                 generation: loaded.generation,
@@ -254,20 +275,71 @@ fn answered(answer: Result<Result<Answer, RecvError>, Elapsed>) -> (Outcome, Res
                     keys: &loaded.keys,
                 },
             };
-            (Outcome::Ok, Json(found).into_response())
+            Answered {
+                search: took,
+                candidates: candidates.len(),
+                ..ended(Outcome::Ok, Json(found).into_response())
+            }
         }
-        Ok(Ok(Answer::Failed(e))) => (
-            Outcome::Failed,
-            error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
-        ),
-        Ok(Ok(Answer::Expired)) | Err(_) => (
+        Ok(Ok(Reply {
+            answer: Answer::Failed(e),
+            took,
+        })) => Answered {
+            search: took,
+            ..ended(
+                Outcome::Failed,
+                error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+            )
+        },
+        Ok(Ok(Reply {
+            answer: Answer::Expired,
+            ..
+        }))
+        | Err(_) => ended(
             Outcome::Expired,
             error(StatusCode::GATEWAY_TIMEOUT, "the deadline passed"),
         ),
-        Ok(Ok(Answer::Panicked) | Err(_)) => (
+        Ok(Ok(Reply {
+            answer: Answer::Panicked,
+            took,
+        })) => Answered {
+            search: took,
+            ..ended(
+                Outcome::Panicked,
+                error(StatusCode::INTERNAL_SERVER_ERROR, "the search failed"),
+            )
+        },
+        Ok(Err(_)) => ended(
             Outcome::Panicked,
             error(StatusCode::INTERNAL_SERVER_ERROR, "the search failed"),
         ),
+    }
+}
+
+/// Log a search that panicked, or took `--slow-search-ms` or longer from
+/// its arrival: its preset by the name the configuration gives it, its size,
+/// how it ended and where the time went. What the request carried is never
+/// logged. For any other search this is a comparison.
+fn note(app: &App, name: &str, rows: usize, done: &Answered, took: Duration) {
+    let panicked = matches!(done.outcome, Outcome::Panicked);
+    let slow = app.config.slow_search;
+    if !panicked && (slow.is_zero() || took < slow) {
+        return;
+    }
+    let micros = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+    let fields = [
+        ("preset", name.into()),
+        ("rows", rows.into()),
+        ("outcome", done.outcome.label().into()),
+        ("status", done.response.status().as_u16().into()),
+        ("request_us", micros(took).into()),
+        ("search_us", micros(done.search).into()),
+        ("candidates", done.candidates.into()),
+    ];
+    if panicked {
+        app.config.log.error("search_panicked", &fields);
+    } else {
+        app.config.log.warn("slow_search", &fields);
     }
 }
 
@@ -288,6 +360,7 @@ async fn search(
         body,
         budget,
         preset,
+        name,
     } = match accept(&app, params, &headers, body) {
         Ok(accepted) => accepted,
         Err((status, message)) => {
@@ -300,7 +373,8 @@ async fn search(
         return unavailable("not ready");
     }
     let config = &app.config;
-    let options = preset.options(body.len() / 8, config.min_floor, config.max_votes);
+    let rows = body.len() / 8;
+    let options = preset.options(rows, config.min_floor, config.max_votes);
     let deadline = arrived + budget;
     let (reply, answer) = oneshot::channel();
     let job = Job {
@@ -314,10 +388,12 @@ async fn search(
         app.metrics.count(Outcome::Rejected);
         return unavailable("every search thread is busy");
     }
-    let (outcome, response) = answered(tokio::time::timeout_at(deadline.into(), answer).await);
-    app.metrics.count(outcome);
-    app.metrics.request.observe(arrived.elapsed());
-    response
+    let done = answered(tokio::time::timeout_at(deadline.into(), answer).await);
+    let took = arrived.elapsed();
+    app.metrics.count(done.outcome);
+    app.metrics.request.observe(took);
+    note(&app, name, rows, &done, took);
+    done.response
 }
 
 #[derive(Serialize)]

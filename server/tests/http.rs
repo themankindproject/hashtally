@@ -9,7 +9,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use hashtally::{Catalog, CatalogStore, Key, Manifest, Query, Scratch, SearchOptions, vote_floor};
-use hashtally_server::{Config, Node, Source};
+use hashtally_server::{Config, Log, Node, Source};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
@@ -119,6 +119,7 @@ fn config(source: Source) -> Config {
     let mut config = Config::new(source);
     config.poll = Duration::from_millis(20);
     config.search_threads = 2;
+    config.log = Log::off();
     config
 }
 
@@ -145,6 +146,7 @@ fn configured(scratch: &Path, dir: &Path, file: &str) -> Config {
         .expect("no help");
     config.poll = Duration::from_millis(20);
     config.search_threads = 2;
+    config.log = Log::off();
     config
 }
 

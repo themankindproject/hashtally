@@ -60,6 +60,7 @@ listen         = "0.0.0.0:8080"
 search_threads = 8
 deadline_ms    = 1000
 min_floor      = 2
+slow_search_ms = 100       # log a search this slow or slower (0: none; 250)
 
 # The preset of a search that names none ("default" if omitted).
 default_preset = "strict"
@@ -194,6 +195,44 @@ and every key is unknown to `GET /v1/refs/{key}`.
   latency histograms, queued searches, reloads and their failures, sync
   failures, and the catalog's gauges.
 
+## Logs
+
+The server logs to its standard output, one JSON object to a line, for the
+container's log driver to ship to CloudWatch. Nothing else is written there
+or to the standard error once it runs; a command line it cannot read is the
+one thing that goes to the standard error, with the exit code 2.
+
+Every line has `ts` (UTC, milliseconds), `level` (`info`, `warn` or `error`)
+and `event`, then the fields of the event:
+
+| Event | Level | When | Fields |
+|---|---|---|---|
+| `loaded` | info | a catalog is served: at start and at each reload | `version`, `generation` (null for a snapshot), `postings`, `references`, `keys` |
+| `ready` | info | readiness changes: at the end of the start, at a signal | `ready` |
+| `listening` | info | the listener is bound | `addr` (the address bound), `server_version` |
+| `draining` | info | a signal arrived | `drain_ms` |
+| `stopped` | info | the last search is answered | |
+| `slow_search` | warn | a search took `slow_search_ms` or longer, arrival to answer | `preset`, `rows`, `outcome` (as in `/metrics`), `status`, `request_us`, `search_us` (on its thread; 0 if it never ran), `candidates` |
+| `reload_failed` | error | a new catalog could not be loaded; the one served stays | `kept_version`, `error` |
+| `sync_failed` / `sync_recovered` | error / info | the first failed `--sync-from` sync, and the first good one after it | `error` |
+| `pruned` / `prune_failed` | info / error | a replica removed files no manifest names | `files`; `path`, `error` |
+| `search_panicked` | error | a search thread panicked; the thread carries on | as `slow_search` |
+| `failed` | error | the server could not start, or stopped serving | `error` |
+
+```json
+{"ts":"2026-12-10T12:44:46.673Z","level":"warn","event":"slow_search","preset":"default","rows":12000,"outcome":"ok","status":200,"request_us":12933,"search_us":12095,"candidates":30}
+```
+
+A search that is not slow costs the log nothing: a comparison, no lock and
+no allocation. A line is built in a buffer the log keeps and written whole,
+so lines from different threads never mix.
+
+A line holds numbers, fixed words, the names of presets as the configuration
+spells them and the errors of the server's own operations on its own files.
+It never holds anything from a request: not a header, a parameter, a path or a
+body. A token a caller sends, in `authorization` or anywhere else, cannot
+reach a log line; the tests send one everywhere and read the stream back.
+
 ## A Python client
 
 ```python
@@ -236,6 +275,8 @@ that fails is logged and counted, and the catalog served stays.
 
 ## Deploying
 
+- Logs are on the standard output as JSON lines (see Logs); leave the
+  container's log driver on, and alert on `"level":"error"`.
 - Point the readiness probe at `/readyz` and the liveness probe at
   `/healthz`. Set `--drain-ms` a little longer than your load balancer
   takes to notice an unready node, so a rolling restart drops no searches.

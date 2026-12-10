@@ -28,7 +28,16 @@ pub(crate) struct Job {
     pub(crate) max_times: Option<usize>,
     pub(crate) options: SearchOptions,
     pub(crate) deadline: Instant,
-    pub(crate) reply: oneshot::Sender<Answer>,
+    pub(crate) reply: oneshot::Sender<Reply>,
+}
+
+/// A search thread's answer and how long the search took on it.
+#[derive(Debug)]
+pub(crate) struct Reply {
+    pub(crate) answer: Answer,
+    /// The search alone, without the wait in the queue; zero for a search
+    /// that never started.
+    pub(crate) took: Duration,
 }
 
 /// What a search thread answers.
@@ -134,7 +143,7 @@ impl Worker {
                 Err(_) => return,
             };
             self.metrics.queued.fetch_sub(1, Relaxed);
-            let answer = self.search(
+            let reply = self.search(
                 &job.body,
                 job.max_times,
                 &job.options,
@@ -142,7 +151,7 @@ impl Worker {
                 &mut scratch,
             );
             // The request may have given up waiting; nothing to tell it then.
-            let _ = job.reply.send(answer);
+            let _ = job.reply.send(reply);
         }
     }
 
@@ -153,9 +162,12 @@ impl Worker {
         options: &SearchOptions,
         deadline: Instant,
         scratch: &mut Scratch,
-    ) -> Answer {
+    ) -> Reply {
         if Instant::now() >= deadline {
-            return Answer::Expired;
+            return Reply {
+                answer: Answer::Expired,
+                took: Duration::ZERO,
+            };
         }
         // A strong handle: a reload waits for it before pruning the files.
         let loaded = self.current.load_full();
@@ -172,7 +184,8 @@ impl Worker {
             let query = Query::from_pairs(pairs, max_times);
             loaded.catalog.search(&query, options, scratch)
         }));
-        self.metrics.search.observe(started.elapsed());
+        let took = started.elapsed();
+        self.metrics.search.observe(took);
         let answer = match searched {
             Ok(Ok(candidates)) => Answer::Done {
                 candidates,
@@ -190,6 +203,6 @@ impl Worker {
         if scratch.heap_bytes() > counters.saturating_add(self.scratch_limit) {
             scratch.shrink_to_fit();
         }
-        answer
+        Reply { answer, took }
     }
 }

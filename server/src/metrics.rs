@@ -70,6 +70,13 @@ const OUTCOMES: [(Outcome, &str); 6] = [
     (Outcome::Panicked, "panicked"),
 ];
 
+impl Outcome {
+    /// The word for it in metrics and logs.
+    pub(crate) fn label(self) -> &'static str {
+        OUTCOMES[self as usize].1
+    }
+}
+
 /// Everything the server counts.
 #[derive(Debug, Default)]
 pub(crate) struct Metrics {

@@ -16,7 +16,7 @@ use std::net::TcpStream;
 use std::time::Instant;
 
 use hashtally::{Catalog, CatalogStore, Key, Query, Scratch, SearchOptions, vote_floor};
-use hashtally_server::{Config, Node, Source};
+use hashtally_server::{Config, Log, Node, Source};
 
 struct Rng(u64);
 
@@ -287,6 +287,8 @@ fn main() {
         sync_from: None,
     });
     config.search_threads = 1;
+    // The results are the output: no log lines among them.
+    config.log = Log::off();
     let node = runtime.block_on(Node::start(config)).expect("a node");
     let listener = runtime
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))

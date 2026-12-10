@@ -10,6 +10,7 @@ use std::time::Duration;
 use hashtally::SearchOptions;
 use serde::Deserialize;
 
+use crate::log::Log;
 use crate::preset::{Presets, Settings};
 
 /// Where the catalog comes from.
@@ -74,6 +75,11 @@ pub struct Config {
     /// The named sets of search options, and the one a search that names
     /// none runs with.
     pub presets: Presets,
+    /// A search that takes this long or longer, arrival to answer, gets a
+    /// line in the log; zero logs none.
+    pub slow_search: Duration,
+    /// Where log lines go: the standard output, unless told otherwise.
+    pub log: Log,
 }
 
 impl Config {
@@ -96,6 +102,8 @@ impl Config {
             drain: Duration::ZERO,
             allow_keyless: false,
             presets: Presets::default(),
+            slow_search: Duration::from_millis(250),
+            log: Log::stdout(),
         }
     }
 
@@ -150,6 +158,7 @@ impl Config {
                 "--scratch-limit" => config.scratch_limit = parse(&flag, &value()?)?,
                 "--drain-ms" => config.drain = millis(&flag, &value()?)?,
                 "--allow-keyless" => config.allow_keyless = true,
+                "--slow-search-ms" => config.slow_search = millis(&flag, &value()?)?,
                 "--default-preset" => config.presets.set_default(&value()?)?,
                 other => return Err(format!("unknown argument {other}")),
             }
@@ -201,6 +210,10 @@ impl Config {
         set(&mut self.scratch_limit, file.scratch_limit);
         set(&mut self.drain, file.drain_ms.map(Duration::from_millis));
         set(&mut self.allow_keyless, file.allow_keyless);
+        set(
+            &mut self.slow_search,
+            file.slow_search_ms.map(Duration::from_millis),
+        );
         let mut errors = Vec::new();
         match Presets::from_settings(&file.presets) {
             Ok(presets) => {
@@ -255,6 +268,7 @@ struct File {
     scratch_limit: Option<usize>,
     drain_ms: Option<u64>,
     allow_keyless: Option<bool>,
+    slow_search_ms: Option<u64>,
     default_preset: Option<String>,
     #[serde(default)]
     presets: BTreeMap<String, Settings>,
@@ -307,6 +321,7 @@ serving
   --deadline-ms N       the longest a search may take, arrival to answer (1000)
   --max-body N          largest request body in bytes (8388608)
   --drain-ms N          keep answering for N ms after SIGTERM while not ready (0)
+  --slow-search-ms N    log a search that takes N ms or more, arrival to answer, 0 for none (250)
 
 search
   --default-preset NAME the preset of searches that name none (default)
