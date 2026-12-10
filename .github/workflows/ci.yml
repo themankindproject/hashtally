@@ -158,4 +158,23 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked
       - run: cargo test --locked
+      # The contract: `server/openapi.json` against the server. The test sends
+      # every route the requests the document describes and fails on any
+      # path, method, parameter, header, status code or body that the two
+      # disagree about, or that the server answers and the document leaves
+      # out. It is part of `cargo test` above, and named here so that a
+      # drifted document reads as one.
+      - name: OpenAPI document matches the server
+        run: cargo test --locked --test openapi
+      # Linux only. The document is also checked against the OpenAPI 3.1
+      # schema: the test above reads only what it compares.
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Linux'
+        with:
+          python-version: "3.12"
+      - name: OpenAPI document is valid
+        if: runner.os == 'Linux'
+        run: |
+          pip install openapi-spec-validator==0.9.0
+          openapi-spec-validator openapi.json
       - run: cargo run --release --locked --example overhead -- 2000 300 50000 100 500

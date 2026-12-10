@@ -9,6 +9,9 @@
 //! - `GET /v1/refs/{key}`: whether a key is live, its version and its rows.
 //! - `GET /healthz`, `GET /readyz`, `GET /status`, `GET /metrics`.
 //!
+//! `openapi.json` describes them, and `tests/openapi.rs` holds it to what
+//! the server does; [`routes`] lists them.
+//!
 //! Searches run on a fixed set of threads, each with its own
 //! [`hashtally::Scratch`], behind a bounded queue; the async runtime only
 //! reads requests and writes answers. A new catalog is loaded beside the
@@ -33,6 +36,7 @@ mod source;
 mod uuid;
 
 pub use config::{Config, Source, USAGE};
+pub use http::routes;
 pub use log::Log;
 pub use preset::{DEFAULT_PRESET, Floor, Preset, Presets};
 

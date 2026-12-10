@@ -1,0 +1,633 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "hashtally search node",
+    "version": "0.1.0",
+    "summary": "Search a hashtally catalog by the rows of a clip.",
+    "description": "A node serves one catalog and answers searches: the body is the `(hash, time)` rows of a clip, the answer the references it matches, named by key.\n\nThis document describes what a node serves today: searches, key lookups, health and metrics. It is written by hand and held to the server by `tests/openapi.rs`, which sends every route a request for every status code, parameter and header it lists and compares what comes back with what is written here. A path, method, parameter, header, status code or body that the server and this file disagree about fails that test, and so CI. `info.version` is the version of the server it was checked against.\n\nEverything is under `/v1`, and changes inside it are additive: a new path, a new optional parameter or a new field in an answer. A breaking change gets `/v2`, served beside `/v1` for one release. Paths the service will add (writes, batches, administration) are listed here when a node serves them.\n\nEvery error, from any path, has the body `{\"error\": \"...\"}`. A path that is not listed answers 404 and a listed path with a method it does not take answers 405, both with that body. Tokens, and with them 401 and 403, come in a later release.\n\nOn a 503 or a connection error, retry, here or on another node; every operation here only reads, so any retry is safe. Do not retry a 504: the search was too slow for its deadline.",
+    "license": {
+      "name": "MIT",
+      "identifier": "MIT"
+    }
+  },
+  "paths": {
+    "/v1/search": {
+      "post": {
+        "operationId": "search",
+        "summary": "Search a clip",
+        "description": "The body is the clip's rows: `(hash, time)` pairs, each two little-endian `u32`s, 8 bytes a row (in NumPy, `rows.astype('<u4').tobytes()`). An empty body is a clip with no rows and finds nothing.\n\nThe options of the search come from a preset, a named set in the node's configuration (the default preset when none is named), and any of the other query parameters replace the preset's value of that option. A parameter this document does not list is a 400, as is a preset the node does not define. Whatever is asked for, a floor under the node's minimum is raised to it, and its vote limit caps every search: they protect the node, so they are not parameters.\n\nCandidates are the references the clip matches, each with its votes in all and in its best bin and the noise around that bin.",
+        "parameters": [
+          {
+            "name": "preset",
+            "in": "query",
+            "required": false,
+            "description": "The preset to start from: 1 to 64 letters, digits, `-` or `_`. The default preset without it.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "example": "default"
+          },
+          {
+            "name": "min_total_votes",
+            "in": "query",
+            "required": false,
+            "description": "A fixed floor on a reference's total votes, raised to the node's minimum floor. The preset's floor is used without it.",
+            "schema": {
+              "$ref": "#/components/schemas/U32"
+            },
+            "example": 24
+          },
+          {
+            "name": "min_best_votes",
+            "in": "query",
+            "required": false,
+            "description": "Floor on the votes in a reference's best bin; 0 or 1 leave every reference in.",
+            "schema": {
+              "$ref": "#/components/schemas/U32"
+            },
+            "example": 16
+          },
+          {
+            "name": "fanout",
+            "in": "query",
+            "required": false,
+            "description": "Postings of one `(hash, reference)` pair that may vote; 0 lets every posting vote.",
+            "schema": {
+              "$ref": "#/components/schemas/Count"
+            },
+            "example": 64
+          },
+          {
+            "name": "offset_tolerance",
+            "in": "query",
+            "required": false,
+            "description": "Bins within this distance of a candidate's best `delta` are left out of its noise statistics.",
+            "schema": {
+              "$ref": "#/components/schemas/U32"
+            },
+            "example": 2
+          },
+          {
+            "name": "min_noise_bins",
+            "in": "query",
+            "required": false,
+            "description": "A candidate with fewer noise bins than this reports zero noise mean, deviation and maximum.",
+            "schema": {
+              "$ref": "#/components/schemas/Count"
+            },
+            "example": 10
+          },
+          {
+            "name": "max_times",
+            "in": "query",
+            "required": false,
+            "description": "Times kept for each hash of the clip; 0 keeps them all.",
+            "schema": {
+              "$ref": "#/components/schemas/Count"
+            },
+            "example": 64
+          },
+          {
+            "name": "x-deadline-ms",
+            "in": "header",
+            "required": false,
+            "description": "The longest the search may take from its arrival, in milliseconds. It shortens the node's deadline and never extends it.",
+            "schema": {
+              "$ref": "#/components/schemas/U64"
+            },
+            "example": 500
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "The clip's rows, 8 bytes each: the hash and the time as little-endian `u32`s. A body that is not a whole number of rows is a 400.",
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "contentMediaType": "application/octet-stream",
+                "x-row-bytes": 8
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The candidates; none when nothing matches.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchResult"
+                },
+                "example": {
+                  "lsn": null,
+                  "generation": 7,
+                  "version": 3,
+                  "candidates": [
+                    {
+                      "key": "0f8fad5b-d9cb-469f-a165-70867728950e",
+                      "reference": 42,
+                      "total_votes": 812,
+                      "delta": 1200,
+                      "votes": 655,
+                      "first_time": 3,
+                      "last_time": 2980,
+                      "noise_bins": 41,
+                      "noise_mean": 3.1,
+                      "noise_std_dev": 1.4,
+                      "noise_max": 9
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not whole rows, a parameter is unknown, does not parse or is out of its range, the preset is not defined, or `x-deadline-ms` is not a count of milliseconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The body is over the node's limit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The catalog refused the search: it would cast more votes than the node allows, or a vote total overflowed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/Failed"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "description": "The deadline passed before the search was answered.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/refs/{key}": {
+      "get": {
+        "operationId": "getReference",
+        "summary": "Look a reference up by key",
+        "description": "Whether the catalog served has a live reference for the key, the key's version and the rows it holds. A removed key is still known, at the version of its removal.",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "description": "The reference's key: a UUID, hyphenated, in either case.",
+            "schema": {
+              "$ref": "#/components/schemas/Key"
+            },
+            "example": "0f8fad5b-d9cb-469f-a165-70867728950e"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The key is known.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Reference"
+                },
+                "example": {
+                  "key": "0f8fad5b-d9cb-469f-a165-70867728950e",
+                  "live": true,
+                  "version": 1765350000000,
+                  "rows": 412,
+                  "lsn": null
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The key is not a hyphenated UUID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The catalog has never had the key, or has no keys at all.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/Failed"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "getHealth",
+        "summary": "Liveness",
+        "description": "Answers while the process runs, ready or not.",
+        "responses": {
+          "200": {
+            "description": "The process is alive.",
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string",
+                  "const": "ok"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "operationId": "getReadiness",
+        "summary": "Readiness",
+        "description": "Whether a catalog is loaded and the node is not draining: a load balancer sends searches only to a node that says yes.",
+        "responses": {
+          "200": {
+            "description": "The node takes searches.",
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string",
+                  "const": "ready"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The node is starting or draining.",
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string",
+                  "const": "not ready"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/status": {
+      "get": {
+        "operationId": "getStatus",
+        "summary": "The catalog served",
+        "description": "The catalog the node serves and how busy it is, as JSON.",
+        "responses": {
+          "200": {
+            "description": "The state of the node.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "operationId": "getMetrics",
+        "summary": "Prometheus metrics",
+        "description": "Searches by outcome, request and search latency histograms, queued searches, reloads and their failures, sync failures and the catalog's gauges, in the Prometheus text format.",
+        "responses": {
+          "200": {
+            "description": "The metrics.",
+            "content": {
+              "text/plain; version=0.0.4": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "error"
+        ],
+        "description": "What every error answers, from any path.",
+        "properties": {
+          "error": {
+            "type": "string",
+            "minLength": 1,
+            "description": "What is wrong, in a sentence."
+          }
+        },
+        "example": {
+          "error": "unknown preset \"nope\" (the presets are default, strict)"
+        }
+      },
+      "U32": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 4294967295,
+        "description": "An unsigned 32-bit integer."
+      },
+      "U64": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 18446744073709551615,
+        "description": "An unsigned 64-bit integer."
+      },
+      "Count": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "A count: a non-negative integer."
+      },
+      "Key": {
+        "type": "string",
+        "format": "uuid",
+        "description": "A reference's key, as the UUID it was added with: lowercase and hyphenated in an answer.",
+        "example": "0f8fad5b-d9cb-469f-a165-70867728950e"
+      },
+      "Candidate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A reference the clip matches.",
+        "required": [
+          "key",
+          "reference",
+          "total_votes",
+          "delta",
+          "votes",
+          "first_time",
+          "last_time",
+          "noise_bins",
+          "noise_mean",
+          "noise_std_dev",
+          "noise_max"
+        ],
+        "properties": {
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The key of the reference; null for one added without a key, which a node serves only when told to for a benchmark."
+          },
+          "reference": {
+            "$ref": "#/components/schemas/U32"
+          },
+          "total_votes": {
+            "$ref": "#/components/schemas/U32"
+          },
+          "delta": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`reference_time - query_time` of the best bin."
+          },
+          "votes": {
+            "$ref": "#/components/schemas/U32"
+          },
+          "first_time": {
+            "$ref": "#/components/schemas/U32"
+          },
+          "last_time": {
+            "$ref": "#/components/schemas/U32"
+          },
+          "noise_bins": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "noise_mean": {
+            "type": "number",
+            "format": "double"
+          },
+          "noise_std_dev": {
+            "type": "number",
+            "format": "double"
+          },
+          "noise_max": {
+            "$ref": "#/components/schemas/U32"
+          }
+        }
+      },
+      "SearchResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "lsn",
+          "generation",
+          "version",
+          "candidates"
+        ],
+        "properties": {
+          "lsn": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The log position the node had applied: null until there is a log."
+          },
+          "generation": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The manifest generation of the catalog searched; null for a snapshot."
+          },
+          "version": {
+            "$ref": "#/components/schemas/U64"
+          },
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Candidate"
+            }
+          }
+        }
+      },
+      "Reference": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key",
+          "live",
+          "version",
+          "rows",
+          "lsn"
+        ],
+        "properties": {
+          "key": {
+            "$ref": "#/components/schemas/Key"
+          },
+          "live": {
+            "type": "boolean",
+            "description": "The key has a live reference. A removed key is still known."
+          },
+          "version": {
+            "$ref": "#/components/schemas/U64"
+          },
+          "rows": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 4294967295,
+            "description": "Rows the catalog holds for it, each `(hash, time)` once; null unless it is live."
+          },
+          "lsn": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The log position the node had applied: null until there is a log."
+          }
+        }
+      },
+      "Status": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ready",
+          "version",
+          "generation",
+          "loaded_at_unix_ms",
+          "references",
+          "live_references",
+          "postings",
+          "segments",
+          "heap_bytes",
+          "search_threads",
+          "queued"
+        ],
+        "properties": {
+          "ready": {
+            "type": "boolean",
+            "description": "A catalog is loaded and the node is not draining."
+          },
+          "version": {
+            "$ref": "#/components/schemas/U64"
+          },
+          "generation": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The manifest generation served; null for a snapshot."
+          },
+          "loaded_at_unix_ms": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "references": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "live_references": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "postings": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "segments": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "heap_bytes": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "search_threads": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "queued": {
+            "$ref": "#/components/schemas/Count"
+          }
+        }
+      }
+    },
+    "headers": {
+      "RetryAfter": {
+        "description": "Seconds to wait before trying again.",
+        "required": true,
+        "schema": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "responses": {
+      "Failed": {
+        "description": "The search or the count failed inside the node.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "The node is not ready (starting or draining) or, for a search, every search thread is busy and the queue is full. Try again, here or on another node.",
+        "headers": {
+          "Retry-After": {
+            "$ref": "#/components/headers/RetryAfter"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    }
+  }
+}

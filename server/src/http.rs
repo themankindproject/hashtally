@@ -11,7 +11,7 @@ use axum::extract::rejection::{BytesRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query as UrlQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, get, post};
 use hashtally::{Candidate, Keys};
 use serde::{Deserialize, Serialize, Serializer};
 use tokio::sync::oneshot::{self, error::RecvError};
@@ -24,15 +24,66 @@ use crate::preset::{Preset, Settings};
 use crate::source::Loaded;
 use crate::uuid::Uuid;
 
+/// A route: its method and path as `openapi.json` spells them (a path
+/// parameter in braces, as `{key}`), and what serves it.
+struct Route {
+    /// In capitals. It must be the method `mount` makes: `tests/openapi.rs`
+    /// sends every other method to the path and expects a 405.
+    method: &'static str,
+    path: &'static str,
+    mount: fn() -> MethodRouter<Arc<App>>,
+}
+
+/// Every route of the server, and the only place one is added: the router is
+/// built from this list, and `tests/openapi.rs` holds it to `openapi.json`. A
+/// path that takes several methods has a row for each.
+const ROUTES: &[Route] = &[
+    Route {
+        method: "POST",
+        path: "/v1/search",
+        mount: || post(search),
+    },
+    Route {
+        method: "GET",
+        path: "/v1/refs/{key}",
+        mount: || get(reference),
+    },
+    Route {
+        method: "GET",
+        path: "/healthz",
+        mount: || get(healthz),
+    },
+    Route {
+        method: "GET",
+        path: "/readyz",
+        mount: || get(readyz),
+    },
+    Route {
+        method: "GET",
+        path: "/status",
+        mount: || get(status),
+    },
+    Route {
+        method: "GET",
+        path: "/metrics",
+        mount: || get(metrics),
+    },
+];
+
+/// The method and path of every route the server serves, as
+/// `("POST", "/v1/search")`. A path parameter is written `{key}`.
+pub fn routes() -> impl Iterator<Item = (&'static str, &'static str)> {
+    ROUTES.iter().map(|route| (route.method, route.path))
+}
+
 pub(crate) fn router(app: Arc<App>) -> Router {
     let max_body = app.config.max_body;
-    Router::new()
-        .route("/v1/search", post(search))
-        .route("/v1/refs/{key}", get(reference))
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
-        .route("/status", get(status))
-        .route("/metrics", get(metrics))
+    // Rows of one path merge into one method router.
+    ROUTES
+        .iter()
+        .fold(Router::new(), |router, route| {
+            router.route(route.path, (route.mount)())
+        })
         .fallback(no_such_path)
         .method_not_allowed_fallback(wrong_method)
         .layer(DefaultBodyLimit::max(max_body))

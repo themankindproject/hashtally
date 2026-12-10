@@ -195,6 +195,34 @@ and every key is unknown to `GET /v1/refs/{key}`.
   latency histograms, queued searches, reloads and their failures, sync
   failures, and the catalog's gauges.
 
+### The contract
+
+[`openapi.json`](openapi.json) is the API above as an OpenAPI 3.1 document:
+every path and method, each parameter and header with its range, every status
+code with its headers, and the shape of each body. It lists what the server
+serves today; the paths still to come are added with the routes.
+
+It is written by hand and held to the server by `tests/openapi.rs`, which CI
+runs (`cargo test --test openapi`). The test starts nodes on small catalogs
+and sends every route the requests the document describes: every status code
+it lists, each parameter and header at its example, at the ends of its range
+and past them, whole rows and other lengths of body. It fails on a path,
+method, parameter, header, status code or body that the document lists and the
+server does not give, or that the server gives and the document leaves out.
+The routes it compares come from `hashtally_server::routes()`, the list the
+router is built from, and it asks of each name the server might read as a
+parameter whether the document lists it. A second test makes each kind of
+drift in a copy of the document and expects the first to catch it. CI also
+checks the file against the OpenAPI 3.1 schema (`openapi-spec-validator`).
+
+To add a route: add it to `ROUTES` in `src/http.rs` and to `openapi.json`
+(an `example` for every parameter, a response for every status the route
+gives), then add a request for each status to `scenarios()` in the test,
+and, if its parameters or body need a request of their own to be tried, a
+line to `base()`. `cargo test --test openapi` names what is missing. A
+release that changes `version` in `Cargo.toml` changes `info.version` of the
+document too.
+
 ## Logs
 
 The server logs to its standard output, one JSON object to a line, for the
