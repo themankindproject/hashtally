@@ -7,59 +7,103 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::rejection::QueryRejection;
-use axum::extract::{DefaultBodyLimit, Query as UrlQuery, State};
+use axum::extract::rejection::{BytesRejection, QueryRejection};
+use axum::extract::{DefaultBodyLimit, Path, Query as UrlQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use hashtally::{Candidate, SearchOptions, vote_floor};
-use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
+use hashtally::{Candidate, Keys};
+use serde::{Deserialize, Serialize, Serializer};
+use tokio::sync::oneshot::{self, error::RecvError};
+use tokio::time::error::Elapsed;
 
 use crate::App;
 use crate::metrics::Outcome;
 use crate::pool::{Answer, Job};
+use crate::preset::{Preset, Settings};
+use crate::source::Loaded;
+use crate::uuid::Uuid;
 
 pub(crate) fn router(app: Arc<App>) -> Router {
     let max_body = app.config.max_body;
     Router::new()
-        .route("/search", post(search))
+        .route("/v1/search", post(search))
+        .route("/v1/refs/{key}", get(reference))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/status", get(status))
         .route("/metrics", get(metrics))
+        .fallback(no_such_path)
+        .method_not_allowed_fallback(wrong_method)
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(app)
 }
 
-/// Search parameters, all optional, in the query string.
+/// Search parameters, all optional, in the query string: a preset, and
+/// options that replace the preset's.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Params {
-    /// `min_total_votes`; raised to the server's minimum floor. Without
-    /// it, `vote_floor` of the body's rows with the server's base and
-    /// density.
-    floor: Option<u32>,
-    /// Times kept per query hash; 0 keeps all.
-    max_times: Option<usize>,
+    /// The preset to start from; the default preset without it.
+    preset: Option<String>,
+    /// `min_total_votes`: a fixed floor on total votes, raised to the
+    /// server's minimum floor. The preset's floor is used without it.
+    min_total_votes: Option<u32>,
+    /// `min_best_votes`: the floor on the best bin.
+    min_best_votes: Option<u32>,
     /// Postings per `(hash, reference)` that vote; 0 lets all vote.
     fanout: Option<usize>,
     offset_tolerance: Option<u32>,
     min_noise_bins: Option<usize>,
+    /// Times kept per query hash; 0 keeps all.
+    max_times: Option<usize>,
+}
+
+impl Params {
+    /// The options the request sets itself.
+    fn settings(&self) -> Settings {
+        Settings {
+            min_total_votes: self.min_total_votes,
+            min_best_votes: self.min_best_votes,
+            fanout: self.fanout,
+            offset_tolerance: self.offset_tolerance,
+            min_noise_bins: self.min_noise_bins,
+            max_times: self.max_times,
+            ..Settings::default()
+        }
+    }
 }
 
 #[derive(Serialize)]
-struct Found {
+struct Found<'a> {
+    /// The log position the node had applied: `null` until there is a log.
+    lsn: Option<u64>,
     /// The manifest generation of the catalog searched (`null` for a
     /// snapshot).
     generation: Option<u64>,
     /// Loads since the server started: which catalog answered.
     version: u64,
-    candidates: Vec<Hit>,
+    candidates: Candidates<'a>,
+}
+
+/// The candidates of a search, named by key as they are written.
+struct Candidates<'a> {
+    candidates: &'a [Candidate],
+    keys: &'a Keys,
+}
+
+impl Serialize for Candidates<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.candidates.iter().map(|c| Hit::new(c, self.keys)))
+    }
 }
 
 #[derive(Serialize)]
 struct Hit {
+    /// The key of the reference; `null` for one added without a key, which
+    /// a server serves only with `--allow-keyless`.
+    key: Option<Uuid>,
+    /// The catalog's own id for the reference.
     reference: u32,
     total_votes: u32,
     delta: i64,
@@ -72,9 +116,10 @@ struct Hit {
     noise_max: u32,
 }
 
-impl From<&Candidate> for Hit {
-    fn from(c: &Candidate) -> Self {
+impl Hit {
+    fn new(c: &Candidate, keys: &Keys) -> Self {
         Self {
+            key: keys.key(c.reference).map(|&key| Uuid(key)),
             reference: c.reference,
             total_votes: c.total_votes,
             delta: c.delta,
@@ -103,97 +148,111 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
         .into_response()
 }
 
-/// `POST /search`: the body is the clip's `(hash, time)` rows, each two
-/// little-endian `u32`s; the answer is the candidates as JSON.
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "extractors are taken by value"
-)]
-async fn search(
-    State(app): State<Arc<App>>,
-    params: Result<UrlQuery<Params>, QueryRejection>,
-    headers: HeaderMap,
+/// A 503 that tells the caller to try again, here or on another node.
+fn unavailable(message: &'static str) -> Response {
+    let mut response = error(StatusCode::SERVICE_UNAVAILABLE, message);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    response
+}
+
+/// Any path that is not a route, the unversioned ones of earlier releases
+/// among them.
+async fn no_such_path() -> Response {
+    error(StatusCode::NOT_FOUND, "no such path")
+}
+
+async fn wrong_method() -> Response {
+    error(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "the path does not take this method",
+    )
+}
+
+/// A search request that passed every check made before the queue.
+struct Accepted {
     body: Bytes,
-) -> Response {
-    let arrived = Instant::now();
-    let bad = |message: String| {
-        app.metrics.count(Outcome::BadRequest);
-        error(StatusCode::BAD_REQUEST, message)
-    };
-    let params = match params {
-        Ok(UrlQuery(params)) => params,
-        Err(e) => return bad(e.body_text()),
-    };
+    /// How long it may take from its arrival.
+    budget: Duration,
+    /// The preset it names, or the default, with the options the request
+    /// sets itself.
+    preset: Preset,
+}
+
+/// Check what a search request says. The error is the status and message
+/// of the first thing wrong with it.
+fn accept(
+    app: &App,
+    params: Result<UrlQuery<Params>, QueryRejection>,
+    headers: &HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Accepted, (StatusCode, String)> {
+    let UrlQuery(params) = params.map_err(|e| (StatusCode::BAD_REQUEST, e.body_text()))?;
+    let body = body.map_err(|e| match e.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => (
+            e.status(),
+            format!("the body is over {} bytes", app.config.max_body),
+        ),
+        status => (status, e.body_text()),
+    })?;
     if !body.len().is_multiple_of(8) {
-        return bad(format!(
-            "the body is (hash, time) pairs of little-endian u32s, 8 bytes each, not {} bytes",
-            body.len()
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "the body is (hash, time) pairs of little-endian u32s, 8 bytes each, not {} bytes",
+                body.len()
+            ),
         ));
     }
     let budget = match headers.get("x-deadline-ms") {
         None => app.config.deadline,
         Some(value) => match value.to_str().ok().and_then(|v| v.parse().ok()) {
             Some(ms) => Duration::from_millis(ms).min(app.config.deadline),
-            None => return bad("x-deadline-ms is a count of milliseconds".into()),
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "x-deadline-ms is a count of milliseconds".into(),
+                ));
+            }
         },
     };
-    if !app.ready.load(Relaxed) {
-        app.metrics.count(Outcome::Rejected);
-        return error(StatusCode::SERVICE_UNAVAILABLE, "not ready");
-    }
-    let config = &app.config;
-    let mut options = SearchOptions::default();
-    options.max_votes = config.max_votes;
-    let rows = body.len() / 8;
-    options.min_total_votes = params
-        .floor
-        .unwrap_or_else(|| vote_floor(rows, config.floor_base, config.floor_density))
-        .max(config.min_floor);
-    if let Some(fanout) = params.fanout {
-        options.fanout = (fanout > 0).then_some(fanout);
-    }
-    if let Some(tolerance) = params.offset_tolerance {
-        options.offset_tolerance = tolerance;
-    }
-    if let Some(bins) = params.min_noise_bins {
-        options.min_noise_bins = bins;
-    }
-    let max_times = match params.max_times {
-        Some(0) => None,
-        Some(n) => Some(n),
-        None => config.max_times,
+    let presets = &app.config.presets;
+    let mut preset = match params.preset.as_deref() {
+        None => *presets.default_preset().1,
+        Some(name) => match presets.get(name) {
+            Some((_, preset)) => *preset,
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "unknown preset {name:?} (the presets are {})",
+                        presets.names().collect::<Vec<_>>().join(", ")
+                    ),
+                ));
+            }
+        },
     };
-    let deadline = arrived + budget;
-    let (reply, answer) = oneshot::channel();
-    let job = Job {
+    preset.apply(&params.settings());
+    Ok(Accepted {
         body,
-        max_times,
-        options,
-        deadline,
-        reply,
-    };
-    if !app.pool.submit(job) {
-        app.metrics.count(Outcome::Rejected);
-        let mut response = error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "every search thread is busy",
-        );
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
-        return response;
-    }
-    let answer = tokio::time::timeout_at(deadline.into(), answer).await;
-    let (outcome, response) = match answer {
-        Ok(Ok(Answer::Done {
-            candidates,
-            generation,
-            version,
-        })) => {
+        budget,
+        preset,
+    })
+}
+
+/// How a search that was queued ended, and the answer to give.
+fn answered(answer: Result<Result<Answer, RecvError>, Elapsed>) -> (Outcome, Response) {
+    match answer {
+        Ok(Ok(Answer::Done { candidates, loaded })) => {
             let found = Found {
-                generation,
-                version,
-                candidates: candidates.iter().map(Hit::from).collect(),
+                lsn: None,
+                generation: loaded.generation,
+                version: loaded.version,
+                candidates: Candidates {
+                    candidates: &candidates,
+                    keys: &loaded.keys,
+                },
             };
             (Outcome::Ok, Json(found).into_response())
         }
@@ -209,10 +268,119 @@ async fn search(
             Outcome::Panicked,
             error(StatusCode::INTERNAL_SERVER_ERROR, "the search failed"),
         ),
+    }
+}
+
+/// `POST /v1/search`: the body is the clip's `(hash, time)` rows, each two
+/// little-endian `u32`s; the answer is the candidates as JSON.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "extractors are taken by value"
+)]
+async fn search(
+    State(app): State<Arc<App>>,
+    params: Result<UrlQuery<Params>, QueryRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let arrived = Instant::now();
+    let Accepted {
+        body,
+        budget,
+        preset,
+    } = match accept(&app, params, &headers, body) {
+        Ok(accepted) => accepted,
+        Err((status, message)) => {
+            app.metrics.count(Outcome::BadRequest);
+            return error(status, message);
+        }
     };
+    if !app.ready.load(Relaxed) {
+        app.metrics.count(Outcome::Rejected);
+        return unavailable("not ready");
+    }
+    let config = &app.config;
+    let options = preset.options(body.len() / 8, config.min_floor, config.max_votes);
+    let deadline = arrived + budget;
+    let (reply, answer) = oneshot::channel();
+    let job = Job {
+        body,
+        max_times: preset.max_times,
+        options,
+        deadline,
+        reply,
+    };
+    if !app.pool.submit(job) {
+        app.metrics.count(Outcome::Rejected);
+        return unavailable("every search thread is busy");
+    }
+    let (outcome, response) = answered(tokio::time::timeout_at(deadline.into(), answer).await);
     app.metrics.count(outcome);
     app.metrics.request.observe(arrived.elapsed());
     response
+}
+
+#[derive(Serialize)]
+struct Reference {
+    key: Uuid,
+    /// The key has a live reference. A removed key is still known, at the
+    /// version of its removal.
+    live: bool,
+    /// The latest version of the key: of its reference, or of its removal.
+    version: u64,
+    /// Rows the catalog holds for it; `null` unless it is live.
+    rows: Option<u32>,
+    /// The log position the node had applied: `null` until there is a log.
+    lsn: Option<u64>,
+}
+
+/// `GET /v1/refs/{key}`: whether the key has a live reference in the
+/// catalog served, its version and its rows.
+async fn reference(State(app): State<Arc<App>>, Path(key): Path<String>) -> Response {
+    let key = match key.parse::<Uuid>() {
+        Ok(key) => key,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    if !app.ready.load(Relaxed) {
+        return unavailable("not ready");
+    }
+    let loaded = app.current.load_full();
+    let Some(version) = loaded.keys.version(&key.0) else {
+        let message = if loaded.keys.known() == 0 {
+            "the catalog served has no keys"
+        } else {
+            "no such key"
+        };
+        return error(StatusCode::NOT_FOUND, message);
+    };
+    let rows = match loaded.keys.id(&key.0) {
+        None => None,
+        Some(id) => match rows_of(&loaded, id).await {
+            Some(rows) => Some(rows),
+            None => return error(StatusCode::INTERNAL_SERVER_ERROR, "the count failed"),
+        },
+    };
+    Json(Reference {
+        key,
+        live: rows.is_some(),
+        version,
+        rows,
+        lsn: None,
+    })
+    .into_response()
+}
+
+/// The rows of reference `id`. The first call after a load counts every
+/// reference's, which takes a pass over the catalog: that runs on a thread
+/// of its own, not an async one.
+async fn rows_of(loaded: &Arc<Loaded>, id: u32) -> Option<u32> {
+    if loaded.rows_counted() {
+        return Some(loaded.rows_of(id));
+    }
+    let counting = loaded.clone();
+    tokio::task::spawn_blocking(move || counting.rows_of(id))
+        .await
+        .ok()
 }
 
 /// `GET /healthz`: the process answers.

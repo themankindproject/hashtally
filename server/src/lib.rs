@@ -2,8 +2,11 @@
 //!
 //! One process serves one catalog, a directory or a snapshot, over HTTP:
 //!
-//! - `POST /search`: the body is a clip's `(hash, time)` rows as
-//!   little-endian `u32` pairs; the answer is the candidates as JSON.
+//! - `POST /v1/search`: the body is a clip's `(hash, time)` rows as
+//!   little-endian `u32` pairs; the answer is the candidates, named by key,
+//!   as JSON. `?preset=` picks a named set of search options from the
+//!   configuration, and single options in the query string override it.
+//! - `GET /v1/refs/{key}`: whether a key is live, its version and its rows.
 //! - `GET /healthz`, `GET /readyz`, `GET /status`, `GET /metrics`.
 //!
 //! Searches run on a fixed set of threads, each with its own
@@ -24,9 +27,12 @@ mod config;
 mod http;
 mod metrics;
 mod pool;
+mod preset;
 mod source;
+mod uuid;
 
 pub use config::{Config, Source, USAGE};
+pub use preset::{DEFAULT_PRESET, Floor, Preset, Presets};
 
 use metrics::Metrics;
 use pool::Pool;
@@ -57,17 +63,19 @@ impl Node {
     /// another), start the search threads and the reload task. Fails when
     /// there is no catalog to serve. Must run inside a Tokio runtime.
     pub async fn start(config: Config) -> Result<Self, String> {
-        let (source, verify) = (config.source.clone(), config.verify);
-        let loaded = tokio::task::spawn_blocking(move || source::first(&source, verify))
+        let (source, verify, keyless) =
+            (config.source.clone(), config.verify, config.allow_keyless);
+        let loaded = tokio::task::spawn_blocking(move || source::first(&source, verify, keyless))
             .await
             .map_err(|e| e.to_string())??;
         eprintln!(
-            "hashtally-server: loaded version 1 (generation {}): {} postings, {} references",
+            "hashtally-server: loaded version 1 (generation {}): {} postings, {} references, {} keys",
             loaded
                 .generation
                 .map_or_else(|| "-".to_owned(), |g| g.to_string()),
             loaded.catalog.posting_count(),
             loaded.catalog.live_count(),
+            loaded.keys.len(),
         );
         let current = Arc::new(ArcSwap::from_pointee(loaded));
         let metrics = Arc::new(Metrics::default());
@@ -82,6 +90,7 @@ impl Node {
         let reloader = Arc::new(Reloader {
             source: config.source.clone(),
             verify: config.verify,
+            allow_keyless: config.allow_keyless,
             current: current.clone(),
             metrics: metrics.clone(),
             failed: Mutex::new(None),

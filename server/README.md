@@ -10,7 +10,8 @@ own `Scratch`. On a laptop over loopback it adds about 60 µs to a search
 at the median (`examples/overhead.rs`, below).
 
 It only reads. Additions and removals go through the writer's
-`CatalogStore`; this server picks up each `save`.
+`CatalogStore`; this server picks up each `save`. Callers name references
+by key: use `CatalogStore::upsert`.
 
 ## Running
 
@@ -30,56 +31,157 @@ target/release/hashtally-server --snapshot /data/catalog.afc
 |---|---|---|
 | `--search-threads` | one per core | threads that run searches |
 | `--queue` | 8 per thread | searches that may wait; past that, 503 at once |
+| `--config` | none | a TOML file of options and presets (below) |
 | `--deadline-ms` | 1000 | longest a search may take, arrival to answer |
 | `--min-floor` | 2 | lowest vote floor any search runs with |
 | `--max-votes` | 2^26 | per-search memory cap (`SearchOptions::max_votes`) |
 | `--poll-ms` | 2000 | how often the source is checked for a new catalog |
 | `--drain-ms` | 0 | after SIGTERM, how long to keep answering while `/readyz` says no |
 | `--verify` | off | run every check of a load instead of the trusted load |
+| `--allow-keyless` | off | serve references that have no key, with `"key": null` |
 
-## API
+## Configuration file
 
-### `POST /search`
+`--config FILE` reads a TOML file. Every option of the command line can be
+set in it, under its name with underscores, and a flag overrides the file
+(a flag that switches something on, such as `--verify`, cannot switch off
+what the file switched on; `--dir` or `--snapshot` on the command line
+replaces the file's whole source). The file also defines the presets.
 
-The body is the clip's rows: `(hash, time)` pairs, each two little-endian
-`u32`s, 8 bytes a row. The query string may set:
+The whole file is validated at start. An unknown key, a value of the wrong
+type, a preset that contradicts itself (every problem found in the presets is
+listed) or a `default_preset` that is not defined stops the server before it
+listens.
 
-| Parameter | Default | |
+```toml
+# Server options: the flags' names with underscores. All optional.
+dir            = "/data/catalog"
+listen         = "0.0.0.0:8080"
+search_threads = 8
+deadline_ms    = 1000
+min_floor      = 2
+
+# The preset of a search that names none ("default" if omitted).
+default_preset = "strict"
+
+# A preset is a named set of search options; an option it does not name
+# keeps the built-in value.
+[presets.strict]
+min_total_votes = 24       # a fixed floor on total votes ...
+min_best_votes  = 16
+
+[presets.loose]
+floor_base    = 16         # ... or one proportional to the query's rows:
+floor_density = 0.02       # vote_floor(rows, floor_base, floor_density)
+fanout        = 0          # 0: no limit
+max_times     = 0          # 0: keep every time of a query hash
+```
+
+| Preset key | Built-in | |
 |---|---|---|
-| `floor` | `vote_floor(rows, 16, 0.02)` | `min_total_votes`, raised to `--min-floor` |
-| `max_times` | 64 | times kept per query hash; 0 keeps all |
+| `min_total_votes` | | a fixed floor on total votes (`SearchOptions::min_total_votes`); excludes the next two |
+| `floor_base`, `floor_density` | 16, 0.02 | the floor is `vote_floor(rows, floor_base, floor_density)` for a query of `rows` rows |
+| `min_best_votes` | 0 | floor on the best bin (`SearchOptions::min_best_votes`) |
 | `fanout` | 64 | postings per `(hash, reference)` that vote; 0 lets all vote |
 | `offset_tolerance` | 2 | bins around the best Δ left out of the noise |
 | `min_noise_bins` | 10 | fewer noise bins report zero noise statistics |
+| `max_times` | 64 | times kept per query hash; 0 keeps all |
+
+A preset's name is 1 to 64 letters, digits, `-` or `_`. Without a file there
+is one preset, `default`, with the built-in values; a file that defines a
+preset called `default` replaces it. `--default-preset NAME` overrides the
+file's `default_preset`. Whatever a preset or a request asks for, a floor
+under `min_floor` is raised to it, and `max_votes` caps every search: they
+protect the server, so they are not part of a preset.
+
+## API
+
+Everything is under `/v1`. Changes inside it are additive; the unversioned
+`POST /search` of earlier releases is gone. Errors, from any path, have the
+body `{"error": "..."}`.
+
+### `POST /v1/search`
+
+The body is the clip's rows: `(hash, time)` pairs, each two little-endian
+`u32`s, 8 bytes a row. The query string may set `preset`, which picks a named
+set of options from the configuration (the default preset without it), and
+single options, which replace the preset's. An unknown parameter or preset is
+a 400.
+
+| Parameter | |
+|---|---|
+| `preset` | the preset to start from |
+| `min_total_votes` | a fixed floor on total votes, raised to `--min-floor` |
+| `min_best_votes` | floor on the best bin |
+| `fanout` | postings per `(hash, reference)` that vote; 0 lets all vote |
+| `offset_tolerance` | bins around the best Δ left out of the noise |
+| `min_noise_bins` | fewer noise bins report zero noise statistics |
+| `max_times` | times kept per query hash; 0 keeps all |
 
 An `x-deadline-ms` header can shorten the deadline, never extend it.
 
 ```json
 {
+  "lsn": null,
   "generation": 7,
   "version": 3,
   "candidates": [
-    {"reference": 42, "total_votes": 812, "delta": 1200, "votes": 655,
+    {"key": "0f8fad5b-d9cb-469f-a165-70867728950e", "reference": 42,
+     "total_votes": 812, "delta": 1200, "votes": 655,
      "first_time": 3, "last_time": 2980, "noise_bins": 41,
      "noise_mean": 3.1, "noise_std_dev": 1.4, "noise_max": 9}
   ]
 }
 ```
 
-`reference` is the catalog's own id. `generation` is the manifest
-generation searched (`null` for a snapshot); `version` counts the loads
-since the server started.
+`key` names the reference: the UUID (lowercase, hyphenated) it was added
+with. `reference` is the catalog's own id for it, which callers need not
+use. `lsn` is the log position the node had applied; there is no log yet, so
+it is `null`. `generation` is the manifest generation searched (`null` for a
+snapshot); `version` counts the loads since the server started.
 
 | Status | When |
 |---|---|
 | 200 | candidates, possibly none |
-| 400 | a body that is not whole pairs, an unknown parameter, a bad header |
+| 400 | a body that is not whole pairs, an unknown parameter or preset, a value that does not parse, a bad header |
 | 413 | a body over `--max-body` |
 | 422 | the search refused: too many votes, or a vote total overflowed |
-| 503 | not ready (starting or draining), or the queue is full (`retry-after: 1`) |
+| 503 | not ready (starting or draining), or the queue is full; `retry-after: 1` |
 | 504 | the deadline passed |
 
-Every error body is `{"error": "..."}`.
+A search that panics answers 500. Tokens, and with them 401 and 403, come
+in a later release.
+
+### `GET /v1/refs/{key}`
+
+Whether the catalog served has a live reference for the key, the key's
+version and the rows it holds, from the catalog as loaded:
+
+```json
+{"key": "0f8fad5b-d9cb-469f-a165-70867728950e", "live": true,
+ "version": 1765350000000, "rows": 412, "lsn": null}
+```
+
+A key that was removed is still known, at the version of its removal:
+`"live": false`, `"rows": null`. `rows` counts each `(hash, time)` row once.
+Status: 200, 400 for a key that is not a hyphenated UUID, 404 for a key the
+catalog has never had.
+
+The rows are counted for every reference at once, by one pass over the
+catalog's postings (about 5 ns a posting on a laptop, so about 10 s at 2
+billion), on the first lookup after a load, and kept at 4 bytes per
+reference id. A server that has been asked counts a catalog before it
+swaps it in, so no later lookup waits; one that never is asked never counts.
+
+### Keys
+
+A search names its candidates by the keys that references were added with
+(`CatalogStore::upsert`), saved in the catalog directory. A snapshot holds no
+keys, and a directory may hold references added without one; callers cannot
+use such a catalog, so the server refuses to serve it, and refuses a reload that
+would bring one, unless `--allow-keyless` (or `allow_keyless = true`) says to
+serve it for benchmarks. Candidates without a key then have `"key": null`,
+and every key is unknown to `GET /v1/refs/{key}`.
 
 ### Health and metrics
 
@@ -100,13 +202,22 @@ import numpy as np
 
 client = httpx.Client(base_url="http://search-node:8080", timeout=2.0)
 
-def search(rows: np.ndarray, **params) -> list[dict]:
-    """rows: an (n, 2) array of (hash, time)."""
+def search(rows: np.ndarray, preset: str = "strict", **options) -> list[dict]:
+    """rows: an (n, 2) array of (hash, time); options override the preset."""
     body = np.ascontiguousarray(rows, dtype="<u4").tobytes()
-    response = client.post("/search", content=body, params=params,
+    response = client.post("/v1/search", content=body,
+                           params={"preset": preset, **options},
                            headers={"x-deadline-ms": "500"})
     response.raise_for_status()
-    return response.json()["candidates"]
+    return response.json()["candidates"]   # each has "key", a UUID string
+
+def lookup(key: str) -> dict | None:
+    """Whether the key is live, its version and its rows; None if unknown."""
+    response = client.get(f"/v1/refs/{key}")
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    return response.json()
 ```
 
 Reuse the client so connections stay open, and send the rows as bytes:
@@ -128,6 +239,9 @@ that fails is logged and counted, and the catalog served stays.
 - Point the readiness probe at `/readyz` and the liveness probe at
   `/healthz`. Set `--drain-ms` a little longer than your load balancer
   takes to notice an unready node, so a rolling restart drops no searches.
+- Keep the options and presets in a TOML file mounted into the container
+  (`--config /etc/hashtally/server.toml`): a mistake in it stops the start
+  instead of surfacing in a search.
 - Run one process per host or container, with `--search-threads` at the
   cores it has. The async runtime (`--io-threads`, 2) only reads requests
   and writes answers.

@@ -1,17 +1,21 @@
 //! What the server adds to a search: the same queries searched in process
 //! and over HTTP, alternately, on one keep-alive connection, and requests
 //! with an empty body for the fixed cost of a round trip (parse, queue,
-//! hand-off to a search thread, JSON, loopback TCP).
+//! hand-off to a search thread, JSON, loopback TCP). The catalog is a
+//! directory whose references have keys, as a served catalog must, so
+//! every candidate is named by its UUID. Then `GET /v1/refs/{key}`: the
+//! first call counts the rows of every reference.
 //!
 //! ```bash
 //! cargo run --release --example overhead -- [refs] [postings_per_ref] [hashes] [queries] [query_rows]
 //! ```
 
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Instant;
 
-use hashtally::{Catalog, CatalogBuilder, Query, Scratch, SearchOptions, vote_floor};
+use hashtally::{Catalog, CatalogStore, Key, Query, Scratch, SearchOptions, vote_floor};
 use hashtally_server::{Config, Node, Source};
 
 struct Rng(u64);
@@ -46,15 +50,47 @@ fn percentiles(mut micros: Vec<f64>) -> String {
     )
 }
 
+/// The key of reference `r`.
+fn key_of(r: u32) -> Key {
+    let mut key = [0xB7; 16];
+    key[12..].copy_from_slice(&r.to_be_bytes());
+    key
+}
+
+/// A key as the UUID string of `/v1/refs/{key}`.
+fn uuid(key: &Key) -> String {
+    let mut hex = String::new();
+    for byte in key {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
 /// One request on a keep-alive connection; the status and the body.
 fn post(conn: &mut BufReader<TcpStream>, body: &[u8]) -> (u16, Vec<u8>) {
     let mut request = format!(
-        "POST /search HTTP/1.1\r\nhost: bench\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\n\r\n",
+        "POST /v1/search HTTP/1.1\r\nhost: bench\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\n\r\n",
         body.len()
     )
     .into_bytes();
     request.extend_from_slice(body);
     exchange(conn, &request)
+}
+
+/// `GET /v1/refs/{key}` for reference `r`.
+fn lookup(conn: &mut BufReader<TcpStream>, r: u32) -> (u16, Vec<u8>) {
+    let request = format!(
+        "GET /v1/refs/{} HTTP/1.1\r\nhost: bench\r\n\r\n",
+        uuid(&key_of(r))
+    );
+    exchange(conn, request.as_bytes())
 }
 
 /// `GET /healthz`: a round trip that never reaches a search thread.
@@ -100,16 +136,18 @@ struct Timings {
     bare: Vec<f64>,
 }
 
-/// Build the synthetic catalog and write it to `path`.
+/// Build the synthetic catalog, each reference added under its key, and
+/// save it as one segment in the directory `path`.
 fn build(path: &std::path::Path, refs: u32, per_ref: usize, hashes: u64) {
     let started = Instant::now();
-    let mut builder = CatalogBuilder::default();
+    let mut store = CatalogStore::create(path).unwrap();
     for r in 0..refs {
-        builder.add(rows(r, per_ref, hashes));
+        store
+            .upsert(key_of(r), 1 + u64::from(r), rows(r, per_ref, hashes))
+            .unwrap();
     }
-    let catalog = builder.build();
-    let mut out = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
-    catalog.write_to(&mut out).unwrap();
+    store.compact().unwrap();
+    store.save().unwrap();
     println!(
         "catalog: {refs} references x {per_ref} postings over {hashes} hashes, built in {:.1} s",
         started.elapsed().as_secs_f64()
@@ -203,6 +241,22 @@ fn server_mean(conn: &mut BufReader<TcpStream>, queries: usize) -> f64 {
     sum * 1e6 / (2 * queries) as f64
 }
 
+/// The first `GET /v1/refs/{key}` in milliseconds, and 400 more in
+/// microseconds, each checked to be a live reference with rows.
+fn lookups(conn: &mut BufReader<TcpStream>, refs: u32) -> (f64, Vec<f64>) {
+    let mut rng = Rng(0xFEED);
+    let mut one = |conn: &mut BufReader<TcpStream>| {
+        let started = Instant::now();
+        let (status, answer) = lookup(conn, rng.below(u64::from(refs)) as u32);
+        let took = started.elapsed().as_secs_f64();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&answer));
+        assert!(String::from_utf8_lossy(&answer).contains("\"live\":true"));
+        took
+    };
+    let first = one(conn) * 1e3;
+    (first, (0..400).map(|_| one(conn) * 1e6).collect())
+}
+
 fn median(values: &[f64]) -> f64 {
     let mut values = values.to_vec();
     values.sort_by(f64::total_cmp);
@@ -219,8 +273,8 @@ fn main() {
     let (queries, query_rows) = (arg(3, 400), arg(4, 750));
 
     let dir = std::env::temp_dir().join(format!("hashtally-overhead-{}", std::process::id()));
+    let path = dir.join("catalog");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("catalog.afc");
     build(&path, refs, per_ref, hashes);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -228,7 +282,10 @@ fn main() {
         .enable_all()
         .build()
         .unwrap();
-    let mut config = Config::new(Source::Snapshot(path.clone()));
+    let mut config = Config::new(Source::Dir {
+        path: path.clone(),
+        sync_from: None,
+    });
     config.search_threads = 1;
     let node = runtime.block_on(Node::start(config)).expect("a node");
     let listener = runtime
@@ -238,7 +295,7 @@ fn main() {
     let router = node.router();
     runtime.spawn(async move { axum::serve(listener, router).await });
 
-    let catalog = Catalog::map_from_trusted(&path).unwrap();
+    let catalog = Catalog::map_dir_trusted(&path).unwrap();
     catalog.warm_references();
     let samples = samples(refs, per_ref, hashes, queries, query_rows);
     let stream = TcpStream::connect(addr).unwrap();
@@ -246,6 +303,7 @@ fn main() {
     let mut conn = BufReader::new(stream);
     let timings = measure(&catalog, &mut conn, &samples);
     let server = server_mean(&mut conn, queries);
+    let (first, later) = lookups(&mut conn, refs);
     let direct_mean = timings.direct.iter().sum::<f64>() / timings.direct.len() as f64;
     let added = median(&timings.http) - median(&timings.direct);
     println!("{queries} queries of {query_rows} rows, one at a time:");
@@ -256,6 +314,10 @@ fn main() {
     println!("  HTTP adds {added:.1} us at the median");
     println!(
         "  mean search: {direct_mean:.1} us in process, {server:.1} us on a server thread (both rounds)"
+    );
+    println!(
+        "  GET /v1/refs/{{key}}: {first:.1} ms for the first (it counts the rows of every reference), then {}",
+        percentiles(later)
     );
     runtime.block_on(node.stop());
     let _ = std::fs::remove_dir_all(&dir);

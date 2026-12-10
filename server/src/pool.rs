@@ -36,8 +36,8 @@ pub(crate) struct Job {
 pub(crate) enum Answer {
     Done {
         candidates: Vec<Candidate>,
-        generation: Option<u64>,
-        version: u64,
+        /// The catalog that was searched, for the keys of the candidates.
+        loaded: Arc<Loaded>,
     },
     Failed(SearchError),
     /// The deadline passed before a thread took the search.
@@ -176,8 +176,7 @@ impl Worker {
         let answer = match searched {
             Ok(Ok(candidates)) => Answer::Done {
                 candidates,
-                generation: loaded.generation,
-                version: loaded.version,
+                loaded: loaded.clone(),
             },
             Ok(Err(e)) => Answer::Failed(e),
             Err(_) => {

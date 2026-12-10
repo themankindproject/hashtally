@@ -4,11 +4,11 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use arc_swap::ArcSwap;
-use hashtally::{Catalog, Manifest, replica};
+use hashtally::{Catalog, Keys, Manifest, MappedDir, replica};
 
 use crate::config::Source;
 use crate::metrics::Metrics;
@@ -21,6 +21,9 @@ const RETIRE: Duration = Duration::from_secs(60);
 #[derive(Debug)]
 pub(crate) struct Loaded {
     pub(crate) catalog: Catalog,
+    /// The keys saved with the catalog; empty for a snapshot, which holds
+    /// none.
+    pub(crate) keys: Keys,
     /// The generation of the directory's manifest; `None` for a snapshot.
     pub(crate) generation: Option<u64>,
     /// Loads since the server started, the first being 1.
@@ -29,6 +32,40 @@ pub(crate) struct Loaded {
     pub(crate) at: SystemTime,
     /// The watched file as it was when the load started.
     stamp: Stamp,
+    /// Rows of each reference, by id, counted when first asked for.
+    rows: OnceLock<Box<[u32]>>,
+}
+
+impl Loaded {
+    /// The rows the catalog holds for reference `id`: a reference's
+    /// `(hash, time)` rows with duplicates counted once.
+    ///
+    /// The first call after a load counts the rows of every reference, a
+    /// pass over every posting of the catalog on the calling thread; it
+    /// keeps 4 bytes per reference id. The rest are a lookup. Nothing a
+    /// search does waits for it.
+    pub(crate) fn rows_of(&self, id: u32) -> u32 {
+        let rows = self.rows.get_or_init(|| count_rows(&self.catalog));
+        rows.get(id as usize).copied().unwrap_or(0)
+    }
+
+    /// Whether the rows of every reference are counted already.
+    pub(crate) fn rows_counted(&self) -> bool {
+        self.rows.get().is_some()
+    }
+}
+
+/// The postings of each reference id of `catalog`.
+fn count_rows(catalog: &Catalog) -> Box<[u32]> {
+    let mut rows = vec![0u32; catalog.reference_count()];
+    for segment in catalog.segments() {
+        for posting in segment.postings() {
+            if let Some(count) = rows.get_mut(posting.reference as usize) {
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+    rows.into_boxed_slice()
 }
 
 /// What tells one version of the watched file from the next: a save or a
@@ -76,23 +113,33 @@ fn sync(source: &Source) -> Result<(), String> {
 
 /// Load the catalog of `source` and read its references in, so that the
 /// first searches do not wait for the disk.
-pub(crate) fn load(source: &Source, verify: bool, version: u64) -> Result<Loaded, String> {
+///
+/// A catalog some of whose live references have no key is refused unless
+/// `allow_keyless`: callers name references by key.
+pub(crate) fn load(
+    source: &Source,
+    verify: bool,
+    allow_keyless: bool,
+    version: u64,
+) -> Result<Loaded, String> {
     let file = watched(source);
     // Taken before the load: a catalog saved while this one loads makes the
     // next check load again rather than miss it.
     let stamp = stamp(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let (catalog, generation) = match source {
+    let (catalog, keys, generation) = match source {
         Source::Dir { path, .. } => {
-            let generation = Manifest::read(path)
-                .map_err(|e| format!("{}: {e}", file.display()))?
-                .generation();
-            let catalog = if verify {
-                Catalog::map_dir(path)
+            let mapped = if verify {
+                MappedDir::map(path)
             } else {
-                Catalog::map_dir_trusted(path)
+                MappedDir::map_trusted(path)
             };
-            let catalog = catalog.map_err(|e| format!("{}: {e}", path.display()))?;
-            (catalog, Some(generation))
+            let MappedDir {
+                catalog,
+                manifest,
+                keys,
+                ..
+            } = mapped.map_err(|e| format!("{}: {e}", path.display()))?;
+            (catalog, keys, Some(manifest.generation()))
         }
         Source::Snapshot(path) => {
             let catalog = if verify {
@@ -100,27 +147,38 @@ pub(crate) fn load(source: &Source, verify: bool, version: u64) -> Result<Loaded
             } else {
                 Catalog::map_from_trusted(path)
             };
-            (
-                catalog.map_err(|e| format!("{}: {e}", path.display()))?,
-                None,
-            )
+            let catalog = catalog.map_err(|e| format!("{}: {e}", path.display()))?;
+            (catalog, Keys::default(), None)
         }
     };
+    // Each key has at most one live reference, so the live references with
+    // a key are as many as the keys that have one.
+    let keyless = catalog.live_count().saturating_sub(keys.len());
+    if keyless > 0 && !allow_keyless {
+        return Err(format!(
+            "{} of {} live references have no key, and callers name references by key: \
+             add them with CatalogStore::upsert, or serve them as they are with --allow-keyless",
+            keyless,
+            catalog.live_count()
+        ));
+    }
     catalog.warm_references();
     Ok(Loaded {
         catalog,
+        keys,
         generation,
         version,
         at: SystemTime::now(),
         stamp,
+        rows: OnceLock::new(),
     })
 }
 
 /// The first catalog of a server: synced first when the directory copies
 /// another, and an error rather than a wait when there is none.
-pub(crate) fn first(source: &Source, verify: bool) -> Result<Loaded, String> {
+pub(crate) fn first(source: &Source, verify: bool, allow_keyless: bool) -> Result<Loaded, String> {
     sync(source)?;
-    load(source, verify, 1)
+    load(source, verify, allow_keyless, 1)
 }
 
 /// Looks at the source for a new catalog and swaps it in.
@@ -128,6 +186,7 @@ pub(crate) fn first(source: &Source, verify: bool) -> Result<Loaded, String> {
 pub(crate) struct Reloader {
     pub(crate) source: Source,
     pub(crate) verify: bool,
+    pub(crate) allow_keyless: bool,
     pub(crate) current: Arc<ArcSwap<Loaded>>,
     pub(crate) metrics: Arc<Metrics>,
     /// The watched file as it was at the last load that failed, so that a
@@ -157,17 +216,24 @@ impl Reloader {
         if *failed == Some(now) {
             return;
         }
-        match load(&self.source, self.verify, version) {
+        match load(&self.source, self.verify, self.allow_keyless, version) {
             Ok(loaded) => {
                 *failed = None;
                 drop(failed);
+                // A server that is asked for references' rows keeps the
+                // count ready across loads, so that no caller waits for it
+                // after one; a server that is not asked never pays for it.
+                if self.current.load().rows_counted() {
+                    loaded.rows_of(0);
+                }
                 eprintln!(
-                    "hashtally-server: loaded version {version} (generation {}): {} postings, {} references",
+                    "hashtally-server: loaded version {version} (generation {}): {} postings, {} references, {} keys",
                     loaded
                         .generation
                         .map_or_else(|| "-".to_owned(), |g| g.to_string()),
                     loaded.catalog.posting_count(),
                     loaded.catalog.live_count(),
+                    loaded.keys.len(),
                 );
                 let old = self.current.swap(Arc::new(loaded));
                 self.metrics.reloads.fetch_add(1, Relaxed);
@@ -200,5 +266,76 @@ impl Reloader {
                 Err(e) => eprintln!("hashtally-server: prune {}: {e}", path.display()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hashtally::CatalogStore;
+
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("hashtally-source-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("a fresh directory");
+        dir
+    }
+
+    fn rows(r: u32, n: u32) -> Vec<(u32, u32)> {
+        (0..n).map(|i| (r * 1_000 + i, 10 * i)).collect()
+    }
+
+    #[test]
+    fn the_rows_of_each_reference_are_counted_once_and_kept_across_reloads_that_use_them() {
+        let dir = temp_dir("rows");
+        let mut store = CatalogStore::create(&dir).expect("a store");
+        for r in 0..5u32 {
+            let mut key = [1; 16];
+            key[15] = r as u8;
+            store.upsert(key, 1, rows(r, 10 + r)).expect("an upsert");
+        }
+        // A reference with duplicate rows holds each once.
+        store
+            .upsert([9; 16], 1, [(5, 5), (5, 5), (6, 5)])
+            .expect("an upsert");
+        store.save().expect("a save");
+        let source = Source::Dir {
+            path: dir.clone(),
+            sync_from: None,
+        };
+        let first = load(&source, true, false, 1).expect("a load");
+        assert!(!first.rows_counted());
+        let counts: Vec<u32> = (0..6).map(|id| first.rows_of(id)).collect();
+        assert_eq!(counts, [10, 11, 12, 13, 14, 2]);
+        assert!(first.rows_counted());
+        assert_eq!(first.rows_of(99), 0, "an id the catalog never had");
+
+        let current = Arc::new(ArcSwap::from_pointee(first));
+        let reloader = Reloader {
+            source,
+            verify: true,
+            allow_keyless: false,
+            current: current.clone(),
+            metrics: Arc::new(Metrics::default()),
+            failed: Mutex::new(None),
+        };
+        store.upsert([9; 16], 2, rows(7, 3)).expect("an upsert");
+        store.save().expect("a save");
+        reloader.check();
+        let second = current.load_full();
+        assert_eq!(second.version, 2, "reloaded");
+        assert!(second.rows_counted(), "counted before it was swapped in");
+        assert_eq!(second.rows_of(6), 3);
+
+        // A server nobody asks does not count.
+        let untouched = load(&reloader.source, true, false, 3).expect("a load");
+        current.store(Arc::new(untouched));
+        store.upsert([8; 16], 1, rows(8, 4)).expect("an upsert");
+        store.save().expect("a save");
+        reloader.check();
+        assert!(!current.load().rows_counted());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
