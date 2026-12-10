@@ -263,32 +263,21 @@ reach a log line; the tests send one everywhere and read the stream back.
 
 ## A Python client
 
-```python
-import httpx
-import numpy as np
+[`examples/client.py`](examples/client.py) is a complete client in plain
+`httpx` and NumPy: a search with a preset and an override, a search with a
+deadline, a lookup by key, and the retry rule (on a 503 or a connection
+error, try again, on another node if there is one; not on a 504). Each step
+checks its answer, so it doubles as a smoke test of a node.
 
-client = httpx.Client(base_url="http://search-node:8080", timeout=2.0)
-
-def search(rows: np.ndarray, preset: str = "strict", **options) -> list[dict]:
-    """rows: an (n, 2) array of (hash, time); options override the preset."""
-    body = np.ascontiguousarray(rows, dtype="<u4").tobytes()
-    response = client.post("/v1/search", content=body,
-                           params={"preset": preset, **options},
-                           headers={"x-deadline-ms": "500"})
-    response.raise_for_status()
-    return response.json()["candidates"]   # each has "key", a UUID string
-
-def lookup(key: str) -> dict | None:
-    """Whether the key is live, its version and its rows; None if unknown."""
-    response = client.get(f"/v1/refs/{key}")
-    if response.status_code == 404:
-        return None
-    response.raise_for_status()
-    return response.json()
+```bash
+pip install -r examples/requirements.txt
+sh examples/run-client.sh                          # builds a small keyed catalog, starts a node, runs the client
+python examples/client.py http://search-node:8080  # against a node serving that catalog (examples/demo.toml)
 ```
 
-Reuse the client so connections stay open, and send the rows as bytes:
-JSON-encoding thousands of numbers in Python can take longer than the search.
+Reuse the client so connections stay open, and send the rows as bytes
+(`rows.astype('<u4').tobytes()`): JSON-encoding thousands of numbers in
+Python can take longer than the search. CI runs the script on Linux.
 
 ## Reloads
 

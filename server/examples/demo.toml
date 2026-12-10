@@ -1,0 +1,13 @@
+# The presets of examples/client.py, for a server started with
+# `--config examples/demo.toml`.
+default_preset = "strict"
+
+# A reference needs 24 votes in all and 16 in one bin.
+[presets.strict]
+min_total_votes = 24
+min_best_votes  = 16
+
+# A floor of 8 votes, or 1% of the query's rows if more.
+[presets.loose]
+floor_base    = 8
+floor_density = 0.01

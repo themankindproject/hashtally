@@ -177,4 +177,10 @@ jobs:
         run: |
           pip install openapi-spec-validator==0.9.0
           openapi-spec-validator openapi.json
+      # The Python examples against a node serving a small keyed catalog.
+      - name: Python examples run against a node
+        if: runner.os == 'Linux'
+        run: |
+          pip install -r examples/requirements.txt
+          sh examples/run-client.sh
       - run: cargo run --release --locked --example overhead -- 2000 300 50000 100 500
