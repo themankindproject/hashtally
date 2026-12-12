@@ -16,6 +16,10 @@
 //! the server: it builds a catalog directory offline from an export of
 //! bvrm's ClickHouse table (see [`import`]).
 //!
+//! The [`wal`] module is the write-ahead log that writes will go through
+//! and that openraft's log store will be built on; the node does not use it
+//! yet.
+//!
 //! Searches run on a fixed set of threads, each with its own
 //! [`hashtally::Scratch`], behind a bounded queue; the async runtime only
 //! reads requests and writes answers. A new catalog is loaded beside the
@@ -39,6 +43,8 @@ mod pool;
 mod preset;
 mod source;
 mod uuid;
+#[cfg(unix)]
+pub mod wal;
 
 pub use config::{Config, Source, USAGE};
 pub use http::routes;
