@@ -7,6 +7,8 @@
 //!   as JSON. `?preset=` picks a named set of search options from the
 //!   configuration, and single options in the query string override it.
 //! - `GET /v1/refs/{key}`: whether a key is live, its version and its rows.
+//! - `GET /v1/admin/digests`: the reference digests of the catalog served,
+//!   one line per live reference, sorted by key, streamed.
 //! - `GET /healthz`, `GET /readyz`, `GET /status`, `GET /metrics`.
 //!
 //! `openapi.json` describes them, and `tests/openapi.rs` holds it to what
@@ -36,6 +38,7 @@ use tokio::sync::watch;
 
 pub mod archive;
 mod config;
+mod digests;
 mod http;
 pub mod import;
 mod log;
@@ -65,6 +68,8 @@ pub(crate) struct App {
     pub(crate) metrics: Arc<Metrics>,
     /// A catalog is loaded and the server is not draining.
     pub(crate) ready: AtomicBool,
+    /// A reference-digest pass is running: there is one at a time.
+    pub(crate) digesting: AtomicBool,
 }
 
 impl App {
@@ -134,6 +139,7 @@ impl Node {
             pool,
             metrics,
             ready: AtomicBool::new(false),
+            digesting: AtomicBool::new(false),
         });
         app.set_ready(true);
         Ok(Self {

@@ -18,6 +18,7 @@ use tokio::sync::oneshot::{self, error::RecvError};
 use tokio::time::error::Elapsed;
 
 use crate::App;
+use crate::digests;
 use crate::metrics::Outcome;
 use crate::pool::{Answer, Job, Reply};
 use crate::preset::{Preset, Settings};
@@ -47,6 +48,11 @@ const ROUTES: &[Route] = &[
         method: "GET",
         path: "/v1/refs/{key}",
         mount: || get(reference),
+    },
+    Route {
+        method: "GET",
+        path: "/v1/admin/digests",
+        mount: || get(digests),
     },
     Route {
         method: "GET",
@@ -508,6 +514,56 @@ async fn rows_of(loaded: &Arc<Loaded>, id: u32) -> Option<u32> {
     tokio::task::spawn_blocking(move || counting.rows_of(id))
         .await
         .ok()
+}
+
+/// The parameters of `GET /v1/admin/digests`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DigestParams {
+    /// Threads the pass may take, 1 to [`digests::MAX_THREADS`]; 1 without it.
+    threads: Option<usize>,
+}
+
+/// `GET /v1/admin/digests`: the reference digests of the catalog as loaded,
+/// one JSON line per live keyed reference, sorted by key, streamed. The
+/// pass over the postings runs on a thread of its own, one at a time.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "extractors are taken by value"
+)]
+async fn digests(
+    State(app): State<Arc<App>>,
+    params: Result<UrlQuery<DigestParams>, QueryRejection>,
+) -> Response {
+    let UrlQuery(params) = match params {
+        Ok(params) => params,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e.body_text()),
+    };
+    let threads = params.threads.unwrap_or(1);
+    if !(1..=digests::MAX_THREADS).contains(&threads) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!("threads is 1 to {}", digests::MAX_THREADS),
+        );
+    }
+    if !app.ready.load(Relaxed) {
+        return unavailable("not ready");
+    }
+    let Some(running) = digests::Running::start(&app) else {
+        return unavailable("a digest pass is already running");
+    };
+    let loaded = app.current.load_full();
+    let mut response = Response::new(digests::stream(&app, loaded.clone(), threads, running));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/x-ndjson"),
+    );
+    headers.insert("x-catalog-version", loaded.version.into());
+    if let Some(generation) = loaded.generation {
+        headers.insert("x-catalog-generation", generation.into());
+    }
+    response
 }
 
 /// `GET /healthz`: the process answers.

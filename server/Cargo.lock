@@ -195,6 +195,7 @@ dependencies = [
  "axum",
  "bytes",
  "crc32c",
+ "futures-core",
  "hashtally",
  "http-body-util",
  "hyper",

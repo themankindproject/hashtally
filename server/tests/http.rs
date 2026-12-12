@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
-use hashtally::{Catalog, CatalogStore, Key, Manifest, Query, Scratch, SearchOptions, vote_floor};
+use hashtally::{
+    Catalog, CatalogStore, Key, Manifest, Query, ReferenceDigest, Scratch, SearchOptions,
+    vote_floor,
+};
 use hashtally_server::{Config, Log, Node, Source};
 use http_body_util::BodyExt;
 use serde_json::Value;
@@ -1076,4 +1079,256 @@ async fn no_catalog_no_node() {
         .await
         .expect_err("no manifest");
     assert!(err.contains("MANIFEST"), "{err}");
+}
+
+/// One line of the answer of `/v1/admin/digests`, read back.
+#[derive(Debug, PartialEq, Eq)]
+struct Digest {
+    key: String,
+    version: u64,
+    rows: u64,
+    checksum: u64,
+}
+
+/// The lines of an answer: each is JSON, compact, and ends in a newline.
+fn digests_of(bytes: &[u8]) -> Vec<Digest> {
+    let text = std::str::from_utf8(bytes).expect("UTF-8");
+    assert!(text.is_empty() || text.ends_with('\n'), "ends in a newline");
+    text.lines()
+        .map(|line| {
+            let json: Value = serde_json::from_str(line).expect("a line of JSON");
+            let names: Vec<&str> = json
+                .as_object()
+                .expect("an object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(names, ["checksum", "key", "rows", "version"], "{line}");
+            assert!(
+                line.starts_with(r#"{"key":""#) && !line.contains(' '),
+                "compact: {line}"
+            );
+            let number = |name: &str| json[name].as_u64().expect("a number");
+            Digest {
+                key: json["key"].as_str().expect("a string").to_owned(),
+                version: number("version"),
+                rows: number("rows"),
+                // A string, so that no reader rounds it.
+                checksum: json["checksum"]
+                    .as_str()
+                    .expect("a string")
+                    .parse()
+                    .expect("digits"),
+            }
+        })
+        .collect()
+}
+
+/// The digest of the rows of reference `r` as a pass over them would make it, with
+/// the checksum worked out here and not by the library's pass.
+fn naive_digest(r: u32) -> Digest {
+    let distinct: std::collections::BTreeSet<(u32, u32)> = rows(r).into_iter().collect();
+    Digest {
+        key: uuid(&key_of(r)),
+        version: VERSION + u64::from(r),
+        rows: distinct.len() as u64,
+        checksum: distinct.iter().fold(0u64, |sum, &(hash, time)| {
+            sum.wrapping_add(ReferenceDigest::row_checksum(hash, time))
+        }),
+    }
+}
+
+async fn digests(router: &Router, query: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let uri = format!("/v1/admin/digests{query}");
+    call_full(router, Request::get(uri).body(Body::empty()).unwrap()).await
+}
+
+/// The digests are the live references with keys, sorted by key, with the
+/// version, the distinct rows and a checksum of them; the headers name the
+/// catalog they are of, and a reload changes both.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_digests_are_the_live_keyed_references_sorted_by_key() {
+    let scratch = TempDir::new("digests");
+    let dir = scratch.0.join("catalog");
+    let mut writer = store(&dir, 12);
+    assert!(
+        writer
+            .remove_key(key_of(5), VERSION + 600)
+            .expect("a removal")
+    );
+    writer.save().expect("a save");
+    let node = Node::start(config(dir_source(&dir))).await.expect("a node");
+    let router = node.router();
+
+    let (status, headers, bytes) = digests(&router, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "application/x-ndjson");
+    let status_now = get_json(&router, "/status").await;
+    assert_eq!(headers["x-catalog-version"], "1");
+    assert_eq!(
+        headers["x-catalog-generation"].to_str().unwrap(),
+        status_now["generation"].to_string()
+    );
+    let got = digests_of(&bytes);
+    let want: Vec<Digest> = (0..12).filter(|&r| r != 5).map(naive_digest).collect();
+    assert_eq!(got, want);
+    assert!(got.windows(2).all(|w| w[0].key < w[1].key), "sorted by key");
+
+    // A reference added and saved is in the answer once the node has
+    // loaded it, and the headers say which load.
+    writer
+        .upsert(key_of(20), VERSION + 20, rows(20))
+        .expect("an upsert");
+    writer.save().expect("a save");
+    wait_for(&router, "version", 2).await;
+    let (_, headers, bytes) = digests(&router, "").await;
+    assert_eq!(headers["x-catalog-version"], "2");
+    let want: Vec<Digest> = (0..12)
+        .filter(|&r| r != 5)
+        .chain([20])
+        .map(naive_digest)
+        .collect();
+    assert_eq!(digests_of(&bytes), want);
+    node.stop().await;
+}
+
+/// Two nodes whose catalogs hold the same data by different histories answer
+/// the same bytes; a catalog with one row of one reference changed differs
+/// in that reference's line and in no other, however many threads ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_with_the_same_data_give_the_same_digests() {
+    let scratch = TempDir::new("digests-same");
+    let (a_dir, b_dir, c_dir) = (
+        scratch.0.join("a"),
+        scratch.0.join("b"),
+        scratch.0.join("c"),
+    );
+    store(&a_dir, 10);
+    // B: the references in the other order, each first at an older version
+    // with other rows, rows shuffled and repeated, merged and saved.
+    let mut b = CatalogStore::create(&b_dir).expect("a store");
+    b.set_spill_postings(0);
+    for r in (0..10).rev() {
+        b.upsert(key_of(r), 1, rows(r + 100)).expect("an upsert");
+        let mut again = rows(r);
+        again.reverse();
+        again.extend(rows(r).into_iter().take(40));
+        b.upsert(key_of(r), VERSION + u64::from(r), again)
+            .expect("an upsert");
+    }
+    b.compact().expect("a compaction");
+    b.save().expect("a save");
+    // C: as A but for one row of reference 4.
+    let mut c = CatalogStore::create(&c_dir).expect("a store");
+    c.set_spill_postings(0);
+    for r in 0..10 {
+        let mut mine = rows(r);
+        if r == 4 {
+            mine[17].1 += 1;
+        }
+        c.upsert(key_of(r), VERSION + u64::from(r), mine)
+            .expect("an upsert");
+    }
+    c.save().expect("a save");
+
+    let mut answers = Vec::new();
+    for dir in [&a_dir, &b_dir, &c_dir] {
+        let node = Node::start(config(dir_source(dir))).await.expect("a node");
+        let router = node.router();
+        let (status, _, one) = digests(&router, "").await;
+        assert_eq!(status, StatusCode::OK);
+        for threads in [2, 5, 64] {
+            let (_, _, many) = digests(&router, &format!("?threads={threads}")).await;
+            assert_eq!(many, one, "{threads} threads");
+        }
+        answers.push(one);
+        node.stop().await;
+    }
+    assert_eq!(answers[0], answers[1], "the same data, the same bytes");
+    let (a, c) = (digests_of(&answers[0]), digests_of(&answers[2]));
+    let differing: Vec<&str> = a
+        .iter()
+        .zip(&c)
+        .filter(|(a, c)| a != c)
+        .map(|(a, _)| a.key.as_str())
+        .collect();
+    assert_eq!(differing, [uuid(&key_of(4))]);
+    let (a4, c4) = (&a[4], &c[4]);
+    assert_eq!((a4.version, a4.rows), (c4.version, c4.rows));
+    assert_ne!(a4.checksum, c4.checksum);
+}
+
+/// A catalog served without keys has no digests: an empty answer, with the
+/// headers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_catalog_without_keys_has_no_digests() {
+    let scratch = TempDir::new("digests-keyless");
+    let dir = scratch.0.join("catalog");
+    keyless_store(&dir, 4);
+    let mut keyless = config(dir_source(&dir));
+    keyless.allow_keyless = true;
+    let node = Node::start(keyless).await.expect("a node");
+    let (status, headers, bytes) = digests(&node.router(), "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, b"");
+    assert_eq!(headers["x-catalog-version"], "1");
+    node.stop().await;
+}
+
+/// One pass runs at a time: a request while another pass has not finished
+/// writing is a 503, and one is taken again as soon as the caller of the
+/// first has gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_pass_runs_at_a_time() {
+    // About 130 bytes a line: far more than the chunks the answer queues.
+    const REFS: u32 = 4_000;
+    let scratch = TempDir::new("digests-one");
+    let dir = scratch.0.join("catalog");
+    let mut writer = CatalogStore::create(&dir).expect("a store");
+    for r in 0..REFS {
+        writer
+            .upsert(key_of(r), 1, [(r, 0), (r + 1, 1)])
+            .expect("an upsert");
+    }
+    writer.save().expect("a save");
+    let node = Node::start(config(dir_source(&dir))).await.expect("a node");
+    let router = node.router();
+
+    // The first answer is started and not read.
+    let first = router
+        .clone()
+        .oneshot(
+            Request::get("/v1/admin/digests")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("an answer");
+    assert_eq!(first.status(), StatusCode::OK);
+    let (status, headers, bytes) = digests(&router, "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers[header::RETRY_AFTER], "1");
+    assert_error(status, &headers, &bytes, StatusCode::SERVICE_UNAVAILABLE);
+
+    // The first caller reads a little and goes.
+    let mut body = first.into_body();
+    let frame = body.frame().await.expect("a frame").expect("no error");
+    assert!(frame.into_data().is_ok_and(|data| !data.is_empty()));
+    drop(body);
+    let until = Instant::now() + Duration::from_secs(10);
+    let bytes = loop {
+        let (status, _, bytes) = digests(&router, "").await;
+        if status == StatusCode::OK {
+            break bytes;
+        }
+        assert!(
+            Instant::now() < until,
+            "the pass is released when its caller goes"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let got = digests_of(&bytes);
+    assert_eq!(got.len(), REFS as usize);
+    assert!(got.windows(2).all(|w| w[0].key < w[1].key));
+    node.stop().await;
 }

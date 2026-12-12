@@ -462,6 +462,24 @@ fn scenarios() -> Vec<Scenario> {
         scenario(lookup("nope"), 400, vec![]),
         scenario(lookup(&unknown), 404, vec![]),
         scenario(lookup(LIVE_KEY).draining(), 503, vec![]),
+        scenario(get("/v1/admin/digests"), 200, vec![]),
+        scenario(get("/v1/admin/digests").on(Which::Keyless), 200, vec![]),
+        scenario(
+            get("/v1/admin/digests").with(Place::Query, "threads", "x"),
+            400,
+            vec![],
+        ),
+        scenario(
+            get("/v1/admin/digests").with(Place::Query, "threads", "0"),
+            400,
+            vec![],
+        ),
+        scenario(
+            get("/v1/admin/digests").with(Place::Query, "nope", "1"),
+            400,
+            vec![],
+        ),
+        scenario(get("/v1/admin/digests").draining(), 503, vec![]),
         scenario(get("/healthz"), 200, vec![]),
         scenario(get("/readyz"), 200, vec![]),
         scenario(get("/readyz").draining(), 503, vec![]),
@@ -731,7 +749,12 @@ impl<'a> Check<'a> {
                         .all(|c| c == '-' || c.is_ascii_digit() || ('a'..='f').contains(&c))
             }
             (Some("int64"), Value::Number(n)) => n.as_i64().is_some(),
-            (Some("double"), Value::Number(_)) | (Some("uuid" | "int64" | "double"), _) => true,
+            // The decimal digits of a u64, with no sign and no leading zero.
+            (Some("uint64"), Value::String(text)) => {
+                text.parse::<u64>().is_ok_and(|n| n.to_string() == *text)
+            }
+            (Some("double"), Value::Number(_))
+            | (Some("uuid" | "int64" | "double" | "uint64"), _) => true,
             _ => {
                 self.fail(format!(
                     "{at}: the checker does not know the format {format}"
@@ -845,6 +868,22 @@ impl<'a> Check<'a> {
                 self.fail(format!(
                     "{who} {status}: the content type {kind:?} is not in the document"
                 ));
+            }
+            // A line of JSON each, the schema describing one line.
+            (Some("application/x-ndjson"), Some(_), Some(media)) => {
+                let at = format!("{who} {status} body");
+                let text = String::from_utf8_lossy(&seen.body);
+                if !text.is_empty() && !text.ends_with('\n') {
+                    self.fail(format!("{at}: the last line does not end in a newline"));
+                }
+                for (i, line) in text.lines().enumerate() {
+                    match serde_json::from_str::<Value>(line) {
+                        Ok(value) => {
+                            self.validate(&media["schema"], &value, &format!("{at} line {i}"));
+                        }
+                        Err(e) => self.fail(format!("{at} line {i}: not JSON: {e}")),
+                    }
+                }
             }
             (Some(kind), Some(_), Some(media)) => {
                 let at = format!("{who} {status} body");
@@ -1434,6 +1473,7 @@ fn parameter(doc: &mut Value, name: &str) -> Value {
 fn drifts() -> Vec<Drift> {
     const SEARCH: &str = "/paths/~1v1~1search/post";
     const REF: &str = "/paths/~1v1~1refs~1{key}/get";
+    const DIGESTS: &str = "/paths/~1v1~1admin~1digests/get";
     let none = json!({"operationId": "x", "responses": {"204": {"description": "x"}}});
     vec![
         drift(
@@ -1634,6 +1674,53 @@ fn drifts() -> Vec<Drift> {
                 preset.unwrap().as_object_mut().unwrap().remove("example");
             },
         ),
+        drift("a digest field of another type", "checksum", |d| {
+            d["components"]["schemas"]["Digest"]["properties"]["checksum"] =
+                json!({"type": "integer"});
+        }),
+        drift("a checksum of another format", "is not a \"uuid\"", |d| {
+            d["components"]["schemas"]["Digest"]["properties"]["checksum"]["format"] =
+                json!("uuid");
+        }),
+        drift(
+            "a digest field not listed",
+            "the field rows is not in the document",
+            |d| {
+                remove(d, "/components/schemas/Digest/properties", "rows");
+                let required = at(d, "/components/schemas/Digest/required");
+                required.as_array_mut().unwrap().retain(|n| n != "rows");
+            },
+        ),
+        drift(
+            "a header of the digests not listed",
+            "the header x-catalog-version is not in the document",
+            |d| {
+                remove(
+                    d,
+                    &format!("{DIGESTS}/responses/200/headers"),
+                    "x-catalog-version",
+                );
+            },
+        ),
+        drift(
+            "a bound of the digests that is too wide",
+            "threads=100 is in its range",
+            |d| {
+                *at(d, &format!("{DIGESTS}/parameters/0/schema/maximum")) = json!(100);
+            },
+        ),
+        drift(
+            "a media type of the digests that differs",
+            "the content type",
+            |d| {
+                let content = at(d, &format!("{DIGESTS}/responses/200/content"));
+                let media = content
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("application/x-ndjson");
+                content["application/json"] = media.unwrap();
+            },
+        ),
         drift("a body that is not the one served", "is not \"OK\"", |d| {
             d["paths"]["/healthz"]["get"]["responses"]["200"]["content"]["text/plain; charset=utf-8"]
                 ["schema"]["const"] = json!("OK");
@@ -1664,4 +1751,28 @@ async fn a_drifted_document_is_caught() {
         "drift not reported:\n{}",
         missed.join("\n")
     );
+}
+
+/// The `uint64` format of the document is the decimal digits of a `u64`:
+/// what a digest line's checksum is held to.
+#[test]
+fn the_uint64_format_is_the_digits_of_a_u64() {
+    let doc = committed();
+    let schema = json!({"type": "string", "format": "uint64"});
+    for (text, ok) in [
+        ("0", true),
+        ("10174444404140520337", true),
+        ("18446744073709551615", true),
+        ("18446744073709551616", false),
+        ("-1", false),
+        ("+1", false),
+        ("007", false),
+        ("", false),
+        ("0x10", false),
+        (" 1", false),
+    ] {
+        let mut check = Check::new(&doc);
+        check.validate(&schema, &json!(text), "checksum");
+        assert_eq!(check.errors.is_empty(), ok, "{text:?}: {:?}", check.errors);
+    }
 }

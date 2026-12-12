@@ -11,7 +11,9 @@ at the median (`examples/overhead.rs`, below).
 
 It only reads. Additions and removals go through the writer's
 `CatalogStore`; this server picks up each `save`. Callers name references
-by key: use `CatalogStore::upsert`.
+by key: use `CatalogStore::upsert`. Beside searches it streams the
+catalog's reference digests (`GET /v1/admin/digests`), which prove that two
+copies hold the same data.
 
 ## Running
 
@@ -173,6 +175,63 @@ catalog's postings (about 5 ns a posting on a laptop, so about 10 s at 2
 billion), on the first lookup after a load, and kept at 4 bytes per
 reference id. A server that has been asked counts a catalog before it
 swaps it in, so no later lookup waits; one that never is asked never counts.
+
+### `GET /v1/admin/digests`
+
+The reference digests of the catalog as loaded: one line of JSON for every
+live reference that has a key, sorted by key (its bytes, which is the order
+of the UUID strings), streamed as `application/x-ndjson`:
+
+```json
+{"key":"0f8fad5b-d9cb-469f-a165-70867728950e","version":1765350000000,"rows":412,"checksum":"10174444404140520337"}
+```
+
+`rows` counts each `(hash, time)` row once, and `checksum` is the sum, modulo
+2^64, of the XXH64 (seed 0) of each of those rows as eight bytes (the hash and
+the time as little-endian `u32`s), written as a string of decimal digits
+because a JSON number loses digits above 2^53 in many readers and a checksum
+read wrong can read as equal. Two nodes that hold the same data answer the
+same bytes, whatever their segments, merges or the order the rows came in, and
+a row that differs changes its reference's line and no other: a restored node
+is held against a follower with `cmp` or `diff` of two answers, and a store
+against the system it was loaded from by a query on that system (ClickHouse's
+`xxHash64` of the row as a `UInt64`, summed: the library's
+[usage guide](../docs/USAGE.md) writes it out, and a run against ClickHouse 25.8
+agreed line for line). A key that was removed, and a reference without a key,
+have no line.
+
+`x-catalog-version` (the loads since the server started) and
+`x-catalog-generation` (the manifest generation; absent for a snapshot) say
+which catalog the lines are of. `?threads=N` (1 to 64, 1 without it) is the
+most threads the pass may take: the lines do not depend on it, and each thread
+sums 16 bytes per reference id of its own, so leave the searches their cores
+unless the node is idle (a restore under test, say).
+
+The pass over the postings makes every digest before the first line is written;
+it runs on a thread of its own, one at a time (a request meanwhile is a 503
+with `retry-after: 1`), and takes time proportional to the catalog's postings:
+on a laptop with other jobs running about 45 ns a posting on one thread with
+the real catalog's 481,316 references (so about 90 s at 2 billion), 20 ns on
+four and 14 ns on eight (the library's `CHANGELOG` has the measurements;
+`cargo run --release --example overhead` prints the pass beside the first
+`GET /v1/refs/{key}`, which counts rows in one pass of its own: on one thread
+the digests took about 1.6 times as long). The lines are then written in chunks of 64 KiB, four of them
+queued, so the answer is never held whole: the memory is the sums and the ids
+of the references (20 bytes each) and under 400 KiB of chunks, and a caller
+that reads slowly only slows the pass down. A caller that stops reading for a minute ends the
+pass, which logs `stalled`; one that goes during the pass over the postings
+does not cancel it, and the next request is refused until the sums are made. An answer that fails halfway ends the body as an
+error, never as an answer that looks complete.
+
+| Status | When |
+|---|---|
+| 200 | the digests, none for a catalog with no keyed reference |
+| 400 | `threads` is not an integer from 1 to 64, or another parameter |
+| 503 | not ready, or a pass is already running; `retry-after: 1` |
+
+It is an admin path: access control comes with the tokens, in a later
+release, and until then it is open like the others, so keep it off any
+network the callers of searches share with strangers.
 
 ### Keys
 
@@ -424,6 +483,7 @@ and `event`, then the fields of the event:
 | `reload_failed` | error | a new catalog could not be loaded; the one served stays | `kept_version`, `error` |
 | `sync_failed` / `sync_recovered` | error / info | the first failed `--sync-from` sync, and the first good one after it | `error` |
 | `pruned` / `prune_failed` | info / error | a replica removed files no manifest names | `files`; `path`, `error` |
+| `digests` | info / warn / error | a digest pass ended: `complete`, or warn when its caller went (`client_gone`) or stopped reading (`stalled`), error when it `panicked` | `references`, `threads`, `sum_ms` (the pass over the postings), `total_ms` (with the writing), `outcome` |
 | `search_panicked` | error | a search thread panicked; the thread carries on | as `slow_search` |
 | `failed` | error | the server could not start, or stopped serving | `error` |
 

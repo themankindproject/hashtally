@@ -4,7 +4,9 @@
 //! hand-off to a search thread, JSON, loopback TCP). The catalog is a
 //! directory whose references have keys, as a served catalog must, so
 //! every candidate is named by its UUID. Then `GET /v1/refs/{key}`: the
-//! first call counts the rows of every reference.
+//! first call counts the rows of every reference. Last, `GET
+//! /v1/admin/digests` read to its end: the time to its first line (the
+//! pass over the postings) and to its last, on one thread and on four.
 //!
 //! ```bash
 //! cargo run --release --example overhead -- [refs] [postings_per_ref] [hashes] [queries] [query_rows]
@@ -257,6 +259,59 @@ fn lookups(conn: &mut BufReader<TcpStream>, refs: u32) -> (f64, Vec<f64>) {
     (first, (0..400).map(|_| one(conn) * 1e6).collect())
 }
 
+/// What reading `GET /v1/admin/digests` to its end took.
+struct Digests {
+    /// Milliseconds to the first chunk: the pass over the postings.
+    first: f64,
+    /// Milliseconds to the end of the body.
+    whole: f64,
+    lines: usize,
+    bytes: usize,
+}
+
+/// `GET /v1/admin/digests?threads=N`, a chunked body, read to its end.
+fn digests(conn: &mut BufReader<TcpStream>, threads: usize) -> Digests {
+    let started = Instant::now();
+    let request =
+        format!("GET /v1/admin/digests?threads={threads} HTTP/1.1\r\nhost: bench\r\n\r\n");
+    conn.get_mut()
+        .write_all(request.as_bytes())
+        .expect("a write");
+    let mut line = String::new();
+    conn.read_line(&mut line).expect("a status line");
+    assert_eq!(&line[9..12], "200", "{line}");
+    loop {
+        line.clear();
+        conn.read_line(&mut line).expect("a header");
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let (mut first, mut lines, mut bytes) = (None, 0, 0);
+    loop {
+        line.clear();
+        conn.read_line(&mut line).expect("a chunk size");
+        let size = usize::from_str_radix(line.trim(), 16).expect("a chunk size");
+        if size == 0 {
+            conn.read_line(&mut line).expect("the end of the body");
+            break;
+        }
+        first.get_or_insert_with(|| started.elapsed());
+        let mut chunk = vec![0; size + 2];
+        conn.read_exact(&mut chunk).expect("a chunk");
+        lines += String::from_utf8_lossy(&chunk[..size])
+            .matches('\n')
+            .count();
+        bytes += size;
+    }
+    Digests {
+        first: first.map_or(0.0, |t| t.as_secs_f64() * 1e3),
+        whole: started.elapsed().as_secs_f64() * 1e3,
+        lines,
+        bytes,
+    }
+}
+
 fn median(values: &[f64]) -> f64 {
     let mut values = values.to_vec();
     values.sort_by(f64::total_cmp);
@@ -321,6 +376,20 @@ fn main() {
         "  GET /v1/refs/{{key}}: {first:.1} ms for the first (it counts the rows of every reference), then {}",
         percentiles(later)
     );
+    // The first pass warms the pages of the catalog; the rest are timed.
+    digests(&mut conn, 1);
+    for threads in [1, 4] {
+        let d = digests(&mut conn, threads);
+        assert_eq!(d.lines, refs as usize, "a line for every reference");
+        println!(
+            "  GET /v1/admin/digests?threads={threads}: first line after {:.1} ms (the pass over {} postings), the last after {:.1} ms; {} lines, {} bytes",
+            d.first,
+            u64::from(refs) * per_ref as u64,
+            d.whole,
+            d.lines,
+            d.bytes
+        );
+    }
     runtime.block_on(node.stop());
     let _ = std::fs::remove_dir_all(&dir);
 }

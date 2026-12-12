@@ -447,6 +447,25 @@ async fn no_token_value_reaches_a_log_line() {
         let request = with_token(Request::get(uri)).body(Body::empty()).unwrap();
         assert_eq!(call(&router, request).await.0, want);
     }
+    // The digests: in the headers, in the parameters, and a pass that runs.
+    for (uri, want) in [
+        (
+            format!("/v1/admin/digests?threads={TOKEN}"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            format!("/v1/admin/digests?{TOKEN}=1"),
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/v1/admin/digests".to_owned(), StatusCode::OK),
+    ] {
+        let request = with_token(Request::get(uri)).body(Body::empty()).unwrap();
+        assert_eq!(call(&router, request).await.0, want);
+    }
+    until("the line of the digest pass", async || {
+        log.lines().iter().any(|l| l["event"] == "digests")
+    })
+    .await;
     node.stop().await;
 
     let text = log.text();
@@ -685,4 +704,47 @@ fn a_failed_start_is_an_error_line() {
             .contains("unknown argument --bogus")
     );
     assert_eq!(output.stdout.len(), 0, "nothing on the standard output");
+}
+
+/// A digest pass is one line, when it has written its last chunk: the
+/// references, the threads, the time the sums took and the whole pass, and
+/// how it ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_digest_pass_is_logged_when_it_ends() {
+    let scratch = TempDir::new("digests");
+    let dir = scratch.0.join("catalog");
+    drop(store(&dir, 7));
+    let log = Captured::default();
+    let node = Node::start(config(dir_source(&dir), &log))
+        .await
+        .expect("a node");
+    let router = node.router();
+    let request = Request::get("/v1/admin/digests?threads=3")
+        .body(Body::empty())
+        .unwrap();
+    let (status, bytes) = call(&router, request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(String::from_utf8_lossy(&bytes).lines().count(), 7);
+    until("the line of the digest pass", async || {
+        log.lines().iter().any(|l| l["event"] == "digests")
+    })
+    .await;
+    node.stop().await;
+
+    let lines = log.lines();
+    let ended: Vec<&Value> = lines.iter().filter(|l| l["event"] == "digests").collect();
+    assert_eq!(ended.len(), 1);
+    let line = ended[0];
+    assert_eq!(line["level"], "info");
+    assert_eq!(line["references"], 7);
+    assert_eq!(line["threads"], 3);
+    assert_eq!(line["outcome"], "complete");
+    assert!(
+        line["sum_ms"].is_u64() && line["total_ms"].is_u64(),
+        "{line}"
+    );
+    assert!(
+        events(&lines).iter().position(|e| *e == "digests")
+            < events(&lines).iter().position(|e| *e == "stopped")
+    );
 }

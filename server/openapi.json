@@ -4,7 +4,7 @@
     "title": "hashtally search node",
     "version": "0.1.0",
     "summary": "Search a hashtally catalog by the rows of a clip.",
-    "description": "A node serves one catalog and answers searches: the body is the `(hash, time)` rows of a clip, the answer the references it matches, named by key.\n\nThis document describes what a node serves today: searches, key lookups, health and metrics. It is written by hand and held to the server by `tests/openapi.rs`, which sends every route a request for every status code, parameter and header it lists and compares what comes back with what is written here. A path, method, parameter, header, status code or body that the server and this file disagree about fails that test, and so CI. `info.version` is the version of the server it was checked against.\n\nEverything is under `/v1`, and changes inside it are additive: a new path, a new optional parameter or a new field in an answer. A breaking change gets `/v2`, served beside `/v1` for one release. Paths the service will add (writes, batches, administration) are listed here when a node serves them.\n\nEvery error, from any path, has the body `{\"error\": \"...\"}`. A path that is not listed answers 404 and a listed path with a method it does not take answers 405, both with that body. Tokens, and with them 401 and 403, come in a later release.\n\nOn a 503 or a connection error, retry, here or on another node; every operation here only reads, so any retry is safe. Do not retry a 504: the search was too slow for its deadline.",
+    "description": "A node serves one catalog and answers searches: the body is the `(hash, time)` rows of a clip, the answer the references it matches, named by key.\n\nThis document describes what a node serves today: searches, key lookups, the reference digests, health and metrics. It is written by hand and held to the server by `tests/openapi.rs`, which sends every route a request for every status code, parameter and header it lists and compares what comes back with what is written here. A path, method, parameter, header, status code or body that the server and this file disagree about fails that test, and so CI. `info.version` is the version of the server it was checked against.\n\nEverything is under `/v1`, and changes inside it are additive: a new path, a new optional parameter or a new field in an answer. A breaking change gets `/v2`, served beside `/v1` for one release. Paths the service will add (writes, batches, administration) are listed here when a node serves them.\n\nEvery error, from any path, has the body `{\"error\": \"...\"}`. A path that is not listed answers 404 and a listed path with a method it does not take answers 405, both with that body. Tokens, and with them 401 and 403, come in a later release.\n\nOn a 503 or a connection error, retry, here or on another node; every operation here only reads, so any retry is safe. Do not retry a 504: the search was too slow for its deadline.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -250,6 +250,76 @@
           },
           "500": {
             "$ref": "#/components/responses/Failed"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/admin/digests": {
+      "get": {
+        "operationId": "getDigests",
+        "summary": "The reference digests of the catalog served",
+        "description": "One line for every live reference that has a key, sorted by key (the bytes of the keys, which is the order of their UUID strings), each the reference's key, version, row count and a checksum of its rows. Two nodes that hold the same data answer the same lines whatever their segments, merges or the order the rows came in, and a row that differs changes its reference's line: a restored node is held against a follower by comparing these, and a store against the system it was loaded from.\n\nThe checksum is the sum, modulo 2^64, of the XXH64 (seed 0) of each of the reference's distinct `(hash, time)` rows taken as eight bytes, the hash and then the time, each a little-endian `u32`. ClickHouse gives it as `sum(xxHash64(bitOr(toUInt64(hash), bitShiftLeft(toUInt64(t_anchor), 32))))` over the distinct rows of a reference; the library's usage guide has the whole query.\n\nThe pass over the postings makes every digest before the first line is written, which takes time proportional to the catalog (about a minute at 2 billion postings on one thread) and holds 16 bytes per reference id for each thread; one pass runs at a time, and a request that arrives during one is answered 503. The lines are then streamed in chunks, so the answer is never held whole. A caller that stops reading for a minute ends the pass; one that goes during the pass over the postings does not cancel it. The answer is the catalog as loaded when the request arrived; the headers say which. A reference that has no key, and a removed key, has no line.",
+        "parameters": [
+          {
+            "name": "threads",
+            "in": "query",
+            "required": false,
+            "description": "The most threads the pass may take, 1 to 64, among them the one that runs it (at most the node's cores, and one for a small catalog). 1 without it, so that searches keep their cores; the lines do not depend on it.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 64
+            },
+            "example": 2
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The digests, a JSON object to a line, each line ending in a newline; no line for a catalog with no keyed reference.",
+            "headers": {
+              "x-catalog-version": {
+                "description": "Loads since the node started: which catalog the lines are of.",
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "x-catalog-generation": {
+                "description": "The manifest generation of that catalog; absent for a snapshot.",
+                "required": false,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/Digest"
+                },
+                "example": {
+                  "key": "0f8fad5b-d9cb-469f-a165-70867728950e",
+                  "version": 1765350000000,
+                  "rows": 412,
+                  "checksum": "10174444404140520337"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A parameter that is not an integer from 1 to 64, or one that is not listed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -532,6 +602,33 @@
           }
         }
       },
+      "Digest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The digest of one reference, a line of the digests.",
+        "required": [
+          "key",
+          "version",
+          "rows",
+          "checksum"
+        ],
+        "properties": {
+          "key": {
+            "$ref": "#/components/schemas/Key"
+          },
+          "version": {
+            "$ref": "#/components/schemas/U64"
+          },
+          "rows": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "checksum": {
+            "type": "string",
+            "format": "uint64",
+            "description": "The checksum of the reference's rows as the decimal digits of an unsigned 64-bit integer, with no leading zero: a string, since a JSON number loses digits above 2^53 in many readers and a checksum read wrong can read as equal."
+          }
+        }
+      },
       "Status": {
         "type": "object",
         "additionalProperties": false,
@@ -614,7 +711,7 @@
         }
       },
       "Unavailable": {
-        "description": "The node is not ready (starting or draining) or, for a search, every search thread is busy and the queue is full. Try again, here or on another node.",
+        "description": "The node is not ready (starting or draining) or, for a search, every search thread is busy and the queue is full or, for the digests, a pass is already running. Try again, here or on another node.",
         "headers": {
           "Retry-After": {
             "$ref": "#/components/headers/RetryAfter"
