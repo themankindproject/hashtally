@@ -487,6 +487,180 @@ that fails is logged and counted, and the catalog served stays.
   library's [sizing notes](../docs/SCALING.md#sizing-a-shard)) plus a
   scratch per search thread.
 
+## Archive
+
+`hashtally_server::archive` is where the service keeps what must outlive its
+disks: the shipped log, the archived checkpoints and the manifests that
+name them. It stores *objects*, whole files under string keys, behind the
+trait `Archive`, with two backends that pass the same tests: `S3Archive`
+(a bucket, in us-east-1 in production) and `DirArchive` (a directory, for
+tests and for adopters without S3). `AnyArchive` is either, chosen at start.
+Nothing reads the archive yet: the archiver, the archived checkpoints, the
+collector and restore build on it.
+
+| Method | |
+|---|---|
+| `put(key, path)` | store a file under a key, replacing what is there |
+| `get(key, path)` | write an object to a file, whole or not at all; returns its size |
+| `list(prefix, start_after)` | the objects whose key starts with `prefix` (and sorts after `start_after`), in key order, with size and modified time |
+| `delete(key)` | remove an object; one that is not there is not an error |
+| `head(key)` | the object's size and time, or `None`: the existence check |
+| `put_if_absent(key, path)` | put only if no object has the key, atomically |
+
+The first four are the ticket's. The others are what the tickets after it
+need: `head` is how an incremental checkpoint finds the segment files the
+archive lacks (one small request each, whatever their size) and how a
+collector reads an object's age; `put_if_absent` is a write that exactly one
+of two racing writers wins, for a manifest or a position that must have one
+author, which a list followed by a put cannot give; `start_after` is how
+restore and a new leader resume the log after a position without listing what
+lies before it; `modified` lets a collector leave an upload in flight alone.
+Left out, as nothing needs them yet: a batch delete (S3's takes 1,000 keys a
+request; the collector can add it), ranged reads and resumable downloads
+(restore may want parallel ranged ones).
+
+**Every backend promises:** an object is whole or absent to a reader (S3's PUT
+and completed multipart upload are atomic; the directory writes a temporary
+file, syncs it, renames it into place and syncs the directory, and `get` does
+the same for its file); files travel in chunks, never through memory; listing
+is by string prefix, in byte order; deleting what is absent succeeds.
+A key is 1 to 512 bytes of `A-Z a-z 0-9 - _ . = :` in parts separated by `/`;
+no part is empty or starts with a dot. The directory maps keys to paths, so a
+key cannot also be the start of another's path (`a` and `a/b`): it reports
+`Error::Conflict`, and S3 does not check, so lay keys out without it.
+
+### The S3 backend
+
+```rust
+let mut config = S3Config::new("my-hashtally-archive");   // us-east-1, AWS
+config.prefix = "prod".into();                             // keys live under prod/
+let archive = S3Archive::new(config)?;
+```
+
+| `S3Config` field | Default | |
+|---|---|---|
+| `bucket` | | 3 to 63 lower-case letters, digits, hyphens (no dots) |
+| `region` | `us-east-1` | what requests are signed for |
+| `endpoint` | AWS | an S3-compatible server's URL, with the bucket in the path |
+| `prefix` | none | every key is stored under it, to share a bucket |
+| `credentials` | the chain | explicit keys, for tests |
+| `part_size` | 32 MiB | the part size, and the size above which an upload is multipart |
+| `parallel_parts` | 4 | parts of one upload in flight |
+| `retries` | 4 | resends of a request that failed in a way that can pass |
+
+On AWS the bucket is in the host (`BUCKET.s3.REGION.amazonaws.com`, over HTTPS
+with the bundled root certificates), the layout AWS asks for new buckets.
+
+**Credentials** come from, in order: the environment (`AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`), the shared credentials file
+(`~/.aws/credentials`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_PROFILE`; keys only),
+and the instance role from the instance metadata service (IMDSv2 only, no
+fall back to v1), fetched again five minutes before they expire. Not
+supported: web identity, ECS task roles, SSO, assume-role profiles,
+`credential_process`. A container on EC2 reaches the metadata service only if
+the instance's hop limit is 2 (or the container uses host networking); set
+`HttpPutResponseHopLimit` in the Terraform launch template. The role needs
+`s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload` on
+the objects and `s3:ListBucket` on the bucket (without it S3 answers a
+missing key with 403, and `head` reports an error instead of `None`).
+
+**Uploads and downloads.** A file of up to one part is one `PUT`; a larger one
+is a multipart upload (parts of 32 MiB, or larger for a file that would need
+more than 10,000), with four parts in flight, each read from the file as the
+socket takes it. A failed upload sends `AbortMultipartUpload`; one whose
+future is dropped cannot, and the bucket's lifecycle rule that aborts
+incomplete uploads (the spec has it) collects it. A download streams to a
+temporary file beside the destination, is synced and renamed. A request is
+signed with Signature Version 4, the payload unsigned (`UNSIGNED-PAYLOAD`) so
+that a file streams without a pass to hash it. A request that failed in a
+way that can pass (a reset, a timeout, 408, 409, 429, 500, 502, 503, 504, an
+`ExpiredToken`) is sent again up to `retries` times after 0.1 to 5 seconds,
+doubling and jittered; a 403 or a 404 is not. A download that breaks
+off starts over from the first byte. `put_if_absent` is a conditional write
+(`If-None-Match: *`, on the `PUT` or on the completing request of a multipart
+upload): AWS S3 enforces it since August 2024, a server that does not
+enforce it makes it a plain `put`. For a large object S3 can only say that it
+exists after the bytes are sent, so check `head` first when it probably does.
+
+With versioning on, as in the spec, `delete` leaves a delete marker, and the
+object is gone to every call here. The Terraform ticket's lifecycle rules
+should expire delete markers whose versions are all gone
+(`ExpiredObjectDeleteMarker`) as well as noncurrent versions.
+
+### Choosing the dependencies
+
+The owner wants speed, memory and compile time small, and TLS is the part of
+an S3 client that costs: the server has none, so every option brings a TLS
+stack. Built cold, on this laptop, with the server's release profile (fat LTO,
+one codegen unit), five jobs, an example that puts, lists, gets and deletes
+one object added to the server (the server alone, 69 crates, is the
+baseline). The laptop was shared with other builds (load average 13 to 23),
+so read the times as ratios:
+
+| | crates | release build | debug build | stripped binary |
+|---|---|---|---|---|
+| the server alone | 69 | 72 s | 26 s | 1.96 MB |
+| **hyper + rustls + ring, SigV4 written here** | 92 | 106 s | 34 s | 3.61 MB |
+| + [rusty-s3](https://crates.io/crates/rusty-s3) 0.12 (signing and XML) | 146 | 119 s | 53 s | 4.26 MB |
+| [object_store](https://crates.io/crates/object_store) 0.14, `aws` | 193 | 317 s | 199 s | 8.36 MB |
+| aws-sdk-s3 + aws-config (defaults) | 270 | 827 s | 341 s | 13.27 MB |
+
+The first row is what is used. The AWS SDK is the official one and has the
+whole credentials chain, but it is 13 minutes and 11 MB for six requests.
+`object_store` has both a local and an S3 backend behind one trait, but it is
+four times the release build, buffers each part of an upload in memory (5 MiB
+chunks), has no shared-credentials-file provider, and syncs its local files
+only when asked (`with_fsync`, off by default). rusty-s3 is small and
+sans-IO, but its `url` (with IDNA and ICU data), `jiff` and XML crates add
+54 crates and 0.65 MB for what is here a few hundred lines. The
+remaining 23 crates over the server are the TLS stack (rustls, ring,
+webpki-roots, hyper-rustls) that every option needs. Written here, and
+tested against Amazon's published signature examples and two S3-compatible
+servers: SigV4 for S3 (about 100 lines, 13.5 µs a request on a loaded
+laptop, against milliseconds of network), the dozen XML elements S3 answers
+with, the date formats, and the credentials chain.
+
+### Tests
+
+`cargo test` runs the directory half of `tests/archive.rs` and the scripted-server
+tests of `tests/archive_s3_wire.rs` (retries, signing, the order of a
+multipart upload and the abort after a failed part). The S3 half of
+`tests/archive.rs` needs a server to talk to and skips, printing `SKIPPED`,
+without `HASHTALLY_TEST_S3_ENDPOINT`. No test touches real AWS: an endpoint
+that names `amazonaws.com` is refused.
+
+```bash
+eval "$(sh tests/s3-local.sh start)"     # VersityGW in Docker; exports the settings
+cargo test --locked --test archive
+sh tests/s3-local.sh stop
+```
+
+`HASHTALLY_TEST_S3_ENDPOINT` (`http://127.0.0.1:9000`),
+`HASHTALLY_TEST_S3_ACCESS_KEY` and `_SECRET_KEY` (default `minioadmin`) and
+`HASHTALLY_TEST_S3_BUCKET` (default `hashtally-test`, which must exist) point
+it at another server; `HASHTALLY_REQUIRE_S3=1` makes a missing endpoint fail,
+which CI can set once it starts one. MinIO's community edition no longer
+publishes images, so none was available here; the suite passes on VersityGW
+(the script's) and on RustFS. CI does not start one yet.
+
+`cargo run --release --example archive_throughput -- dir|s3 MIB` puts and gets
+a file and prints the time and the process's peak memory. On this laptop,
+against VersityGW on loopback with the files on tmpfs (so the disk, which was
+busy, is out of it; plain HTTP, so TLS is not measured):
+
+| | put | get | peak memory over idle (5.4 MiB) |
+|---|---|---|---|
+| directory, 512 MiB | 2.3 GiB/s | 2.3 GiB/s | 0 |
+| S3, 64 MiB to 512 MiB, 32 MiB parts, 4 in flight | 0.2 to 0.6 GiB/s | 0.4 to 1.3 GiB/s | 3 to 8 MiB at every size (arenas capped); 7 to 23 MiB with glibc's defaults |
+
+Memory does not grow with the size of the object (8.4, 13.0 and 11.9 MiB
+peaks at 64, 256 and 512 MiB with the allocator's arenas capped by
+`MALLOC_ARENA_MAX=2`; 12.5 to 28.1 MiB with the defaults, whose spread is the
+allocator's, not the file's): a part in flight holds at most a megabyte of
+the file. The rates are the loopback's and the machine's, and move by a factor
+of two between runs. On the disk, a 256 MiB file took 30 to 60 s either way
+while `dd conv=fsync` ran at 5.8 MB/s: the laptop's NVMe was the limit.
+
 ## Measuring what it adds
 
 ```bash
