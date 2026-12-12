@@ -512,6 +512,129 @@ a small catalog (`-- 2000 300 50000 100 500`), the whole round trip adds
 is threads waking from idle. The laptop's timings move by tens of percent
 with its temperature.
 
+## Write-ahead log
+
+`hashtally_server::wal` is the log that writes will go through and that
+openraft's log store will be built on: every write is durable here before it
+is answered. The node does not use it yet. Unix only.
+
+A log is a directory of segment files named by the index of their first
+record (`00000000000000000001.wal`) and a purge record (`purged`). A segment
+is closed once the next batch would pass 64 MiB; nothing is preallocated.
+Integers are little-endian.
+
+| | Layout | Bytes |
+|---|---|---|
+| segment header | magic `HTWL`, format `u16`, 2 zero bytes, first index `u64`, CRC-32C `u32` | 20 |
+| record | CRC-32C `u32`, payload length `u32`, term `u64`, leader node id `u64`, index `u64`, tag `u8`, payload | 33 + payload |
+| purge record | term `u64`, node id `u64`, index `u64`, CRC-32C `u32` | 28 |
+
+The record's checksum covers every byte after it, so a damaged length is
+caught like a damaged payload, and a record of zeros (a file a crash extended
+and never wrote) does not pass for an empty one. The term, the node id and
+the index are what openraft's log id holds. The tag is the caller's (blank,
+normal and membership entries, say) and the payload is opaque. The index is
+the log position the API answers as `lsn`.
+
+What it promises:
+
+- **Grouped syncs.** Appends are written on the calling thread, so a read sees
+  them at once, and one sync thread makes them durable: every batch written
+  since its last `fdatasync` is covered by its next. A caller is answered,
+  with the indexes its records got, only after a sync that began after they
+  were written. A call is cut into batches of at most 1 MiB; a larger record
+  is a batch of its own. Nothing is copied per record: the heads are built on
+  the stack and go to the kernel with the caller's payloads in one vectored
+  write. A call allocates once, for the channel its caller waits on.
+- **A torn tail is cut on open.** In the last segment, the first record that
+  is short, out of sequence or fails its checksum ends the log; the file is
+  cut there and synced. Whatever followed was never acknowledged. A damaged
+  record in the middle of the last segment is treated the same way, since a
+  crash can leave blocks written out of order and a torn write cannot be told
+  from rot there.
+- **A bad checksum anywhere else stops the node** (`Error::Corrupt`): in a
+  sealed segment, a segment header, the purge record, or a hole between
+  segments. A crash cannot tear a sealed segment: the segment being left is
+  synced before the next is created.
+- **A failed write or sync stops the log** (`Error::Failed`). Nothing is
+  retried: after a failed `fdatasync` the file's contents are unknown.
+- **The committed position is kept in memory only.** A copy on disk is safe
+  only if written after the sync that covers the index it names; a follower
+  is told a position is committed before its own copy of the entries is
+  durable, so a copy written ahead of the sync pointed past the end of the
+  log after a power cut and openraft refused to start (the spike's finding).
+- **A purge keeps its id** and a log may start after one: reads are clipped to
+  the first index, and `Wal::seed` makes an empty log that starts after a
+  checkpoint's log id.
+
+| Operation | |
+|---|---|
+| `Wal::open(dir, Options) -> Result<Wal, Error>` | read and check every record, cut a torn tail, start the sync thread |
+| `Wal::seed(dir, purged: LogId) -> Result<(), Error>` | an empty log whose first record is `purged.index + 1` |
+| `append(&[Record]) -> Result<Pending, Error>` | at the next index; `Pending` is a future (`.await`) or `.wait()`s on a thread, and resolves to the indexes once durable |
+| `append_at(first, &[Record]) -> Result<Pending, Error>` | at a named index, which must follow the last record (`Error::Gap`) |
+| `read(Range<u64>, max_bytes) -> Result<Vec<Entry>, Error>` | clipped to the first index; one `pread` per segment, every checksum verified, payloads are slices of one buffer |
+| `truncate_after(Option<u64>) -> Result<(), Error>` | cut an uncommitted tail, durably |
+| `purge(LogId) -> Result<(), Error>` | drop records up to and including the id, keep the id |
+| `first_index`, `last_index`, `last_id`, `purged`, `next_index` | where the log starts and ends |
+| `set_committed`, `committed` | the committed position, in memory |
+| `recovery`, `is_failed` | what open found and cut; whether a write has failed |
+
+`Options` holds the segment size (64 MiB), the batch cap (1 MiB) and an
+optional observer called after each sync with how long it took, the bytes and
+batches it covered: the hook for the sync latency metric.
+
+Costs worth knowing:
+
+- Opening reads every byte of every segment, so a restart takes time in
+  proportion to the log kept: 253 MiB were checked in 92 ms from the page
+  cache (about 3 GB/s, the checksum's speed); a cold disk reads at its own
+  pace. A segment's index is 4 bytes a record.
+- The write happens on the calling thread: 0.08 ms for 33 KiB and 0.5 ms for
+  a MiB on this laptop, so an 8 MB upsert blocks its caller a few
+  milliseconds. Callers that mind run it on a blocking thread.
+- A roll to the next segment syncs the old one under the log's lock, so reads
+  wait one sync every 64 MiB.
+- A sealed segment is opened when a read needs it, so only the last segment
+  holds a descriptor.
+
+### Measuring the log
+
+```bash
+cargo run --release --example wal_bench -- DIR [SECONDS] [RECOVERY_MIB]
+```
+
+`DIR` must be on the disk the log will live on (`/tmp` is often a RAM disk,
+where a sync costs nothing); it is filled and removed. It runs one 33 KiB
+record a call, a 1 MiB batch of 31 records a call, 8 threads sharing syncs,
+reads, and opening a log of `RECOVERY_MIB`. The single-caller phases take
+turns, round by round, with a plain `write` + `fdatasync` of the same bytes
+to a file, so that the disk's moods fall on both, and print the median of the
+rounds' medians with the range of the rounds.
+
+A laptop with a consumer NVMe, ext4, 94% full, shared with other jobs (load
+12 to 20), so the disk's own sync swings from 1 to 100 ms and more between
+rounds; the software's share is the steady part:
+
+| One caller | log | plain write + fdatasync |
+|---|---|---|
+| 33 KiB record: call until durable, median of rounds (range) | 2.57 ms (1.30 to 3.05) | 2.39 ms (1.14 to 3.00) |
+| the `fdatasync` inside it | 2.14 ms (1.20 to 2.90) | |
+| the call beyond its own `fdatasync`, p50 / p99 | 0.11 ms / 3.6 ms | |
+| 1 MiB batch of 31: call until durable | 3.03 ms (2.71 to 80.5) | 3.64 ms (2.55 to 415) |
+| the `fdatasync` inside it | 2.60 ms (2.15 to 79.8) | |
+| the call beyond its own `fdatasync`, p50 / p99 | 0.50 ms / 0.84 ms | |
+
+8 threads, one 33 KiB record a call: 827 records a second (27 MB/s), 4.3
+records per sync, call p50 4.2 ms and p99 40.8 ms, `fdatasync` p50 2.2 ms
+and p99 28.9 ms (the disk's, here; the spike's calm laptop measured 1.0 and
+1.8 ms for one record, 2.1 and 2.8 ms for a MiB, and ticket 04's AWS figure is
+0.49 and 1.15 ms). Reads from the page cache: one record 0.02 ms, 31 records
+0.35 ms. On tmpfs, where the sync is free, the software alone is 32 us for a
+33 KiB append (a plain write is 20 us), 36 us until the caller is woken, 0.49
+ms for a MiB (the plain write 0.41 ms; the difference is the checksum at
+about 12 GB/s).
+
 ## Container
 
 ```bash
