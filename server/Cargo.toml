@@ -12,7 +12,7 @@ hashtally  = { path = "..", features = ["mmap", "simd"] }
 # HTTP/1.1 on hyper and tokio, without the default tracing, form and
 # matched-path layers: the routes are four fixed paths.
 axum       = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json"] }
-tokio      = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync", "time", "macros"] }
+tokio      = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync", "time", "macros", "fs", "io-util"] }
 arc-swap   = "1"
 # The write-ahead log: its record checksum (the CPU's CRC32C instructions
 # where it has them; adds two build-time crates, rustc_version and semver)
@@ -25,10 +25,19 @@ serde_json = "1"
 # The configuration file. Only the parser and serde: no writer, no
 # preserve-order maps.
 toml       = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# The S3 archive backend, over the hyper that axum already builds: a client
+# with rustls on ring and the bundled root certificates (no OpenSSL, no
+# aws-lc, no system store), and ring's HMAC and SHA-256 for the request
+# signatures. Compared with the AWS SDK, object_store and rusty-s3 in
+# README.md.
+hyper          = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util     = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+hyper-rustls   = { version = "0.27", default-features = false, features = ["http1", "ring", "webpki-roots", "tls12"] }
+http-body-util = "0.1"
+ring           = "0.17"
 
 [dev-dependencies]
 tower          = { version = "0.5", features = ["util"] }
-http-body-util = "0.1"
 
 # Its own workspace, so the library's builds, lockfile and minimum Rust
 # version never see the server's dependencies.

@@ -34,6 +34,7 @@ use arc_swap::ArcSwap;
 use axum::Router;
 use tokio::sync::watch;
 
+pub mod archive;
 mod config;
 mod http;
 pub mod import;
