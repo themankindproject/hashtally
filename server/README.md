@@ -223,7 +223,187 @@ line to `base()`. `cargo test --test openapi` names what is missing. A
 release that changes `version` in `Cargo.toml` changes `info.version` of the
 document too.
 
+## Importing a catalog
+
+`hashtally-server import` builds a catalog directory offline from an export
+of bvrm's ClickHouse table, for the first load of a group (the service's
+specification, "Bootstrap and cutover"). It does not need a server, reads
+the export in a stream and keeps the rows of the highest `index_version` of
+each `audio_id`. The directory it makes is a complete catalog: a node
+serves it with `--dir`, and it is the checkpoint a group starts from. It
+holds every reference's key (the UUID) and version, so `GET /v1/refs/{key}`
+answers from it and writes that follow take the versions into account.
+
+```bash
+hashtally-server import --from export.rowbinary --dir /data/catalog
+```
+
+### The export
+
+The format is ClickHouse's **`RowBinaryWithNamesAndTypes`** of the table's
+four columns, in this order, ordered by `audio_id, index_version`. Export it
+with `clickhouse-client`:
+
+```bash
+clickhouse-client --query "
+  SELECT audio_id, hash, t_anchor, index_version
+  FROM <database>.<table>
+  ORDER BY audio_id, index_version
+  FORMAT RowBinaryWithNamesAndTypes" > export.rowbinary
+```
+
+or straight into the import, so that 16 GB never lands on a disk (`-` is the
+standard input):
+
+```bash
+clickhouse-client --query "..." | hashtally-server import --from - --dir /data/catalog
+```
+
+- **No `FINAL`, no `DISTINCT`.** The table is a `ReplacingMergeTree` that can
+  still hold several versions of an `audio_id`; the import keeps the highest
+  and counts the rest (`rows_superseded`), which is cheaper than asking
+  ClickHouse to merge them.
+- **The order is what the import relies on**, nothing else about it: the rows
+  of one `audio_id` come together, and within it the versions ascend. How
+  ClickHouse orders UUIDs among themselves does not matter, so any order with
+  those two properties will do, whichever is cheapest for the table. If the
+  table's sorting key does not begin with `audio_id`, the sort of 488 million
+  rows is ClickHouse's work; `SETTINGS max_bytes_before_external_sort = ...`
+  lets it spill to disk instead of stopping at its memory limit.
+- **Why the header.** The format with names and types states what the file
+  holds, so the import refuses an export of another column order or another
+  type (a `hash` of `UInt64`, a `Nullable` UUID) with a message naming the
+  column, where a headerless `RowBinary` would read as noise. The query above
+  names the columns as they are in the table; if the live table's definition
+  differs, alias them in the `SELECT`.
+
+On the wire a row is 32 bytes (488 million rows are 15.6 GB, the "about 16 GB"
+of the specification): the UUID, `hash` and `t_anchor` as little-endian
+`u32`s and `index_version` as a little-endian `u64`. ClickHouse writes a UUID
+as two little-endian `UInt64`s, so that each half of 8 bytes is backwards
+([RowBinary](https://clickhouse.com/docs/interfaces/formats/RowBinary), UUID):
+`61f0c404-5cb3-11e7-907b-a6006ad3dba0` is `E7 11 B3 5C 04 C4 F0 61 A0 DB D3 6A
+00 A6 7B 90`. The import reads it so, and a test sends exactly that example
+through the import and the HTTP API and gets that text back. The header is
+described by [RowBinaryWithNamesAndTypes](https://clickhouse.com/docs/interfaces/formats/RowBinaryWithNamesAndTypes);
+the import accepts only types written as text (the setting
+`output_format_binary_encode_types_in_binary_format` stays at its default).
+
+### What it refuses
+
+A refusal exits with code 1, writes the reason to the standard error and logs a
+`failed` line, and leaves no manifest in the directory, except for a catalog that
+fails the verifier, which stays for inspection and must not be used. Remove the
+directory and make it again after a refusal, and after an import that was killed:
+
+- a header that is not the one above, an export that ends in the middle of a
+  row, an export with no rows (a failed `clickhouse-client` leaves one);
+- an `audio_id` whose rows come again after another `audio_id`'s, and a version
+  that goes down within an `audio_id`, each named by its row and UUID: the
+  export is not in the order above;
+- an `audio_id` with more than `--max-rows` rows at one version (1,000,000, the
+  limit of a write through the API, unless raised): a reference the API could
+  not write is not imported silently;
+- a directory that already holds a catalog.
+
+### Options
+
+| Option | Default | |
+|---|---|---|
+| `--from FILE` | | the export; `-` reads the standard input |
+| `--dir DIR` | | the catalog directory to make; it must not hold a catalog |
+| `--max-rows N` | 1000000 | most rows of one `audio_id` at one version |
+| `--chunk-rows N` | 16777216 | rows sorted at a time: the build's memory, 12 bytes a row and the sorted chunk beside it |
+| `--progress-s N` | 5 | a progress line every N seconds; 0 for none |
+| `--no-verify` | off | skip the directory verifier at the end, which reads every byte of the catalog once |
+
+### What it writes
+
+The directory holds one segment, the keys and a manifest (the file names of a
+`CatalogStore`), verified by `hashtally::verify::dir` before the command
+reports success. The manifest's metadata holds what a reconciliation needs, as
+a JSON object whose `import` member is [`Summary`](src/import.rs):
+
+```json
+{"import":{"source":"clickhouse-rowbinary-with-names-and-types","rows_read":488000000,
+ "rows_superseded":1234,"references":119600,"versions_superseded":77,"max_version":1785010293000}}
+```
+
+`rows_read` is the rows of the export, `rows_superseded` those of versions a later
+one replaced, `references` the distinct `audio_id`s and `versions_superseded` the
+`(audio_id, index_version)` groups dropped. `max_version` is the highest
+`index_version` of the export: the reconciliation re-sends what ClickHouse holds
+above it, and compares each reference's version below it. Compare the counts with
+ClickHouse's own (`SELECT count(), uniqExact(audio_id), max(index_version) FROM
+<table>`, on the snapshot that was exported) before the directory is used; an
+export cut short between two rows cannot be told from a shorter one. The
+checkpoint has no log position yet: it stands before the first entry of the
+log, which does not exist until the write path does. Other members may be added
+beside `import` in the same object.
+
+The library's `CatalogStoreBuilder::upsert` does the work: the directory is the
+one `CatalogStore::upsert` makes of the same references written one by one, with
+the same ids, keys, versions and search results (a test holds the import to it).
+
+### Progress and the end
+
+Events go to the standard output as JSON lines, as the server's do:
+`import_started` (`from`, `dir`, `total_bytes`, null for a pipe),
+`import_progress` every `--progress-s` seconds while rows are read (`rows`,
+`references`, `bytes`, `total_bytes`, `percent`, `rows_per_s`, `elapsed_ms`),
+`import_read` when the last row is read (the counts of the summary), then the build
+(the chunks merged into the segment and the manifest written, which logs nothing
+until it ends), and `import_finished` with `postings` (rows once their duplicates
+are counted once), `files_verified`, `bytes_verified`, `build_ms`, `verify_ms`,
+`elapsed_ms` and `rows_per_s`.
+
+### Cost
+
+**Memory** while rows are read is one chunk: the 16.8 million rows held (12 bytes
+each) and the segment sorted from them, about 540 MB of heap however large the
+export, with one reference's rows (8 MB at the limit) and the table of the keys
+(107 bytes a key) the only other things that grow with it. **The merge that
+follows holds more, and how much depends on the data**: each merge joins up to 8
+chunk files and keeps 32 bytes for every distinct hash of each, so up to
+8 × 32 × (distinct hashes in a chunk) bytes, at most 4.3 GB with the default chunk
+if every hash is distinct. The real catalog's distinct hashes per chunk are not
+known; `--chunk-rows` lowers the merge's memory in proportion (at the price of
+more files to merge). The pages of the files being merged and written are the
+kernel's and show in the resident size without being heap. **Disk** needs, while
+the chunks are merged, about 2.6 times the finished catalog (measured), beside
+the export if it is a file.
+
+Measured on synthetic exports (`cargo run --release --example synthetic_export --
+ROWS FILE [DISTINCT_HASHES]`: references of 4,000 rows on average, one in six
+exported at an older version too, hashes drawn from `ROWS / 20` distinct values,
+which makes a catalog of about 5 bytes a posting; the real one is 4.4), on the
+8-vCPU laptop of the project, whose load average was 10 to 30 from other work
+throughout, so read the times as upper bounds:
+
+| Export | Output on | Read | Build | Verify | Total | Peak heap | Peak resident | Catalog |
+|---|---|---|---|---|---|---|---|---|
+| 50 M rows, 1.6 GB, 10,293 references (43.1 M kept) | tmpfs | 5.0 s | 3.3 s | 0.3 s | 8.6 s (5.8 M rows/s) | 535 MB | 800 MB | 232 MB |
+| the same | NVMe, 94% full | 4.3 s | 41.7 s | 0.4 s | 46 s | 552 MB | 826 MB | 232 MB |
+| 100 M rows, 3.2 GB, 20,599 references | tmpfs | 162 s (export read from the NVMe) | 4.7 s | 0.3 s | 167 s | 1.26 GB | 1.9 GB | 475 MB |
+| 200 M rows, 6.4 GB, 41,226 references (172 M kept) | NVMe | 283 s | 298 s | 1.0 s | 582 s (0.34 M rows/s) | 2.6 GB | 3.9 GB | 971 MB |
+
+The rows of the first line are the work itself: with the export in the page cache and
+the output in memory the import takes 8.6 s for 50 million rows, of which reading
+and parsing the rows is a small part (an export of 5 million rows was read, grouped and
+handed to the builder in 0.115 s, 43 M rows/s), and the rest is the library's sort of
+each chunk and the merge. The other lines show the disk: the build of the second is
+a few seconds of work and a wait of 40 to 60 s for the `fsync` of the one segment
+(55 s in a traced run; the file system flushes what other processes wrote with it),
+and the 100 M line spent its 162 s reading an export that had left the page cache
+from a disk shared with other work. At the rate of the first line 488 million rows take about 85 s; with
+the disk of the 200 M line, the 10 to 15 minutes of that line, scaling with the rows,
+is the more cautious figure. The heap of the 100 M and 200 M lines is the merge
+(5 and 10 million distinct hashes per chunk of 16.8 million rows), as above.
+
 ## Logs
+
+(The `import` command logs its own events in the same form: see Importing a
+catalog.)
 
 The server logs to its standard output, one JSON object to a line, for the
 container's log driver to ship to CloudWatch. Nothing else is written there

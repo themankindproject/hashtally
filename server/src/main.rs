@@ -2,10 +2,14 @@
 
 use std::process::ExitCode;
 
-use hashtally_server::{Config, USAGE};
+use hashtally_server::{Config, USAGE, import};
 
 fn main() -> ExitCode {
-    let config = match Config::from_args(std::env::args().skip(1)) {
+    let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|first| first == "import").is_some() {
+        return run_import(args);
+    }
+    let config = match Config::from_args(args) {
         Ok(Some(config)) => config,
         Ok(None) => {
             print!("{USAGE}");
@@ -32,5 +36,29 @@ fn main() -> ExitCode {
     match runtime.block_on(hashtally_server::run(config)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
+    }
+}
+
+/// `hashtally-server import`: a catalog directory built offline from an export.
+/// Exit code 2 for a command line it cannot read, 1 for an import that failed
+/// (also logged, as a line of JSON, with the progress and the end).
+fn run_import(args: impl Iterator<Item = String>) -> ExitCode {
+    let config = match import::Config::from_args(args) {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            print!("{}", import::USAGE);
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("hashtally-server import: {e}\n\n{}", import::USAGE);
+            return ExitCode::from(2);
+        }
+    };
+    match import::run(&config) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("hashtally-server import: {e}");
+            ExitCode::FAILURE
+        }
     }
 }

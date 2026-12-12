@@ -12,6 +12,10 @@
 //! `openapi.json` describes them, and `tests/openapi.rs` holds it to what
 //! the server does; [`routes`] lists them.
 //!
+//! `hashtally-server import` is a command of the same program, not a mode of
+//! the server: it builds a catalog directory offline from an export of
+//! bvrm's ClickHouse table (see [`import`]).
+//!
 //! Searches run on a fixed set of threads, each with its own
 //! [`hashtally::Scratch`], behind a bounded queue; the async runtime only
 //! reads requests and writes answers. A new catalog is loaded beside the
@@ -28,6 +32,7 @@ use tokio::sync::watch;
 
 mod config;
 mod http;
+pub mod import;
 mod log;
 mod metrics;
 mod pool;

@@ -298,6 +298,7 @@ fn config_flag(args: &[String]) -> Result<Option<PathBuf>, String> {
 /// The usage text.
 pub const USAGE: &str = "\
 usage: hashtally-server (--dir DIR [--sync-from SRC] | --snapshot FILE) [options]
+       hashtally-server import --from FILE --dir DIR [options]   (see import --help)
 
 Every option can also be set in the TOML file named by --config, under its name
 with underscores (poll_ms, search_threads, ...); a flag overrides the file. The
@@ -330,7 +331,7 @@ search
   --scratch-limit N     bytes of scratch a search thread keeps beyond its counters (268435456)
 ";
 
-fn parse<T: FromStr>(flag: &str, value: &str) -> Result<T, String> {
+pub(crate) fn parse<T: FromStr>(flag: &str, value: &str) -> Result<T, String> {
     value
         .parse()
         .map_err(|_| format!("{flag}: cannot read {value:?}"))

@@ -1,0 +1,2 @@
+# Words of this service's docs that are not code, beside clippy's own list.
+doc-valid-idents = ["ClickHouse", "RowBinary", "RowBinaryWithNamesAndTypes", "ReplacingMergeTree", "LEB128", ".."]
