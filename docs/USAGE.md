@@ -1492,6 +1492,17 @@ that fails or is dropped leaves nothing in the directory. A build from a
 snapshot of the source of truth records the position of that snapshot
 with `builder.metadata(...)`, which `finish` saves with the catalog.
 
+A build of keyed references calls `builder.upsert(key, version, rows)`
+where a store would, and gets the answers, ids, keys and versions that
+the same calls to `CatalogStore::upsert` give: each key ends with its
+highest version, a lower or equal one is `Upsert::Ignored` and its rows are
+not read, and a higher one replaces the reference the key had. Feeding the
+rows of one key's versions together, highest last or first, and passing only
+the highest, adds no reference that is later replaced; a replaced
+reference's rows stay in the segment, removed, until a compaction, as they
+do in a store. `finish` saves the keys with the catalog, in key files, so
+that a store opens the directory and goes on with `upsert`.
+
 ```rust
 use hashtally::{CatalogStore, StorageError};
 use std::path::Path;
@@ -1506,9 +1517,28 @@ pub fn bulk(dir: &Path, references: impl Iterator<Item = Vec<(u32, u32)>>) -> Re
 }
 ```
 
+```rust
+use hashtally::{CatalogStore, Key, StorageError};
+use std::path::Path;
+
+/// Build a keyed catalog directory from the `(key, version, rows)` of an export.
+pub fn bulk_keyed(
+    dir: &Path,
+    export: impl Iterator<Item = (Key, u64, Vec<(u32, u32)>)>,
+) -> Result<CatalogStore, StorageError> {
+    let mut builder = CatalogStore::builder(dir)?;
+    for (key, version, rows) in export {
+        builder.upsert(key, version, rows)?;
+    }
+    builder.finish()
+}
+```
+
 The heap holds one chunk while references are added, and during the
 merges the keys and directory of each file a merge joins (about 32 bytes
-per distinct hash each); neither grows with the number of postings.
+per distinct hash each); neither grows with the number of postings. The
+keys of an `upsert` build are the one thing that grows with the number of
+references: 107 bytes a key, so a million keys take about 107 MB.
 
 **One writer, one directory.** A store is the only writer of its
 directory, and the directory is the store's: `open` and `save` remove the

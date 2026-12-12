@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use super::{CatalogStore, Faults, claim_new, publish, sync_file, write_file};
 use crate::index::catalog::Part;
 use crate::index::segment::to_file::{Settings, merge_to_file};
+use crate::storage::keys::{Key, Keys, Upsert};
 use crate::storage::manifest;
 use crate::storage::snapshot::map_segment;
 use crate::{Catalog, Posting, RefCoding, Segment, StorageError};
@@ -27,8 +28,13 @@ type KeepAll = fn(u32) -> bool;
 /// Builds a catalog directory from more postings than fit in memory.
 ///
 /// Ids are assigned in call order from `0`, as [`crate::CatalogBuilder`]
-/// assigns them. Rows are collected until a chunk's worth is held; the
-/// chunk is then sorted into a segment, written to a temporary file in the
+/// assigns them. [`CatalogStoreBuilder::add`] takes a reference without a
+/// key; [`CatalogStoreBuilder::upsert`] takes one under the caller's key
+/// and version, with the semantics of [`CatalogStore::upsert`], so that a
+/// catalog built from an export of a source of truth has the keys,
+/// versions and ids that the same references written one by one would
+/// have. Rows are collected until a chunk's worth is held; the chunk is
+/// then sorted into a segment, written to a temporary file in the
 /// directory and freed, so memory peaks at one chunk however large the
 /// catalog. [`CatalogStoreBuilder::finish`] merges the chunk files
 /// eight at a time, each merge written straight to a file, until one
@@ -46,7 +52,11 @@ type KeepAll = fn(u32) -> bool;
 /// then the segment sorted from them. While chunks are merged, each merge
 /// holds the keys and the directory of every file it joins, about 32
 /// bytes per distinct hash of each, beside the pieces in flight. Neither
-/// grows with the number of postings.
+/// grows with the number of postings. What grows with the number of
+/// references is the table of their keys, which `upsert` fills: 107 bytes
+/// a key as [`Keys::heap_bytes`] counts them (a million keys take about
+/// 107 MB; measured to 4 million), and 4 bytes for each reference an upsert
+/// has replaced.
 #[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
 pub struct CatalogStoreBuilder {
     dir: PathBuf,
@@ -67,6 +77,11 @@ pub struct CatalogStoreBuilder {
     failed: bool,
     /// The directories made for the build, as a store counts them.
     made: usize,
+    /// The keys and versions of the references added with `upsert`.
+    keys: Keys,
+    /// The ids `upsert` replaced: removed from the catalog `finish`
+    /// returns, their rows still in its segment.
+    replaced: Vec<u32>,
     /// The directory's lock, handed to the store `finish` returns.
     lock: Option<std::fs::File>,
 }
@@ -77,6 +92,7 @@ impl fmt::Debug for CatalogStoreBuilder {
         f.debug_struct("CatalogStoreBuilder")
             .field("dir", &self.dir)
             .field("references", &self.next)
+            .field("keys", &self.keys.known())
             .field("rows", &self.rows.len())
             .field("chunk", &self.chunk)
             .field("chunks", &self.chunks)
@@ -110,6 +126,8 @@ impl CatalogStore {
             faults: Faults::default(),
             failed: false,
             made,
+            keys: Keys::default(),
+            replaced: Vec::new(),
             lock: Some(lock),
         })
     }
@@ -178,6 +196,58 @@ impl CatalogStoreBuilder {
         Ok(id)
     }
 
+    /// Add or replace the reference of `key`, the caller's own id for it,
+    /// at `version`, exactly as [`CatalogStore::upsert`] does, and return
+    /// what it did.
+    ///
+    /// A key the builder does not know, or knows only at an older version,
+    /// gets `rows` added as a new reference, with the next id; a reference
+    /// the key had is removed from the catalog `finish` returns. A key the
+    /// builder knows at `version` or a later one is left alone, and `rows`
+    /// is not read. So the versions of a source of truth can be fed as
+    /// they come, in any order and repeated, and the catalog holds each
+    /// key's highest version, with the ids, keys and answers that the same
+    /// calls to `CatalogStore::upsert` give.
+    ///
+    /// A replaced reference's rows are already in a chunk or among the rows
+    /// held, so they stay in the catalog's segment, removed, until a
+    /// compaction drops them, as a store's do. A caller that sees all the
+    /// versions of a key together can pass only the highest and replace
+    /// nothing.
+    ///
+    /// The keys and versions are saved with the catalog by `finish`, in
+    /// key files, as a store saves them.
+    ///
+    /// # Errors
+    ///
+    /// As [`CatalogStoreBuilder::add`].
+    ///
+    /// # Panics
+    ///
+    /// Panics once every id below `u32::MAX` has been assigned.
+    pub fn upsert(
+        &mut self,
+        key: Key,
+        version: u64,
+        rows: impl IntoIterator<Item = (u32, u32)>,
+    ) -> Result<Upsert, StorageError> {
+        self.usable()?;
+        let latest = self.keys.latest(&key);
+        if latest.is_some_and(|latest| version <= latest.version) {
+            return Ok(Upsert::Ignored);
+        }
+        let id = self.add(rows)?;
+        let old = latest.filter(|latest| latest.live).map(|latest| latest.id);
+        if let Some(old) = old {
+            self.replaced.push(old);
+        }
+        self.keys.push(id, key, version, true);
+        Ok(match old {
+            Some(old) => Upsert::Replaced { id, old },
+            None => Upsert::Added { id },
+        })
+    }
+
     /// The error of going on after a chunk was lost.
     fn usable(&self) -> Result<(), StorageError> {
         if self.failed {
@@ -231,6 +301,10 @@ impl CatalogStoreBuilder {
             }
         }
         let n = self.next as usize;
+        let mut live = alloc::vec![true; n];
+        for &id in &self.replaced {
+            live[id as usize] = false;
+        }
         let mut parts = Vec::new();
         if let Some(&file) = self.chunks.first() {
             let name = self.dir.join(manifest::segment_name(file));
@@ -243,7 +317,11 @@ impl CatalogStoreBuilder {
                 let _ = fs::remove_file(&name);
             })?;
             if let Some(ids) = ids {
+                // A segment that holds the rows of a replaced reference is
+                // stale, as one a store removed a reference from is.
+                let stale = live[ids.0 as usize..=ids.1 as usize].contains(&false);
                 parts.push(Part {
+                    stale,
                     file,
                     ..Part::new(segment, ids)
                 });
@@ -251,7 +329,7 @@ impl CatalogStoreBuilder {
         }
         let catalog = Catalog::from_files(
             parts,
-            alloc::vec![true; n],
+            live,
             self.coding,
             crate::index::catalog::Removals::default(),
         );
@@ -264,6 +342,7 @@ impl CatalogStoreBuilder {
             self.lock.take(),
         );
         store.made = self.made;
+        store.keys = core::mem::take(&mut self.keys);
         store.metadata = core::mem::take(&mut self.metadata);
         store.settings = self.settings;
         store.faults = core::mem::take(&mut self.faults);
@@ -332,7 +411,7 @@ impl Drop for CatalogStoreBuilder {
 mod tests {
     use super::*;
     use crate::storage::store::Stop;
-    use crate::{CatalogBuilder, Query, Scratch, SearchOptions};
+    use crate::{CatalogBuilder, MappedDir, Query, Scratch, SearchOptions};
     use alloc::format;
 
     use crate::util::test_util::TempDir;
@@ -541,5 +620,187 @@ mod tests {
         let mut builder = CatalogStore::builder(&dir).unwrap();
         builder.add([(1, 2)]).unwrap();
         assert_eq!(builder.finish().unwrap().catalog().posting_count(), 1);
+    }
+
+    /// A call of `upsert`: the key, the version and the rows.
+    type Call = (Key, u64, Vec<(u32, u32)>);
+
+    /// Calls of `upsert` over a dozen keys at five versions, some with no
+    /// rows: a key comes back at a newer, an equal and an older version.
+    fn upserts(rng: &mut Rng, n: usize) -> Vec<Call> {
+        (0..n)
+            .map(|_| {
+                let key = [1 + rng.below(12) as u8; 16];
+                let version = 1 + rng.below(5);
+                let rows = (0..rng.below(30))
+                    .map(|_| (rng.below(300) as u32, rng.below(200) as u32))
+                    .collect();
+                (key, version, rows)
+            })
+            .collect()
+    }
+
+    /// Everything a caller can see of two stores' catalogs: the keys and
+    /// versions, the ids and whether each is live, and the answers to
+    /// `queries`.
+    fn assert_same_keyed(got: &CatalogStore, want: &CatalogStore, queries: &[Query], what: &str) {
+        assert_eq!(got.keys(), want.keys(), "{what}: keys");
+        let (got, want) = (got.catalog(), want.catalog());
+        assert_eq!(got.reference_count(), want.reference_count(), "{what}: ids");
+        assert_eq!(got.live_count(), want.live_count(), "{what}: live");
+        for id in 0..want.reference_count() as u32 {
+            assert_eq!(got.is_live(id), want.is_live(id), "{what}: id {id} live");
+        }
+        let options = SearchOptions {
+            min_total_votes: 2,
+            ..SearchOptions::default()
+        };
+        for (i, query) in queries.iter().enumerate() {
+            let found = want.search(query, &options, &mut Scratch::new()).unwrap();
+            assert!(!found.is_empty(), "{what}: query {i} finds something");
+            let same = got.search(query, &options, &mut Scratch::new()).unwrap();
+            assert_eq!(same, found, "{what}: query {i}");
+        }
+    }
+
+    /// A builder takes the calls of `CatalogStore::upsert` and makes the
+    /// store they make: the same answers, ids, keys and versions, liveness
+    /// and search results, at every size of chunk and number of threads,
+    /// and again once it is saved, opened and compacted. A replaced
+    /// reference's rows stay in the segment, removed, as a store's do, so
+    /// that a compaction of either drops the same ones.
+    #[test]
+    fn upserts_build_what_a_store_makes() {
+        let mut rng = Rng(0x0B5E_7001);
+        let calls = upserts(&mut rng, 150);
+        let scratch = TempDir::new("keyed");
+        let mut want = CatalogStore::create(scratch.0.join("store")).unwrap();
+        let answers: Vec<Upsert> = calls
+            .iter()
+            .map(|(key, version, rows)| want.upsert(*key, *version, rows.iter().copied()).unwrap())
+            .collect();
+        let count = |is: fn(&Upsert) -> bool| answers.iter().filter(|a| is(a)).count();
+        assert!(count(|a| matches!(a, Upsert::Added { .. })) > 5);
+        assert!(count(|a| matches!(a, Upsert::Replaced { .. })) > 5);
+        assert!(count(|a| matches!(a, Upsert::Ignored)) > 5);
+        // Queries from references that are still live, with rows to find.
+        let live: Vec<&Vec<(u32, u32)>> = calls
+            .iter()
+            .zip(&answers)
+            .filter_map(|((_, _, rows), answer)| match answer {
+                Upsert::Added { id } | Upsert::Replaced { id, .. }
+                    if want.catalog().is_live(*id) && rows.len() > 5 =>
+                {
+                    Some(rows)
+                }
+                _ => None,
+            })
+            .collect();
+        let queries: Vec<Query> = live
+            .iter()
+            .step_by(live.len() / 4)
+            .map(|rows| Query::from_pairs(rows.iter().copied(), Some(64)))
+            .collect();
+        assert!(queries.len() >= 4, "{} queries", queries.len());
+        want.compact().unwrap();
+        let live_postings = want.catalog().posting_count();
+
+        for (threads, chunk) in [(1usize, 1usize), (4, 1), (1, 25), (4, usize::MAX)] {
+            let what = format!("{threads} threads, chunks of {chunk}");
+            let dir = scratch.0.join(format!("built-{threads}-{chunk}"));
+            let mut builder = CatalogStore::builder(&dir).unwrap();
+            builder.settings.threads = threads;
+            builder.chunk_postings(chunk);
+            for ((key, version, rows), answer) in calls.iter().zip(&answers) {
+                let got = builder
+                    .upsert(*key, *version, rows.iter().copied())
+                    .unwrap();
+                assert_eq!(got, *answer, "{what}: the answer");
+            }
+            let store = builder.finish().unwrap();
+            assert_same_keyed(&store, &want, &queries, &what);
+            assert!(
+                store.catalog().posting_count() > live_postings,
+                "{what}: the replaced references' rows are still there"
+            );
+            drop(store);
+
+            // Saved with its keys: a reader sees them, and a store opens them.
+            assert_eq!(
+                MappedDir::map(&dir).unwrap().keys,
+                *want.keys(),
+                "{what}: mapped"
+            );
+            let mut store = CatalogStore::open(&dir).unwrap();
+            assert_same_keyed(&store, &want, &queries, &format!("{what}, opened"));
+
+            // A compaction drops the rows of the references the calls replaced.
+            store.compact().unwrap();
+            assert_eq!(
+                store.catalog().posting_count(),
+                live_postings,
+                "{what}: compacted"
+            );
+            assert_same_keyed(&store, &want, &queries, &format!("{what}, compacted"));
+
+            // The store goes on from the keys: the version the key has is
+            // ignored, the next one replaces the reference it has.
+            let (key, _, rows) = &calls[0];
+            let latest = want.keys().version(key).unwrap();
+            let old = want.keys().id(key).unwrap();
+            let same = store.upsert(*key, latest, rows.iter().copied()).unwrap();
+            assert_eq!(same, Upsert::Ignored, "{what}");
+            let next = store
+                .upsert(*key, latest + 1, rows.iter().copied())
+                .unwrap();
+            assert!(
+                matches!(next, Upsert::Replaced { old: o, .. } if o == old),
+                "{what}"
+            );
+        }
+    }
+
+    /// References added with and without keys share one id space, and a
+    /// build that holds no key saves none.
+    #[test]
+    fn keyed_and_keyless_references_share_ids() {
+        let scratch = TempDir::new("mixed");
+        let dir = scratch.0.join("store");
+        let mut builder = CatalogStore::builder(&dir).unwrap();
+        assert_eq!(builder.add([(1, 1)]).unwrap(), 0);
+        let upsert = builder.upsert([7; 16], 3, [(2, 2)]).unwrap();
+        assert_eq!(upsert, Upsert::Added { id: 1 });
+        assert_eq!(builder.add([(3, 3)]).unwrap(), 2);
+        let upsert = builder.upsert([7; 16], 4, [(4, 4)]).unwrap();
+        assert_eq!(upsert, Upsert::Replaced { id: 3, old: 1 });
+        // Not read: the key has a later version.
+        let upsert = builder.upsert([7; 16], 2, core::iter::from_fn(|| panic!("rows read")));
+        assert_eq!(upsert.unwrap(), Upsert::Ignored);
+        let store = builder.finish().unwrap();
+        let keys = store.keys();
+        assert_eq!(
+            (keys.key(0), keys.key(1), keys.key(2)),
+            (None, Some(&[7; 16]), None)
+        );
+        assert_eq!(
+            (keys.id(&[7; 16]), keys.version(&[7; 16])),
+            (Some(3), Some(4))
+        );
+        assert_eq!(store.catalog().reference_count(), 4);
+        assert_eq!(store.catalog().live_count(), 3);
+        drop(store);
+        let opened = CatalogStore::open(&dir).unwrap();
+        assert_eq!(opened.keys().id(&[7; 16]), Some(3));
+        assert_eq!(
+            opened.keys().version_of(1),
+            Some(3),
+            "the replaced record is kept"
+        );
+
+        let dir = scratch.0.join("keyless");
+        let mut builder = CatalogStore::builder(&dir).unwrap();
+        builder.add([(1, 1)]).unwrap();
+        drop(builder.finish().unwrap());
+        assert!(CatalogStore::open(&dir).unwrap().keys().is_empty());
     }
 }

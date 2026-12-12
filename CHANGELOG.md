@@ -8,6 +8,22 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `CatalogStoreBuilder::upsert(key, version, rows)`: the bulk builder takes
+  references under the caller's key and version, with the semantics of
+  `CatalogStore::upsert` and its answer (`Upsert::Added`, `Replaced` or
+  `Ignored`; the rows of an ignored call are not read). A catalog built from
+  the same calls has the same ids, keys, versions, liveness and search
+  results as a store that was given them one by one, which a test holds it
+  to at four chunk sizes and thread counts, as built, saved, opened and
+  compacted. `finish` saves the keys in key files, so the directory opens
+  as a keyed store; a reference an upsert replaced leaves its rows in the
+  segment, removed, until a compaction, as it does in a store, and the
+  segment is marked as holding removed references so that the compaction
+  finds them. The builder keeps the keys in memory, 107 bytes a key
+  (`Keys::heap_bytes`; a million keys took 107 MB, four million 428 MB and
+  1.3 s of upserts); the rows are still bounded by the chunk. A build that
+  never calls `upsert` is unchanged.
+
 - `verify::dir`: checks a catalog directory without opening it, for one
   that is about to be installed (a checkpoint copied from a peer, a restore
   from an archive). It reads the manifest and every file it names, checks
