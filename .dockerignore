@@ -5,3 +5,9 @@
 .vscode
 *.afc
 *.afx
+# Agent worktrees and local planning notes.
+.claude
+.scratch
+# Fuzzing state.
+fuzz/corpus
+fuzz/artifacts
