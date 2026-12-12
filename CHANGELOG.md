@@ -89,6 +89,35 @@ follows [Semantic Versioning](https://semver.org/).
   three in a row. `finish_deferred` leaves the unlinking of replaced files
   and the freeing of the heap segments it wrote to a `Leftovers`, for
   another thread to clear. `examples/checkpoint.rs` measures the steps.
+- `ReferenceDigests::compute` and `ReferenceDigest`: a summary of every live
+  keyed reference (its key, version, row count and a checksum of its rows)
+  in one pass over the catalog's postings, sorted by key, to prove that two
+  copies of a catalog hold the same data: a directory restored from an
+  archive against a follower's, or a store against the system it was loaded
+  from. The checksum is the sum, modulo 2^64, of `ReferenceDigest::row_checksum`
+  over the reference's distinct `(hash, time)` rows, and a row's checksum is
+  XXH64 (seed 0) of its eight bytes, the hash and the time as little-endian
+  `u32`s. A sum does not depend on order and a row counts once, so two
+  catalogs with the same rows for a key give the same digest whatever their
+  segments, merges, reference ids, codings or the order the rows came in,
+  and a row that differs changes it (a different hash, time, or one row more
+  or less, in 150 random changes of the tests, each caught). Another system
+  reproduces the checksum from the same rows: ClickHouse's `xxHash64` of the
+  row as a `UInt64`, summed with `sum`, which ClickHouse 25.8 gave the
+  crate's digests for 300 references (some indexed twice, with duplicate
+  rows) line for line; USAGE.md writes the query out. The pass takes up to
+  `threads` threads that each sum 16 bytes per reference id (at most 256 MiB
+  in all) and the digests keep 4 bytes per live keyed reference more; the
+  digests do not depend on the number of threads. On one segment of 60
+  million postings, mapped, on a laptop with other jobs running (best of
+  several runs): 14 ns a posting with 20,000 references and 45 ns on one
+  thread, 20 on four and 14 on eight with the 481,316 references of the real
+  catalog, where the sums outgrow the cache: about 90 s, 40 s and 27 s for
+  2 billion postings on that machine. Against the pass that counts a
+  reference's rows (the first `GET /v1/refs/{key}` of the server), read in
+  the same process on 10 million postings of 20,000 references, one thread
+  took 1.6 times as long (160 ms against 124 ms, medians of 7 runs) and four
+  threads half as long (63 ms).
 
 ### Changed
 

@@ -1749,6 +1749,102 @@ on one 4.0 s (1.1 GB/s). At that rate a 9 GB directory is checked in about
 at 1 GB/s checks 9 GB in 9 s at best. `examples/verify.rs` runs it on any
 directory and prints the rate.
 
+**Reference digests.** To prove that two copies of a catalog hold the same
+data (a directory restored from an archive against a follower's, or a
+store against the system it was loaded from), compare their reference
+digests. A `ReferenceDigest` is the key of a live reference, its version, its
+number of rows and a checksum of them; `ReferenceDigests::compute` makes
+the digests of every live keyed reference in one pass over the postings,
+sorted by key:
+
+```rust
+use hashtally::{MappedDir, ReferenceDigests, max_threads};
+use std::path::Path;
+
+/// The keys whose references differ between two directories: held by one
+/// only, or by both with another version, row count or rows.
+pub fn differing(a: &Path, b: &Path) -> Result<Vec<[u8; 16]>, Box<dyn std::error::Error>> {
+    let (a, b) = (MappedDir::map(a)?, MappedDir::map(b)?);
+    let threads = max_threads();
+    let (da, db) = (
+        ReferenceDigests::compute(&a.catalog, &a.keys, threads),
+        ReferenceDigests::compute(&b.catalog, &b.keys, threads),
+    );
+    let only_in_a = da.iter().filter(|d| db.get(&d.key) != Some(*d));
+    let only_in_b = db.iter().filter(|d| da.get(&d.key).is_none());
+    Ok(only_in_a.chain(only_in_b).map(|d| d.key).collect())
+}
+```
+
+The checksum is the sum, modulo 2^64, of `ReferenceDigest::row_checksum(hash, time)`
+over the reference's *distinct* `(hash, time)` rows, and a row's checksum
+is XXH64 (seed 0) of its eight bytes: the hash and then the time, each a
+little-endian `u32`, which are the bytes of a row in a request body and the
+bytes of the `u64` `hash | time << 32`. A sum does not depend on the order
+of its terms and a row counts once (a catalog keeps a posting once), so two
+catalogs that hold the same rows for a key give the same digest whatever
+their segments, merges, reference ids, reference codings or the order the
+rows were added in; a row that differs (another hash, another time, one
+more or less) changes the checksum, except with probability 2^-64, and a
+different version or row count shows in its own field. Nothing of this
+crate's is in the definition, so another system can reproduce the checksum
+from the same rows. In ClickHouse, over a table of `(hash UInt32, t_anchor UInt32)`
+rows per reference (here `landmarks`, with a UUID `ref_key` and an
+`index_version`; use your own names), keeping the highest version of
+each reference as a load does, the digests are:
+
+```sql
+SELECT
+    toString(ref_key)  AS key,
+    index_version      AS version,
+    count()            AS rows,
+    sum(xxHash64(bitOr(toUInt64(hash), bitShiftLeft(toUInt64(t_anchor), 32)))) AS checksum
+FROM
+(
+    SELECT DISTINCT ref_key, index_version, hash, t_anchor
+    FROM landmarks
+    WHERE (ref_key, index_version) IN
+        (SELECT ref_key, max(index_version) FROM landmarks GROUP BY ref_key)
+)
+GROUP BY ref_key, index_version
+ORDER BY key
+```
+
+The pieces matter. The `DISTINCT` is there because a catalog holds each row of a
+reference once and a `ReplacingMergeTree` that has not merged can hold it
+twice, and `sum` of a `UInt64` wraps around modulo 2^64 as the crate's sum
+does. The hash is of the single `UInt64`, because `xxHash64` of an
+integer hashes its bytes as they are in memory (4 for a `UInt32`, 8 for a
+`UInt64`) and a list of several arguments is combined in a way that cannot be
+reproduced outside ClickHouse. `cityHash64` would not do: of an integer it is
+ClickHouse's own `intHash64`, not CityHash. A checksum is a number from 0 to
+2^64 − 1 (`toString` of the `UInt64` is its decimal digits; `lower(hex(…))`
+drops leading zero bytes). The same checksum in Python is
+`sum(xxhash.xxh64_intdigest(struct.pack('<II', h, t)) for h, t in set(rows)) % 2**64`.
+A reference that has no rows has a digest of 0 rows and checksum 0, which
+ClickHouse, with no rows to hold it, does not list. The query above, run
+by ClickHouse 25.8 over the rows of 300 references (a third of them
+indexed twice, duplicate rows, hashes up to `u32::MAX`), gave the lines the
+crate gave, key, version, rows and checksum, for every one.
+
+`threads` is the most threads the pass may take (at most the hardware's, the
+calling thread among them, one for a catalog of fewer than 2^20 postings);
+the digests do not depend on it. The pass reads every posting once, in
+order, and every page of a mapped catalog's files, the times included; the
+sums are 16 bytes for each reference id and thread (at most 256 MiB in
+all), and the digests keep 4 more bytes for each live keyed reference and
+read each key and version from the `Keys` they borrow. A live reference that
+has no key, and a removed key, has no digest. The cost is a posting's
+decode, a few multiplications for its row checksum and a read-modify-write
+of its reference's sum, which is a cache miss whenever the sums outgrow the
+cache. On one segment of 60 million postings, mapped, on a laptop (4 cores,
+8 threads, with other jobs running, so the best of several runs): 14 ns a
+posting for 20,000 references (320 KB of sums), 0.86 s, and with the
+481,316 references of the real catalog (7.7 MB of sums) 45 ns on one thread
+(2.7 s), 20 ns on four (1.2 s) and 14 ns on eight (0.82 s). That is about
+90 s, 40 s and 27 s for the 2 billion rows of the design size on this
+machine; the sort of 481,316 random keys adds 0.25 s.
+
 ---
 
 ## 14. Working with segments directly

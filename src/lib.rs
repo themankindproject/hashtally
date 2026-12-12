@@ -24,7 +24,9 @@
 //! - **A catalog in a directory.** With `mmap`, [`CatalogStore`] keeps
 //!   segment files and a manifest, [`Catalog::map_dir`] searches them
 //!   with the postings left in the files' pages, and [`replica::sync`]
-//!   keeps a copy of the directory up to date.
+//!   keeps a copy of the directory up to date. [`ReferenceDigests`]
+//!   summarise each keyed reference (key, version, rows, a checksum of
+//!   them), so that two copies can be compared.
 //!
 //! # Example
 //!
@@ -112,6 +114,8 @@ pub use index::posting::Posting;
 pub use index::segment::{Postings, Run, Segment};
 pub use search::query::Query;
 pub use search::{Bin, Candidate, NoiseStats, Scratch, SearchOptions, Survivor, vote_floor};
+#[cfg(feature = "mmap")]
+pub use storage::digest::{ReferenceDigest, ReferenceDigests};
 #[cfg(feature = "mmap")]
 pub use storage::keys::{Key, Keys, Upsert};
 #[cfg(feature = "mmap")]

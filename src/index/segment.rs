@@ -1185,6 +1185,39 @@ impl Segment {
         }
     }
 
+    /// Call `f(hash, reference, time)` for every posting of the runs of the
+    /// hashes `self.hashes()[keys]`, in posting order.
+    ///
+    /// The directory slots of each batch of runs are loaded while the batch
+    /// before it resolves, as a search's lookups are, and the references of
+    /// a run are decoded as a stream beside its times, with no iterator
+    /// between them and the caller.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `keys` reaches past the hashes.
+    #[cfg(feature = "mmap")]
+    #[inline]
+    pub(crate) fn for_each_posting(
+        &self,
+        keys: core::ops::Range<usize>,
+        mut f: impl FnMut(u32, u32, u32),
+    ) {
+        let hashes = &self.keys[keys];
+        let reads = self.reads();
+        let times = reads.times();
+        self.locate_each(hashes, AHEAD, |i, run| {
+            let hash = hashes[i];
+            let mut at = run.lo;
+            reads
+                .run(run.at, run.lo, run.hi - run.lo)
+                .for_each(|reference| {
+                    f(hash, reference, times.get(at));
+                    at += 1;
+                });
+        });
+    }
+
     /// Start a walk of the directory in key order: load the slots of the
     /// first batch of keys. [`Segment::touch_ahead`] keeps one batch ahead
     /// from there.
@@ -2556,5 +2589,63 @@ mod tests {
         assert_eq!(gaps.bits(), (6, 0));
         assert_eq!(gaps.refs.heap_bytes(), 1 + Packed::SLACK);
         assert!(alloc::format!("{s:?}").starts_with("Segment { postings: 1"));
+    }
+
+    /// The walk over a stretch of hashes calls back with the postings of
+    /// those hashes' runs in order, whatever the coding of the references:
+    /// the stretches of a segment together are the segment.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_walk_over_stretches_of_hashes_gives_the_postings() {
+        let mut rng = Rng(0x57_52_45_54_43_48);
+        for coding in [RefCoding::Packed, RefCoding::Gaps] {
+            let rows: Vec<Posting> = (0..6_000)
+                .map(|_| {
+                    // A few popular hashes with long runs among many with
+                    // short ones.
+                    let hash = if rng.below(8) == 0 {
+                        rng.below(5)
+                    } else {
+                        rng.below(1_500) * 7
+                    };
+                    p(hash as u32, rng.below(300) as u32, rng.below(5_000) as u32)
+                })
+                .collect();
+            let s = Segment::from_postings_coded(rows, coding);
+            let n = s.hash_count();
+            let all: Vec<Posting> = s.postings().collect();
+            let walk = |from: usize, to: usize| {
+                let mut seen = Vec::new();
+                s.for_each_posting(from..to, |h, r, t| seen.push(p(h, r, t)));
+                seen
+            };
+            assert_eq!(walk(0, n), all, "{coding:?}: the whole segment");
+            assert_eq!(walk(0, 0), Vec::<Posting>::new());
+            assert_eq!(walk(n, n), Vec::<Posting>::new());
+            let cuts = [0, 1, 2, n / 3, n / 3 + 1, n / 2, n - 1, n];
+            let mut joined = Vec::new();
+            for pair in cuts.windows(2) {
+                let stretch = walk(pair[0], pair[1]);
+                let hashes = &s.hashes()[pair[0]..pair[1]];
+                assert!(
+                    stretch
+                        .iter()
+                        .all(|x| hashes.binary_search(&x.hash).is_ok()),
+                    "{coding:?}: stretch {pair:?} holds only its hashes"
+                );
+                joined.extend(stretch);
+            }
+            assert_eq!(joined, all, "{coding:?}: the stretches together");
+        }
+        let empty = Segment::default();
+        empty.for_each_posting(0..0, |_, _, _| panic!("an empty segment has no posting"));
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    #[should_panic(expected = "range end index")]
+    fn a_walk_past_the_hashes_panics() {
+        let s = Segment::from_postings(vec![p(1, 0, 0), p(2, 0, 0)]);
+        s.for_each_posting(0..3, |_, _, _| {});
     }
 }
