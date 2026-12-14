@@ -27,7 +27,9 @@ jobs:
       # One system's failure does not cancel the others' runs.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS on pushes to main only: its runners are the slowest to start
+        # and to finish, and a pull request does not wait on them.
+        os: ${{ github.event_name == 'push' && fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') || fromJSON('["ubuntu-latest", "windows-latest"]') }}
     # The examples below run in release mode to check what they print, not
     # to time anything: fat LTO and one codegen unit would only make every
     # run compile for minutes longer.
@@ -148,7 +150,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # The service is deployed on Linux only (the Docker image).
+        os: [ubuntu-latest]
     defaults:
       run:
         working-directory: server
