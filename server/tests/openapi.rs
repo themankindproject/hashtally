@@ -609,6 +609,7 @@ fn invalid_values(schema: &Value, place: Place) -> Vec<String> {
                 values.push("0f8fad5b-d9cb-469f-a165-70867728950g".to_owned());
             }
         }
+        Some("boolean") => values.extend(["x".to_owned(), "1".to_owned()]),
         _ => {}
     }
     values

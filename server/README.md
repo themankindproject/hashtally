@@ -89,6 +89,8 @@ max_times     = 0          # 0: keep every time of a query hash
 | `offset_tolerance` | 2 | bins around the best Δ left out of the noise |
 | `min_noise_bins` | 10 | fewer noise bins report zero noise statistics |
 | `max_times` | 64 | times kept per query hash; 0 keeps all |
+| `near_bins` | none | report each candidate's `near_votes`, its votes within this many bins of its best Δ (`SearchOptions::near_bins`) |
+| `second_peak` | false | report each candidate's `second_peak` (`SearchOptions::second_peak`) |
 
 A preset's name is 1 to 64 letters, digits, `-` or `_`. Without a file there
 is one preset, `default`, with the built-in values; a file that defines a
@@ -120,6 +122,8 @@ a 400.
 | `offset_tolerance` | bins around the best Δ left out of the noise |
 | `min_noise_bins` | fewer noise bins report zero noise statistics |
 | `max_times` | times kept per query hash; 0 keeps all |
+| `near_bins` | report `near_votes` in each candidate; a request cannot turn off what its preset asks for |
+| `second_peak` | `true` or `false`: report `second_peak` in each candidate |
 
 An `x-deadline-ms` header can shorten the deadline, never extend it.
 
@@ -142,6 +146,13 @@ with. `reference` is the catalog's own id for it, which callers need not
 use. `lsn` is the log position the node had applied; there is no log yet, so
 it is `null`. `generation` is the manifest generation searched (`null` for a
 snapshot); `version` counts the loads since the server started.
+
+Asked for (`near_bins`, `second_peak`, in the query string or the preset),
+each candidate also has `near_votes`, its votes within `near_bins` bins of
+its best `delta`, and `second_peak`, its strongest bin more than
+`offset_tolerance` from the best: `{"delta": 1450, "votes": 12,
+"first_time": 40, "last_time": 2210}`, or `null` when no bin lies that far.
+Not asked for, the fields are not there and cost nothing.
 
 | Status | When |
 |---|---|

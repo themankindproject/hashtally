@@ -90,6 +90,26 @@
             "example": 64
           },
           {
+            "name": "near_bins",
+            "in": "query",
+            "required": false,
+            "description": "Report in each candidate `near_votes`, its votes within this many bins of its best `delta`, the best bin included. A request cannot turn off what its preset asks for.",
+            "schema": {
+              "$ref": "#/components/schemas/U32"
+            },
+            "example": 1
+          },
+          {
+            "name": "second_peak",
+            "in": "query",
+            "required": false,
+            "description": "Report in each candidate `second_peak`, its strongest bin more than `offset_tolerance` from its best `delta`.",
+            "schema": {
+              "type": "boolean"
+            },
+            "example": true
+          },
+          {
             "name": "x-deadline-ms",
             "in": "header",
             "required": false,
@@ -519,6 +539,39 @@
           },
           "noise_max": {
             "$ref": "#/components/schemas/U32"
+          },
+          "near_votes": {
+            "$ref": "#/components/schemas/U32",
+            "description": "Votes within `near_bins` bins of the best `delta`, the best bin included; only when `near_bins` is asked for."
+          },
+          "second_peak": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "description": "The strongest bin more than `offset_tolerance` from the best `delta` (ties to the smaller `delta`); only when `second_peak` is asked for, and null when no bin lies that far.",
+            "required": [
+              "delta",
+              "votes",
+              "first_time",
+              "last_time"
+            ],
+            "properties": {
+              "delta": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "votes": {
+                "$ref": "#/components/schemas/U32"
+              },
+              "first_time": {
+                "$ref": "#/components/schemas/U32"
+              },
+              "last_time": {
+                "$ref": "#/components/schemas/U32"
+              }
+            }
           }
         }
       },

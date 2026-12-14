@@ -734,6 +734,126 @@ async fn presets_and_overrides_choose_the_options() {
     node.stop().await;
 }
 
+/// Each candidate's reference, `near_votes` and `second_peak`, `null`
+/// for a field that is not there.
+fn extras(found: &Value) -> Vec<(u64, Value, Value)> {
+    found["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .map(|c| {
+            (
+                c["reference"].as_u64().unwrap(),
+                c["near_votes"].clone(),
+                c["second_peak"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// Whether `field` is there in each candidate.
+fn has(found: &Value, field: &str) -> Vec<bool> {
+    found["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .map(|c| c.get(field).is_some())
+        .collect()
+}
+
+/// The scoring extras come back when a preset or the query asks for them,
+/// as the catalog computes them: `near_votes`, and `second_peak` as a bin,
+/// or `null` where no bin lies far enough from the best. Not asked for,
+/// neither field is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scoring_extras_come_back_when_asked() {
+    let scratch = TempDir::new("extras");
+    let dir = scratch.0.join("catalog");
+    drop(store(&dir, 30));
+    let config = configured(
+        &scratch.0,
+        &dir,
+        "
+        [presets.loose]
+        min_total_votes = 2
+        fanout = 0
+        max_times = 0
+
+        [presets.extras]
+        min_total_votes = 2
+        fanout = 0
+        max_times = 0
+        near_bins = 1
+        second_peak = true
+        ",
+    );
+    let node = Node::start(config).await.expect("a node");
+    let router = node.router();
+    let catalog = Catalog::map_dir(&dir).expect("the catalog");
+    let pairs = clip(9);
+    let mut options = SearchOptions::default();
+    options.min_total_votes = 2;
+    options.fanout = None;
+    options.near_bins = Some(1);
+    options.second_peak = true;
+    let want: Vec<(u64, Value, Value)> = catalog
+        .search(
+            &Query::from_pairs(pairs.iter().copied(), None),
+            &options,
+            &mut Scratch::new(),
+        )
+        .expect("a search")
+        .iter()
+        .map(|c| {
+            let peak = c.second_peak.map_or(Value::Null, |bin| {
+                serde_json::json!({
+                    "delta": bin.delta,
+                    "votes": bin.votes,
+                    "first_time": bin.first_time,
+                    "last_time": bin.last_time,
+                })
+            });
+            (
+                u64::from(c.reference),
+                c.near_votes.map_or(Value::Null, Value::from),
+                peak,
+            )
+        })
+        .collect();
+    assert!(
+        want.len() > 5,
+        "a floor of two lets many references through"
+    );
+    assert!(
+        want.iter().any(|(_, _, peak)| !peak.is_null()),
+        "some candidate has a second peak"
+    );
+    for query in [
+        "?preset=extras",
+        "?preset=loose&near_bins=1&second_peak=true",
+    ] {
+        let (status, found) = search(&router, &format!("/v1/search{query}"), &pairs).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {found}");
+        assert_eq!(extras(&found), want, "{query}");
+        assert!(
+            has(&found, "second_peak").into_iter().all(|there| there),
+            "{query}: second_peak is there, a bin or null"
+        );
+    }
+    let (_, plain) = search(&router, "/v1/search?preset=loose", &pairs).await;
+    assert!(has(&plain, "near_votes").into_iter().all(|there| !there));
+    assert!(has(&plain, "second_peak").into_iter().all(|there| !there));
+    let (_, off) = search(
+        &router,
+        "/v1/search?preset=extras&second_peak=false",
+        &pairs,
+    )
+    .await;
+    assert!(has(&off, "near_votes").into_iter().all(|there| there));
+    assert!(has(&off, "second_peak").into_iter().all(|there| !there));
+    node.stop().await;
+}
+
 /// Without a file the one preset is `default`: a floor of
 /// `vote_floor(rows, 16, 0.02)`, 64 times per hash and the library's
 /// other options. `--default-preset` and the file's `default_preset` choose

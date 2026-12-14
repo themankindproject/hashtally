@@ -50,6 +50,11 @@ pub struct Preset {
     pub min_noise_bins: usize,
     /// Times kept per query hash; `None` keeps all.
     pub max_times: Option<usize>,
+    /// `SearchOptions::near_bins`: report the votes within this many bins
+    /// of each candidate's best Δ; `None` reports nothing.
+    pub near_bins: Option<u32>,
+    /// `SearchOptions::second_peak`: report each candidate's second peak.
+    pub second_peak: bool,
 }
 
 impl Default for Preset {
@@ -67,6 +72,8 @@ impl Default for Preset {
             offset_tolerance: library.offset_tolerance,
             min_noise_bins: library.min_noise_bins,
             max_times: Some(64),
+            near_bins: library.near_bins,
+            second_peak: library.second_peak,
         }
     }
 }
@@ -89,6 +96,8 @@ pub(crate) struct Settings {
     pub(crate) offset_tolerance: Option<u32>,
     pub(crate) min_noise_bins: Option<usize>,
     pub(crate) max_times: Option<usize>,
+    pub(crate) near_bins: Option<u32>,
+    pub(crate) second_peak: Option<bool>,
 }
 
 impl Preset {
@@ -146,6 +155,12 @@ impl Preset {
         if let Some(times) = settings.max_times {
             self.max_times = (times > 0).then_some(times);
         }
+        if let Some(bins) = settings.near_bins {
+            self.near_bins = Some(bins);
+        }
+        if let Some(second) = settings.second_peak {
+            self.second_peak = second;
+        }
     }
 
     /// The options of a search over a query of `rows` rows, with the
@@ -162,6 +177,8 @@ impl Preset {
         options.fanout = self.fanout;
         options.offset_tolerance = self.offset_tolerance;
         options.min_noise_bins = self.min_noise_bins;
+        options.near_bins = self.near_bins;
+        options.second_peak = self.second_peak;
         options
     }
 }

@@ -114,6 +114,10 @@ struct Params {
     min_noise_bins: Option<usize>,
     /// Times kept per query hash; 0 keeps all.
     max_times: Option<usize>,
+    /// Report each candidate's votes within this many bins of its best Δ.
+    near_bins: Option<u32>,
+    /// Report each candidate's second peak.
+    second_peak: Option<bool>,
 }
 
 impl Params {
@@ -126,6 +130,8 @@ impl Params {
             offset_tolerance: self.offset_tolerance,
             min_noise_bins: self.min_noise_bins,
             max_times: self.max_times,
+            near_bins: self.near_bins,
+            second_peak: self.second_peak,
             ..Settings::default()
         }
     }
@@ -145,13 +151,20 @@ struct Found<'a> {
 
 /// The candidates of a search, named by key as they are written.
 struct Candidates<'a> {
-    candidates: &'a [Candidate],
+    list: &'a [Candidate],
     keys: &'a Keys,
+    /// The search was asked for second peaks: each candidate says whether
+    /// it has one.
+    second_peak: bool,
 }
 
 impl Serialize for Candidates<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.candidates.iter().map(|c| Hit::new(c, self.keys)))
+        serializer.collect_seq(
+            self.list
+                .iter()
+                .map(|c| Hit::new(c, self.keys, self.second_peak)),
+        )
     }
 }
 
@@ -171,10 +184,35 @@ struct Hit {
     noise_mean: f64,
     noise_std_dev: f64,
     noise_max: u32,
+    /// Votes within `near_bins` of the best Δ; absent unless asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    near_votes: Option<u32>,
+    /// The second peak; absent unless asked for, `null` when no bin lies
+    /// more than `offset_tolerance` from the best.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    second_peak: Option<SecondPeak>,
+}
+
+/// A candidate's second peak, when asked for.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SecondPeak {
+    /// No bin lies more than `offset_tolerance` from the best: `null`.
+    Nothing,
+    Bin(Peak),
+}
+
+/// A bin other than the best: its Δ, votes and the span of its query times.
+#[derive(Serialize)]
+struct Peak {
+    delta: i64,
+    votes: u32,
+    first_time: u32,
+    last_time: u32,
 }
 
 impl Hit {
-    fn new(c: &Candidate, keys: &Keys) -> Self {
+    fn new(c: &Candidate, keys: &Keys, second_peak: bool) -> Self {
         Self {
             key: keys.key(c.reference).map(|&key| Uuid(key)),
             reference: c.reference,
@@ -187,6 +225,16 @@ impl Hit {
             noise_mean: c.noise.mean,
             noise_std_dev: c.noise.std_dev,
             noise_max: c.noise.max,
+            near_votes: c.near_votes,
+            second_peak: second_peak.then_some(match c.second_peak {
+                Some(bin) => SecondPeak::Bin(Peak {
+                    delta: bin.delta,
+                    votes: bin.votes,
+                    first_time: bin.first_time,
+                    last_time: bin.last_time,
+                }),
+                None => SecondPeak::Nothing,
+            }),
         }
     }
 }
@@ -311,7 +359,7 @@ struct Answered {
     candidates: usize,
 }
 
-fn answered(answer: Result<Result<Reply, RecvError>, Elapsed>) -> Answered {
+fn answered(answer: Result<Result<Reply, RecvError>, Elapsed>, second_peak: bool) -> Answered {
     let ended = |outcome, response| Answered {
         outcome,
         response,
@@ -328,8 +376,9 @@ fn answered(answer: Result<Result<Reply, RecvError>, Elapsed>) -> Answered {
                 generation: loaded.generation,
                 version: loaded.version,
                 candidates: Candidates {
-                    candidates: &candidates,
+                    list: &candidates,
                     keys: &loaded.keys,
+                    second_peak,
                 },
             };
             Answered {
@@ -445,7 +494,10 @@ async fn search(
         app.metrics.count(Outcome::Rejected);
         return unavailable("every search thread is busy");
     }
-    let done = answered(tokio::time::timeout_at(deadline.into(), answer).await);
+    let done = answered(
+        tokio::time::timeout_at(deadline.into(), answer).await,
+        preset.second_peak,
+    );
     let took = arrived.elapsed();
     app.metrics.count(done.outcome);
     app.metrics.request.observe(took);
