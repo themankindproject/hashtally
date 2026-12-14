@@ -5,7 +5,8 @@ edition      = "2024"
 rust-version = "1.89"
 description  = "Exact in-memory inverted index for landmark audio fingerprints: sorted postings, a radix directory and a two-pass vote search"
 license      = "MIT"
-documentation = "https://docs.rs/hashtally"
+# Not on crates.io (deleted 2026-12-14): depend on it by git tag.
+publish      = false
 repository   = "https://github.com/themankindproject/hashtally"
 readme       = "README.md"
 keywords     = ["audio", "fingerprint", "inverted-index", "search", "no-std"]
@@ -39,10 +40,6 @@ memmap2 = { version = "0.9", optional = true }
 # `examples/audiofp.rs` only: the fingerprinter this index is shaped for.
 # It needs Rust 1.93; the crate's minimum version is the library's.
 audiofp = "0.4.6"
-
-[package.metadata.docs.rs]
-all-features = true
-rustdoc-args = ["--cfg", "docsrs"]
 
 [profile.release]
 lto           = "fat"

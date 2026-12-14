@@ -1,8 +1,6 @@
 # hashtally
 
-[![Crates.io](https://img.shields.io/crates/v/hashtally)](https://crates.io/crates/hashtally)
-[![Documentation](https://docs.rs/hashtally/badge.svg)](https://docs.rs/hashtally)
-[![License](https://img.shields.io/crates/l/hashtally)](LICENSE)
+[![License](https://img.shields.io/github/license/themankindproject/hashtally)](LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/themankindproject/hashtally/ci.yml?branch=main&label=CI)](https://github.com/themankindproject/hashtally/actions/workflows/ci.yml)
 ![Rust Version](https://img.shields.io/badge/rust-1.89%2B-blue)
 
@@ -58,9 +56,12 @@ Perfect for:
 
 ## Installation
 
+hashtally is not published to crates.io; depend on a release tag of this
+repository:
+
 ```toml
 [dependencies]
-hashtally = { version = "0.3", features = ["mmap", "simd"] }
+hashtally = { git = "https://github.com/themankindproject/hashtally", tag = "v0.3.0", features = ["mmap", "simd"] }
 ```
 
 ### Feature Flags
@@ -74,7 +75,7 @@ hashtally = { version = "0.3", features = ["mmap", "simd"] }
 Minimal build (`no_std + alloc`):
 ```toml
 [dependencies]
-hashtally = { version = "0.3", default-features = false }
+hashtally = { git = "https://github.com/themankindproject/hashtally", tag = "v0.3.0", default-features = false }
 ```
 
 `Arc`-shared segments need a target with atomic pointers; elsewhere `Rc`
@@ -224,7 +225,7 @@ everything before a catalog exists
 - [docs/USAGE.md](docs/USAGE.md) - the full guide: concepts, feeding the index, reference ids, building, queries, searching and every option, reading candidates, custom scoring, changing a catalog while it serves, threads, memory, snapshots, segments, errors, features, production and troubleshooting
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md) - every measurement, how the passes are arranged, and what was tried and left out
 - [docs/SCALING.md](docs/SCALING.md) - past one host: sharding by reference, replicas from segment files, a writer that fails, sizing a shard
-- [API reference](https://docs.rs/hashtally) on docs.rs
+- API reference: `cargo doc --open --all-features` in a checkout
 - [CHANGELOG.md](CHANGELOG.md)
 
 ## Performance

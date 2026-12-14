@@ -74,23 +74,26 @@ jobs:
       - run: cargo clippy --all-targets
       - run: cargo clippy --lib --no-default-features
       # Without `--cfg docsrs`, which turns on the nightly-only `doc_cfg`
-      # feature; docs.rs sets it on its own nightly build.
+      # feature.
       - run: cargo doc --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
 
-  # The public API against the last release on crates.io: a change that
-  # would break a caller's build needs a new minor version (0.x) first.
+  # The public API against the last release tag (the crate is not on
+  # crates.io): a change that would break a caller's build needs a new
+  # minor version (0.x) first.
   semver:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks
       - uses: Swatinem/rust-cache@v2
-      - run: cargo semver-checks --all-features
+      - run: cargo semver-checks --all-features --baseline-rev "$(git describe --tags --abbrev=0 --match 'v*')"
 
   # Each reader against damaged files for a minute a target: a load under
   # the full checks either fails or gives a catalog that searches, changes

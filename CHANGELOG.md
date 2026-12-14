@@ -8,6 +8,10 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [0.3.0] - 2026-12-14
 
+Not on crates.io: the crate was deleted from crates.io on 2026-12-14 and
+`Cargo.toml` says `publish = false`. Depend on a release tag of the
+repository (README, Installation); 0.1.0 to 0.2.0 stay tagged.
+
 ### Added
 
 - `CatalogStoreBuilder::upsert(key, version, rows)`: the bulk builder takes

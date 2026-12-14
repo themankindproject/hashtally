@@ -4,8 +4,8 @@ The [README](../README.md) covers installation and a first search. This
 guide is the reference for everything after that: what the index stores,
 what a search computes and costs, how to read and act on its results, how
 a catalog changes while it serves, what it holds in memory, how snapshots
-work, and how to run it in production. The API itself is documented on
-[docs.rs](https://docs.rs/hashtally); measurements are in
+work, and how to run it in production. The API itself is documented in the
+rustdoc (`cargo doc --open --all-features`); measurements are in
 [PERFORMANCE.md](PERFORMANCE.md).
 
 Every Rust example here is a complete function or type, compiled as a
@@ -45,7 +45,7 @@ follows from that.
 | Term | Meaning |
 |---|---|
 | **reference** | One indexed recording (a track, an ad, an episode), identified by a dense `u32` id |
-| **posting** | One row of a reference: `(hash, reference, time)` ([`Posting`](https://docs.rs/hashtally/latest/hashtally/struct.Posting.html)) |
+| **posting** | One row of a reference: `(hash, reference, time)` (`Posting`) |
 | **run** | All postings of one hash in one segment, grouped by reference, times ascending |
 | **segment** | An immutable, sorted, packed set of postings with a directory from hash to run |
 | **catalog** | A list of segments plus the table of which ids are live |
@@ -337,7 +337,7 @@ pub fn search_clip(
 
 - The catalog is borrowed (`&self`): any number of threads search one
   catalog at the same time.
-- A [`Scratch`](https://docs.rs/hashtally/latest/hashtally/struct.Scratch.html)
+- A `Scratch`
   holds the per-search buffers. Keep one per thread and reuse it: after
   the first search, `search_with` allocates nothing for a query of similar
   size, and `search` allocates only its result. One scratch serves any
@@ -2050,7 +2050,7 @@ all work; snapshots need `std`.
 
 ```toml
 [dependencies]
-hashtally = { version = "0.3", default-features = false }
+hashtally = { git = "https://github.com/themankindproject/hashtally", tag = "v0.3.0", default-features = false }
 ```
 
 Segments are shared through `Arc` on targets with atomic pointers and
