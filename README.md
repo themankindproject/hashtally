@@ -326,7 +326,7 @@ cargo fmt --all -- --check
 ```
 
 CI runs `fmt`, `clippy` and the docs on the latest stable Rust, the tests
-on Ubuntu, Windows and 32-bit x86 (and macOS on pushes to `main`), `no_std` builds for
+on Ubuntu, Windows and 32-bit x86 (and on macOS nightly), `no_std` builds for
 `thumbv7em-none-eabi` and `wasm32`, and checks the library on Rust 1.89.
 For performance changes, follow
 [Reproducing](docs/PERFORMANCE.md#reproducing).

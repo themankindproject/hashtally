@@ -1,0 +1,40 @@
+name: Nightly
+
+# The library's tests on macOS, once a night on main and by hand: CI on pull
+# requests and pushes runs them on Ubuntu, Windows and 32-bit x86 only,
+# because macOS runners are the slowest to start and to finish. The steps
+# are those of ci.yml's `test` job; change both together.
+on:
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test-macos:
+    name: test (macos-latest)
+    runs-on: macos-latest
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --all-features --no-fail-fast
+      # The default features are what most users build: `std` without
+      # `mmap` or `simd`.
+      - run: cargo test
+      - run: cargo test --no-default-features
+      - run: cargo run --release --example quickstart
+      # A small catalog through every stage: build, additions, removals,
+      # both compactions, the snapshot written, read and mapped, searches.
+      - run: cargo run --release --features mmap,simd --example lifecycle -- 300 400 20000 60
+      # Audio fingerprinted by `audiofp`, indexed and searched here.
+      - run: cargo run --release --example audiofp
