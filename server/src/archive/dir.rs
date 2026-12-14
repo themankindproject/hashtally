@@ -171,12 +171,14 @@ impl DirArchive {
         let path = self.root.join(key);
         match fs::remove_file(&path) {
             Ok(()) => {}
-            // Not an object: absent, or a directory of other keys.
+            // Not an object: absent, or a directory of other keys. Removing
+            // a directory as a file fails with `IsADirectory` on Linux, and
+            // with `PermissionDenied` on macOS and Windows.
             Err(e)
                 if matches!(
                     e.kind(),
                     ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory
-                ) =>
+                ) || (e.kind() == ErrorKind::PermissionDenied && is_dir(&path)) =>
             {
                 return Ok(());
             }
@@ -254,6 +256,11 @@ fn walk(
         }
     }
     Ok(())
+}
+
+/// Whether `path` is a directory itself, not a link to one.
+fn is_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 fn info(key: String, meta: &fs::Metadata) -> ObjectInfo {
