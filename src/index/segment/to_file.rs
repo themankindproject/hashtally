@@ -93,6 +93,14 @@ pub(crate) struct Settings {
     /// and deleted, as a bulk build's intermediate files are, needs no
     /// sync: only the one a manifest will name must be durable.
     pub(crate) sync: bool,
+    /// Sync the file's data each time a handle has written this many bytes
+    /// since its last sync, or `None` to leave it to the kernel. A merge
+    /// that writes gigabytes otherwise leaves them all dirty in the page
+    /// cache, and once the kernel throttles writers to flush them, every
+    /// other writer to the disk waits too, a write-ahead log's appends
+    /// among them; synced as it goes, the merge waits for its own writes
+    /// and no one else does. For a merge on a thread of its own.
+    pub(crate) sync_every: Option<u64>,
 }
 
 impl Default for Settings {
@@ -102,6 +110,7 @@ impl Default for Settings {
             piece: PIECE,
             fail_after: None,
             sync: true,
+            sync_every: None,
         }
     }
 }
@@ -187,14 +196,14 @@ fn write_pieces<F: Fn(u32) -> bool + Sync>(
     (most, most_keys): (usize, usize),
     settings: Settings,
 ) -> std::io::Result<Written> {
-    let mut head = Handle::create(path, settings.fail_after)?;
+    let mut head = Handle::create(path, settings.fail_after)?.syncing(settings.sync_every);
     // Each array is written through a handle of its own, so that both are
     // appended in piece order at once. The references start where they
     // belong if no posting is dropped.
     let times_at = HEADER as u64;
     let room = after_packed(times_at, most, time_bits);
-    let times = Handle::open_at(path, times_at, settings.fail_after)?;
-    let refs = Handle::open_at(path, room, settings.fail_after)?;
+    let times = Handle::open_at(path, times_at, settings.fail_after)?.syncing(settings.sync_every);
+    let refs = Handle::open_at(path, room, settings.fail_after)?.syncing(settings.sync_every);
     let writer = Writer {
         next: 0,
         postings: 0,
@@ -429,6 +438,10 @@ struct Handle {
     written: u64,
     /// Bytes after which a write fails, or `None` to write.
     fail_after: Option<u64>,
+    /// Bytes between two syncs of the file's data, or `None` for none.
+    sync_every: Option<u64>,
+    /// Bytes put since the last of them.
+    unsynced: u64,
 }
 
 impl Handle {
@@ -456,6 +469,17 @@ impl Handle {
             out: BufWriter::with_capacity(BUFFER, file),
             written: 0,
             fail_after,
+            sync_every: None,
+            unsynced: 0,
+        }
+    }
+
+    /// The same handle, syncing the file's data every `every` bytes it
+    /// writes.
+    fn syncing(self, every: Option<u64>) -> Self {
+        Self {
+            sync_every: every,
+            ..self
         }
     }
 
@@ -464,7 +488,16 @@ impl Handle {
         if self.fail_after.is_some_and(|limit| self.written > limit) {
             return Err(std::io::Error::other("the merge to a file failed a write"));
         }
-        self.out.write_all(bytes)
+        self.out.write_all(bytes)?;
+        if let Some(every) = self.sync_every {
+            self.unsynced += bytes.len() as u64;
+            if self.unsynced >= every {
+                self.unsynced = 0;
+                self.out.flush()?;
+                self.out.get_ref().sync_data()?;
+            }
+        }
+        Ok(())
     }
 
     fn seek_to(&mut self, at: u64) -> std::io::Result<()> {
@@ -683,6 +716,7 @@ mod tests {
             piece,
             fail_after: None,
             sync: false,
+            sync_every: None,
         }
     }
 
@@ -968,6 +1002,7 @@ mod tests {
                 piece: 500,
                 fail_after: Some(limit),
                 sync: true,
+                sync_every: None,
             };
             let err = merge_to_file(&sides, &path, RefCoding::Gaps, settings)
                 .expect_err("the write fails");
@@ -1019,6 +1054,29 @@ mod tests {
                 .expect("the merge returns instead of waiting forever");
             assert!(panicked, "{threads} threads: the panic reaches the caller");
             assert!(!path.exists(), "{threads} threads: the file is removed");
+        }
+    }
+
+    /// A merge that syncs its file as it writes, every few bytes, writes
+    /// the bytes of one that does not.
+    #[test]
+    fn syncing_as_it_writes_changes_no_byte() {
+        let mut rng = Rng(0x5EC0_0001);
+        let a = segment(&mut rng, 5_000, 900, 40, 1 << 12);
+        let b = segment(&mut rng, 3_000, 900, 40, 1 << 20);
+        let keep = |r: u32| !r.is_multiple_of(3);
+        let keep: Keep<'_> = &keep;
+        for every in [1, 64, 4_096] {
+            let settings = Settings {
+                piece: 512,
+                sync_every: Some(every),
+                ..Settings::default()
+            };
+            check(
+                &[(&a, None), (&b, Some(&keep))],
+                settings,
+                &format!("sync every {every}"),
+            );
         }
     }
 }

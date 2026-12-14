@@ -311,6 +311,9 @@ impl CatalogStore {
     ///   generation are used up.
     pub fn checkpoint(&mut self) -> Result<Checkpoint, StorageError> {
         self.refuse_after_failed_sync()?;
+        // The write buffer is in memory only: what a save holds of it is a
+        // segment.
+        self.flush()?;
         let lease =
             Lease::take(&self.flight, self.lock.clone()).ok_or(StorageError::CheckpointInFlight)?;
         let catalog = self.catalog.clone();

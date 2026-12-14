@@ -1,0 +1,355 @@
+//! The apply path: committed operations applied to the `CatalogStore`, one
+//! after another in log order, and the catalog published to searches.
+//!
+//! The [`Applier`] owns the store. It is handed an operation with its log
+//! position (a record of the log: a tag, a payload and an index) and applies
+//! it, and it is told when a batch is done, when it publishes the catalog.
+//! It knows nothing of where the operations came from: a node that is its
+//! own leader gives it each once its log has synced them (see
+//! [`write`](crate::write)); a restart gives it the log's records
+//! ([`recover`](crate::recover)); the group of a later phase gives it the
+//! entries openraft commits. In all three it must see every position once, in
+//! order, and refuses a position that is not the next.
+//!
+//! What it does for an operation is the library's: `CatalogStore::upsert`
+//! and `remove_key` decide by version, and the status they give is the
+//! answer. It adds what a reader needs and the library does not keep for
+//! readers: the key, version and row count of each reference, in [`Refs`].
+//!
+//! # Cost
+//!
+//! The store's own work (a one-reference segment and the merges that follow:
+//! about 1.2 ms for 4,150 rows at the size of a laptop test), then the row
+//! count, which reads the rows once more when they arrive in order, and sorts
+//! them when they do not; and a published catalog, which clones the segment
+//! list and the liveness table (a byte an id).
+
+use std::fmt;
+use std::sync::Arc;
+
+use arc_swap::ArcSwap;
+use hashtally::{CatalogStore, StorageError, StoreMerge, StoreMerged, Upsert};
+
+use crate::ops::{DecodeError, Kind, Operation, ROW_LEN};
+use crate::refs::{Entry, Recorded, Refs};
+use crate::source::Loaded;
+
+/// What an operation did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    /// An upsert of a key that had no live reference.
+    Added,
+    /// An upsert that replaced the reference of an older version.
+    Replaced,
+    /// A removal: the key stands removed at the version.
+    Removed,
+    /// The key has the version or a later one: nothing changed.
+    Ignored,
+}
+
+impl Status {
+    /// The word the answer carries.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Replaced => "replaced",
+            Self::Removed => "removed",
+            Self::Ignored => "ignored",
+        }
+    }
+}
+
+/// Why an operation could not be applied. Each stops the apply path: an
+/// operation of the log that is skipped leaves a node that differs from the
+/// others.
+#[derive(Debug)]
+pub(crate) enum ApplyError {
+    /// The operation is not the one after the last applied.
+    Order { expected: u64, got: u64 },
+    /// The record is not an operation.
+    Decode(DecodeError),
+    /// The store could not apply it.
+    Store(StorageError),
+    /// The store and the table of keys disagree.
+    Diverged(Recorded),
+    /// The store reports an outcome of an upsert this build does not know.
+    Outcome(String),
+}
+
+impl fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Order { expected, got } => {
+                write!(f, "operation {got} arrived where {expected} was next")
+            }
+            Self::Decode(e) => write!(f, "a record of the log is not an operation: {e}"),
+            Self::Store(e) => write!(f, "the store could not apply it: {e}"),
+            Self::Diverged(Recorded(id)) => {
+                write!(f, "reference id {id} was given twice")
+            }
+            Self::Outcome(what) => write!(
+                f,
+                "an outcome of an upsert this build does not know: {what}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ApplyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Decode(e) => Some(e),
+            Self::Store(e) => Some(e),
+            Self::Order { .. } | Self::Diverged(_) | Self::Outcome(_) => None,
+        }
+    }
+}
+
+impl From<DecodeError> for ApplyError {
+    fn from(e: DecodeError) -> Self {
+        Self::Decode(e)
+    }
+}
+
+impl From<StorageError> for ApplyError {
+    fn from(e: StorageError) -> Self {
+        Self::Store(e)
+    }
+}
+
+impl From<Recorded> for ApplyError {
+    fn from(e: Recorded) -> Self {
+        Self::Diverged(e)
+    }
+}
+
+/// The store, and the position of the log it has reached.
+#[derive(Debug)]
+pub(crate) struct Applier {
+    store: CatalogStore,
+    refs: Arc<Refs>,
+    current: Arc<ArcSwap<Loaded>>,
+    /// The log position of the last operation applied; 0 before the first.
+    applied: u64,
+    /// The version of the catalog last published.
+    version: u64,
+    /// Where the rows of an upsert that did not arrive in order are sorted
+    /// to be counted.
+    scratch: Vec<u64>,
+    /// See [`Applier::set_max_segments`]; 0 for no bound.
+    max_segments: usize,
+}
+
+impl Applier {
+    /// Take over `store`, which stands at log position `applied`, and
+    /// publish it: the catalog served from then on is `store`'s. `refs`
+    /// holds what readers need of its references.
+    pub(crate) fn new(store: CatalogStore, refs: Refs, applied: u64) -> Self {
+        let refs = Arc::new(refs);
+        let first = Loaded::published(
+            store.catalog().clone(),
+            refs.clone(),
+            store.generation(),
+            1,
+            applied,
+        );
+        Self {
+            store,
+            refs,
+            current: Arc::new(ArcSwap::from_pointee(first)),
+            applied,
+            version: 1,
+            scratch: Vec::new(),
+            max_segments: 0,
+        }
+    }
+
+    /// The catalog searches read, which [`Applier::publish`] replaces.
+    pub(crate) fn current(&self) -> &Arc<ArcSwap<Loaded>> {
+        &self.current
+    }
+
+    /// The log position of the last operation applied.
+    pub(crate) fn applied(&self) -> u64 {
+        self.applied
+    }
+
+    /// Apply the operation of the log record at `index`, whose `tag` and
+    /// `payload` are the record's.
+    ///
+    /// The change is in the store when this returns, and visible to searches
+    /// at the next [`Applier::publish`].
+    pub(crate) fn apply(
+        &mut self,
+        index: u64,
+        tag: u8,
+        payload: &[u8],
+    ) -> Result<Status, ApplyError> {
+        let expected = self.applied + 1;
+        if index != expected {
+            return Err(ApplyError::Order {
+                expected,
+                got: index,
+            });
+        }
+        let op = Operation::decode(tag, payload)?;
+        let status = match op.kind {
+            Kind::Upsert => self.upsert(&op)?,
+            Kind::Remove => self.remove(&op)?,
+        };
+        self.applied = index;
+        Ok(status)
+    }
+
+    fn upsert(&mut self, op: &Operation<'_>) -> Result<Status, ApplyError> {
+        let (id, status) = match self.store.upsert(op.key, op.version, op.rows())? {
+            Upsert::Ignored => return Ok(Status::Ignored),
+            Upsert::Added { id } => (id, Status::Added),
+            Upsert::Replaced { id, .. } => (id, Status::Replaced),
+            // The library may add outcomes; this build cannot tell what one
+            // means for the readers' table.
+            other => return Err(ApplyError::Outcome(format!("{other:?}"))),
+        };
+        let entry = Entry {
+            key: op.key,
+            version: op.version,
+            rows: distinct_rows(op.rows_bytes(), &mut self.scratch),
+        };
+        self.refs.record(id, entry, true)?;
+        Ok(status)
+    }
+
+    fn remove(&mut self, op: &Operation<'_>) -> Result<Status, ApplyError> {
+        // What `remove_key` tells (whether the key had a live reference)
+        // does not say whether it left a record, which is the version rule.
+        let fresh = self
+            .store
+            .keys()
+            .version(&op.key)
+            .is_none_or(|latest| op.version > latest);
+        self.store.remove_key(op.key, op.version)?;
+        if !fresh {
+            return Ok(Status::Ignored);
+        }
+        // The removal record took the id after the last one.
+        let id = u32::try_from(self.store.catalog().reference_count() - 1)
+            .expect("reference ids are u32");
+        debug_assert_eq!(self.store.keys().key(id), Some(&op.key));
+        let entry = Entry {
+            key: op.key,
+            version: op.version,
+            rows: 0,
+        };
+        self.refs.record(id, entry, false)?;
+        Ok(Status::Removed)
+    }
+
+    /// Leave merges of more than `postings` postings to
+    /// [`Applier::take_merge`], or run every merge inline (`None`).
+    pub(crate) fn set_merge_limit(&mut self, postings: Option<usize>) {
+        self.store.set_merge_limit(postings);
+    }
+
+    /// Let the catalog have at most `segments` segments while a merge runs
+    /// before [`Applier::must_wait`] holds the writes back; 0 for no bound.
+    pub(crate) fn set_max_segments(&mut self, segments: usize) {
+        self.max_segments = segments;
+    }
+
+    /// Whether the next batch must wait for the merge under way: the
+    /// catalog has more segments than [`Applier::set_max_segments`] allows,
+    /// every search reads each of them, and the merge joins some of them
+    /// when it is installed. Without a merge under way nothing waits, so a
+    /// batch never waits for nothing.
+    pub(crate) fn must_wait(&self) -> bool {
+        let catalog = self.store.catalog();
+        self.max_segments > 0
+            && catalog.merge_pending()
+            && catalog.segment_count() > self.max_segments
+    }
+
+    /// The merge an operation left pending, to run on another thread.
+    pub(crate) fn take_merge(&mut self) -> Option<StoreMerge> {
+        self.store.take_merge()
+    }
+
+    /// Put a merge's result in place and, when it was, publish: searches
+    /// read fewer segments from then on.
+    pub(crate) fn install_merge(&mut self, merged: StoreMerged) -> Result<bool, StorageError> {
+        let installed = self.store.install_merge(merged)?;
+        if installed {
+            self.publish();
+        }
+        Ok(installed)
+    }
+
+    /// The store's catalog and keys as they stand: copies that belong
+    /// together, for a pass over the references that must not hold up the
+    /// apply path. The catalog shares its segments; the keys are copied
+    /// whole (about 110 bytes a key).
+    pub(crate) fn snapshot(&self) -> (hashtally::Catalog, hashtally::Keys) {
+        (self.store.catalog().clone(), self.store.keys().clone())
+    }
+
+    /// Publish the catalog as it stands to searches: a new search sees every
+    /// operation applied so far, and none sees part of a batch it has not
+    /// been told is done.
+    ///
+    /// Costs a clone of the catalog, which shares its segments and copies
+    /// its liveness table (a byte an id), and an allocation.
+    pub(crate) fn publish(&mut self) {
+        self.version += 1;
+        let loaded = Loaded::published(
+            self.store.catalog().clone(),
+            self.refs.clone(),
+            self.store.generation(),
+            self.version,
+            self.applied,
+        );
+        self.current.store(Arc::new(loaded));
+    }
+}
+
+/// The distinct `(hash, time)` rows among `rows`, 8 bytes each: what the
+/// catalog will hold for the reference, since it drops exact duplicates.
+///
+/// Rows that arrive in order (by hash, then time) are counted in one pass
+/// over them, a few microseconds for 4,150; others are copied to `scratch`
+/// and sorted, about 70 µs.
+fn distinct_rows(rows: &[u8], scratch: &mut Vec<u64>) -> u32 {
+    /// Beyond this many rows the scratch is given back, not kept.
+    const KEEP: usize = 1 << 21;
+
+    let (rows, _) = rows.as_chunks::<ROW_LEN>();
+    let key = |&[a, b, c, d, e, f, g, h]: &[u8; ROW_LEN]| {
+        u64::from(u32::from_le_bytes([a, b, c, d])) << 32
+            | u64::from(u32::from_le_bytes([e, f, g, h]))
+    };
+    let mut repeated = 0usize;
+    let mut previous = None;
+    let mut in_order = true;
+    for row in rows {
+        let row = key(row);
+        match previous {
+            Some(before) if row < before => {
+                in_order = false;
+                break;
+            }
+            Some(before) if row == before => repeated += 1,
+            _ => {}
+        }
+        previous = Some(row);
+    }
+    if in_order {
+        return (rows.len() - repeated) as u32;
+    }
+    scratch.clear();
+    scratch.extend(rows.iter().map(key));
+    scratch.sort_unstable();
+    scratch.dedup();
+    let distinct = scratch.len() as u32;
+    if scratch.capacity() > KEEP {
+        *scratch = Vec::new();
+    }
+    distinct
+}

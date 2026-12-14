@@ -11,9 +11,16 @@ use hashtally::SearchOptions;
 use serde::Deserialize;
 
 use crate::log::Log;
+use crate::ops;
 use crate::preset::{Presets, Settings};
+use crate::priority;
 
-/// Where the catalog comes from.
+/// Where the catalog comes from, and whether this node writes it.
+///
+/// The first two only read: another process writes the catalog, and the
+/// node serves what it saves. [`Source::Store`] makes the node the writer:
+/// it owns the directory, takes writes over HTTP, and keeps a write-ahead log
+/// of them.
 #[derive(Clone, Debug)]
 pub enum Source {
     /// A catalog directory, mapped with `Catalog::map_dir` and reloaded
@@ -29,6 +36,18 @@ pub enum Source {
     /// A catalog snapshot file, mapped with `Catalog::map_from` and
     /// reloaded when a new file takes its name. A snapshot holds no keys.
     Snapshot(PathBuf),
+    /// A catalog directory this node writes: opened as a `CatalogStore`
+    /// (made if the directory holds no catalog), brought up to date from the
+    /// log, and changed by `PUT`, `DELETE` and batch requests, each made
+    /// durable in the log before it is answered. Nothing reloads it.
+    Store {
+        /// The directory of the store: a catalog directory, such as the
+        /// import's.
+        path: PathBuf,
+        /// The directory of the write-ahead log, made if it does not exist.
+        /// It belongs on the disk the log is to be made durable on.
+        wal: PathBuf,
+    },
 }
 
 /// Everything the server is told at start.
@@ -59,8 +78,39 @@ pub struct Config {
     pub min_floor: u32,
     /// `SearchOptions::max_votes` of every search.
     pub max_votes: usize,
-    /// The largest request body accepted, in bytes.
+    /// The largest search body accepted, in bytes.
     pub max_body: usize,
+    /// The largest body of a write accepted, in bytes: 16 MiB.
+    pub max_write_body: usize,
+    /// The most rows one reference of a write may have: 1,000,000.
+    pub max_rows: usize,
+    /// The bytes of writes that may wait to be logged and applied; past
+    /// that a write is refused with 503 at once. A write is taken when
+    /// nothing waits, whatever its size.
+    pub write_queue: usize,
+    /// The most postings a merge of the catalog's segments may join on the
+    /// apply thread; a larger one runs on a thread of its own while writes
+    /// go on (`CatalogStore::set_merge_limit`). 0 runs every merge on the
+    /// apply thread.
+    pub merge_limit: usize,
+    /// The most postings the write buffer holds before it becomes a
+    /// segment (`CatalogStore::set_buffer_limit`): writes and the replay
+    /// of the log then skip every merge smaller than that. 0 builds a
+    /// segment for every reference.
+    pub buffer_postings: usize,
+    /// The most segments the catalog may have while a merge runs before
+    /// writes wait for it: every search reads each segment, so past this
+    /// the writes slow down rather than the searches. 0 for no bound.
+    pub max_segments: usize,
+    /// The CPUs the threads that log, apply and merge keep to, and every
+    /// other thread of the node keeps off (`split_cpus`); none to share
+    /// every CPU, the writes at a lower priority. Give whole cores: both
+    /// hyperthreads of each.
+    pub write_cpus: Vec<usize>,
+    /// The threads a merge, or another pass that would use every core, may
+    /// take (`hashtally::set_max_threads`); 0 for every core. Searches
+    /// take what they ask for whatever this is.
+    pub merge_threads: usize,
     /// A search thread gives back the buffers of its scratch when they hold
     /// more than this many bytes beyond its counters after a search.
     pub scratch_limit: usize,
@@ -98,6 +148,14 @@ impl Config {
             min_floor: 2,
             max_votes: SearchOptions::default().max_votes,
             max_body: 8 << 20,
+            max_write_body: ops::MAX_BODY,
+            max_rows: ops::MAX_ROWS,
+            write_queue: 64 << 20,
+            merge_limit: 1 << 20,
+            buffer_postings: 1 << 20,
+            max_segments: 16,
+            write_cpus: Vec::new(),
+            merge_threads: 2,
             scratch_limit: 256 << 20,
             drain: Duration::ZERO,
             allow_keyless: false,
@@ -144,6 +202,8 @@ impl Config {
                 }
                 "--dir" => flags.dir = Some(PathBuf::from(value()?)),
                 "--snapshot" => flags.snapshot = Some(PathBuf::from(value()?)),
+                "--store" => flags.store = Some(PathBuf::from(value()?)),
+                "--wal" => flags.wal = Some(PathBuf::from(value()?)),
                 "--sync-from" => flags.sync_from = Some(PathBuf::from(value()?)),
                 "--listen" => config.listen = parse(&flag, &value()?)?,
                 "--verify" => config.verify = true,
@@ -155,6 +215,17 @@ impl Config {
                 "--min-floor" => config.min_floor = parse(&flag, &value()?)?,
                 "--max-votes" => config.max_votes = parse(&flag, &value()?)?,
                 "--max-body" => config.max_body = parse(&flag, &value()?)?,
+                "--max-write-body" => config.max_write_body = parse(&flag, &value()?)?,
+                "--max-rows" => config.max_rows = parse(&flag, &value()?)?,
+                "--write-queue" => config.write_queue = parse(&flag, &value()?)?,
+                "--merge-limit" => config.merge_limit = parse(&flag, &value()?)?,
+                "--buffer-postings" => config.buffer_postings = parse(&flag, &value()?)?,
+                "--max-segments" => config.max_segments = parse(&flag, &value()?)?,
+                "--write-cpus" => {
+                    config.write_cpus =
+                        priority::parse_cpus(&value()?).map_err(|e| format!("{flag}: {e}"))?;
+                }
+                "--merge-threads" => config.merge_threads = parse(&flag, &value()?)?,
                 "--scratch-limit" => config.scratch_limit = parse(&flag, &value()?)?,
                 "--drain-ms" => config.drain = millis(&flag, &value()?)?,
                 "--allow-keyless" => config.allow_keyless = true,
@@ -163,27 +234,21 @@ impl Config {
                 other => return Err(format!("unknown argument {other}")),
             }
         }
-        let Sources {
-            dir,
-            snapshot,
-            sync_from,
-        } = if flags.dir.is_some() || flags.snapshot.is_some() {
+        let sources = if flags.dir.is_some() || flags.snapshot.is_some() || flags.store.is_some() {
             flags
         } else {
             Sources {
                 sync_from: flags.sync_from.or(from_file.sync_from),
+                wal: flags.wal.or(from_file.wal),
                 ..from_file
             }
         };
-        config.source = match (dir, snapshot, sync_from) {
-            (Some(path), None, sync_from) => Source::Dir { path, sync_from },
-            (None, Some(path), None) => Source::Snapshot(path),
-            (None, Some(_), Some(_)) => return Err("--sync-from goes with --dir".into()),
-            (None, None, _) => return Err("one of --dir or --snapshot is needed".into()),
-            (Some(_), Some(_), _) => return Err("--dir and --snapshot exclude each other".into()),
-        };
+        config.source = sources.into_source()?;
         if config.search_threads == 0 || config.io_threads == 0 {
             return Err("thread counts must be at least 1".into());
+        }
+        if config.max_rows == 0 || config.max_write_body == 0 {
+            return Err("--max-rows and --max-write-body must be at least 1".into());
         }
         Ok(Some(config))
     }
@@ -207,6 +272,16 @@ impl Config {
         set(&mut self.min_floor, file.min_floor);
         set(&mut self.max_votes, file.max_votes);
         set(&mut self.max_body, file.max_body);
+        set(&mut self.max_write_body, file.max_write_body);
+        set(&mut self.max_rows, file.max_rows);
+        set(&mut self.write_queue, file.write_queue);
+        set(&mut self.merge_limit, file.merge_limit);
+        set(&mut self.buffer_postings, file.buffer_postings);
+        set(&mut self.max_segments, file.max_segments);
+        if let Some(cpus) = &file.write_cpus {
+            self.write_cpus = priority::parse_cpus(cpus).map_err(|e| format!("write_cpus: {e}"))?;
+        }
+        set(&mut self.merge_threads, file.merge_threads);
         set(&mut self.scratch_limit, file.scratch_limit);
         set(&mut self.drain, file.drain_ms.map(Duration::from_millis));
         set(&mut self.allow_keyless, file.allow_keyless);
@@ -230,6 +305,8 @@ impl Config {
             Ok(Sources {
                 dir: file.dir,
                 snapshot: file.snapshot,
+                store: file.store,
+                wal: file.wal,
                 sync_from: file.sync_from,
             })
         } else {
@@ -244,7 +321,48 @@ impl Config {
 struct Sources {
     dir: Option<PathBuf>,
     snapshot: Option<PathBuf>,
+    store: Option<PathBuf>,
+    wal: Option<PathBuf>,
     sync_from: Option<PathBuf>,
+}
+
+impl Sources {
+    /// The one source named, with the options that go with it.
+    fn into_source(self) -> Result<Source, String> {
+        let Self {
+            dir,
+            snapshot,
+            store,
+            wal,
+            sync_from,
+        } = self;
+        match (dir, snapshot, store) {
+            (Some(path), None, None) => {
+                if wal.is_some() {
+                    return Err("--wal goes with --store".into());
+                }
+                Ok(Source::Dir { path, sync_from })
+            }
+            (None, Some(path), None) => {
+                if sync_from.is_some() {
+                    return Err("--sync-from goes with --dir".into());
+                }
+                if wal.is_some() {
+                    return Err("--wal goes with --store".into());
+                }
+                Ok(Source::Snapshot(path))
+            }
+            (None, None, Some(path)) => {
+                if sync_from.is_some() {
+                    return Err("--sync-from goes with --dir".into());
+                }
+                let wal = wal.ok_or("--store needs --wal, the directory of its log")?;
+                Ok(Source::Store { path, wal })
+            }
+            (None, None, None) => Err("one of --dir, --snapshot or --store is needed".into()),
+            _ => Err("--dir, --snapshot and --store exclude each other".into()),
+        }
+    }
 }
 
 /// The configuration file: the options of the command line under their
@@ -255,6 +373,8 @@ struct File {
     listen: Option<SocketAddr>,
     dir: Option<PathBuf>,
     snapshot: Option<PathBuf>,
+    store: Option<PathBuf>,
+    wal: Option<PathBuf>,
     sync_from: Option<PathBuf>,
     verify: Option<bool>,
     poll_ms: Option<u64>,
@@ -265,6 +385,14 @@ struct File {
     min_floor: Option<u32>,
     max_votes: Option<usize>,
     max_body: Option<usize>,
+    max_write_body: Option<usize>,
+    max_rows: Option<usize>,
+    write_queue: Option<usize>,
+    merge_limit: Option<usize>,
+    buffer_postings: Option<usize>,
+    max_segments: Option<usize>,
+    write_cpus: Option<String>,
+    merge_threads: Option<usize>,
     scratch_limit: Option<usize>,
     drain_ms: Option<u64>,
     allow_keyless: Option<bool>,
@@ -297,7 +425,7 @@ fn config_flag(args: &[String]) -> Result<Option<PathBuf>, String> {
 
 /// The usage text.
 pub const USAGE: &str = "\
-usage: hashtally-server (--dir DIR [--sync-from SRC] | --snapshot FILE) [options]
+usage: hashtally-server (--dir DIR [--sync-from SRC] | --snapshot FILE | --store DIR --wal DIR) [options]
        hashtally-server import --from FILE --dir DIR [options]   (see import --help)
 
 Every option can also be set in the TOML file named by --config, under its name
@@ -310,6 +438,11 @@ source
   --sync-from SRC       copy the catalog directory SRC into DIR before every check
                         (replica::sync), and prune DIR after every reload
   --snapshot FILE       serve a catalog snapshot, reloaded when a new file takes its name
+  --store DIR           write the catalog directory DIR: take PUT, DELETE and batch writes, each
+                        made durable in the log before it is answered (a directory with no
+                        catalog is made; the other sources only read)
+  --wal DIR             the directory of the write-ahead log of --store (made if absent); put it
+                        on the disk the log is to be durable on
   --verify              run every check of a load instead of the trusted load
   --poll-ms N           look for a new catalog every N ms (2000)
   --allow-keyless       serve references that have no key, with \"key\": null (refused by default)
@@ -320,7 +453,21 @@ serving
   --queue N             searches that may wait for a thread before 503 (8 per thread)
   --io-threads N        threads that parse and answer requests (2)
   --deadline-ms N       the longest a search may take, arrival to answer (1000)
-  --max-body N          largest request body in bytes (8388608)
+  --max-body N          largest search body in bytes (8388608)
+  --max-write-body N    largest body of a write in bytes (16777216)
+  --max-rows N          most rows of one reference of a write (1000000)
+  --write-queue N       bytes of writes that may wait before 503 (67108864)
+  --merge-limit N       most postings a merge joins on the apply thread; larger ones run on a
+                        thread of their own while writes go on, 0 for none (1048576)
+  --buffer-postings N   postings written references wait in memory for before they become one
+                        segment, 0 for a segment each (1048576)
+  --max-segments N      segments past which writes wait for the merge that runs, so that
+                        searches do not slow down; 0 for no bound (16)
+  --write-cpus LIST     CPUs the threads that log, apply and merge keep to, as taskset -c
+                        takes them (3,7 or 6-7), and the rest of the node keeps off: give
+                        whole cores. Linux only. (none: writes share every CPU, at a lower
+                        priority)
+  --merge-threads N     threads a merge may take, 0 for every core (2)
   --drain-ms N          keep answering for N ms after SIGTERM while not ready (0)
   --slow-search-ms N    log a search that takes N ms or more, arrival to answer, 0 for none (250)
 
@@ -410,9 +557,63 @@ mod tests {
             "--dir /c --default-preset nope",
             "--dir /c --config",
             "--dir /c --config /nowhere/hashtally.toml",
+            "--store /s",
+            "--wal /w",
+            "--dir /c --wal /w",
+            "--snapshot /s --wal /w",
+            "--store /s --wal /w --dir /c",
+            "--store /s --wal /w --snapshot /f",
+            "--store /s --wal /w --sync-from /x",
+            "--store /s --wal /w --max-rows 0",
+            "--store /s --wal /w --max-write-body 0",
+            "--store /s --wal /w --write-queue lots",
         ] {
             assert!(args(line).is_err(), "{line:?}");
         }
+    }
+
+    #[test]
+    fn a_store_is_a_source_with_a_log_and_limits_for_writes() {
+        let config = args("--store /s --wal /w").unwrap().unwrap();
+        assert!(matches!(
+            &config.source,
+            Source::Store { path, wal } if path == &PathBuf::from("/s") && wal == &PathBuf::from("/w")
+        ));
+        assert_eq!(config.max_write_body, 16 << 20);
+        assert_eq!(config.max_rows, 1_000_000);
+        assert_eq!(config.write_queue, 64 << 20);
+        let config = args("--wal /w --store /s --max-write-body 1000 --max-rows 7 --write-queue 5")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (config.max_write_body, config.max_rows, config.write_queue),
+            (1000, 7, 5)
+        );
+
+        // From a file; a store on the command line replaces the file's
+        // source, and a lone --wal only the file's log.
+        let file = TempFile::new(
+            "store = \"/from-file\"\nwal = \"/log-from-file\"\nmax_rows = 9\nwrite_queue = 100\n",
+        );
+        let config = args(&file.arg()).unwrap().unwrap();
+        assert!(matches!(
+            &config.source,
+            Source::Store { path, wal } if path == &PathBuf::from("/from-file") && wal == &PathBuf::from("/log-from-file")
+        ));
+        assert_eq!((config.max_rows, config.write_queue), (9, 100));
+        let config = args(&format!("--wal /elsewhere {}", file.arg()))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &config.source,
+            Source::Store { path, wal } if path == &PathBuf::from("/from-file") && wal == &PathBuf::from("/elsewhere")
+        ));
+        let config = args(&format!("--dir /c {}", file.arg())).unwrap().unwrap();
+        assert!(matches!(config.source, Source::Dir { .. }));
+        assert!(
+            args(&format!("--store /s {}", file.arg())).is_err(),
+            "the file's log is not the new store's: --wal is needed"
+        );
     }
 
     #[test]

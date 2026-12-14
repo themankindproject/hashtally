@@ -11,19 +11,22 @@ use axum::extract::rejection::{BytesRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query as UrlQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodRouter, get, post};
-use hashtally::{Candidate, Keys};
+use axum::routing::{MethodRouter, delete, get, post, put};
+use hashtally::Candidate;
 use serde::{Deserialize, Serialize, Serializer};
 use tokio::sync::oneshot::{self, error::RecvError};
 use tokio::time::error::Elapsed;
 
 use crate::App;
+use crate::config::Config;
 use crate::digests;
 use crate::metrics::Outcome;
 use crate::pool::{Answer, Job, Reply};
 use crate::preset::{Preset, Settings};
+use crate::refs::{KeyReader, KeyTable};
 use crate::source::Loaded;
 use crate::uuid::Uuid;
+use crate::write_api;
 
 /// A route: its method and path as `openapi.json` spells them (a path
 /// parameter in braces, as `{key}`), and what serves it.
@@ -32,7 +35,7 @@ struct Route {
     /// sends every other method to the path and expects a 405.
     method: &'static str,
     path: &'static str,
-    mount: fn() -> MethodRouter<Arc<App>>,
+    mount: fn(&Config) -> MethodRouter<Arc<App>>,
 }
 
 /// Every route of the server, and the only place one is added: the router is
@@ -42,37 +45,52 @@ const ROUTES: &[Route] = &[
     Route {
         method: "POST",
         path: "/v1/search",
-        mount: || post(search),
+        mount: |_| post(search),
     },
     Route {
         method: "GET",
         path: "/v1/refs/{key}",
-        mount: || get(reference),
+        mount: |_| get(reference),
+    },
+    Route {
+        method: "PUT",
+        path: "/v1/refs/{key}",
+        mount: |config| put(write_api::put).layer(DefaultBodyLimit::max(config.max_write_body)),
+    },
+    Route {
+        method: "DELETE",
+        path: "/v1/refs/{key}",
+        mount: |_| delete(write_api::delete),
+    },
+    Route {
+        method: "POST",
+        path: "/v1/refs:batch",
+        mount: |config| post(write_api::batch).layer(DefaultBodyLimit::max(config.max_write_body)),
     },
     Route {
         method: "GET",
         path: "/v1/admin/digests",
-        mount: || get(digests),
+        mount: |_| get(digests),
     },
     Route {
         method: "GET",
         path: "/healthz",
-        mount: || get(healthz),
+        mount: |_| get(healthz),
     },
     Route {
         method: "GET",
         path: "/readyz",
-        mount: || get(readyz),
+        mount: |_| get(readyz),
     },
     Route {
         method: "GET",
         path: "/status",
-        mount: || get(status),
+        mount: |_| get(status),
     },
     Route {
         method: "GET",
         path: "/metrics",
-        mount: || get(metrics),
+        mount: |_| get(metrics),
     },
 ];
 
@@ -88,7 +106,7 @@ pub(crate) fn router(app: Arc<App>) -> Router {
     ROUTES
         .iter()
         .fold(Router::new(), |router, route| {
-            router.route(route.path, (route.mount)())
+            router.route(route.path, (route.mount)(&app.config))
         })
         .fallback(no_such_path)
         .method_not_allowed_fallback(wrong_method)
@@ -152,7 +170,7 @@ struct Found<'a> {
 /// The candidates of a search, named by key as they are written.
 struct Candidates<'a> {
     list: &'a [Candidate],
-    keys: &'a Keys,
+    keys: KeyReader<'a>,
     /// The search was asked for second peaks: each candidate says whether
     /// it has one.
     second_peak: bool,
@@ -163,7 +181,7 @@ impl Serialize for Candidates<'_> {
         serializer.collect_seq(
             self.list
                 .iter()
-                .map(|c| Hit::new(c, self.keys, self.second_peak)),
+                .map(|c| Hit::new(c, &self.keys, self.second_peak)),
         )
     }
 }
@@ -212,9 +230,9 @@ struct Peak {
 }
 
 impl Hit {
-    fn new(c: &Candidate, keys: &Keys, second_peak: bool) -> Self {
+    fn new(c: &Candidate, keys: &KeyReader<'_>, second_peak: bool) -> Self {
         Self {
-            key: keys.key(c.reference).map(|&key| Uuid(key)),
+            key: keys.key(c.reference).map(Uuid),
             reference: c.reference,
             total_votes: c.total_votes,
             delta: c.delta,
@@ -239,7 +257,7 @@ impl Hit {
     }
 }
 
-fn error(status: StatusCode, message: impl Into<String>) -> Response {
+pub(crate) fn error(status: StatusCode, message: impl Into<String>) -> Response {
     #[derive(Serialize)]
     struct Error {
         error: String,
@@ -254,7 +272,7 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
 }
 
 /// A 503 that tells the caller to try again, here or on another node.
-fn unavailable(message: &'static str) -> Response {
+pub(crate) fn unavailable(message: &'static str) -> Response {
     let mut response = error(StatusCode::SERVICE_UNAVAILABLE, message);
     response
         .headers_mut()
@@ -372,12 +390,12 @@ fn answered(answer: Result<Result<Reply, RecvError>, Elapsed>, second_peak: bool
             took,
         })) => {
             let found = Found {
-                lsn: None,
+                lsn: loaded.lsn,
                 generation: loaded.generation,
                 version: loaded.version,
                 candidates: Candidates {
                     list: &candidates,
-                    keys: &loaded.keys,
+                    keys: loaded.keys.reader(),
                     second_peak,
                 },
             };
@@ -530,7 +548,7 @@ async fn reference(State(app): State<Arc<App>>, Path(key): Path<String>) -> Resp
         return unavailable("not ready");
     }
     let loaded = app.current.load_full();
-    let Some(version) = loaded.keys.version(&key.0) else {
+    let Some(known) = loaded.keys.find(&key.0) else {
         let message = if loaded.keys.known() == 0 {
             "the catalog served has no keys"
         } else {
@@ -538,7 +556,8 @@ async fn reference(State(app): State<Arc<App>>, Path(key): Path<String>) -> Resp
         };
         return error(StatusCode::NOT_FOUND, message);
     };
-    let rows = match loaded.keys.id(&key.0) {
+    let version = known.version;
+    let rows = match known.live {
         None => None,
         Some(id) => match rows_of(&loaded, id).await {
             Some(rows) => Some(rows),
@@ -550,7 +569,7 @@ async fn reference(State(app): State<Arc<App>>, Path(key): Path<String>) -> Resp
         live: rows.is_some(),
         version,
         rows,
-        lsn: None,
+        lsn: loaded.lsn,
     })
     .into_response()
 }
@@ -605,7 +624,24 @@ async fn digests(
         return unavailable("a digest pass is already running");
     };
     let loaded = app.current.load_full();
-    let mut response = Response::new(digests::stream(&app, loaded.clone(), threads, running));
+    let subject = match &loaded.keys {
+        KeyTable::Saved(_) => digests::Subject::Loaded(loaded.clone()),
+        // A node that writes: the store's catalog and keys, between batches.
+        KeyTable::Live(_) => {
+            #[cfg(unix)]
+            let snapshot = match &app.writes {
+                Some(writes) => writes.snapshot().await,
+                None => None,
+            };
+            #[cfg(not(unix))]
+            let snapshot = None;
+            match snapshot {
+                Some(store) => digests::Subject::Store(Box::new(store)),
+                None => return unavailable("the write path has stopped"),
+            }
+        }
+    };
+    let mut response = Response::new(digests::stream(&app, subject, threads, running));
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,

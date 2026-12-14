@@ -14,60 +14,81 @@ use hashtally::{Catalog, Keys, Manifest, MappedDir, replica};
 use crate::config::Source;
 use crate::log::Log;
 use crate::metrics::Metrics;
+use crate::refs::{KeyTable, Refs, count_rows};
 
 /// How long a replaced catalog may stay in use by searches that started on
 /// it before its files are pruned regardless.
 const RETIRE: Duration = Duration::from_secs(60);
 
-/// A catalog as it was loaded.
+/// A catalog as it was loaded, or as the apply path of a node that writes
+/// published it.
 #[derive(Debug)]
 pub(crate) struct Loaded {
     pub(crate) catalog: Catalog,
-    /// The keys saved with the catalog; empty for a snapshot, which holds
-    /// none.
-    pub(crate) keys: Keys,
-    /// The generation of the directory's manifest; `None` for a snapshot.
+    /// The keys of the catalog; none for a snapshot, which holds none.
+    pub(crate) keys: KeyTable,
+    /// The generation of the directory's manifest; `None` for a snapshot,
+    /// and for a store that has not been saved.
     pub(crate) generation: Option<u64>,
-    /// Loads since the server started, the first being 1.
+    /// Loads since the server started, the first being 1. A node that
+    /// writes counts each batch it publishes as a load.
     pub(crate) version: u64,
     /// When it was loaded.
     pub(crate) at: SystemTime,
-    /// The watched file as it was when the load started.
-    stamp: Stamp,
-    /// Rows of each reference, by id, counted when first asked for.
+    /// The log position the catalog is as of: the last operation applied.
+    /// `None` for a catalog that was loaded, which has no log.
+    pub(crate) lsn: Option<u64>,
+    /// The watched file as it was when the load started; `None` for a
+    /// catalog the apply path published, which nothing reloads.
+    stamp: Option<Stamp>,
+    /// Rows of each reference, by id, counted when first asked for. Unused
+    /// by a node that writes, which keeps them as it applies.
     rows: OnceLock<Box<[u32]>>,
 }
 
 impl Loaded {
+    /// The catalog the apply path of a node that writes has reached:
+    /// `catalog` as of the operation at log position `lsn`, with the keys
+    /// and row counts `refs` holds.
+    pub(crate) fn published(
+        catalog: Catalog,
+        refs: Arc<Refs>,
+        generation: Option<u64>,
+        version: u64,
+        lsn: u64,
+    ) -> Self {
+        Self {
+            catalog,
+            keys: KeyTable::Live(refs),
+            generation,
+            version,
+            at: SystemTime::now(),
+            lsn: Some(lsn),
+            stamp: None,
+            rows: OnceLock::new(),
+        }
+    }
+
     /// The rows the catalog holds for reference `id`: a reference's
     /// `(hash, time)` rows with duplicates counted once.
     ///
-    /// The first call after a load counts the rows of every reference, a
-    /// pass over every posting of the catalog on the calling thread; it
-    /// keeps 4 bytes per reference id. The rest are a lookup. Nothing a
-    /// search does waits for it.
+    /// A node that writes keeps the count of each reference as it applies
+    /// it, and this is a lookup. For a catalog that was loaded, the first
+    /// call counts the rows of every reference, a pass over every posting of
+    /// the catalog on the calling thread; it keeps 4 bytes per reference id,
+    /// and the rest are a lookup. Nothing a search does waits for it.
     pub(crate) fn rows_of(&self, id: u32) -> u32 {
+        if let KeyTable::Live(refs) = &self.keys {
+            return refs.entry(id).map_or(0, |entry| entry.rows);
+        }
         let rows = self.rows.get_or_init(|| count_rows(&self.catalog));
         rows.get(id as usize).copied().unwrap_or(0)
     }
 
     /// Whether the rows of every reference are counted already.
     pub(crate) fn rows_counted(&self) -> bool {
-        self.rows.get().is_some()
+        matches!(self.keys, KeyTable::Live(_)) || self.rows.get().is_some()
     }
-}
-
-/// The postings of each reference id of `catalog`.
-fn count_rows(catalog: &Catalog) -> Box<[u32]> {
-    let mut rows = vec![0u32; catalog.reference_count()];
-    for segment in catalog.segments() {
-        for posting in segment.postings() {
-            if let Some(count) = rows.get_mut(posting.reference as usize) {
-                *count = count.saturating_add(1);
-            }
-        }
-    }
-    rows.into_boxed_slice()
 }
 
 /// What tells one version of the watched file from the next: a save or a
@@ -96,7 +117,7 @@ fn stamp(path: &Path) -> io::Result<Stamp> {
 /// The file whose change means a new catalog.
 fn watched(source: &Source) -> PathBuf {
     match source {
-        Source::Dir { path, .. } => path.join(Manifest::FILE_NAME),
+        Source::Dir { path, .. } | Source::Store { path, .. } => path.join(Manifest::FILE_NAME),
         Source::Snapshot(path) => path.clone(),
     }
 }
@@ -129,7 +150,9 @@ pub(crate) fn load(
     // next check load again rather than miss it.
     let stamp = stamp(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let (catalog, keys, generation) = match source {
-        Source::Dir { path, .. } => {
+        // A store is opened by the write path, not loaded; read as a
+        // directory, it is the catalog it last saved.
+        Source::Dir { path, .. } | Source::Store { path, .. } => {
             let mapped = if verify {
                 MappedDir::map(path)
             } else {
@@ -167,11 +190,12 @@ pub(crate) fn load(
     catalog.warm_references();
     Ok(Loaded {
         catalog,
-        keys,
+        keys: KeyTable::Saved(keys),
         generation,
         version,
         at: SystemTime::now(),
-        stamp,
+        lsn: None,
+        stamp: Some(stamp),
         rows: OnceLock::new(),
     })
 }
@@ -237,7 +261,7 @@ impl Reloader {
         };
         let version = {
             let current = self.current.load();
-            if now == current.stamp {
+            if Some(now) == current.stamp {
                 return;
             }
             current.version + 1

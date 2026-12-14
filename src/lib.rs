@@ -108,7 +108,8 @@ pub use error::StorageError;
 #[deprecated(since = "0.2.0", note = "renamed to `StorageError`")]
 pub type SnapshotError = StorageError;
 pub use index::catalog::{
-    Catalog, CatalogBuilder, CatalogStats, Compaction, CompactionPolicy, SegmentStats,
+    Catalog, CatalogBuilder, CatalogStats, Compaction, CompactionPolicy, DeferredMerge, MergedTail,
+    SegmentStats,
 };
 pub use index::posting::Posting;
 pub use index::segment::{Postings, Run, Segment};
@@ -125,7 +126,8 @@ pub use storage::manifest::{Manifest, ManifestEntry};
 pub use storage::replica;
 #[cfg(feature = "mmap")]
 pub use storage::store::{
-    CatalogStore, CatalogStoreBuilder, Checkpoint, Leftovers, MappedDir, Saved, Written,
+    CatalogStore, CatalogStoreBuilder, Checkpoint, Leftovers, MappedDir, Saved, StoreMerge,
+    StoreMerged, Written,
 };
 #[cfg(feature = "mmap")]
 #[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]

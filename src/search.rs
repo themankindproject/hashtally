@@ -2398,7 +2398,18 @@ impl Catalog {
         if fanout == Some(0) {
             return Ok(());
         }
-        locate(self.segments(), query, &mut scratch.runs);
+        // The write buffer's postings of the query's hashes, read as one
+        // segment more. Without one the lookups are those of a catalog
+        // that never had a buffer, compiled alike.
+        let buffered = self.buffered_for(query.hashes());
+        match &buffered {
+            None => locate(self.segments(), query, &mut scratch.runs),
+            Some(segment) => locate(
+                self.segments().chain(Some(segment)),
+                query,
+                &mut scratch.runs,
+            ),
+        }
         // No hash of the query is in the catalog: no counter would be
         // written, so none is sized or scanned.
         if scratch.runs.is_empty() {
@@ -2408,7 +2419,8 @@ impl Catalog {
         // they read of each, with the bytes of its arrays located once.
         // The small vector is the only per-search allocation beyond the
         // scratch.
-        let segments: Vec<Reads<'_>> = self.segments().map(Segment::reads).collect();
+        let mut segments: Vec<Reads<'_>> = self.segments().map(Segment::reads).collect();
+        segments.extend(buffered.as_ref().map(Segment::reads));
         let segments: &[Reads<'_>] = &segments;
         scratch.fit(self.reference_count());
         let best_floor = options.min_best_votes;
@@ -2463,7 +2475,8 @@ impl Catalog {
     /// mapped without its pages faulted in, so that the disk reads them
     /// while the totals pass runs: the best-bin filter reads the times of
     /// nearly every run, where a search without it reads those of a few
-    /// survivors. Nothing for a catalog in memory or mapped populated.
+    /// survivors. Nothing for a catalog in memory or mapped populated, nor
+    /// for the segment of the write buffer, which is on the heap.
     fn prefetch_times(&self, runs: &[RunLoc]) {
         if !self.segments().any(Segment::times_lazy) {
             return;

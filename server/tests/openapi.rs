@@ -45,7 +45,7 @@ const REMOVED_AT: u64 = VERSION + 600;
 /// to a route whose entry in the document does not list it, the answer must
 /// be as without it: a header that changes the answer is one the document
 /// has to list.
-const HEADERS_READ: [&str; 1] = ["x-deadline-ms"];
+const HEADERS_READ: [&str; 2] = ["x-deadline-ms", "x-version"];
 
 /// Query parameters a search might plausibly take that the document need
 /// not list, besides the options of the library: each must be refused where
@@ -62,11 +62,20 @@ const NAMES_TRIED: [&str; 6] = [
 /// Response headers that carry no contract: the framing of a body.
 const FRAMING: [&str; 2] = ["content-length", "date"];
 
-/// What no request can make the server answer: a search that panics, or a
-/// count of rows that fails. Both answer with the shared `Error` body,
-/// which the lint below demands of every error.
-const NOT_PROVOKED: [(&str, &str, u16); 2] =
-    [("post", "/v1/search", 500), ("get", "/v1/refs/{key}", 500)];
+/// What no request can make the server answer: a search that panics, a
+/// count of rows that fails, a write the log or the store fails, and one
+/// that waits past its deadline. Each answers with the shared `Error`
+/// body, which the lint below demands of every error.
+const NOT_PROVOKED: [(&str, &str, u16); 8] = [
+    ("post", "/v1/search", 500),
+    ("get", "/v1/refs/{key}", 500),
+    ("put", "/v1/refs/{key}", 500),
+    ("put", "/v1/refs/{key}", 504),
+    ("delete", "/v1/refs/{key}", 500),
+    ("delete", "/v1/refs/{key}", 504),
+    ("post", "/v1/refs:batch", 500),
+    ("post", "/v1/refs:batch", 504),
+];
 
 const METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
@@ -191,7 +200,7 @@ fn config(path: &std::path::Path) -> Config {
     config
 }
 
-/// The three nodes the requests go to.
+/// The nodes the requests go to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Which {
     /// 30 references with keys, one of them removed.
@@ -200,27 +209,33 @@ enum Which {
     Tight,
     /// A catalog of references without keys, served for what it is.
     Keyless,
+    /// The 30 references in a store the node writes, with a write body
+    /// limit of 4,000 bytes and a row limit of 400.
+    Writer,
 }
 
 struct Rig {
     _scratch: TempDir,
-    nodes: [Node; 3],
+    nodes: [Node; 4],
 }
 
 impl Rig {
     async fn start() -> Self {
         let scratch = TempDir::new();
         let dir = scratch.0.join("catalog");
-        let mut store = CatalogStore::create(&dir).expect("a store");
-        store.set_spill_postings(0);
-        for r in 0..30 {
-            let version = VERSION + u64::from(r);
-            store
-                .upsert(key_of(r), version, rows(r))
-                .expect("an upsert");
+        let written = scratch.0.join("written");
+        for dir in [&dir, &written] {
+            let mut store = CatalogStore::create(dir).expect("a store");
+            store.set_spill_postings(0);
+            for r in 0..30 {
+                let version = VERSION + u64::from(r);
+                store
+                    .upsert(key_of(r), version, rows(r))
+                    .expect("an upsert");
+            }
+            assert!(store.remove_key(key_of(5), REMOVED_AT).expect("a removal"));
+            store.save().expect("a save");
         }
-        assert!(store.remove_key(key_of(5), REMOVED_AT).expect("a removal"));
-        store.save().expect("a save");
         let keyless = scratch.0.join("keyless");
         let mut store = CatalogStore::create(&keyless).expect("a store");
         store.set_spill_postings(0);
@@ -237,9 +252,17 @@ impl Rig {
         let mut keyless = config(&keyless);
         keyless.allow_keyless = true;
         let keyless = Node::start(keyless).await.expect("a node");
+        let mut writer = config(&written);
+        writer.source = Source::Store {
+            path: written,
+            wal: scratch.0.join("wal"),
+        };
+        writer.max_write_body = 4_000;
+        writer.max_rows = 400;
+        let writer = Node::start(writer).await.expect("a node");
         Self {
             _scratch: scratch,
-            nodes: [normal, tight, keyless],
+            nodes: [normal, tight, keyless, writer],
         }
     }
 
@@ -392,6 +415,55 @@ fn lookup(key: &str) -> Call {
     Call::new("GET", "/v1/refs/{key}").with(Place::Path, "key", key)
 }
 
+/// Rows as a body carries them: little-endian `u32` pairs.
+fn row_bytes(rows: &[(u32, u32)]) -> Vec<u8> {
+    rows.iter()
+        .flat_map(|(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
+        .collect()
+}
+
+/// An upsert of the rows of reference 0 to the writer, at version 0: below
+/// the key's, so it is ignored however often it is sent.
+fn put() -> Call {
+    Call::new("PUT", "/v1/refs/{key}")
+        .on(Which::Writer)
+        .with(Place::Path, "key", LIVE_KEY)
+        .with(Place::Header, "x-version", "0")
+        .with(Place::Header, "content-type", "application/octet-stream")
+        .body(row_bytes(&rows(0)))
+}
+
+/// A removal of reference 0 from the writer at version 0: ignored, as
+/// `put`.
+fn remove_ref() -> Call {
+    Call::new("DELETE", "/v1/refs/{key}")
+        .on(Which::Writer)
+        .with(Place::Path, "key", LIVE_KEY)
+        .with(Place::Query, "version", "0")
+}
+
+/// One operation of a batch, written as the document says: a tag, the key,
+/// the version, the row count and the rows.
+fn operation(tag: u8, key: &Key, version: u64, rows: &[(u32, u32)]) -> Vec<u8> {
+    let mut out = vec![tag];
+    out.extend_from_slice(key);
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(rows.len()).expect("a count").to_le_bytes());
+    out.extend(row_bytes(rows));
+    out
+}
+
+/// A batch to the writer: an upsert and a removal of reference 0, both at
+/// version 0 and so both ignored.
+fn batch() -> Call {
+    let mut body = operation(1, &key_of(0), 0, &rows(0)[..10]);
+    body.extend(operation(2, &key_of(0), 0, &[]));
+    Call::new("POST", "/v1/refs:batch")
+        .on(Which::Writer)
+        .with(Place::Header, "content-type", "application/octet-stream")
+        .body(body)
+}
+
 /// A request and the status and body fields it must answer with.
 struct Scenario {
     call: Call,
@@ -463,6 +535,7 @@ fn scenarios() -> Vec<Scenario> {
         scenario(lookup(&unknown), 404, vec![]),
         scenario(lookup(LIVE_KEY).draining(), 503, vec![]),
         scenario(get("/v1/admin/digests"), 200, vec![]),
+        scenario(get("/v1/admin/digests").on(Which::Writer), 200, vec![]),
         scenario(get("/v1/admin/digests").on(Which::Keyless), 200, vec![]),
         scenario(
             get("/v1/admin/digests").with(Place::Query, "threads", "x"),
@@ -486,6 +559,49 @@ fn scenarios() -> Vec<Scenario> {
         scenario(get("/status"), 200, vec![("/live_references", json!(29))]),
         scenario(get("/metrics"), 200, vec![]),
     ]
+    .into_iter()
+    .chain(write_scenarios())
+    .collect()
+}
+
+/// One request for every way each write answers, on the node that writes
+/// and on one that does not.
+fn write_scenarios() -> Vec<Scenario> {
+    vec![
+        scenario(put(), 200, vec![("/status", json!("ignored"))]),
+        scenario(put().on(Which::Normal), 409, vec![]),
+        scenario(put().with(Place::Path, "key", "nope"), 400, vec![]),
+        scenario(put().without(Place::Header, "x-version"), 400, vec![]),
+        scenario(put().with(Place::Header, "x-version", "-1"), 400, vec![]),
+        scenario(put().body(Vec::new()), 400, vec![]),
+        scenario(put().body(vec![0; 9]), 400, vec![]),
+        scenario(put().body(row_bytes(&[(1, 1); 401])), 413, vec![]),
+        scenario(put().body(vec![0; 4_008]), 413, vec![]),
+        scenario(put().draining(), 503, vec![]),
+        scenario(remove_ref(), 200, vec![("/status", json!("ignored"))]),
+        scenario(remove_ref().on(Which::Normal), 409, vec![]),
+        scenario(remove_ref().without(Place::Query, "version"), 400, vec![]),
+        scenario(remove_ref().with(Place::Query, "version", "x"), 400, vec![]),
+        scenario(remove_ref().draining(), 503, vec![]),
+        scenario(
+            batch(),
+            200,
+            vec![
+                ("/results/0/status", json!("ignored")),
+                ("/results/1/status", json!("ignored")),
+            ],
+        ),
+        scenario(batch().on(Which::Normal), 409, vec![]),
+        scenario(batch().body(Vec::new()), 400, vec![]),
+        scenario(batch().body(vec![3; 29]), 400, vec![]),
+        scenario(batch().body(operation(1, &key_of(0), 0, &[])), 400, vec![]),
+        scenario(
+            batch().body(operation(1, &key_of(0), 0, &[(1, 1); 401])),
+            413,
+            vec![],
+        ),
+        scenario(batch().draining(), 503, vec![]),
+    ]
 }
 
 /// The call that makes an operation answer as it should, for the probes
@@ -494,6 +610,9 @@ fn base(method: &str, template: &str) -> (Call, u16) {
     match (method, template) {
         ("post", "/v1/search") => (search(), 200),
         ("get", "/v1/refs/{key}") => (lookup(LIVE_KEY), 200),
+        ("put", "/v1/refs/{key}") => (put(), 200),
+        ("delete", "/v1/refs/{key}") => (remove_ref(), 200),
+        ("post", "/v1/refs:batch") => (batch(), 200),
         _ => (Call::new(method, template), 200),
     }
 }
@@ -1329,6 +1448,11 @@ impl Check<'_> {
             return self.fail(format!("{who}: the request body does not resolve"));
         };
         let media = &body["content"]["application/octet-stream"];
+        if !media["schema"]["x-head-bytes"].is_null() {
+            return self
+                .probe_operations(rig, who, call, &media["schema"])
+                .await;
+        }
         let Some(row) = media["schema"]["x-row-bytes"].as_u64().filter(|&r| r > 0) else {
             return self.fail(format!(
                 "{who}: the request body is application/octet-stream with x-row-bytes"
@@ -1360,6 +1484,55 @@ impl Check<'_> {
                     "{who}: a body of {len} bytes is not whole rows of {row} bytes, and answers {}",
                     seen.status
                 ));
+            }
+        }
+    }
+
+    /// The operations of a batch body: a removal written by the head the
+    /// document gives is taken, alone and twice over; one cut short, or a
+    /// byte longer, is refused, and so are an unknown tag and an empty body.
+    async fn probe_operations(&mut self, rig: &Rig, who: &str, call: &Call, schema: &Value) {
+        let number = |name: &str| schema[name].as_u64().and_then(|n| usize::try_from(n).ok());
+        let (Some(head), Some(remove), Some(upsert)) = (
+            number("x-head-bytes"),
+            number("x-remove-tag").and_then(|t| u8::try_from(t).ok()),
+            number("x-upsert-tag").and_then(|t| u8::try_from(t).ok()),
+        ) else {
+            return self.fail(format!(
+                "{who}: a batch body names its head bytes and its upsert and removal tags"
+            ));
+        };
+        // The document's head: the tag, the key, the version, and the row
+        // count last, as the request body's description gives them.
+        let removal = |tag: u8| {
+            let mut op = operation(tag, &key_of(0), 0, &[]);
+            op.resize(head, 0);
+            op
+        };
+        let one = removal(remove);
+        let two = [one.clone(), one.clone()].concat();
+        for (body, what) in [
+            (one.clone(), "a batch of one removal"),
+            (two, "a batch of two removals"),
+        ] {
+            let seen = self.send(rig, &call.clone().body(body)).await;
+            if seen.status != 200 {
+                self.fail(format!("{who}: {what} answers {}", seen.status));
+            }
+        }
+        let unknown = (0..=u8::MAX)
+            .find(|t| ![remove, upsert].contains(t))
+            .expect("a free tag");
+        let refused = [
+            (one[..head - 1].to_vec(), "a removal cut short"),
+            ([one.as_slice(), &[0]].concat(), "a removal and a byte"),
+            (removal(unknown), "an operation of an unknown tag"),
+            (Vec::new(), "an empty batch"),
+        ];
+        for (body, what) in refused {
+            let seen = self.send(rig, &call.clone().body(body)).await;
+            if seen.status != 400 {
+                self.fail(format!("{who}: {what} answers {}, not 400", seen.status));
             }
         }
     }
@@ -1475,8 +1648,21 @@ fn drifts() -> Vec<Drift> {
     const SEARCH: &str = "/paths/~1v1~1search/post";
     const REF: &str = "/paths/~1v1~1refs~1{key}/get";
     const DIGESTS: &str = "/paths/~1v1~1admin~1digests/get";
+    const BATCH: &str = "/paths/~1v1~1refs:batch/post";
     let none = json!({"operationId": "x", "responses": {"204": {"description": "x"}}});
     vec![
+        drift(
+            "a batch head the server does not read",
+            "a batch of one removal",
+            |d| {
+                *at(
+                    d,
+                    &format!(
+                        "{BATCH}/requestBody/content/application~1octet-stream/schema/x-head-bytes"
+                    ),
+                ) = json!(28);
+            },
+        ),
         drift(
             "a route the document lacks",
             "get /status is served but not in the document",

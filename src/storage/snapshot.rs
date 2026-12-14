@@ -1182,16 +1182,18 @@ impl Segment {
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 impl Catalog {
     /// Write the catalog as a snapshot: the id space, the liveness table
-    /// and every segment as it stands (format in the module docs). Call
-    /// [`Catalog::compact`] first to leave removed references' postings
-    /// out.
+    /// and every segment as it stands, with the write buffer as one segment
+    /// more (format in the module docs). Call [`Catalog::compact`] first
+    /// to leave removed references' postings out.
     ///
     /// # Errors
     ///
     /// Any error of the writer.
     pub fn write_to<W: Write>(&self, mut w: W) -> std::io::Result<()> {
         let live = self.live_table();
-        let (n_refs, n_segments) = (live.len() as u64, self.segment_count() as u64);
+        let buffered = self.buffered();
+        let segments = || self.segments().chain(buffered.as_ref());
+        let (n_refs, n_segments) = (live.len() as u64, segments().count() as u64);
         let base = self.removals().next().unwrap_or_default();
         let fields = (coding_flags(self.ref_coding()), base.0);
         write_header(&mut w, CATALOG_MAGIC, fields, n_refs, n_segments)?;
@@ -1203,7 +1205,7 @@ impl Catalog {
         w.write_all(&bitmap)?;
         write_pad(&mut w, CATALOG_HEADER + bitmap.len())?;
         w.write_all(&ck.finish().to_le_bytes())?;
-        for seg in self.segments() {
+        for seg in segments() {
             write_segment(seg, &mut w)?;
         }
         w.flush()

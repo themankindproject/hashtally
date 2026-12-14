@@ -1,0 +1,587 @@
+//! The write routes driven directly, against a node that writes its store:
+//! what each write answers, what lookups, searches and digests see after
+//! it, and what a node that restarts finds in its log.
+
+#![cfg(unix)]
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use hashtally::{CatalogStore, Key, ReferenceDigest};
+use hashtally_server::{Config, Log, Node, Source};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+/// A directory removed at the end of the test.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("hashtally-write-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a fresh directory");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The rows of reference `r`: 300 hashes over 20,000, times from 100.
+fn rows(r: u32) -> Vec<(u32, u32)> {
+    let mut state = u64::from(r).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..300)
+        .map(|i| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state % 20_000) as u32, 100 + i * 30)
+        })
+        .collect()
+}
+
+/// A clip of reference `r` heard 40 frames into it, with noise.
+fn clip(r: u32) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = rows(r).into_iter().map(|(h, t)| (h, t - 40)).collect();
+    out.extend((0..100u32).map(|i| (20_000 + i, i)));
+    out
+}
+
+/// The key of reference `r`.
+fn key_of(r: u32) -> Key {
+    let mut key = [0xA5; 16];
+    key[12..].copy_from_slice(&r.to_be_bytes());
+    key
+}
+
+/// A key as a UUID string, written independently of the server.
+fn uuid(key: &Key) -> String {
+    let mut hex = String::new();
+    for byte in key {
+        write!(hex, "{byte:02x}").expect("a string takes text");
+    }
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+fn body(pairs: &[(u32, u32)]) -> Vec<u8> {
+    pairs
+        .iter()
+        .flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
+        .collect()
+}
+
+/// A node that writes the store `scratch/store`, logging to `scratch/wal`.
+fn writer(scratch: &Path) -> Config {
+    let mut config = Config::new(Source::Store {
+        path: scratch.join("store"),
+        wal: scratch.join("wal"),
+    });
+    config.search_threads = 2;
+    config.log = Log::off();
+    config
+}
+
+async fn send(router: &Router, request: Request<Body>) -> (StatusCode, Value) {
+    let response = router.clone().oneshot(request).await.expect("an answer");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("the body")
+        .to_bytes();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    (status, value)
+}
+
+/// `PUT` the rows at `version`; the status word and the log position.
+async fn put(router: &Router, r: u32, version: u64, pairs: &[(u32, u32)]) -> (String, u64) {
+    let request = Request::put(format!("/v1/refs/{}", uuid(&key_of(r))))
+        .header("x-version", version.to_string())
+        .body(Body::from(body(pairs)))
+        .unwrap();
+    written(send(router, request).await)
+}
+
+/// `DELETE` at `version`; the status word and the log position.
+async fn remove(router: &Router, r: u32, version: u64) -> (String, u64) {
+    let request = Request::delete(format!("/v1/refs/{}?version={version}", uuid(&key_of(r))))
+        .body(Body::empty())
+        .unwrap();
+    written(send(router, request).await)
+}
+
+fn written((status, answer): (StatusCode, Value)) -> (String, u64) {
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let object = answer.as_object().expect("an object");
+    assert_eq!(object.len(), 2, "status and lsn only: {answer}");
+    (
+        answer["status"].as_str().expect("a status").to_owned(),
+        answer["lsn"].as_u64().expect("a position"),
+    )
+}
+
+/// A batch body, written as the API describes it.
+#[derive(Default)]
+struct BatchBody(Vec<u8>);
+
+impl BatchBody {
+    fn op(mut self, tag: u8, r: u32, version: u64, pairs: &[(u32, u32)]) -> Self {
+        self.0.push(tag);
+        self.0.extend_from_slice(&key_of(r));
+        self.0.extend_from_slice(&version.to_le_bytes());
+        self.0
+            .extend_from_slice(&u32::try_from(pairs.len()).unwrap().to_le_bytes());
+        self.0.extend(body(pairs));
+        self
+    }
+
+    fn upsert(self, r: u32, version: u64, pairs: &[(u32, u32)]) -> Self {
+        self.op(1, r, version, pairs)
+    }
+
+    fn remove(self, r: u32, version: u64) -> Self {
+        self.op(2, r, version, &[])
+    }
+}
+
+async fn batch(router: &Router, batch: BatchBody) -> (StatusCode, Value) {
+    let request = Request::post("/v1/refs:batch")
+        .body(Body::from(batch.0))
+        .unwrap();
+    send(router, request).await
+}
+
+async fn lookup(router: &Router, r: u32) -> (StatusCode, Value) {
+    let request = Request::get(format!("/v1/refs/{}", uuid(&key_of(r))))
+        .body(Body::empty())
+        .unwrap();
+    send(router, request).await
+}
+
+/// What a search finds when the clip is of no reference the node has.
+const NONE: [&str; 0] = [];
+
+/// The keys of the candidates of a search for `pairs` that have at least
+/// 100 votes: the references the clip is truly from.
+async fn found(router: &Router, pairs: &[(u32, u32)]) -> (Vec<String>, Value) {
+    let request = Request::post("/v1/search")
+        .body(Body::from(body(pairs)))
+        .unwrap();
+    let (status, answer) = send(router, request).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let keys = answer["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .filter(|c| c["votes"].as_u64() >= Some(100))
+        .map(|c| c["key"].as_str().expect("a key").to_owned())
+        .collect();
+    (keys, answer["lsn"].clone())
+}
+
+/// Every write is answered by its version: an upsert adds a key, replaces
+/// an older version and ignores the same or an older one; a removal leaves
+/// the key known at its version, so that a late write is ignored. Lookups
+/// and searches see each change once it is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_write_is_answered_by_its_version() {
+    let scratch = TempDir::new("versions");
+    let node = Node::start(writer(&scratch.0)).await.expect("a node");
+    let router = node.router();
+    let key = uuid(&key_of(0));
+
+    assert_eq!(put(&router, 0, 10, &rows(0)).await, ("added".into(), 1));
+    assert_eq!(put(&router, 0, 10, &rows(0)).await, ("ignored".into(), 2));
+    assert_eq!(put(&router, 0, 9, &rows(0)).await, ("ignored".into(), 3));
+    let (keys, lsn) = found(&router, &clip(0)).await;
+    assert_eq!((keys, lsn), (vec![key.clone()], json!(3)));
+
+    // A later version replaces the rows: the clip of the old ones is gone.
+    assert_eq!(put(&router, 0, 11, &rows(1)).await, ("replaced".into(), 4));
+    let (status, reference) = lookup(&router, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        reference,
+        json!({"key": key, "live": true, "version": 11, "rows": 300, "lsn": 4})
+    );
+    assert_eq!(found(&router, &clip(1)).await.0, std::slice::from_ref(&key));
+    assert_eq!(found(&router, &clip(0)).await.0, NONE);
+
+    // A removal of the version the key has is ignored; a later one removes.
+    assert_eq!(remove(&router, 0, 11).await, ("ignored".into(), 5));
+    assert_eq!(remove(&router, 0, 12).await, ("removed".into(), 6));
+    let (_, reference) = lookup(&router, 0).await;
+    assert_eq!(
+        reference,
+        json!({"key": key, "live": false, "version": 12, "rows": null, "lsn": 6})
+    );
+    assert_eq!(found(&router, &clip(1)).await.0, NONE);
+
+    // A write that arrives late, at the removal's version, stays out.
+    assert_eq!(put(&router, 0, 12, &rows(0)).await, ("ignored".into(), 7));
+    assert_eq!(put(&router, 0, 13, &rows(0)).await, ("added".into(), 8));
+    assert_eq!(found(&router, &clip(0)).await.0, [key]);
+
+    // A key the node never had is recorded as removed.
+    assert_eq!(remove(&router, 1, 5).await, ("removed".into(), 9));
+    assert_eq!(lookup(&router, 1).await.1["version"], 5);
+    assert_eq!(put(&router, 1, 5, &rows(1)).await, ("ignored".into(), 10));
+    assert_eq!(put(&router, 1, 6, &rows(1)).await, ("added".into(), 11));
+    node.stop().await;
+}
+
+/// A row sent twice is held once, and the count of rows says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_sent_twice_is_held_once() {
+    let scratch = TempDir::new("twice");
+    let node = Node::start(writer(&scratch.0)).await.expect("a node");
+    let router = node.router();
+    let mut pairs = rows(0);
+    pairs.extend(rows(0).into_iter().take(50));
+    pairs.reverse();
+    assert_eq!(put(&router, 0, 1, &pairs).await.0, "added");
+    assert_eq!(lookup(&router, 0).await.1["rows"], 300);
+    node.stop().await;
+}
+
+/// A batch is applied in order, each operation answered as its own write
+/// would be, at consecutive positions of the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_answers_each_operation_in_order() {
+    let scratch = TempDir::new("batch");
+    let node = Node::start(writer(&scratch.0)).await.expect("a node");
+    let router = node.router();
+    let body = BatchBody::default()
+        .upsert(1, 1, &rows(1))
+        .upsert(2, 1, &rows(2))
+        .upsert(1, 1, &rows(3))
+        .remove(2, 2)
+        .remove(3, 1)
+        .upsert(2, 3, &rows(2));
+    let (status, answer) = batch(&router, body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let results: Vec<(String, u64)> = answer["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|r| {
+            (
+                r["status"].as_str().unwrap().to_owned(),
+                r["lsn"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let words = ["added", "added", "ignored", "removed", "removed", "added"];
+    let want: Vec<(String, u64)> = words
+        .iter()
+        .zip(1..)
+        .map(|(w, l)| ((*w).to_owned(), l))
+        .collect();
+    assert_eq!(results, want);
+    assert_eq!(found(&router, &clip(1)).await.0, [uuid(&key_of(1))]);
+    assert_eq!(found(&router, &clip(2)).await.0, [uuid(&key_of(2))]);
+    assert_eq!(found(&router, &clip(3)).await.0, NONE);
+    node.stop().await;
+}
+
+/// A batch with one operation wrong applies none of them, and takes no
+/// place in the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_that_is_wrong_applies_nothing() {
+    let scratch = TempDir::new("wrong");
+    let node = Node::start(writer(&scratch.0)).await.expect("a node");
+    let router = node.router();
+    assert_eq!(put(&router, 0, 1, &rows(0)).await, ("added".into(), 1));
+    let mut cut = BatchBody::default()
+        .upsert(1, 1, &rows(1))
+        .upsert(2, 1, &rows(2));
+    cut.0.truncate(cut.0.len() - 3);
+    let empty_upsert = BatchBody::default()
+        .upsert(1, 1, &rows(1))
+        .upsert(2, 1, &[]);
+    let rows_on_removal = BatchBody::default().remove(1, 1).op(2, 2, 1, &rows(2)[..1]);
+    let unknown = BatchBody::default().remove(1, 1).op(9, 2, 1, &[]);
+    for (wrong, what) in [
+        (cut, "operation 1 (at byte 2429) is cut short"),
+        (
+            empty_upsert,
+            "operation 1 (at byte 2429) is an upsert without rows",
+        ),
+        (
+            rows_on_removal,
+            "operation 1 (at byte 29) is a removal with 1 rows",
+        ),
+        (unknown, "operation 1 (at byte 29) has tag 9"),
+    ] {
+        let (status, answer) = batch(&router, wrong).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        let error = answer["error"].as_str().expect("an error");
+        assert!(error.starts_with(what), "{error}");
+    }
+    assert_eq!(lookup(&router, 1).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(put(&router, 3, 1, &rows(3)).await, ("added".into(), 2));
+    node.stop().await;
+}
+
+/// A store that holds a catalog already, as the import leaves one, is
+/// served and written from where it stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_with_a_catalog_is_served_and_written() {
+    let scratch = TempDir::new("existing");
+    let mut store = CatalogStore::create(scratch.0.join("store")).expect("a store");
+    for r in 0..4 {
+        store.upsert(key_of(r), 100, rows(r)).expect("an upsert");
+    }
+    assert!(store.remove_key(key_of(3), 200).expect("a removal"));
+    store.save().expect("a save");
+    drop(store);
+    let node = Node::start(writer(&scratch.0)).await.expect("a node");
+    let router = node.router();
+    assert_eq!(
+        lookup(&router, 1).await.1,
+        json!({"key": uuid(&key_of(1)), "live": true, "version": 100, "rows": 300, "lsn": 0})
+    );
+    assert_eq!(lookup(&router, 3).await.1["live"], false);
+    assert_eq!(found(&router, &clip(2)).await.0, [uuid(&key_of(2))]);
+    assert_eq!(put(&router, 1, 100, &rows(9)).await, ("ignored".into(), 1));
+    assert_eq!(put(&router, 3, 200, &rows(3)).await, ("ignored".into(), 2));
+    assert_eq!(put(&router, 1, 101, &rows(9)).await, ("replaced".into(), 3));
+    assert_eq!(found(&router, &clip(9)).await.0, [uuid(&key_of(1))]);
+    node.stop().await;
+}
+
+/// A node that stops and starts again replays its log onto its store: the
+/// same lookups, searches and digests, and the next write takes the next
+/// position.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_node_replays_its_log() {
+    let scratch = TempDir::new("restart");
+    let node = Node::start(writer(&scratch.0)).await.expect("a node");
+    let router = node.router();
+    for r in 0..6 {
+        put(&router, r, 1, &rows(r)).await;
+    }
+    put(&router, 2, 2, &rows(7)).await;
+    remove(&router, 4, 2).await;
+    let (status, _) = batch(
+        &router,
+        BatchBody::default().upsert(8, 1, &rows(8)).remove(0, 5),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let before = state(&router).await;
+    node.stop().await;
+
+    let node = Node::start(writer(&scratch.0)).await.expect("a node again");
+    let router = node.router();
+    assert_eq!(state(&router).await, before);
+    assert_eq!(put(&router, 9, 1, &rows(9)).await, ("added".into(), 11));
+    node.stop().await;
+}
+
+/// What a node shows of references 0 to 9: each lookup, the keys each clip
+/// finds, and the digests.
+async fn state(router: &Router) -> Vec<Value> {
+    let mut seen = Vec::new();
+    for r in 0..10 {
+        seen.push(lookup(router, r).await.1);
+        seen.push(json!(found(router, &clip(r)).await));
+    }
+    let request = Request::get("/v1/admin/digests")
+        .body(Body::empty())
+        .unwrap();
+    seen.push(send(router, request).await.1);
+    seen
+}
+
+/// The digests of a node that writes are those of its live references as
+/// written: the distinct rows, their checksum and the version.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_digests_follow_the_writes() {
+    let scratch = TempDir::new("digests");
+    let node = Node::start(writer(&scratch.0)).await.expect("a node");
+    let router = node.router();
+    put(&router, 0, 1, &rows(0)).await;
+    put(&router, 1, 1, &rows(1)).await;
+    put(&router, 1, 2, &rows(2)).await;
+    put(&router, 2, 1, &rows(2)).await;
+    remove(&router, 2, 2).await;
+    let request = Request::get("/v1/admin/digests")
+        .body(Body::empty())
+        .unwrap();
+    let response = router.clone().oneshot(request).await.expect("an answer");
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = response.into_body().collect().await.unwrap().to_bytes();
+    let lines: Vec<Value> = std::str::from_utf8(&text)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let digest = |r: u32, version: u64, from: u32| {
+        let distinct: BTreeSet<(u32, u32)> = rows(from).into_iter().collect();
+        let checksum = distinct.iter().fold(0u64, |sum, &(h, t)| {
+            sum.wrapping_add(ReferenceDigest::row_checksum(h, t))
+        });
+        json!({"key": uuid(&key_of(r)), "version": version, "rows": distinct.len(), "checksum": checksum.to_string()})
+    };
+    assert_eq!(lines, [digest(0, 1, 0), digest(1, 2, 2)]);
+    node.stop().await;
+}
+
+/// Writes sent at once from many tasks are each answered once, at
+/// positions that are all different, and every one is applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_at_once_are_each_answered_and_applied() {
+    let scratch = TempDir::new("concurrent");
+    let node = Node::start(writer(&scratch.0)).await.expect("a node");
+    let router = node.router();
+    let tasks: Vec<_> = (0..8u32)
+        .map(|t| {
+            let router = router.clone();
+            tokio::spawn(async move {
+                let mut answers = Vec::new();
+                for i in 0..25 {
+                    let r = t * 25 + i;
+                    answers.push(put(&router, r, 1, &rows(r)[..20]).await);
+                }
+                answers
+            })
+        })
+        .collect();
+    let mut positions = BTreeSet::new();
+    for task in tasks {
+        for (status, lsn) in task.await.expect("a task") {
+            assert_eq!(status, "added");
+            assert!(positions.insert(lsn), "position {lsn} twice");
+        }
+    }
+    assert_eq!(positions, (1..=200).collect());
+    for r in 0..200 {
+        let (status, reference) = lookup(&router, r).await;
+        assert_eq!((status, &reference["rows"]), (StatusCode::OK, &json!(20)));
+    }
+    node.stop().await;
+}
+
+/// A node that serves a catalog another process writes refuses writes,
+/// and says where they go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_reads_refuses_writes() {
+    let scratch = TempDir::new("reader");
+    let mut store = CatalogStore::create(scratch.0.join("catalog")).expect("a store");
+    store.upsert(key_of(0), 1, rows(0)).expect("an upsert");
+    store.save().expect("a save");
+    let mut config = Config::new(Source::Dir {
+        path: scratch.0.join("catalog"),
+        sync_from: None,
+    });
+    config.log = Log::off();
+    let node = Node::start(config).await.expect("a node");
+    let request = Request::put(format!("/v1/refs/{}", uuid(&key_of(0))))
+        .header("x-version", "2")
+        .body(Body::from(body(&rows(0))))
+        .unwrap();
+    let (status, answer) = send(&node.router(), request).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        answer["error"].as_str().unwrap().contains("--store"),
+        "{answer}"
+    );
+    node.stop().await;
+}
+
+/// Merges left to the merge thread, writes held back while one runs, and
+/// the write buffer change nothing a lookup, a search or the digests show:
+/// a node that builds a segment for each reference and merges on its apply
+/// thread, one whose limit sends nearly every merge elsewhere, one that
+/// also holds writes back past two segments, and one that buffers, given
+/// the same writes, agree; and every write is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn merges_on_their_own_thread_change_nothing_a_reader_sees() {
+    let scratch = TempDir::new("merges");
+    let mut nodes = Vec::new();
+    for (name, limit, segments, buffer) in [
+        ("inline", 0, 0, 0),
+        ("deferred", 300, 0, 0),
+        ("held", 300, 2, 0),
+        ("buffered", 300, 2, 100),
+    ] {
+        let dir = scratch.0.join(name);
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let mut config = writer(&dir);
+        config.merge_limit = limit;
+        config.max_segments = segments;
+        config.buffer_postings = buffer;
+        nodes.push(Node::start(config).await.expect("a node"));
+    }
+    for node in &nodes {
+        let router = node.router();
+        for r in 0..120u32 {
+            put(&router, r, 1, &rows(r)[..40]).await;
+            if r % 7 == 6 {
+                remove(&router, r - 3, 2).await;
+            }
+            if r % 11 == 10 {
+                put(&router, r - 5, 3, &rows(r + 500)[..40]).await;
+            }
+        }
+    }
+    let digests = |router: Router| async move {
+        let request = Request::get("/v1/admin/digests")
+            .body(Body::empty())
+            .unwrap();
+        send(&router, request).await
+    };
+    let inline = nodes[0].router();
+    for (node, name) in nodes[1..].iter().zip(["deferred", "held", "buffered"]) {
+        let other = node.router();
+        for r in 0..120 {
+            assert_eq!(
+                lookup(&inline, r).await,
+                lookup(&other, r).await,
+                "{name}: reference {r}"
+            );
+        }
+        for r in (0..120).chain(500..620) {
+            let pairs = &rows(r)[..40];
+            assert_eq!(
+                found(&inline, pairs).await.0,
+                found(&other, pairs).await.0,
+                "{name}: clip {r}"
+            );
+        }
+        assert_eq!(
+            digests(inline.clone()).await,
+            digests(other).await,
+            "{name}"
+        );
+    }
+    for node in nodes {
+        node.stop().await;
+    }
+}

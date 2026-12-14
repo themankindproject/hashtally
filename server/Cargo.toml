@@ -38,6 +38,11 @@ hyper-rustls   = { version = "0.27", default-features = false, features = ["http
 http-body-util = "0.1"
 ring           = "0.17"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The nice value of a thread (setpriority on its id), so that the threads
+# that write run below the searches; libc would need unsafe code.
+rustix = { version = "1", default-features = false, features = ["std", "process", "thread"] }
+
 [dev-dependencies]
 tower          = { version = "0.5", features = ["util"] }
 

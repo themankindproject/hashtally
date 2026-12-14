@@ -90,6 +90,122 @@ pub(crate) struct Metrics {
     pub(crate) reloads: AtomicU64,
     pub(crate) reload_errors: AtomicU64,
     pub(crate) sync_errors: AtomicU64,
+    /// What the write path does, on a node that writes.
+    pub(crate) writes: WriteMetrics,
+}
+
+/// The write path's latencies and counts.
+#[derive(Debug, Default)]
+pub(crate) struct WriteMetrics {
+    /// Write requests, by status code class: 2xx, 4xx, 5xx.
+    pub(crate) answered: [AtomicU64; 3],
+    /// Operations applied, by status: added, replaced, removed, ignored.
+    pub(crate) operations: [AtomicU64; 4],
+    /// Arrival to answer, for every write queued.
+    pub(crate) request: Histogram,
+    /// A batch queued, until the log thread takes it.
+    pub(crate) queue: Histogram,
+    /// A batch appended, until the log has it on disk, as the apply thread
+    /// waits for it.
+    pub(crate) sync: Histogram,
+    /// A batch on the apply thread, until it is applied: above zero when it
+    /// was held back while a merge caught up with the segments.
+    pub(crate) hold: Histogram,
+    /// Applying a batch and publishing the catalog.
+    pub(crate) apply: Histogram,
+    /// Putting a merge's result in place, on the apply thread.
+    pub(crate) install: Histogram,
+    /// A merge on the merge thread.
+    pub(crate) merge: Histogram,
+    pub(crate) merges: AtomicU64,
+    pub(crate) merge_errors: AtomicU64,
+    /// Batches that waited for a merge to catch up with the segments.
+    pub(crate) held: AtomicU64,
+}
+
+impl WriteMetrics {
+    fn render(&self, out: &mut String) {
+        out.push_str(
+            "# HELP hashtally_writes_total Write requests by the class of their status.\n",
+        );
+        out.push_str("# TYPE hashtally_writes_total counter\n");
+        for (class, n) in ["2xx", "4xx", "5xx"].iter().zip(&self.answered) {
+            let n = n.load(Relaxed);
+            let _ = writeln!(out, "hashtally_writes_total{{class=\"{class}\"}} {n}");
+        }
+        out.push_str("# HELP hashtally_operations_total Operations applied, by what they did.\n");
+        out.push_str("# TYPE hashtally_operations_total counter\n");
+        for (status, n) in ["added", "replaced", "removed", "ignored"]
+            .iter()
+            .zip(&self.operations)
+        {
+            let n = n.load(Relaxed);
+            let _ = writeln!(out, "hashtally_operations_total{{status=\"{status}\"}} {n}");
+        }
+        let histograms = [
+            (
+                &self.request,
+                "hashtally_write_seconds",
+                "Write requests from arrival to answer.",
+            ),
+            (
+                &self.queue,
+                "hashtally_write_queue_seconds",
+                "Batches waiting for the log thread.",
+            ),
+            (
+                &self.sync,
+                "hashtally_wal_sync_seconds",
+                "Batches from their append to on disk.",
+            ),
+            (
+                &self.hold,
+                "hashtally_write_hold_seconds",
+                "Batches held back while a merge catches up with the segments.",
+            ),
+            (
+                &self.apply,
+                "hashtally_apply_seconds",
+                "Applying a batch and publishing the catalog.",
+            ),
+            (
+                &self.install,
+                "hashtally_merge_install_seconds",
+                "Putting a merge's result in place.",
+            ),
+            (
+                &self.merge,
+                "hashtally_merge_seconds",
+                "Merges on the merge thread.",
+            ),
+        ];
+        for (histogram, name, help) in histograms {
+            histogram.render(out, name, help);
+        }
+        for (name, help, value) in [
+            (
+                "hashtally_merges_total",
+                "Merges run on the merge thread.",
+                &self.merges,
+            ),
+            (
+                "hashtally_merge_errors_total",
+                "Merges that failed.",
+                &self.merge_errors,
+            ),
+            (
+                "hashtally_writes_held_total",
+                "Write batches that waited for a merge to catch up with the segments.",
+                &self.held,
+            ),
+        ] {
+            let n = value.load(Relaxed);
+            let _ = writeln!(
+                out,
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {n}"
+            );
+        }
+    }
 }
 
 impl Metrics {
@@ -140,6 +256,7 @@ impl Metrics {
                 "# HELP {name} {help}\n# TYPE {name} counter\n{name} {n}"
             );
         }
+        self.writes.render(&mut out);
         let queued = self.queued.load(Relaxed) as f64;
         let queue = (
             "hashtally_queued_searches",

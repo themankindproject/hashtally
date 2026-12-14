@@ -276,7 +276,8 @@ fn key_of(keys: &Keys, id: u32) -> &Key {
 /// largest any posting has, on up to `threads` threads that take `task_keys`
 /// hashes of a segment at a time.
 fn sums_of(catalog: &Catalog, threads: usize, task_keys: usize) -> Vec<Sum> {
-    let segments: Vec<&Segment> = catalog.segments().collect();
+    let buffered = catalog.buffered();
+    let segments: Vec<&Segment> = catalog.segments().chain(buffered.as_ref()).collect();
     // A posting's reference is below the catalog's ids; sizing to the
     // largest any segment holds makes the pass total whatever a damaged
     // directory's segments claim.
@@ -586,5 +587,31 @@ mod tests {
                 (key(*k), 10 + u64::from(*k), sum.rows, sum.checksum)
             );
         }
+    }
+
+    /// The digests of a catalog with a write buffer are those of the same
+    /// catalog with its buffer flushed.
+    #[test]
+    fn the_buffer_is_summed_with_the_segments() {
+        let mut rng = Rng(0xB0FF_D16E);
+        let mut cat = Catalog::new();
+        cat.set_buffer_limit(Some(3_000));
+        for _ in 0..40 {
+            let n = rng.below(400) as usize;
+            cat.add((0..n).map(|_| (rng.bits(12), rng.below(500) as u32)));
+        }
+        cat.remove(37);
+        assert!(cat.buffered_postings() > 0 && cat.segment_count() > 0);
+        let mut flushed = cat.clone();
+        flushed.flush();
+        // Removed references are left out of a flush; their sums are not
+        // asked for.
+        let live = |sums: Vec<Sum>| -> Vec<(usize, Sum)> {
+            sums.into_iter()
+                .enumerate()
+                .filter(|&(id, _)| cat.is_live(id as u32))
+                .collect()
+        };
+        assert_eq!(live(sums_of(&cat, 2, 64)), live(sums_of(&flushed, 2, 64)));
     }
 }

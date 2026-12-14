@@ -3,8 +3,8 @@
   "info": {
     "title": "hashtally search node",
     "version": "0.1.0",
-    "summary": "Search a hashtally catalog by the rows of a clip.",
-    "description": "A node serves one catalog and answers searches: the body is the `(hash, time)` rows of a clip, the answer the references it matches, named by key.\n\nThis document describes what a node serves today: searches, key lookups, the reference digests, health and metrics. It is written by hand and held to the server by `tests/openapi.rs`, which sends every route a request for every status code, parameter and header it lists and compares what comes back with what is written here. A path, method, parameter, header, status code or body that the server and this file disagree about fails that test, and so CI. `info.version` is the version of the server it was checked against.\n\nEverything is under `/v1`, and changes inside it are additive: a new path, a new optional parameter or a new field in an answer. A breaking change gets `/v2`, served beside `/v1` for one release. Paths the service will add (writes, batches, administration) are listed here when a node serves them.\n\nEvery error, from any path, has the body `{\"error\": \"...\"}`. A path that is not listed answers 404 and a listed path with a method it does not take answers 405, both with that body. Tokens, and with them 401 and 403, come in a later release.\n\nOn a 503 or a connection error, retry, here or on another node; every operation here only reads, so any retry is safe. Do not retry a 504: the search was too slow for its deadline.",
+    "summary": "Search a hashtally catalog by the rows of a clip, and write it by key.",
+    "description": "A node serves one catalog and answers searches: the body is the `(hash, time)` rows of a clip, the answer the references it matches, named by key. A node started with `--store` also takes writes: references added, replaced and removed by key and version, each durable in its log before it is answered.\n\nThis document describes what a node serves today: searches, writes, key lookups, the reference digests, health and metrics. It is written by hand and held to the server by `tests/openapi.rs`, which sends every route a request for every status code, parameter and header it lists and compares what comes back with what is written here. A path, method, parameter, header, status code or body that the server and this file disagree about fails that test, and so CI. `info.version` is the version of the server it was checked against.\n\nEverything is under `/v1`, and changes inside it are additive: a new path, a new optional parameter or a new field in an answer. A breaking change gets `/v2`, served beside `/v1` for one release. Paths the service will add (administration) are listed here when a node serves them.\n\nEvery error, from any path, has the body `{\"error\": \"...\"}`. A path that is not listed answers 404 and a listed path with a method it does not take answers 405, both with that body. Tokens, and with them 401 and 403, come in a later release.\n\nOn a 503 or a connection error, retry, here or on another node: a read changes nothing, and a write carries its version, so any retry is safe. Do not retry the 504 of a search: it was too slow for its deadline. The 504 of a write may be retried.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -275,6 +275,224 @@
             "$ref": "#/components/responses/Unavailable"
           }
         }
+      },
+      "put": {
+        "operationId": "putReference",
+        "summary": "Add or replace a reference",
+        "description": "Make the rows of the body the key's reference at the version of `x-version`: `added` when the key has no live reference, `replaced` when it has one of an older version, and `ignored` when the key is at this version or a later one, live or removed, which leaves everything as it was. The answer comes once the write is durable in the node's log and applied, so a search that starts after it sees the change. Sending a write again is safe: the version decides. Only a node started with `--store` takes writes.",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "description": "The reference's key: a UUID, hyphenated, in either case.",
+            "schema": {
+              "$ref": "#/components/schemas/Key"
+            },
+            "example": "0f8fad5b-d9cb-469f-a165-70867728950e"
+          },
+          {
+            "name": "x-version",
+            "in": "header",
+            "required": true,
+            "description": "The reference's version, from the caller's source of truth: within a key, versions grow with every change.",
+            "schema": {
+              "$ref": "#/components/schemas/U64"
+            },
+            "example": 1765350000000
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "The reference's rows, 8 bytes each: the hash and the time as little-endian `u32`s, in any order, a row sent twice held once. At least one row, and at most the node's `max_rows`; a body that is empty or not whole rows is a 400.",
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "contentMediaType": "application/octet-stream",
+                "x-row-bytes": 8
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "What the write did, and its position in the log.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                },
+                "example": {
+                  "status": "added",
+                  "lsn": 1042
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The key is not a hyphenated UUID, `x-version` is missing or not a `u64`, or the body is empty or not whole rows.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/ReadOnly"
+          },
+          "413": {
+            "$ref": "#/components/responses/WriteTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/WriteFailed"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/WriteTimedOut"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "removeReference",
+        "summary": "Remove a reference",
+        "description": "Remove the key's reference at `version`: `removed` when the version is later than the key's, and `ignored` otherwise. The key stays known at the version of its removal, so that a write of that version or an older one that arrives late is ignored; a key the node never had is recorded as removed too. The answer comes once the removal is durable and applied. Sending it again is safe.",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "description": "The reference's key: a UUID, hyphenated, in either case.",
+            "schema": {
+              "$ref": "#/components/schemas/Key"
+            },
+            "example": "0f8fad5b-d9cb-469f-a165-70867728950e"
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": true,
+            "description": "The version of the removal.",
+            "schema": {
+              "$ref": "#/components/schemas/U64"
+            },
+            "example": 1765350000001
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What the removal did, and its position in the log.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Written"
+                },
+                "example": {
+                  "status": "removed",
+                  "lsn": 1043
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The key is not a hyphenated UUID, or `version` is missing, not a `u64` or not the only parameter.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/ReadOnly"
+          },
+          "500": {
+            "$ref": "#/components/responses/WriteFailed"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/WriteTimedOut"
+          }
+        }
+      }
+    },
+    "/v1/refs:batch": {
+      "post": {
+        "operationId": "writeBatch",
+        "summary": "Write many references at once",
+        "description": "Upserts and removals in one body, applied in the order sent, each as its own `PUT` or `DELETE` would be, and answered together once every one is durable and applied. The body is checked whole first: when any operation is malformed or over a limit, none is applied. The operations share a sync of the log, which makes a batch the fast way to load many references.",
+        "requestBody": {
+          "required": true,
+          "description": "Operations back to back, each a tag byte (`1` an upsert, `2` a removal), the key's 16 bytes in the order of its UUID's digits, the version as a little-endian `u64`, the row count as a little-endian `u32`, and that many rows of 8 bytes, the hash and the time as little-endian `u32`s. An upsert has at least one row and at most the node's `max_rows`; a removal has none.",
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "contentMediaType": "application/octet-stream",
+                "x-head-bytes": 29,
+                "x-upsert-tag": 1,
+                "x-remove-tag": 2,
+                "x-row-bytes": 8
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Each operation's answer, in the order sent.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchWritten"
+                },
+                "example": {
+                  "results": [
+                    {
+                      "status": "added",
+                      "lsn": 1044
+                    },
+                    {
+                      "status": "removed",
+                      "lsn": 1045
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is empty, or an operation in it is cut short, has an unknown tag, is an upsert without rows or a removal with rows. The message names the operation and the byte it starts at.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/ReadOnly"
+          },
+          "413": {
+            "$ref": "#/components/responses/WriteTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/WriteFailed"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/WriteTimedOut"
+          }
+        }
       }
     },
     "/v1/admin/digests": {
@@ -439,6 +657,46 @@
   },
   "components": {
     "schemas": {
+      "Written": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "lsn"
+        ],
+        "description": "What a write did, and its position in the log.",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "added",
+              "replaced",
+              "removed",
+              "ignored"
+            ],
+            "description": "`added`: the key had no live reference. `replaced`: it had one of an older version. `removed`: the removal was of a later version than the key's. `ignored`: the key was at this version or a later one, and nothing changed."
+          },
+          "lsn": {
+            "$ref": "#/components/schemas/U64"
+          }
+        }
+      },
+      "BatchWritten": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "results"
+        ],
+        "description": "Each operation's answer, in the order sent.",
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Written"
+            }
+          }
+        }
+      },
       "Error": {
         "type": "object",
         "additionalProperties": false,
@@ -753,6 +1011,46 @@
       }
     },
     "responses": {
+      "ReadOnly": {
+        "description": "This node serves a catalog another process writes (it was started with `--dir` or `--snapshot`): send writes to the node started with `--store`.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "WriteTooLarge": {
+        "description": "The body is over the node's `max_write_body` bytes, or a reference has more rows than its `max_rows`.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "WriteFailed": {
+        "description": "The node's log could not take the write, or an operation could not be applied. The node takes no more writes and reports itself not ready until it restarts; whether the write is applied then depends on whether it reached the log, so send it again: the version decides.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "WriteTimedOut": {
+        "description": "The write waited too long: it did not reach the log in time, and nothing of it is applied, or it is in the log and not yet applied. Sending it again is safe: the version decides.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
       "Failed": {
         "description": "The search or the count failed inside the node.",
         "content": {
@@ -764,7 +1062,7 @@
         }
       },
       "Unavailable": {
-        "description": "The node is not ready (starting or draining) or, for a search, every search thread is busy and the queue is full or, for the digests, a pass is already running. Try again, here or on another node.",
+        "description": "The node is not ready (starting or draining, or its write path has failed) or, for a search, every search thread is busy and the queue is full or, for the digests, a pass is already running or, for a write, the writes waiting fill the write queue or the node is stopping. Try again, here or on another node.",
         "headers": {
           "Retry-After": {
             "$ref": "#/components/headers/RetryAfter"

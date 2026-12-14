@@ -22,10 +22,11 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use futures_core::Stream;
-use hashtally::{ReferenceDigest, ReferenceDigests};
+use hashtally::{Catalog, Keys, ReferenceDigest, ReferenceDigests};
 use tokio::sync::mpsc::{self, error::TrySendError};
 
 use crate::App;
+use crate::refs::KeyTable;
 use crate::source::Loaded;
 use crate::uuid::Uuid;
 
@@ -48,6 +49,27 @@ const STALL: Duration = Duration::from_secs(60);
 /// More than a line is: a UUID, two 20-digit numbers and a 20-digit
 /// string, with their names.
 const LINE_MAX: usize = 192;
+
+/// The catalog a pass reads and the keys that name its references.
+pub(crate) enum Subject {
+    /// A catalog that was loaded, with the keys it was saved with.
+    Loaded(Arc<Loaded>),
+    /// The catalog and keys of a node's own store, taken between two
+    /// batches.
+    Store(Box<(Catalog, Keys)>),
+}
+
+impl Subject {
+    fn parts(&self) -> Option<(&Catalog, &Keys)> {
+        match self {
+            Self::Loaded(loaded) => match &loaded.keys {
+                KeyTable::Saved(keys) => Some((&loaded.catalog, keys)),
+                KeyTable::Live(_) => None,
+            },
+            Self::Store(store) => Some((&store.0, &store.1)),
+        }
+    }
+}
 
 /// What the pass holds on the node while it runs: there is one at a time,
 /// since each takes threads from the searches and 16 bytes of sums for
@@ -84,15 +106,10 @@ impl Stream for Chunks {
     }
 }
 
-/// Start the pass over `loaded` on a blocking thread, on up to `threads`
+/// Start the pass over `subject` on a blocking thread, on up to `threads`
 /// threads, and return the body its lines stream into. `running` is released
 /// when the pass ends or, once its sums are made, the caller is found gone.
-pub(crate) fn stream(
-    app: &Arc<App>,
-    loaded: Arc<Loaded>,
-    threads: usize,
-    running: Running,
-) -> Body {
+pub(crate) fn stream(app: &Arc<App>, subject: Subject, threads: usize, running: Running) -> Body {
     let (tx, rx) = mpsc::channel(CHUNKS_QUEUED);
     let app = app.clone();
     tokio::task::spawn_blocking(move || {
@@ -100,7 +117,7 @@ pub(crate) fn stream(
         let started = Instant::now();
         let mut passed = Pass::default();
         let outcome = match catch_unwind(AssertUnwindSafe(|| {
-            write_all(&loaded, threads, &tx, &mut passed)
+            write_all(&subject, threads, &tx, &mut passed)
         })) {
             Ok(Ok(())) => "complete",
             Ok(Err(Gone(why))) => why,
@@ -145,13 +162,16 @@ fn log(app: &App, passed: &Pass, threads: usize, took: Duration, outcome: &str) 
 
 /// Compute the digests and write them, in chunks, to `tx`.
 fn write_all(
-    loaded: &Loaded,
+    subject: &Subject,
     threads: usize,
     tx: &mpsc::Sender<io::Result<Bytes>>,
     passed: &mut Pass,
 ) -> Result<(), Gone> {
+    let Some((catalog, keys)) = subject.parts() else {
+        return Ok(());
+    };
     let started = Instant::now();
-    let digests = ReferenceDigests::compute(&loaded.catalog, &loaded.keys, threads);
+    let digests = ReferenceDigests::compute(catalog, keys, threads);
     passed.summed = started.elapsed();
     passed.references = digests.len();
     let mut chunk = Vec::with_capacity(CHUNK + LINE_MAX);

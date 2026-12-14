@@ -1,0 +1,326 @@
+//! The write routes: `PUT` and `DELETE /v1/refs/{key}` and
+//! `POST /v1/refs:batch`.
+//!
+//! A request is checked whole before anything is queued: the key, the
+//! version, the rows and their limits, or every operation of a batch. Then
+//! it is one [`Batch`] handed to the write path, which logs it, makes it
+//! durable, applies it, publishes the catalog and answers; the handler only
+//! waits. The body is read once and never parsed into rows: a `PUT`'s rows
+//! are copied once behind their head, and a batch body is logged and applied
+//! from the bytes it arrived in.
+//!
+//! Every write is safe to send again. Its version decides: one the key
+//! already has, or older, is answered `ignored`.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, QueryRejection};
+use axum::extract::{Path, Query as UrlQuery, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize, Serializer};
+
+use crate::App;
+use crate::http::{error, unavailable};
+use crate::ops::{Batch, ROW_LEN};
+use crate::uuid::Uuid;
+
+/// The header that carries the version of a `PUT`.
+pub(crate) const VERSION_HEADER: &str = "x-version";
+
+/// How long a write may wait to reach the log. One that has not by then is
+/// dropped unapplied and answered 504.
+const LOG_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long a request waits for the answer of a write that reached the log.
+/// The write is applied whether or not anyone still waits.
+const ANSWER_WAIT: Duration = Duration::from_secs(60);
+
+/// What one operation did and the log position it took.
+#[derive(Serialize)]
+struct Done {
+    status: &'static str,
+    lsn: u64,
+}
+
+/// The answer to a batch: each operation's, in the order sent.
+#[derive(Serialize)]
+struct BatchDone {
+    results: Results,
+}
+
+#[cfg(unix)]
+struct Results(Vec<crate::write::Outcome>);
+#[cfg(not(unix))]
+struct Results(Vec<()>);
+
+impl Serialize for Results {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[cfg(unix)]
+        return serializer.collect_seq(self.0.iter().map(|o| Done {
+            status: o.status.word(),
+            lsn: o.lsn,
+        }));
+        #[cfg(not(unix))]
+        serializer.collect_seq(self.0.iter())
+    }
+}
+
+/// The parameters of `DELETE /v1/refs/{key}`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoveParams {
+    /// The version the removal is made at.
+    version: u64,
+}
+
+/// One operation or many: how the answer is shaped.
+#[derive(Clone, Copy)]
+enum Shape {
+    One,
+    Many,
+}
+
+/// A write body: the bytes, or the answer to a body that could not be read.
+fn body_of(app: &App, body: Result<Bytes, BytesRejection>) -> Result<Bytes, Response> {
+    body.map_err(|e| match e.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("the body is over {} bytes", app.config.max_write_body),
+        ),
+        status => error(status, e.body_text()),
+    })
+}
+
+fn key_of(key: &str) -> Result<Uuid, Response> {
+    key.parse::<Uuid>()
+        .map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+/// `PUT /v1/refs/{key}`: add the reference of the key, or replace the one it
+/// has, with the rows of the body at the version of the `x-version` header.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "extractors are taken by value"
+)]
+pub(crate) async fn put(
+    State(app): State<Arc<App>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let arrived = Instant::now();
+    let response = put_of(&app, &key, &headers, body, arrived).await;
+    counted(&app, response)
+}
+
+async fn put_of(
+    app: &Arc<App>,
+    key: &str,
+    headers: &HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+    arrived: Instant,
+) -> Response {
+    let key = match key_of(key) {
+        Ok(key) => key,
+        Err(answer) => return answer,
+    };
+    let version = match headers
+        .get(VERSION_HEADER)
+        .map(|v| v.to_str().map(str::parse::<u64>))
+    {
+        Some(Ok(Ok(version))) => version,
+        Some(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "x-version is the reference's version: an unsigned 64-bit integer",
+            );
+        }
+        None => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "x-version, the reference's version, is required",
+            );
+        }
+    };
+    let body = match body_of(app, body) {
+        Ok(body) => body,
+        Err(answer) => return answer,
+    };
+    if body.is_empty() || !body.len().is_multiple_of(ROW_LEN) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "the body is the reference's (hash, time) rows, at least one: little-endian u32 \
+             pairs, 8 bytes a row (a removal empties a key)",
+        );
+    }
+    let rows = body.len() / ROW_LEN;
+    if rows > app.config.max_rows {
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "{rows} rows are over the limit of {} for one reference",
+                app.config.max_rows
+            ),
+        );
+    }
+    submit(
+        app,
+        Batch::upsert(&key.0, version, &body),
+        Shape::One,
+        arrived,
+    )
+    .await
+}
+
+/// Count `response` by the class of its status.
+fn counted(app: &App, response: Response) -> Response {
+    let class = match response.status().as_u16() {
+        200..=299 => 0,
+        400..=499 => 1,
+        _ => 2,
+    };
+    app.metrics.writes.answered[class].fetch_add(1, Relaxed);
+    response
+}
+
+/// `DELETE /v1/refs/{key}?version=N`: remove the reference of the key at
+/// version `N`, leaving a removal record.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "extractors are taken by value"
+)]
+pub(crate) async fn delete(
+    State(app): State<Arc<App>>,
+    Path(key): Path<String>,
+    params: Result<UrlQuery<RemoveParams>, QueryRejection>,
+) -> Response {
+    let arrived = Instant::now();
+    let response = match (key_of(&key), params) {
+        (Err(answer), _) => answer,
+        (Ok(_), Err(e)) => error(StatusCode::BAD_REQUEST, e.body_text()),
+        (Ok(key), Ok(UrlQuery(params))) => {
+            submit(
+                &app,
+                Batch::removal(&key.0, params.version),
+                Shape::One,
+                arrived,
+            )
+            .await
+        }
+    };
+    counted(&app, response)
+}
+
+/// `POST /v1/refs:batch`: many upserts and removals in one body, each an
+/// operation's tag byte and its payload, back to back (see [`crate::ops`]).
+/// Applied in order, each with its own status and log position.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "extractors are taken by value"
+)]
+pub(crate) async fn batch(
+    State(app): State<Arc<App>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let arrived = Instant::now();
+    let parsed = body_of(&app, body).and_then(|body| {
+        Batch::parse(body, app.config.max_rows).map_err(|e| {
+            let status = if e.is_too_large() {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            error(status, e.to_string())
+        })
+    });
+    let response = match parsed {
+        Ok(batch) => submit(&app, batch, Shape::Many, arrived).await,
+        Err(answer) => answer,
+    };
+    counted(&app, response)
+}
+
+/// Queue `batch` on the write path and answer once it is durable and
+/// applied.
+async fn submit(app: &Arc<App>, batch: Batch, shape: Shape, arrived: Instant) -> Response {
+    #[cfg(not(unix))]
+    {
+        let _ = (app, batch, shape, arrived);
+        error(
+            StatusCode::CONFLICT,
+            "this node does not take writes: a node that writes needs a Unix host",
+        )
+    }
+    #[cfg(unix)]
+    {
+        use crate::write::{Failure, Refused};
+
+        let Some(writes) = app.writes.as_ref() else {
+            return error(
+                StatusCode::CONFLICT,
+                "this node serves a catalog another process writes: \
+                 send writes to a node started with --store",
+            );
+        };
+        if !app.ready.load(Relaxed) {
+            return unavailable("not ready");
+        }
+        let answer = match writes.submit(batch, Instant::now() + LOG_DEADLINE) {
+            Ok(answer) => answer,
+            Err(Refused::Full) => return unavailable("the write queue is full"),
+            Err(Refused::Stopped) => return unavailable("the node is stopping"),
+        };
+        let answered = tokio::time::timeout(ANSWER_WAIT, answer).await;
+        app.metrics.writes.request.observe(arrived.elapsed());
+        match answered {
+            Ok(Ok(Ok(outcomes))) => match shape {
+                Shape::One => {
+                    let outcome = outcomes[0];
+                    Json(Done {
+                        status: outcome.status.word(),
+                        lsn: outcome.lsn,
+                    })
+                    .into_response()
+                }
+                Shape::Many => Json(BatchDone {
+                    results: Results(outcomes),
+                })
+                .into_response(),
+            },
+            Ok(Ok(Err(Failure::Expired))) => error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "the write waited too long to reach the log, and nothing of it was applied",
+            ),
+            Ok(Ok(Err(Failure::Stopped)) | Err(_)) => unavailable("the write path has stopped"),
+            Ok(Ok(Err(Failure::Log(e) | Failure::Apply(e)))) => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("the write failed, and the node takes no more: {e}"),
+            ),
+            Err(_) => error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "the write is logged and not yet applied: sending it again is safe, \
+                 its version decides",
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_answer_is_status_and_position() {
+        let done = super::Done {
+            status: "added",
+            lsn: 7,
+        };
+        assert_eq!(
+            serde_json::to_string(&done).unwrap(),
+            r#"{"status":"added","lsn":7}"#
+        );
+    }
+}

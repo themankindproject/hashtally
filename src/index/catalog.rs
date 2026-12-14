@@ -1,14 +1,15 @@
 use alloc::vec::Vec;
 use core::fmt;
 
+use super::buffer::Buffer;
 use crate::{Posting, RefCoding, Segment};
 
 /// Reference-counted segment handle: `Arc` where the target has atomics,
 /// `Rc` otherwise (a catalog is then not `Send`).
 #[cfg(target_has_atomic = "ptr")]
-type Shared<T> = alloc::sync::Arc<T>;
+pub(crate) type Shared<T> = alloc::sync::Arc<T>;
 #[cfg(not(target_has_atomic = "ptr"))]
-type Shared<T> = alloc::rc::Rc<T>;
+pub(crate) type Shared<T> = alloc::rc::Rc<T>;
 
 /// A merge the catalog's policy asks for, carried out by the caller.
 ///
@@ -118,6 +119,147 @@ pub struct Catalog {
     /// last held no removed reference: what a full compaction would drop
     /// from it, counted for [`Catalog::compaction_due`].
     base_removed: usize,
+    /// The merges of the tail left to run elsewhere: see
+    /// [`Catalog::set_merge_limit`].
+    deferral: Deferral,
+    /// The references added since the last flush, held outside the
+    /// segments: see [`Catalog::set_buffer_limit`].
+    buffer: Buffer,
+}
+
+/// What a catalog keeps of the merges it leaves to another thread.
+#[derive(Clone, Debug, Default)]
+struct Deferral {
+    /// A merge of the tail over this many postings is left for
+    /// [`Catalog::take_merge`]; `None` runs every merge inline.
+    limit: Option<usize>,
+    /// The parts a merge was left for, `first..end` of the parts: they stay
+    /// as they are until its result is installed, and the merges of the
+    /// tail stop short of them.
+    pending: Option<core::ops::Range<usize>>,
+    /// The pending merge was handed out.
+    taken: bool,
+    /// Removals so far, so that an installed merge knows whether a
+    /// reference was removed while it ran.
+    removals: u64,
+    /// Counts the changes that rewrite parts a pending merge may hold (the
+    /// compactions), after which its result is out of date.
+    epoch: u64,
+}
+
+impl Deferral {
+    /// The first part a merge of the tail may join.
+    fn floor(&self) -> usize {
+        self.pending.as_ref().map_or(0, |pending| pending.end)
+    }
+
+    /// Forget the pending merge: a result of it is out of date.
+    fn cancel(&mut self) {
+        self.pending = None;
+        self.taken = false;
+        self.epoch += 1;
+    }
+}
+
+/// Which parts a [`DeferredMerge`] joins, as the catalog stood when it
+/// was taken: what [`Catalog::install_merge`] checks its result against.
+#[derive(Clone, Debug)]
+pub(crate) struct Ticket {
+    range: core::ops::Range<usize>,
+    /// The postings of each part joined.
+    lens: Vec<usize>,
+    epoch: u64,
+    removals: u64,
+}
+
+/// A merge of a catalog's tail that a change left to run elsewhere, taken
+/// with [`Catalog::take_merge`]: the segments it joins, which it shares
+/// with the catalog, and what it needs to drop the postings of removed
+/// references. [`DeferredMerge::run`] does the work, on any thread, while
+/// the catalog goes on changing and serving.
+pub struct DeferredMerge {
+    inputs: Vec<(Shared<Segment>, bool)>,
+    /// Whether each reference from `lo` on was live when the merge was
+    /// taken; empty when no input may hold a removed reference.
+    live: Vec<bool>,
+    lo: u32,
+    coding: RefCoding,
+    ticket: Ticket,
+}
+
+impl DeferredMerge {
+    /// The postings of the segments it joins.
+    #[must_use]
+    pub fn postings(&self) -> usize {
+        self.inputs
+            .iter()
+            .fold(0usize, |n, (segment, _)| n.saturating_add(segment.len()))
+    }
+
+    /// The segments it joins.
+    #[must_use]
+    pub fn segments(&self) -> usize {
+        self.inputs.len()
+    }
+
+    /// Merge the segments, in memory, for [`Catalog::install_merge`].
+    #[must_use]
+    pub fn run(self) -> MergedTail {
+        let part = never(self.run_with(&mut InMemory));
+        MergedTail {
+            ticket: self.ticket,
+            part,
+        }
+    }
+
+    /// Merge the segments with `merges`.
+    pub(crate) fn run_with<M: MergeParts>(&self, merges: &mut M) -> Result<Option<Part>, M::Error> {
+        let keep = |reference: u32| {
+            reference
+                .checked_sub(self.lo)
+                .and_then(|at| self.live.get(at as usize))
+                .copied()
+                .unwrap_or(true)
+        };
+        let sides: Vec<(&Segment, Option<&_>)> = self
+            .inputs
+            .iter()
+            .map(|(segment, stale)| (&**segment, stale.then_some(&keep)))
+            .collect();
+        merges.merge(&sides, self.coding)
+    }
+
+    /// What the catalog checks the result against.
+    pub(crate) fn into_ticket(self) -> Ticket {
+        self.ticket
+    }
+}
+
+impl fmt::Debug for DeferredMerge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeferredMerge")
+            .field("segments", &self.segments())
+            .field("postings", &self.postings())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The result of a [`DeferredMerge`], for [`Catalog::install_merge`].
+pub struct MergedTail {
+    pub(crate) ticket: Ticket,
+    pub(crate) part: Option<Part>,
+}
+
+impl fmt::Debug for MergedTail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MergedTail")
+            .field("segments", &self.ticket.lens.len())
+            .field(
+                "postings",
+                &self.part.as_ref().map_or(0, |part| part.segment.len()),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 /// When [`Catalog::compaction_due`] calls for a compaction.
@@ -176,9 +318,12 @@ pub struct CatalogStats {
     pub reference_count: usize,
     /// References not removed: [`Catalog::live_count`].
     pub live_count: usize,
-    /// Postings across all segments, including those of removed references
-    /// not yet compacted away: [`Catalog::posting_count`].
+    /// Postings across all segments and the write buffer, including those
+    /// of removed references not yet compacted away:
+    /// [`Catalog::posting_count`].
     pub posting_count: usize,
+    /// Postings in the write buffer: [`Catalog::buffered_postings`].
+    pub buffered_postings: usize,
     /// Heap bytes held by the segments and the liveness table:
     /// [`Catalog::heap_bytes`]. A mapped segment's postings are in its
     /// file's pages and not counted here.
@@ -392,6 +537,8 @@ impl Catalog {
             live_count: n,
             coding,
             base_removed: 0,
+            deferral: Deferral::default(),
+            buffer: Buffer::default(),
         }
     }
 
@@ -442,6 +589,8 @@ impl Catalog {
             live_count,
             coding,
             base_removed,
+            deferral: Deferral::default(),
+            buffer: Buffer::default(),
         }
     }
 
@@ -481,7 +630,9 @@ impl Catalog {
     /// Add a reference from its `(hash, time)` rows and return its id.
     ///
     /// The rows become one sorted segment, which is then merged from the
-    /// tail (see the type docs). Exact duplicate rows are dropped.
+    /// tail (see the type docs), or go to the write buffer when the
+    /// catalog has one ([`Catalog::set_buffer_limit`]). Exact duplicate
+    /// rows are dropped.
     ///
     /// # Panics
     ///
@@ -501,23 +652,23 @@ impl Catalog {
         merges: &mut M,
     ) -> Result<u32, M::Error> {
         let id = self.next_id();
-        // One reference: a row is its hash and time, which sort as one
-        // 64-bit key.
-        let mut rows: Vec<u64> = rows
-            .into_iter()
-            .map(|(hash, time)| u64::from(hash) << 32 | u64::from(time))
-            .collect();
-        // A radix sort, linear in the rows: a digit that every row has the
-        // same (the unused bits above the times and the hashes) costs no
-        // pass. A comparison sort took a quarter more instructions per add.
-        let bits = u64::BITS - rows.iter().fold(0, |any, &row| any | row).leading_zeros();
-        crate::util::sort::radix_sort_by_key(&mut rows, &mut Vec::new(), bits, |&row| row);
-        rows.dedup();
+        let rows = sorted_rows(rows);
         self.live.push(true);
         self.live_count += 1;
         if rows.is_empty() {
             return Ok(id);
         }
+        if self.buffer.takes(rows.len()) {
+            if !self.buffer.fits(rows.len()) {
+                self.flush_of(merges).inspect_err(|_| self.take_back(1))?;
+            }
+            let rows_of = rows.iter().map(|&row| ((row >> 32) as u32, row as u32));
+            self.buffer.push(id, rows.len(), rows_of);
+            return Ok(id);
+        }
+        // What the buffer holds goes first, so that the ids keep rising
+        // along the parts.
+        self.flush_of(merges).inspect_err(|_| self.take_back(1))?;
         let part = Part::new(Segment::from_reference(id, &rows, self.coding), (id, id));
         self.merge_in(part, merges)
             .map(|()| id)
@@ -534,8 +685,14 @@ impl Catalog {
         let added = self.parts.len() - 1;
         // The merge left the parts it joined where they were, so the one
         // this call added comes off and nothing else moves.
-        merge_tail_in(&mut self.parts, &self.live, self.coding, merges)
-            .inspect_err(|_| self.parts.truncate(added))
+        merge_tail_in(
+            &mut self.parts,
+            &self.live,
+            self.coding,
+            &mut self.deferral,
+            merges,
+        )
+        .inspect_err(|_| self.parts.truncate(added))
     }
 
     /// Add several references, each from its `(hash, time)` rows, and
@@ -603,15 +760,160 @@ impl Catalog {
         let last = first + (count - 1) as u32;
         self.live.resize(start + count, true);
         self.live_count += count;
-        if !rows.is_empty() {
-            let part = Part::new(
-                Segment::from_postings_coded(rows, self.coding),
-                (first, last),
-            );
-            self.merge_in(part, merges)
-                .inspect_err(|_| self.take_back(count))?;
+        if rows.is_empty() {
+            return Ok(first..last + 1);
         }
+        if self.buffer.takes(rows.len()) {
+            if !self.buffer.fits(rows.len()) {
+                self.flush_of(merges)
+                    .inspect_err(|_| self.take_back(count))?;
+            }
+            // Each reference's rows are together, in the order they came.
+            for reference in rows.chunk_by(|a, b| a.reference == b.reference) {
+                let sorted = sorted_rows(reference.iter().map(|p| (p.hash, p.time)));
+                let rows_of = sorted.iter().map(|&row| ((row >> 32) as u32, row as u32));
+                self.buffer
+                    .push(reference[0].reference, sorted.len(), rows_of);
+            }
+            return Ok(first..last + 1);
+        }
+        self.flush_of(merges)
+            .inspect_err(|_| self.take_back(count))?;
+        let part = Part::new(
+            Segment::from_postings_coded(rows, self.coding),
+            (first, last),
+        );
+        self.merge_in(part, merges)
+            .inspect_err(|_| self.take_back(count))?;
         Ok(first..last + 1)
+    }
+
+    /// Hold the references added from now on in a write buffer of up to
+    /// `postings` postings rather than in a segment each, or, with `None`
+    /// (the default), build a segment for every addition. A buffer smaller
+    /// than the one the catalog holds is flushed first.
+    ///
+    /// Every posting of a catalog is merged again each time its tail
+    /// doubles, and the small merges, which come first, cost the most per
+    /// posting. A buffer takes an addition's rows with a few stores each;
+    /// when the next addition would pass the limit, the buffer becomes one
+    /// segment, merged from the tail as an addition's would be, and every
+    /// merge smaller than the limit is skipped. An addition of as many rows
+    /// as the limit or more goes straight to a segment, after the buffer.
+    ///
+    /// Searches read the buffer: each looks its hashes up there and reads
+    /// what it finds with the segments. Clones share the buffer and each
+    /// sees what it held when it was made, so a writer can hand clones to
+    /// readers after every change. A buffer of `n` postings takes about
+    /// `20 n` bytes, in a table that grows as it fills.
+    /// [`Catalog::segments`] and [`Catalog::segment_count`] leave the
+    /// buffer out; [`Catalog::flush`] moves it into the segments, and a
+    /// snapshot, a compaction and a store's checkpoint take it with them.
+    pub fn set_buffer_limit(&mut self, postings: Option<usize>) {
+        never(self.set_buffer_limit_of(postings, &mut InMemory));
+    }
+
+    /// [`Catalog::set_buffer_limit`], with `merges` deciding where the
+    /// merge of a flush goes.
+    pub(crate) fn set_buffer_limit_of<M: MergeParts>(
+        &mut self,
+        postings: Option<usize>,
+        merges: &mut M,
+    ) -> Result<(), M::Error> {
+        if !postings.is_some_and(|limit| limit > 0 && self.buffer.len() <= limit) {
+            self.flush_of(merges)?;
+        }
+        self.buffer.set_limit(postings);
+        Ok(())
+    }
+
+    /// The limit [`Catalog::set_buffer_limit`] set, capped at 2³⁰.
+    #[must_use]
+    pub fn buffer_limit(&self) -> Option<usize> {
+        self.buffer.limit()
+    }
+
+    /// Postings in the write buffer, of removed references too.
+    #[must_use]
+    pub fn buffered_postings(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// Move the write buffer into a segment, merged from the tail as an
+    /// addition's segment is. A no-op without buffered postings.
+    pub fn flush(&mut self) {
+        never(self.flush_of(&mut InMemory));
+    }
+
+    /// [`Catalog::flush`], with `merges` deciding where a merge goes. A
+    /// merge that fails leaves the buffer and the parts as they were.
+    pub(crate) fn flush_of<M: MergeParts>(&mut self, merges: &mut M) -> Result<(), M::Error> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        if let Some(part) = self.buffered().and_then(Part::of_merge) {
+            self.merge_in(part, merges)?;
+        }
+        self.buffer.clear();
+        Ok(())
+    }
+
+    /// The buffered postings of live references as a segment, stored as
+    /// the catalog stores references, or `None` without one.
+    pub(crate) fn buffered(&self) -> Option<Segment> {
+        if self.buffer.is_empty() {
+            return None;
+        }
+        let rows: Vec<Posting> = self
+            .buffer
+            .postings()
+            .filter(|p| self.is_live(p.reference))
+            .collect();
+        (!rows.is_empty()).then(|| Segment::from_postings_coded(rows, self.coding))
+    }
+
+    /// The buffered postings of live references with one of `hashes`, as
+    /// a segment a search reads with the others, or `None` without one.
+    pub(crate) fn buffered_for(&self, hashes: &[u32]) -> Option<Segment> {
+        if self.buffer.is_empty() {
+            return None;
+        }
+        let mut rows = Vec::new();
+        for &hash in hashes {
+            self.buffer.for_each(hash, |reference, time| {
+                if self.is_live(reference) {
+                    rows.push(Posting::new(hash, reference, time));
+                }
+            });
+        }
+        (!rows.is_empty()).then(|| Segment::from_postings_coded(rows, self.coding))
+    }
+
+    /// Push the buffer's segment as the last part, for a compaction that
+    /// merges from the tail anyway, and say whether there was one.
+    fn push_buffered(&mut self) -> bool {
+        let part = self.buffered().and_then(Part::of_merge);
+        let pushed = part.is_some();
+        self.parts.extend(part);
+        pushed
+    }
+
+    /// Settle a compaction that ran after [`Catalog::push_buffered`]: the
+    /// buffer is in the parts if it went through, and the part it pushed
+    /// comes off again if it failed.
+    fn settle_buffered<E>(&mut self, pushed: bool, merged: Result<(), E>) -> Result<(), E> {
+        match merged {
+            Ok(()) => {
+                self.buffer.clear();
+                Ok(())
+            }
+            Err(e) => {
+                if pushed {
+                    self.parts.pop();
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Give back the last `n` ids, all live, after a call that added them
@@ -635,6 +937,7 @@ impl Catalog {
             Some(live) if *live => {
                 *live = false;
                 self.live_count -= 1;
+                self.deferral.removals += 1;
                 if let Some(base) = self.parts.first()
                     && (base.ids.0..=base.ids.1).contains(&id)
                 {
@@ -669,14 +972,14 @@ impl Catalog {
         self.live.len()
     }
 
-    /// Postings held across all segments, including those of removed
-    /// references not yet compacted away.
+    /// Postings held across all segments and the write buffer, including
+    /// those of removed references not yet compacted away.
     #[must_use]
     pub fn posting_count(&self) -> usize {
-        self.segments().map(Segment::len).sum()
+        self.segments().map(Segment::len).sum::<usize>() + self.buffer.len()
     }
 
-    /// Number of segments.
+    /// Number of segments, the write buffer left out.
     #[must_use]
     pub fn segment_count(&self) -> usize {
         self.parts.len()
@@ -722,12 +1025,14 @@ impl Catalog {
         bytes
     }
 
-    /// Heap bytes held by the segments and the liveness table.
+    /// Heap bytes held by the segments, the write buffer and the liveness
+    /// table.
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
         self.segments().map(Segment::heap_bytes).sum::<usize>()
             + self.parts.capacity() * size_of::<Part>()
             + self.live.capacity()
+            + self.buffer.heap_bytes()
     }
 
     /// What a save records of each segment's removals, in segment order.
@@ -761,7 +1066,9 @@ impl Catalog {
         CatalogStats {
             reference_count: self.reference_count(),
             live_count: self.live_count,
-            posting_count: segments.iter().map(|s| s.posting_count).sum(),
+            posting_count: segments.iter().map(|s| s.posting_count).sum::<usize>()
+                + self.buffer.len(),
+            buffered_postings: self.buffer.len(),
             heap_bytes: self.heap_bytes(),
             segments,
         }
@@ -806,7 +1113,11 @@ impl Catalog {
         &mut self,
         merges: &mut M,
     ) -> Result<(), M::Error> {
-        merge_from(&mut self.parts, 1, &self.live, self.coding, merges)
+        // The merge rewrites the parts a pending merge joins.
+        self.deferral.cancel();
+        let with_buffer = self.push_buffered();
+        let outcome = merge_from(&mut self.parts, 1, &self.live, self.coding, merges);
+        self.settle_buffered(with_buffer, outcome)
     }
 
     /// Merge everything into one segment, dropping the postings of removed
@@ -821,7 +1132,154 @@ impl Catalog {
     /// [`Catalog::compact`], with `merges` deciding where a merge goes. A
     /// merge that fails leaves the catalog as it was.
     pub(crate) fn compact_of<M: MergeParts>(&mut self, merges: &mut M) -> Result<(), M::Error> {
-        merge_from(&mut self.parts, 0, &self.live, self.coding, merges)
+        self.deferral.cancel();
+        let with_buffer = self.push_buffered();
+        let outcome = merge_from(&mut self.parts, 0, &self.live, self.coding, merges);
+        self.settle_buffered(with_buffer, outcome)
+    }
+
+    /// Leave a merge of the tail of more than `postings` postings to run
+    /// on another thread, or, with `None` (the default), run every merge
+    /// inside the change that calls for it.
+    ///
+    /// A change ([`Catalog::add`] and the like) merges from the tail to
+    /// keep each segment under half of the one before it, and now and then
+    /// that merge reaches far back and rewrites most of the catalog, which
+    /// holds the change up for as long. With a limit, such a merge is left
+    /// pending instead: the change returns at once, the segments it would
+    /// have joined stay as they are (searches read them as before), and
+    /// [`Catalog::take_merge`] hands the merge out to run elsewhere. Until
+    /// its result is installed the merges of the tail stop short of those
+    /// segments, and one that would still be over the limit waits, so
+    /// segments can pile up meanwhile; a search reads each of them.
+    pub fn set_merge_limit(&mut self, postings: Option<usize>) {
+        self.deferral.limit = postings;
+    }
+
+    /// The limit [`Catalog::set_merge_limit`] set.
+    #[must_use]
+    pub fn merge_limit(&self) -> Option<usize> {
+        self.deferral.limit
+    }
+
+    /// The merge a change left pending, to run with [`DeferredMerge::run`]
+    /// on any thread and give back to [`Catalog::install_merge`]; `None`
+    /// when none is pending or the pending one was taken already.
+    ///
+    /// Costs a copy of the liveness of the references the merge holds, a
+    /// byte each, when one of them was removed.
+    pub fn take_merge(&mut self) -> Option<DeferredMerge> {
+        let range = self.deferral.pending.clone()?;
+        if self.deferral.taken {
+            return None;
+        }
+        self.deferral.taken = true;
+        let parts = &self.parts[range.clone()];
+        let (lo, hi) = parts.iter().fold((u32::MAX, 0), |(lo, hi), part| {
+            (lo.min(part.ids.0), hi.max(part.ids.1))
+        });
+        let live = if parts.iter().any(|part| part.stale) {
+            self.live[lo as usize..=hi as usize].to_vec()
+        } else {
+            Vec::new()
+        };
+        Some(DeferredMerge {
+            inputs: parts
+                .iter()
+                .map(|part| (Shared::clone(&part.segment), part.stale))
+                .collect(),
+            live,
+            lo,
+            coding: self.coding,
+            ticket: Ticket {
+                range,
+                lens: parts.iter().map(|part| part.segment.len()).collect(),
+                epoch: self.deferral.epoch,
+                removals: self.deferral.removals,
+            },
+        })
+    }
+
+    /// Put the result of a merge taken from this catalog in place of the
+    /// segments it joined, then merge from the tail as a change would
+    /// (which may leave another merge pending). Returns `false`, and changes
+    /// nothing, for a result that is out of date: a compaction ran since
+    /// the merge was taken, or it was not taken from this catalog.
+    pub fn install_merge(&mut self, merged: MergedTail) -> bool {
+        if !self.put_merged(&merged.ticket, merged.part) {
+            return false;
+        }
+        never(self.settle_of(&mut InMemory));
+        true
+    }
+
+    /// Give up the pending merge, if one is: a result of it is out of date
+    /// from now on, and the next change may leave another. For a merge that
+    /// was taken and will not come back.
+    pub fn cancel_merge(&mut self) {
+        if self.deferral.pending.is_some() {
+            self.deferral.cancel();
+        }
+    }
+
+    /// Whether a merge is pending, taken or not.
+    #[must_use]
+    pub fn merge_pending(&self) -> bool {
+        self.deferral.pending.is_some()
+    }
+
+    /// Replace the parts `ticket` names with `part`; `false` and no change
+    /// when they are not the parts it was taken from.
+    pub(crate) fn put_merged(&mut self, ticket: &Ticket, part: Option<Part>) -> bool {
+        let deferral = &self.deferral;
+        let current = deferral.taken
+            && deferral.epoch == ticket.epoch
+            && deferral.pending.as_ref() == Some(&ticket.range)
+            && self.parts.get(ticket.range.clone()).is_some_and(|parts| {
+                parts
+                    .iter()
+                    .map(|part| part.segment.len())
+                    .eq(ticket.lens.iter().copied())
+            });
+        if !current {
+            return false;
+        }
+        // A reference removed while the merge ran may have postings in it.
+        let removed_since = deferral.removals != ticket.removals;
+        let part = part.map(|part| Part {
+            stale: part.stale || removed_since,
+            ..part
+        });
+        let first = ticket.range.start;
+        self.parts.splice(ticket.range.clone(), part);
+        if first == 0 && self.parts.first().is_some_and(|base| !base.stale) {
+            self.base_removed = 0;
+        }
+        self.deferral.pending = None;
+        self.deferral.taken = false;
+        true
+    }
+
+    /// Forget the pending merge `ticket` names, after it failed, so that
+    /// a later change may leave it again.
+    pub(crate) fn drop_merge(&mut self, ticket: &Ticket) {
+        if self.deferral.epoch == ticket.epoch
+            && self.deferral.pending.as_ref() == Some(&ticket.range)
+        {
+            self.deferral.pending = None;
+            self.deferral.taken = false;
+        }
+    }
+
+    /// Merge from the tail, as a change does after it adds.
+    pub(crate) fn settle_of<M: MergeParts>(&mut self, merges: &mut M) -> Result<(), M::Error> {
+        merge_tail_in(
+            &mut self.parts,
+            &self.live,
+            self.coding,
+            &mut self.deferral,
+            merges,
+        )
     }
 }
 
@@ -832,9 +1290,26 @@ impl fmt::Debug for Catalog {
             .field("live", &self.live_count)
             .field("postings", &self.posting_count())
             .field("segments", &self.parts.len())
+            .field("buffered", &self.buffer.len())
             .field("ref_coding", &self.coding)
             .finish_non_exhaustive()
     }
+}
+
+/// One reference's rows as `hash << 32 | time`, which sort as one 64-bit
+/// key, ascending and without duplicates.
+fn sorted_rows(rows: impl IntoIterator<Item = (u32, u32)>) -> Vec<u64> {
+    let mut rows: Vec<u64> = rows
+        .into_iter()
+        .map(|(hash, time)| u64::from(hash) << 32 | u64::from(time))
+        .collect();
+    // A radix sort, linear in the rows: a digit that every row has the
+    // same (the unused bits above the times and the hashes) costs no pass.
+    // A comparison sort took a quarter more instructions per add.
+    let bits = u64::BITS - rows.iter().fold(0, |any, &row| any | row).leading_zeros();
+    crate::util::sort::radix_sort_by_key(&mut rows, &mut Vec::new(), bits, |&row| row);
+    rows.dedup();
+    rows
 }
 
 /// Segments `first..` of `parts` as one part without the postings `live`
@@ -880,18 +1355,46 @@ fn merge_from<M: MergeParts>(
 /// no larger than their sum (removed references and duplicates only
 /// shrink it). So a merge that fails has changed nothing, and its result
 /// replaces the parts it joined only once it has returned.
+///
+/// With a merge limit ([`Catalog::set_merge_limit`]), a merge over it is
+/// left pending rather than run, unless one is pending already, when it
+/// waits; and no merge reaches back into the parts a pending merge joins.
 fn merge_tail_in<M: MergeParts>(
     parts: &mut Vec<Part>,
     live: &[bool],
     coding: RefCoding,
+    deferral: &mut Deferral,
     merges: &mut M,
 ) -> Result<(), M::Error> {
-    let Some(first) = tail_start(parts) else {
+    let floor = deferral.floor();
+    let Some(first) = tail_start(parts, floor) else {
         return Ok(());
+    };
+    let first = match deferral.limit {
+        Some(limit)
+            if parts[first..]
+                .iter()
+                .fold(0usize, |n, part| n.saturating_add(part.segment.len()))
+                > limit =>
+        {
+            if deferral.pending.is_none() {
+                deferral.pending = Some(first..parts.len());
+                deferral.taken = false;
+                return Ok(());
+            }
+            // One is pending: merge as much of the tail as the limit allows,
+            // so that what is added meanwhile gathers into segments about
+            // the limit's size rather than one segment a change.
+            match limited_start(parts, floor, limit) {
+                Some(first) => first,
+                None => return Ok(()),
+            }
+        }
+        _ => first,
     };
     merge_from(parts, first, live, coding, merges)?;
     debug_assert!(
-        tail_is_settled(parts, first),
+        deferral.pending.is_some() || tail_is_settled(parts, first),
         "one merge restores the size rule"
     );
     Ok(())
@@ -908,12 +1411,31 @@ fn tail_is_settled(parts: &[Part], at: usize) -> bool {
 
 /// The first part a merge from the tail has to reach, or `None` when the
 /// sizes already obey the half-size rule.
-fn tail_start(parts: &[Part]) -> Option<usize> {
+/// The first part of the merge from the tail that [`tail_start`] would
+/// make, cut short where it would join more than `limit` postings; `None`
+/// when that leaves less than two parts.
+fn limited_start(parts: &[Part], floor: usize, limit: usize) -> Option<usize> {
+    let last = parts.last()?;
+    let mut first = parts.len() - 1;
+    let mut size = last.segment.len();
+    while first > floor {
+        let before = parts[first - 1].segment.len();
+        if size.saturating_mul(2) < before || size.saturating_add(before) > limit {
+            break;
+        }
+        first -= 1;
+        size += before;
+    }
+    (first + 1 < parts.len()).then_some(first)
+}
+
+/// It looks no further back than part `floor`.
+fn tail_start(parts: &[Part], floor: usize) -> Option<usize> {
     let last = parts.last()?;
     let mut first = parts.len() - 1;
     // Sizes are below 2^40, so the sums and doublings fit.
     let mut size = last.segment.len() as u64;
-    while first > 0 && size * 2 >= parts[first - 1].segment.len() as u64 {
+    while first > floor && size * 2 >= parts[first - 1].segment.len() as u64 {
         first -= 1;
         size += parts[first].segment.len() as u64;
     }
@@ -986,6 +1508,8 @@ impl CatalogBuilder {
             live_count: n,
             coding: self.coding,
             base_removed: 0,
+            deferral: Deferral::default(),
+            buffer: Buffer::default(),
         };
         let segment = Segment::from_postings_coded(self.rows, self.coding);
         // A posting implies a reference, so `next` is at least one here.
@@ -1405,6 +1929,8 @@ mod tests {
             live_count: 3,
             coding: RefCoding::Packed,
             base_removed: 0,
+            deferral: Deferral::default(),
+            buffer: Buffer::default(),
         };
         cat.compact_deltas();
         assert_eq!(cat.segment_count(), 2);
@@ -1504,5 +2030,349 @@ mod tests {
         assert_eq!(stats.segments[0].references, Some((0, 29)));
         assert_eq!(stats.segments[1].references, Some((30, 30)));
         assert_eq!(stats.segments[1].ref_coding, RefCoding::Gaps);
+    }
+
+    /// The live postings of `cat`, whatever segments hold them.
+    fn live_postings(cat: &Catalog) -> alloc::collections::BTreeSet<(u32, u32, u32)> {
+        cat.parts
+            .iter()
+            .flat_map(|part| part.segment.postings())
+            .filter(|p| cat.is_live(p.reference))
+            .map(|p| (p.hash, p.reference, p.time))
+            .collect()
+    }
+
+    /// Adds, removals and merges left pending, then run and installed some
+    /// changes later, give the catalog that merging inline gives; no change
+    /// rewrites more postings than the limit, and the segments a pending
+    /// merge joins stay as they are until it is installed.
+    #[test]
+    fn deferred_merges_give_the_catalog_inline_merges_give() {
+        let limit = 1_500;
+        let mut rng = crate::util::test_util::Rng(0x5EED_CAFE);
+        let mut inline = Catalog::new();
+        let mut deferred = Catalog::new();
+        deferred.set_merge_limit(Some(limit));
+        let mut running: Option<DeferredMerge> = None;
+        let mut installed = 0;
+        for i in 0..600u32 {
+            let added = rows(i, 20 + rng.below(80) as u32);
+            let before: Vec<Shared<Segment>> = deferred
+                .parts
+                .iter()
+                .map(|p| Shared::clone(&p.segment))
+                .collect();
+            assert_eq!(inline.add(added.clone()), deferred.add(added));
+            for part in &deferred.parts {
+                if !before.iter().any(|b| Shared::ptr_eq(b, &part.segment)) {
+                    assert!(
+                        part.segment.len() <= limit,
+                        "change {i} merged {} postings",
+                        part.segment.len()
+                    );
+                }
+            }
+            // Beyond a pending merge, what is added gathers into segments of
+            // about the limit's size: a few per limit's worth, not one a
+            // change.
+            let beyond: usize = deferred.parts[deferred.deferral.floor()..]
+                .iter()
+                .map(|p| p.segment.len())
+                .sum();
+            let tail = deferred.parts.len() - deferred.deferral.floor();
+            assert!(
+                tail <= 2 * beyond.div_ceil(limit) + 16,
+                "change {i}: {tail} segments hold {beyond} postings beyond the pending merge"
+            );
+            if let Some(range) = running.as_ref().map(|m| m.ticket.range.clone()) {
+                let held = deferred.parts[range.clone()].iter().zip(&before[range]);
+                assert!(
+                    held.into_iter()
+                        .all(|(part, was)| Shared::ptr_eq(&part.segment, was)),
+                    "change {i} merged into a pending merge"
+                );
+            }
+            if rng.below(7) == 0 {
+                let id = rng.below(u64::from(i) + 1) as u32;
+                assert_eq!(inline.remove(id), deferred.remove(id));
+            }
+            match running.take() {
+                None => running = deferred.take_merge(),
+                Some(merge) if rng.below(40) == 0 => {
+                    assert!(deferred.install_merge(merge.run()), "change {i}");
+                    installed += 1;
+                }
+                Some(merge) => running = Some(merge),
+            }
+            if i % 50 == 0 {
+                assert_eq!(
+                    live_postings(&inline),
+                    live_postings(&deferred),
+                    "after {i}"
+                );
+            }
+        }
+        if let Some(merge) = running.take() {
+            assert!(deferred.install_merge(merge.run()));
+        }
+        assert!(installed > 5, "{installed} merges installed");
+        assert_eq!(live_postings(&inline), live_postings(&deferred));
+        assert_eq!(inline.live_count(), deferred.live_count());
+        inline.compact();
+        deferred.compact();
+        let all = |c: &Catalog| c.segment(0).unwrap().postings().collect::<Vec<_>>();
+        assert_eq!(all(&inline), all(&deferred));
+    }
+
+    /// One merge is pending at a time, and a compaction makes its result
+    /// out of date: it is not installed, and the catalog is the compaction's.
+    #[test]
+    fn a_compaction_makes_a_taken_merge_out_of_date() {
+        let mut cat = Catalog::new();
+        cat.set_merge_limit(Some(300));
+        let mut i = 0;
+        let merge = loop {
+            cat.add(rows(i, 50));
+            i += 1;
+            if let Some(merge) = cat.take_merge() {
+                break merge;
+            }
+        };
+        assert!(cat.merge_pending());
+        assert!(cat.take_merge().is_none(), "one at a time");
+        let before = live_postings(&cat);
+        cat.compact();
+        assert!(!cat.merge_pending());
+        assert!(!cat.install_merge(merge.run()));
+        assert_eq!(live_postings(&cat), before);
+        assert_eq!(cat.segment_count(), 1);
+    }
+
+    /// A reference removed while a merge runs may keep postings in its
+    /// result, which is marked so; the next merge over it drops them.
+    #[test]
+    fn a_removal_while_a_merge_runs_is_dropped_by_a_later_merge() {
+        let mut cat = Catalog::new();
+        cat.set_merge_limit(Some(300));
+        let mut i = 0;
+        let merge = loop {
+            cat.add(rows(i, 50));
+            i += 1;
+            if let Some(merge) = cat.take_merge() {
+                break merge;
+            }
+        };
+        let range = merge.ticket.range.clone();
+        let id = cat.parts[range.start].ids.0;
+        assert!(cat.remove(id));
+        let merged = merge.run();
+        assert!(
+            merged
+                .part
+                .as_ref()
+                .unwrap()
+                .segment
+                .postings()
+                .any(|p| p.reference == id)
+        );
+        assert!(cat.install_merge(merged));
+        assert!(
+            cat.parts[range.start].stale,
+            "the result may hold a removed reference"
+        );
+        cat.compact();
+        assert!(
+            cat.segment(0)
+                .unwrap()
+                .postings()
+                .all(|p| p.reference != id)
+        );
+    }
+
+    /// A merge given up is out of date, and the next change may leave
+    /// another.
+    #[test]
+    fn a_cancelled_merge_is_not_installed() {
+        let mut cat = Catalog::new();
+        cat.set_merge_limit(Some(300));
+        let mut i = 0;
+        let merge = loop {
+            cat.add(rows(i, 50));
+            i += 1;
+            if let Some(merge) = cat.take_merge() {
+                break merge;
+            }
+        };
+        cat.cancel_merge();
+        assert!(!cat.install_merge(merge.run()));
+        let again = loop {
+            cat.add(rows(i, 50));
+            i += 1;
+            if let Some(merge) = cat.take_merge() {
+                break merge;
+            }
+        };
+        assert!(cat.install_merge(again.run()));
+    }
+
+    /// The live postings of every segment and of the write buffer.
+    fn held(cat: &Catalog) -> alloc::collections::BTreeSet<(u32, u32, u32)> {
+        let mut flushed = cat.clone();
+        flushed.flush();
+        assert_eq!(flushed.buffered_postings(), 0);
+        live_postings(&flushed)
+    }
+
+    /// Catalogs with and without a write buffer, changed alike by adds of
+    /// every size (some past the limit), batches, removals, flushes and
+    /// compactions: every search finds the same candidates in both, and
+    /// they hold the same live postings.
+    #[test]
+    fn a_buffered_catalog_finds_what_an_unbuffered_one_finds() {
+        use crate::{Query, Scratch, SearchOptions};
+        let mut rng = crate::util::test_util::Rng(0xB0FF_E401);
+        let limit = 2_000;
+        let mut plain = Catalog::new();
+        let mut buffered = Catalog::new();
+        buffered.set_buffer_limit(Some(limit));
+        let mut refs: Vec<Vec<(u32, u32)>> = Vec::new();
+        let options = SearchOptions::default();
+        let (mut s1, mut s2) = (Scratch::new(), Scratch::new());
+        let mut searched_with_a_buffer = 0;
+        let row = |rng: &mut crate::util::test_util::Rng| (rng.bits(10), rng.below(600) as u32);
+        for step in 0..500 {
+            match rng.below(20) {
+                0..=11 => {
+                    let n = if rng.below(15) == 0 {
+                        limit as u64 + rng.below(800)
+                    } else {
+                        rng.below(300)
+                    };
+                    let r: Vec<(u32, u32)> = (0..n).map(|_| row(&mut rng)).collect();
+                    assert_eq!(
+                        plain.add(r.iter().copied()),
+                        buffered.add(r.iter().copied())
+                    );
+                    refs.push(r);
+                }
+                12..=13 => {
+                    let batch: Vec<Vec<(u32, u32)>> = (0..rng.below(6))
+                        .map(|_| (0..rng.below(400)).map(|_| row(&mut rng)).collect())
+                        .collect();
+                    let each = || batch.iter().map(|r| r.iter().copied());
+                    assert_eq!(plain.add_many(each()), buffered.add_many(each()));
+                    refs.extend(batch);
+                }
+                14..=16 if !refs.is_empty() => {
+                    let id = rng.below(refs.len() as u64) as u32;
+                    assert_eq!(plain.remove(id), buffered.remove(id));
+                }
+                17 => buffered.flush(),
+                18 => buffered.compact_deltas(),
+                19 if rng.below(4) == 0 => buffered.compact(),
+                _ => {}
+            }
+            assert_eq!(plain.live_count(), buffered.live_count());
+            assert_eq!(plain.reference_count(), buffered.reference_count());
+            if step % 4 == 0 && !refs.is_empty() {
+                let src = &refs[rng.below(refs.len() as u64) as usize];
+                let noise: Vec<(u32, u32)> = (0..20).map(|_| row(&mut rng)).collect();
+                let q = Query::from_pairs(
+                    src.iter().take(80).map(|&(h, t)| (h, t + 7)).chain(noise),
+                    Some(8),
+                );
+                let want = plain.search(&q, &options, &mut s1).expect("searches");
+                let got = buffered.search(&q, &options, &mut s2).expect("searches");
+                assert_eq!(got, want, "step {step}");
+                searched_with_a_buffer += usize::from(buffered.buffered_postings() > 0);
+            }
+        }
+        assert!(
+            searched_with_a_buffer > 20,
+            "{searched_with_a_buffer} searches with a buffer"
+        );
+        assert_eq!(held(&buffered), held(&plain));
+        assert!(buffered.segment_count() <= plain.segment_count() + 1);
+    }
+
+    /// A clone keeps finding what it held when it was made while the
+    /// catalog it came from adds, removes and flushes, and a clone that
+    /// adds keeps its additions to itself.
+    #[test]
+    fn a_clone_keeps_the_buffer_it_was_made_with() {
+        let mut cat = Catalog::new();
+        cat.set_buffer_limit(Some(10_000));
+        for seed in 0..10 {
+            cat.add(rows(seed, 300));
+        }
+        let frozen = cat.clone();
+        let want = held(&frozen);
+        assert_eq!(want.len(), 3_000);
+        for seed in 10..60 {
+            cat.add(rows(seed, 300));
+        }
+        cat.remove(3);
+        assert!(cat.buffered_postings() < 10_000 && cat.segment_count() > 0);
+        assert_eq!(held(&frozen), want, "the clone saw nothing of it");
+        let mut fork = frozen.clone();
+        let id = fork.add(rows(100, 50));
+        assert_eq!(id, 10);
+        let forked = held(&fork);
+        assert_eq!(forked.len(), 3_050);
+        assert!(want.is_subset(&forked));
+        assert_eq!(held(&frozen), want, "nor of the fork's");
+        assert!(!held(&cat).iter().any(|&(_, r, _)| r == 3));
+    }
+
+    /// Lowering the limit below what the buffer holds, or taking it away,
+    /// flushes it; an addition of the limit or more goes to a segment
+    /// after the buffer, so the ids keep rising along the parts.
+    #[test]
+    fn the_limit_decides_what_is_buffered() {
+        let mut cat = Catalog::new();
+        cat.set_buffer_limit(Some(1_000));
+        cat.add(rows(1, 400));
+        cat.add(rows(2, 400));
+        assert_eq!((cat.buffered_postings(), cat.segment_count()), (800, 0));
+        cat.add(rows(3, 400));
+        assert_eq!((cat.buffered_postings(), cat.segment_count()), (400, 1));
+        cat.add(rows(4, 1_000));
+        assert_eq!(cat.buffered_postings(), 0);
+        let ids: Vec<(u32, u32)> = cat.parts.iter().map(|p| p.ids).collect();
+        assert!(ids.windows(2).all(|w| w[0].1 < w[1].0), "{ids:?}");
+        cat.add(rows(5, 300));
+        cat.set_buffer_limit(Some(500));
+        assert_eq!(cat.buffered_postings(), 300, "still fits");
+        cat.set_buffer_limit(Some(200));
+        assert_eq!(cat.buffered_postings(), 0);
+        cat.add(rows(6, 100));
+        cat.set_buffer_limit(None);
+        assert_eq!((cat.buffered_postings(), cat.buffer_limit()), (0, None));
+        assert_eq!(cat.posting_count(), 400 * 3 + 1_000 + 300 + 100);
+        let stats = cat.stats();
+        assert_eq!(stats.posting_count, cat.posting_count());
+        assert_eq!(stats.buffered_postings, 0);
+    }
+
+    /// A snapshot holds the buffer as one segment more, without the
+    /// postings of removed references.
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_snapshot_holds_the_buffer() {
+        let mut cat = Catalog::new();
+        cat.set_buffer_limit(Some(5_000));
+        for seed in 0..30 {
+            cat.add(rows(seed, 400));
+        }
+        cat.remove(29);
+        assert!(cat.buffered_postings() > 0);
+        let mut bytes = Vec::new();
+        cat.write_to(&mut bytes).expect("writes to memory");
+        let back = Catalog::read_from(bytes.as_slice()).expect("reads back");
+        assert_eq!(back.buffered_postings(), 0);
+        assert_eq!(back.segment_count(), cat.segment_count() + 1);
+        assert_eq!(live_postings(&back), held(&cat));
+        assert_eq!(back.reference_count(), cat.reference_count());
+        assert!(!back.is_live(29));
     }
 }

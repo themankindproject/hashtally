@@ -9,7 +9,9 @@ use std::fs::{self, File, TryLockError};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::index::catalog::{MergeParts, NO_FILE, Part, Removals};
+use crate::index::catalog::{
+    DeferredMerge, InMemory, MergeParts, NO_FILE, Part, Removals, Ticket, never,
+};
 use crate::index::segment::to_file::{Settings, merge_to_file};
 use crate::storage::keys::{self, Key, KeyFile, Keys, Upsert};
 use crate::storage::manifest::{self, LOCK, MANIFEST, Manifest, ManifestEntry, Section};
@@ -577,6 +579,110 @@ impl CatalogStore {
         }
         self.keys.push(id, key, version, false);
         Ok(old.is_some())
+    }
+
+    /// Hold the references added from now on in a write buffer of up to
+    /// `postings` postings, as [`Catalog::set_buffer_limit`] explains; a
+    /// buffer smaller than the one the store holds is flushed first.
+    ///
+    /// The buffer is in memory only, as every change since the last save
+    /// is: a checkpoint flushes it into a segment first, so a save holds
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// As [`CatalogStore::add`], from the merge of a flush.
+    pub fn set_buffer_limit(&mut self, postings: Option<usize>) -> Result<(), StorageError> {
+        self.change(|catalog, merges| catalog.set_buffer_limit_of(postings, merges))
+    }
+
+    /// Move the write buffer into a segment, as [`Catalog::flush`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`CatalogStore::add`].
+    pub fn flush(&mut self) -> Result<(), StorageError> {
+        self.change(|catalog, merges| catalog.flush_of(merges))
+    }
+
+    /// Leave a merge of the tail of more than `postings` postings to run on
+    /// another thread, as [`Catalog::set_merge_limit`] explains; `None`
+    /// (the default) runs every merge inside the change that calls for it.
+    ///
+    /// A writer that must answer each change quickly sets a limit, and
+    /// after each change hands [`CatalogStore::take_merge`]'s merge, if
+    /// there is one, to a thread of its own, then gives the result to
+    /// [`CatalogStore::install_merge`]. Saves and checkpoints go on as
+    /// before meanwhile: they save the segments as they stand.
+    pub fn set_merge_limit(&mut self, postings: Option<usize>) {
+        self.catalog.set_merge_limit(postings);
+    }
+
+    /// The merge a change left pending, if there is one and it was not
+    /// taken: run it with [`StoreMerge::run`] on any thread, and give the
+    /// result to [`CatalogStore::install_merge`]. A merge over the spill
+    /// threshold takes the id of the segment file it will write now.
+    pub fn take_merge(&mut self) -> Option<StoreMerge> {
+        let merge = self.catalog.take_merge()?;
+        let file = (merge.postings() >= self.spill).then(|| {
+            let file = self.next_file;
+            self.next_file += 1;
+            (self.dir.clone(), file)
+        });
+        Some(StoreMerge {
+            merge,
+            file,
+            settings: self.settings,
+            store_id: self.store_id,
+        })
+    }
+
+    /// Put the result of a merge taken from this store in place of the
+    /// segments it joined, then merge from the tail as a change does (which
+    /// may leave another merge pending). The segment file it wrote, if it
+    /// wrote one, is the catalog's from then on and is synced by the next
+    /// save, as a merge's file is.
+    ///
+    /// Returns `false`, and removes the file the merge wrote, for a result
+    /// that is out of date: a compaction ran since the merge was taken, or
+    /// it is another store's.
+    ///
+    /// # Errors
+    ///
+    /// The error of a merge that failed, after which the merge is no longer
+    /// pending and a later change may leave it again; and the errors of
+    /// [`CatalogStore::add`], for the merge of the tail that follows the
+    /// install, which is in place whatever that merge does.
+    pub fn install_merge(&mut self, merged: StoreMerged) -> Result<bool, StorageError> {
+        if merged.store_id != self.store_id {
+            merged.discard();
+            return Ok(false);
+        }
+        let StoreMerged { ticket, part, .. } = merged;
+        let part = match part {
+            Ok(part) => part,
+            Err(e) => {
+                // The merge removed what it wrote.
+                self.catalog.drop_merge(&ticket);
+                return Err(e);
+            }
+        };
+        let wrote = part.as_ref().and_then(Part::file);
+        let installed = self.change(|catalog, merger| {
+            let installed = catalog.put_merged(&ticket, part);
+            if installed {
+                merger.created.extend(wrote);
+            }
+            Ok(installed)
+        })?;
+        if !installed {
+            if let Some(file) = wrote {
+                let _ = fs::remove_file(self.dir.join(manifest::segment_name(file)));
+            }
+            return Ok(false);
+        }
+        self.change(|catalog, merger| catalog.settle_of(merger))?;
+        Ok(true)
     }
 
     /// Merge every segment but the largest into one, as
@@ -1229,34 +1335,196 @@ impl MergeParts for DirMerger<'_> {
             return Ok(Part::of_merge(Segment::merge_all(sides, coding)));
         }
         let file = *self.next_file;
-        let name = self.dir.join(manifest::segment_name(file));
-        let temp = self.dir.join(manifest::temp_name(file));
-        free(&name)?;
+        free(&self.dir.join(manifest::segment_name(file)))?;
         self.faults.create()?;
         let settings = Settings {
             fail_after: self.faults.write().or(self.settings.fail_after),
-            // The save that names the file syncs it.
-            sync: false,
             ..self.settings
         };
-        // A merge that fails removes what it wrote.
-        let written = merge_to_file(sides, &temp, coding, settings)?;
-        if written.ids.is_none() {
-            // Every posting was a removed reference's: no part, no file.
-            let _ = fs::remove_file(&temp);
-            return Ok(None);
-        }
-        publish(&temp, &name)?;
+        let part = merge_into_file(sides, coding, self.dir, file, settings)?;
         *self.next_file = file + 1;
-        self.created.push(file);
-        // The merge summed what it wrote and read the sum back, so the
-        // file is mapped without another read of its postings. Its range
-        // is the one the file holds, as for a merge in memory.
-        let (segment, held) = map_segment(&name, true)?;
-        Ok(held.map(|held| Part {
-            file,
-            ..Part::new(segment, held)
-        }))
+        if part.is_some() {
+            self.created.push(file);
+        }
+        Ok(part)
+    }
+}
+
+/// Merge `sides` into segment file `file` of `dir` and map it: the part,
+/// or `None` and no file when no posting is left. The file is not synced:
+/// the save that names it syncs it. A merge that fails removes what it
+/// wrote.
+fn merge_into_file<F: Fn(u32) -> bool + Sync>(
+    sides: &[(&Segment, Option<&F>)],
+    coding: RefCoding,
+    dir: &Path,
+    file: u32,
+    settings: Settings,
+) -> Result<Option<Part>, StorageError> {
+    let name = dir.join(manifest::segment_name(file));
+    let temp = dir.join(manifest::temp_name(file));
+    let settings = Settings {
+        sync: false,
+        ..settings
+    };
+    let written = merge_to_file(sides, &temp, coding, settings)?;
+    if written.ids.is_none() {
+        // Every posting was a removed reference's: no part, no file.
+        let _ = fs::remove_file(&temp);
+        return Ok(None);
+    }
+    publish(&temp, &name)?;
+    // The merge summed what it wrote and read the sum back, so the file is
+    // mapped without another read of its postings. Its range is the one
+    // the file holds, as for a merge in memory.
+    let (segment, held) = map_segment(&name, true).inspect_err(|_| {
+        let _ = fs::remove_file(&name);
+    })?;
+    Ok(held.map(|held| Part {
+        file,
+        ..Part::new(segment, held)
+    }))
+}
+
+/// Bytes a merge on a thread of its own writes between two syncs of its
+/// file: few enough that the page cache never holds so much of the merge
+/// that the kernel holds other writers to the disk up, a write-ahead log
+/// among them, and many enough that a sync costs little against the writes.
+const MERGE_SYNC_EVERY: u64 = 32 << 20;
+
+/// A merge a [`CatalogStore`] left to run on another thread (see
+/// [`CatalogStore::set_merge_limit`]): [`StoreMerge::run`] does it, to a
+/// segment file of the store's directory when it is over the spill
+/// threshold and on the heap otherwise, and
+/// [`CatalogStore::install_merge`] puts the result in place.
+#[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
+#[derive(Debug)]
+pub struct StoreMerge {
+    merge: DeferredMerge,
+    /// The directory and the id of the segment file the result goes to,
+    /// for a merge over the spill threshold.
+    file: Option<(PathBuf, u32)>,
+    settings: Settings,
+    store_id: u128,
+}
+
+impl StoreMerge {
+    /// The postings of the segments it joins.
+    #[must_use]
+    pub fn postings(&self) -> usize {
+        self.merge.postings()
+    }
+
+    /// The segments it joins.
+    #[must_use]
+    pub fn segments(&self) -> usize {
+        self.merge.segments()
+    }
+
+    /// Whether the result goes to a segment file.
+    #[must_use]
+    pub fn to_file(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// Run the merge. It takes the threads a merge takes
+    /// ([`set_max_threads`](crate::set_max_threads)) and reads nothing of
+    /// the store, which goes on changing meanwhile.
+    #[must_use]
+    pub fn run(self) -> StoreMerged {
+        let part = match &self.file {
+            None => Ok(never(self.merge.run_with(&mut InMemory))),
+            Some((dir, file)) => free(&dir.join(manifest::segment_name(*file))).and_then(|()| {
+                self.merge.run_with(&mut OneFile {
+                    dir,
+                    file: *file,
+                    settings: Settings {
+                        sync_every: Some(MERGE_SYNC_EVERY),
+                        ..self.settings
+                    },
+                })
+            }),
+        };
+        StoreMerged {
+            ticket: self.merge.into_ticket(),
+            part,
+            file: self.file,
+            store_id: self.store_id,
+        }
+    }
+}
+
+/// What [`StoreMerge::run`] made, for [`CatalogStore::install_merge`].
+#[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
+pub struct StoreMerged {
+    ticket: Ticket,
+    part: Result<Option<Part>, StorageError>,
+    file: Option<(PathBuf, u32)>,
+    store_id: u128,
+}
+
+impl core::fmt::Debug for StoreMerged {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StoreMerged")
+            .field(
+                "postings",
+                &self
+                    .part
+                    .as_ref()
+                    .map(|part| part.as_ref().map(|p| p.segment.len())),
+            )
+            .field("file", &self.file)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StoreMerged {
+    /// The postings of the result, or `None` for a merge that failed.
+    #[must_use]
+    pub fn postings(&self) -> Option<usize> {
+        self.part
+            .as_ref()
+            .ok()
+            .map(|part| part.as_ref().map_or(0, |part| part.segment.len()))
+    }
+
+    /// Give the result up without installing it, removing the segment file
+    /// the merge wrote: for a store that is gone. A result that is simply
+    /// dropped leaves its file to the sweep of the next
+    /// [`CatalogStore::open`].
+    pub fn abandon(self) {
+        self.discard();
+    }
+
+    /// Remove the segment file the merge wrote, if it wrote one: its result
+    /// is not to be installed. A merge that failed removed what it wrote,
+    /// and a file of its name it did not write is not its to remove.
+    fn discard(&self) {
+        if let (Ok(Some(part)), Some((dir, file))) = (&self.part, &self.file)
+            && part.file == *file
+        {
+            let _ = fs::remove_file(dir.join(manifest::segment_name(*file)));
+        }
+    }
+}
+
+/// The merge of a [`StoreMerge`] over the spill threshold: always to its
+/// one file.
+struct OneFile<'a> {
+    dir: &'a Path,
+    file: u32,
+    settings: Settings,
+}
+
+impl MergeParts for OneFile<'_> {
+    type Error = StorageError;
+
+    fn merge<F: Fn(u32) -> bool + Sync>(
+        &mut self,
+        sides: &[(&Segment, Option<&F>)],
+        coding: RefCoding,
+    ) -> Result<Option<Part>, StorageError> {
+        merge_into_file(sides, coding, self.dir, self.file, self.settings)
     }
 }
 
@@ -3849,5 +4117,135 @@ mod tests {
                 assert_no_strays(&dir, &store, "the next save");
             }
         }
+    }
+
+    /// A store with a write buffer and merges left to another thread saves
+    /// what it holds, the buffer included, and opens again as the catalog
+    /// an unbuffered one makes, with no file left over.
+    #[test]
+    fn a_buffered_store_saves_its_buffer() {
+        let mut rng = Rng(0xB0FF_5701);
+        let scratch = TempDir::new("store-buffered");
+        let dir = scratch.0.join("store");
+        let mut store = CatalogStore::create(&dir).expect("a store");
+        store.set_spill_postings(0);
+        store.set_buffer_limit(Some(700)).expect("a limit");
+        store.set_merge_limit(Some(1_500));
+        let mut plain = Catalog::new();
+        let mut installed = 0;
+        for i in 0..300u32 {
+            let added = rows(&mut rng, 1_000);
+            assert_eq!(store.add(added.clone()).expect("an add"), plain.add(added));
+            if i % 11 == 0 {
+                assert_eq!(store.remove(i / 2), plain.remove(i / 2));
+            }
+            if let Some(merge) = store.take_merge() {
+                let merged = merge.run();
+                assert!(store.install_merge(merged).expect("an install"));
+                installed += 1;
+            }
+            if i % 37 == 36 {
+                store.save().expect("a save");
+                assert_eq!(store.catalog().buffered_postings(), 0, "a save flushes");
+                assert_no_strays(&dir, &store, &format!("save {i}"));
+            }
+        }
+        assert!(installed > 2, "{installed}");
+        assert!(store.catalog().buffered_postings() > 0);
+        store.save().expect("a save");
+        drop(store);
+        let store = CatalogStore::open(&dir).expect("the store again");
+        let live = |cat: &Catalog| {
+            let mut all: Vec<Posting> = cat
+                .segments()
+                .flat_map(Segment::postings)
+                .filter(|p| cat.is_live(p.reference))
+                .collect();
+            all.sort_unstable();
+            all
+        };
+        assert_eq!(live(store.catalog()), live(&plain));
+        assert_eq!(store.catalog().reference_count(), plain.reference_count());
+    }
+
+    /// A merge left to another thread and written to a file is installed,
+    /// saved and opened again as the catalog that merging inline makes; one
+    /// made out of date leaves no file behind, nor does one that failed.
+    #[test]
+    fn a_merge_run_elsewhere_is_installed_and_saved() {
+        let mut rng = Rng(0xDEFE_0001);
+        let scratch = TempDir::new("store-deferred");
+        let dir = scratch.0.join("store");
+        let mut store = CatalogStore::create(&dir).expect("a store");
+        store.set_spill_postings(0);
+        store.set_merge_limit(Some(400));
+        let mut inline = Catalog::new();
+        let mut installed = 0;
+        for i in 0..150u32 {
+            let added = rows(&mut rng, 1_000);
+            store.add(added.clone()).expect("an add");
+            inline.add(added);
+            if i % 9 == 0 {
+                assert_eq!(store.remove(i / 2), inline.remove(i / 2));
+            }
+            if let Some(merge) = store.take_merge() {
+                assert!(merge.to_file());
+                let merged = std::thread::spawn(move || merge.run())
+                    .join()
+                    .expect("the merge");
+                assert!(store.install_merge(merged).expect("an install"));
+                installed += 1;
+            }
+            if i % 40 == 39 {
+                store.save().expect("a save");
+                assert_no_strays(&dir, &store, &format!("save {i}"));
+            }
+        }
+        assert!(installed > 2, "{installed}");
+        store.save().expect("a save");
+        drop(store);
+        let mut store = CatalogStore::open(&dir).expect("the store again");
+        let live = |cat: &Catalog| {
+            let mut all: Vec<Posting> = cat
+                .segments()
+                .flat_map(Segment::postings)
+                .filter(|p| cat.is_live(p.reference))
+                .collect();
+            all.sort_unstable_by_key(|p| (p.hash, p.reference, p.time));
+            all.dedup();
+            all
+        };
+        assert_eq!(live(store.catalog()), live(&inline));
+
+        store.set_spill_postings(0);
+        store.set_merge_limit(Some(400));
+        let merge = loop {
+            store.add(rows(&mut rng, 1_000)).expect("an add");
+            if let Some(merge) = store.take_merge() {
+                break merge;
+            }
+        };
+        let merged = merge.run();
+        store.compact().expect("a compaction");
+        assert!(!store.install_merge(merged).expect("no error"));
+        store.save().expect("a save");
+        assert_no_strays(&dir, &store, "an out-of-date merge");
+
+        // A merge whose file name is taken fails, and leaves nothing.
+        let merge = loop {
+            store.add(rows(&mut rng, 1_000)).expect("an add");
+            if let Some(merge) = store.take_merge() {
+                break merge;
+            }
+        };
+        let (_, file) = merge.file.clone().expect("a file");
+        let taken = dir.join(manifest::segment_name(file));
+        std::fs::write(&taken, b"another writer's").expect("a file");
+        let merged = merge.run();
+        assert!(store.install_merge(merged).is_err());
+        std::fs::remove_file(&taken).expect("the file");
+        store.save().expect("a save");
+        assert_no_strays(&dir, &store, "a failed merge");
+        assert!(store.catalog().merge_pending() || store.take_merge().is_none());
     }
 }
