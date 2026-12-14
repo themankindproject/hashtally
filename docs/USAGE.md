@@ -378,6 +378,18 @@ pub fn search_clip(
    only the postings of its group's references. Which survivors get
    through, and so whether `max_votes` refuses the search, are the same on
    every number of threads.
+   **Without the totals pass.** A search with a best-bin floor whose runs
+   hold 12 postings or more per live reference, and whose total floor is
+   at or below the best-bin floor, leaves out the totals pass and the
+   survivor scan: so many postings bring nearly every reference to the
+   total floor (on the real catalog the slowest loose clips kept 90 to 98 %
+   of the references), and a reference with a bin at the best-bin floor
+   reaches it anyway. Every live reference goes to the best-bin filter, and
+   the exact totals of those it lets through are counted from their
+   postings in the histogram pass, where `max_votes` is checked. A search
+   in which a total could overflow keeps the totals pass, so its error is
+   the same. The candidates and their totals do not change; on the real
+   catalog the slowest tenth of the loose clips searched a fifth faster.
 4. **Histogram pass.** The runs are walked again; each vote of a survivor
    (query time, reference time) becomes `(Δ, query time)`, scattered by
    survivor with a counting sort, then sorted by Δ and merged into bins

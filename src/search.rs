@@ -80,6 +80,20 @@ pub struct SearchOptions {
     /// survivors those are, and whether `max_votes` refuses the search, are
     /// the same on every number of threads. They may differ from one
     /// version of this crate to the next.
+    ///
+    /// A search whose runs hold 12 postings or more per live reference, with
+    /// [`SearchOptions::min_total_votes`] at or below this floor, leaves the
+    /// totals pass out: so many postings bring nearly every reference to the
+    /// floor on the total, and a reference with a bin at this floor reaches
+    /// it anyway. Every live reference's votes go to the pass over the
+    /// postings, and the totals of the survivors it lets through are counted
+    /// from their postings. The candidates and their totals are the same as
+    /// with the totals pass, and so is the overflow error, since a search in
+    /// which a total could overflow keeps the pass; which survivors without
+    /// a bin at the floor are binned, and so whether `max_votes` refuses a
+    /// search near it, can differ. On the real catalog the slowest tenth of
+    /// the loose clips, which read 25 to 43 postings per reference, searched
+    /// a fifth faster.
     pub min_best_votes: u32,
     /// Bins within `±offset_tolerance` of a candidate's best Δ are excluded
     /// from its noise statistics. Default 2.
@@ -490,6 +504,12 @@ pub struct Scratch {
     /// references) of the best-bin pass.
     #[cfg(test)]
     bin_threads: Option<usize>,
+    /// Tests force whether a search leaves its totals pass out and takes
+    /// every live reference as a survivor: `Some(true)` wherever it may
+    /// ([`may_take_all_live`]), `Some(false)` never, `None` as the search
+    /// chooses.
+    #[cfg(test)]
+    all_live: Option<bool>,
 }
 
 impl Scratch {
@@ -605,11 +625,14 @@ fn vote_count(survivor_totals: &[u32], options: &SearchOptions) -> Result<usize,
     Ok(n_votes as usize)
 }
 
-/// The histogram pass for the survivors `scratch` holds: each survivor
-/// gets a slice of the vote array sized by its exact total (a counting
-/// sort keyed by survivor), its groups are found in the runs, and its
-/// votes are scattered there. The counters and the survivor bits are
-/// zero again at the end.
+/// The histogram pass for the survivors `scratch` holds: each survivor's
+/// groups are found in the runs, each survivor gets a slice of the vote
+/// array sized by its exact total (a counting sort keyed by survivor), and
+/// its votes are scattered there. `n_votes` is the votes of all the
+/// survivors, or `None` for survivors taken without the totals pass
+/// ([`Catalog::take_all_live`]): their totals are then summed from their
+/// groups, and `options.max_votes` checked on them, before any vote is
+/// written. The counters and the survivor bits are zero again at the end.
 // Out of line: inlined into the search it moved the hot passes' code
 // layout and cost about 0.5% of a search's instructions.
 #[inline(never)]
@@ -618,8 +641,8 @@ fn scatter_phase(
     query: &Query,
     options: &SearchOptions,
     scratch: &mut Scratch,
-    n_votes: usize,
-) {
+    n_votes: Option<usize>,
+) -> Result<(), SearchError> {
     let fanout = options.fanout;
     let Scratch {
         totals,
@@ -634,15 +657,46 @@ fn scatter_phase(
         dirty,
         ..
     } = scratch;
-    // The zeroed counters hold the survivor indices (plus one) until the
-    // scatter is done.
-    slots.clear();
-    slots.push(0);
+    // The zeroed counters hold the survivor indices (plus one) while the
+    // groups are found.
     *dirty = true;
     for (i, &r) in survivors.iter().enumerate() {
         totals[r as usize] = i as u32 + 1;
         survivor_bits[(r >> 6) as usize] |= 1u64 << (r & 63);
-        slots.push(slots[i] + survivor_totals[i] as usize);
+    }
+    simd::run(FindGroups {
+        segments,
+        fanout,
+        runs,
+        survivors,
+        survivor_bits,
+        index: totals,
+        groups,
+    });
+    for &r in survivors.iter() {
+        totals[r as usize] = 0;
+        survivor_bits[(r >> 6) as usize] &= !(1u64 << (r & 63));
+    }
+    *dirty = false;
+    let n_votes = if let Some(n) = n_votes {
+        n
+    } else {
+        // A group is a survivor's postings in a run, `fanout`-capped,
+        // each paired with every query time of its hash. No total
+        // reaches 2³² − 1 ([`may_take_all_live`]), so the sums fit.
+        survivor_totals.fill(0);
+        for g in groups.iter() {
+            let weight = query.times(g.hash as usize).len() as u32;
+            survivor_totals[g.survivor as usize] += (g.hi - g.lo) as u32 * weight;
+        }
+        vote_count(survivor_totals, options)?
+    };
+    slots.clear();
+    slots.push(0);
+    let mut end = 0;
+    for &total in survivor_totals.iter() {
+        end += total as usize;
+        slots.push(end);
     }
     // The scatter writes every slot of `votes[..n_votes]` exactly once
     // (the cursors end at the slice ends), so stale contents need no zero
@@ -660,25 +714,12 @@ fn scatter_phase(
     let votes = &mut votes[..n_votes];
     cursor.clear();
     cursor.extend_from_slice(&slots[..survivors.len()]);
-    simd::run(FindGroups {
-        segments,
-        fanout,
-        runs,
-        survivors,
-        survivor_bits,
-        index: totals,
-        groups,
-    });
     write_votes(segments, query, groups, cursor, votes);
-    for &r in survivors.iter() {
-        totals[r as usize] = 0;
-        survivor_bits[(r >> 6) as usize] &= !(1u64 << (r & 63));
-    }
-    *dirty = false;
     debug_assert!(
         cursor.iter().zip(&slots[1..]).all(|(c, s)| c == s),
         "scatter count mismatch"
     );
+    Ok(())
 }
 
 /// Most one-byte counters the best-bin pass has in all (64 MiB), give or
@@ -703,6 +744,17 @@ const BIN_HASH: u64 = 0x9E37_79B9_7F4A_7C15;
 /// at most: where there are more, the survivors are few, and binning their
 /// votes costs less than the pass.
 const BIN_PASS_POSTINGS: usize = 16;
+
+/// Postings of the runs per live reference from which a search with a
+/// best-bin floor leaves its totals pass out ([`Catalog::all_live`]): with
+/// that many, nearly every reference reaches the floor on the total, so the
+/// pass would leave out next to none. On the real catalog (120,329
+/// references), the slowest tenth of the loose clips (floors of 16) read 25
+/// to 43 postings per reference, the pass kept 90 to 98 % of the
+/// references, and they searched a fifth faster without it, on one thread
+/// and on four; clips under 10 postings per reference searched slower
+/// without it, up to six times for the smallest.
+const ALL_LIVE_POSTINGS: usize = 12;
 
 /// The references a [`BinPass`] casts votes for: `lo..hi`, `hi` at most 2³².
 #[derive(Clone, Copy)]
@@ -1655,20 +1707,7 @@ fn totals_pass<'a, M: Marks>(
     fanout: Option<usize>,
     runs: &'a [RunLoc],
 ) {
-    // No reference has more than `mult` postings in a run (unless that is
-    // saturated), and no more than `fanout` of them vote, so a counter
-    // gains at most this much from each run.
-    let cap = fanout.unwrap_or(usize::MAX);
-    let bound = runs.iter().fold(0u64, |b, run| {
-        let most = if run.mult == u8::MAX {
-            usize::MAX
-        } else {
-            usize::from(run.mult)
-        };
-        let per_reference = (run.hi - run.lo).min(cap).min(most) as u64;
-        b.saturating_add(per_reference.saturating_mul(u64::from(run.weight)))
-    });
-    if u32::try_from(bound).is_ok() {
+    if u32::try_from(vote_bound(runs, fanout)).is_ok() {
         simd::run(CountPlain {
             segments,
             fanout,
@@ -1678,6 +1717,37 @@ fn totals_pass<'a, M: Marks>(
     } else {
         count_direct(segments, fanout, runs, counters);
     }
+}
+
+/// Most votes one reference can collect from `runs` (saturating): no
+/// reference has more than `mult` postings in a run (unless that is
+/// saturated), and no more than `fanout` of them vote, so a total gains at
+/// most this much from each run.
+fn vote_bound(runs: &[RunLoc], fanout: Option<usize>) -> u64 {
+    let cap = fanout.unwrap_or(usize::MAX);
+    runs.iter().fold(0u64, |b, run| {
+        let most = if run.mult == u8::MAX {
+            usize::MAX
+        } else {
+            usize::from(run.mult)
+        };
+        let per_reference = (run.hi - run.lo).min(cap).min(most) as u64;
+        b.saturating_add(per_reference.saturating_mul(u64::from(run.weight)))
+    })
+}
+
+/// Whether a search with `options` over `runs` may leave its totals pass
+/// out and take every live reference as a survivor
+/// ([`Catalog::take_all_live`]) with none of its candidates, their totals
+/// or its overflow error changed: it has a best-bin floor, which the
+/// best-bin pass then applies to every live reference's votes; the floor
+/// on the total is at or below it, so that a reference with a bin at the
+/// best-bin floor reaches it too; and no total can reach 2³² − 1, which
+/// the totals pass would report as an overflow.
+fn may_take_all_live(options: &SearchOptions, runs: &[RunLoc]) -> bool {
+    options.min_best_votes > 1
+        && options.min_total_votes <= options.min_best_votes
+        && vote_bound(runs, options.fanout) < u64::from(u32::MAX)
 }
 
 /// The body of [`for_each_run`], and of its copy inside a block-decoding
@@ -2254,7 +2324,7 @@ impl Catalog {
     ///
     /// [`SearchError`] when a reference's vote total overflows or the
     /// survivors would scatter more than `options.max_votes` votes. Both
-    /// are detected after the totals pass, before any histogram work.
+    /// are detected before any vote is written.
     pub fn search(
         &self,
         query: &Query,
@@ -2345,15 +2415,30 @@ impl Catalog {
         if best_floor > 1 {
             self.prefetch_times(&scratch.runs);
         }
-        self.count_phase(segments, options, scratch)?;
+        let all_live = self.all_live(options, &scratch.runs);
+        #[cfg(test)]
+        let all_live = scratch.all_live.map_or(all_live, |forced| {
+            forced && may_take_all_live(options, &scratch.runs)
+        });
+        if all_live {
+            self.take_all_live(best_floor, scratch);
+        } else {
+            self.count_phase(segments, options, scratch)?;
+        }
         if best_floor > 1 {
             best_bin_filter(segments, query, options, scratch);
         }
         if scratch.survivors.is_empty() {
             return Ok(());
         }
-        let n_votes = vote_count(&scratch.survivor_totals, options)?;
-        scatter_phase(segments, query, options, scratch, n_votes);
+        // Survivors taken without the totals pass have their totals summed
+        // from the groups the histogram pass finds.
+        let n_votes = if all_live {
+            None
+        } else {
+            Some(vote_count(&scratch.survivor_totals, options)?)
+        };
+        scatter_phase(segments, query, options, scratch, n_votes)?;
         // Whether every Δ fits the 32 bits a vote keeps of it: no time at
         // 2³¹ or past it, in the query or in a segment.
         let narrow = query.latest() < 1 << 31 && segments.iter().all(|s| s.times().bits() < 32);
@@ -2388,6 +2473,41 @@ impl Catalog {
                 segment.will_need_times(run.lo, run.hi);
             }
         }
+    }
+
+    /// Whether a search leaves its totals pass out and takes every live
+    /// reference as a survivor ([`Catalog::take_all_live`]): it may
+    /// ([`may_take_all_live`]), and its runs hold at least
+    /// [`ALL_LIVE_POSTINGS`] postings per live reference, so many that the
+    /// pass would leave out next to none.
+    fn all_live(&self, options: &SearchOptions, runs: &[RunLoc]) -> bool {
+        options.min_best_votes > 1
+            && postings_of(runs) >= self.live_count().saturating_mul(ALL_LIVE_POSTINGS)
+            && may_take_all_live(options, runs)
+    }
+
+    /// Take every live reference as a survivor, in place of the totals
+    /// pass and the survivor scan, for the best-bin pass to read the votes
+    /// of. Their totals are not known: each gets the runs' votes shared out
+    /// evenly, and at least `floor` so that the pass keeps it, which only
+    /// sizes the pass's counters ([`BinLayout`]). The histogram pass sums
+    /// the exact totals of the survivors the pass lets through.
+    fn take_all_live(&self, floor: u32, scratch: &mut Scratch) {
+        let Scratch {
+            runs,
+            survivors,
+            survivor_totals,
+            ..
+        } = scratch;
+        let votes = runs.iter().fold(0u64, |n, run| {
+            n.saturating_add(((run.hi - run.lo) as u64).saturating_mul(u64::from(run.weight)))
+        });
+        let even = votes / self.live_count().max(1) as u64;
+        let total = u32::try_from(even.max(u64::from(floor))).unwrap_or(u32::MAX);
+        survivors.clear();
+        survivors.extend((0..self.reference_count() as u32).filter(|&r| self.is_live(r)));
+        survivor_totals.clear();
+        survivor_totals.resize(survivors.len(), total);
     }
 
     /// The totals pass and the survivor scan over the runs `scratch` has
@@ -3611,6 +3731,21 @@ mod tests {
             SearchError::TotalsOverflow { reference: 0 },
             "the same scratch still sees clean counters"
         );
+        // A best-bin floor does not leave the totals pass out of a search
+        // in which a total can overflow, so the error is the same.
+        let best = SearchOptions {
+            min_total_votes: 2,
+            min_best_votes: 2,
+            ..o
+        };
+        s.all_live = Some(true);
+        assert_eq!(
+            cat.search(&wide, &best, &mut s).unwrap_err(),
+            SearchError::TotalsOverflow { reference: 0 },
+            "overflow with a best-bin floor"
+        );
+        s.all_live = None;
+        assert_scratch_clean(cat, &s);
 
         // The other error: hash 5 gives reference 0 64 × 65,000 votes.
         let mut pairs: Vec<(u32, u32)> = (0..65_000u32).map(|t| (5, t)).collect();
@@ -4091,18 +4226,22 @@ mod tests {
                         (Some(true), Some(2), Some(3)),
                         (Some(true), Some(1 << 4), Some(7)),
                     ] {
-                        scratch.bin_pass = pass;
-                        scratch.bin_counters = counters;
-                        scratch.bin_threads = threads;
-                        let got = catalog.search(&query, &o, &mut scratch).expect("search");
-                        scratch.bin_pass = None;
-                        scratch.bin_counters = None;
-                        scratch.bin_threads = None;
-                        assert_scratch_clean(&catalog, &scratch);
-                        assert_eq!(
-                            got, want,
-                            "seed {seed:#x} floor {floor} pass {pass:?} counters {counters:?} threads {threads:?}"
-                        );
+                        for all_live in [None, Some(true), Some(false)] {
+                            scratch.bin_pass = pass;
+                            scratch.bin_counters = counters;
+                            scratch.bin_threads = threads;
+                            scratch.all_live = all_live;
+                            let got = catalog.search(&query, &o, &mut scratch).expect("search");
+                            scratch.bin_pass = None;
+                            scratch.bin_counters = None;
+                            scratch.bin_threads = None;
+                            scratch.all_live = None;
+                            assert_scratch_clean(&catalog, &scratch);
+                            assert_eq!(
+                                got, want,
+                                "seed {seed:#x} floor {floor} pass {pass:?} counters {counters:?} threads {threads:?} all live {all_live:?}"
+                            );
+                        }
                     }
                     kept += want.len();
                     o.min_best_votes = 0;
@@ -4110,6 +4249,162 @@ mod tests {
             }
             assert!(kept > 0, "some candidates reach a floor");
         }
+    }
+
+    /// What a search hands out: each survivor's reference, total and bins.
+    #[cfg(feature = "std")]
+    fn handed_out(
+        cat: &Catalog,
+        query: &Query,
+        options: &SearchOptions,
+        scratch: &mut Scratch,
+    ) -> Result<Vec<(u32, u32, Vec<Bin>)>, SearchError> {
+        let mut out = Vec::new();
+        cat.search_with(query, options, scratch, |s| {
+            out.push((s.reference, s.total_votes, s.bins.to_vec()));
+        })?;
+        Ok(out)
+    }
+
+    /// A search that leaves its totals pass out and takes every live
+    /// reference as a survivor hands out the survivors, totals and bins the
+    /// search with the pass does: over references packed and coded as gaps
+    /// in several segments, removed references, fanouts that cut runs,
+    /// query hashes at several times, total floors at and below the best-bin
+    /// floor, best-bin floors past what a one-byte counter holds, and one
+    /// thread or several. Whether `max_votes` refuses it, and with what
+    /// error, is the same on every thread count, and the scratch is clean
+    /// after every search.
+    #[cfg(feature = "std")]
+    #[test]
+    fn leaving_out_the_totals_pass_finds_the_same() {
+        use crate::RefCoding;
+        let (mut found, mut refused) = (0, 0);
+        for (seed, coding) in [
+            (0xA1_0001u64, RefCoding::Packed),
+            (0xA1_0002, RefCoding::Gaps),
+            (0xA1_0003, RefCoding::Packed),
+        ] {
+            let mut rng = Rng(seed);
+            let refs = 1_000 + rng.below(1_500) as usize;
+            let catalog = dense_catalog_coded(&mut rng, refs, coding);
+            assert!(
+                catalog.live_count() < catalog.reference_count(),
+                "some removed"
+            );
+            let mut scratch = Scratch::new();
+            let mut runs = Vec::new();
+            for _ in 0..12 {
+                let pairs: Vec<(u32, u32)> = (0..=rng.below(80))
+                    .map(|_| (rng.below(14) as u32, rng.below(150) as u32))
+                    .collect();
+                let query = Query::from_pairs(pairs, Some([64, 2][rng.below(2) as usize]));
+                locate(catalog.segments(), &query, &mut runs);
+                for floor in [2u32, 5, 9, 300] {
+                    let mut o = SearchOptions {
+                        min_total_votes: 1 + rng.below(u64::from(floor)) as u32,
+                        min_best_votes: floor,
+                        fanout: [Some(64), Some(3), Some(1), None][rng.below(4) as usize],
+                        ..SearchOptions::default()
+                    };
+                    assert!(may_take_all_live(&o, &runs), "seed {seed:#x} floor {floor}");
+                    scratch.all_live = Some(false);
+                    let want =
+                        handed_out(&catalog, &query, &o, &mut scratch).expect("with the pass");
+                    found += want.len();
+                    scratch.all_live = Some(true);
+                    for threads in [1, 2, 7] {
+                        o.threads = threads;
+                        let got =
+                            handed_out(&catalog, &query, &o, &mut scratch).expect("without it");
+                        assert_scratch_clean(&catalog, &scratch);
+                        assert_eq!(got, want, "seed {seed:#x} floor {floor} threads {threads}");
+                    }
+                    // The votes of the survivors binned, which a bound of
+                    // none reports, refuse the search one under them and
+                    // let it through at them, on every thread count.
+                    o.max_votes = 0;
+                    o.threads = 1;
+                    if let Err(SearchError::TooManyVotes { votes, .. }) =
+                        handed_out(&catalog, &query, &o, &mut scratch)
+                    {
+                        let bound = votes as usize;
+                        for threads in [1, 2, 3, 7] {
+                            o.threads = threads;
+                            o.max_votes = bound - 1;
+                            assert_eq!(
+                                handed_out(&catalog, &query, &o, &mut scratch),
+                                Err(SearchError::TooManyVotes {
+                                    votes,
+                                    max: bound - 1
+                                }),
+                                "seed {seed:#x} floor {floor} threads {threads}: under the bound"
+                            );
+                            assert_scratch_clean(&catalog, &scratch);
+                            o.max_votes = bound;
+                            assert_eq!(
+                                handed_out(&catalog, &query, &o, &mut scratch).as_ref(),
+                                Ok(&want),
+                                "seed {seed:#x} floor {floor} threads {threads}: at the bound"
+                            );
+                        }
+                        refused += 1;
+                    }
+                    scratch.all_live = None;
+                }
+            }
+        }
+        assert!(found > 0 && refused > 0, "found {found}, refused {refused}");
+    }
+
+    /// A search chooses to leave its totals pass out only with a best-bin
+    /// floor at or above its total floor and its runs holding
+    /// [`ALL_LIVE_POSTINGS`] postings or more per live reference. (A search
+    /// in which a total could overflow keeps it: [`check_error_paths`].)
+    #[test]
+    fn a_search_leaves_the_totals_pass_out_only_where_it_may() {
+        let mut catalog = Catalog::new();
+        // Every reference has hash 7 at ten times, and hash 8 at one.
+        for r in 0..100u32 {
+            let mut rows: Vec<(u32, u32)> = (0..10).map(|t| (7, t * 3 + r % 5)).collect();
+            rows.push((8, r));
+            catalog.add(rows);
+        }
+        let mut runs = Vec::new();
+        let loose = SearchOptions {
+            min_total_votes: 16,
+            min_best_votes: 16,
+            ..SearchOptions::default()
+        };
+        // 1,000 postings over 100 references: 10 per reference, too few.
+        locate(
+            catalog.segments(),
+            &Query::from_pairs([(7, 0)], None),
+            &mut runs,
+        );
+        assert!(!catalog.all_live(&loose, &runs));
+        // 1,100: 11, still too few; with 9 removed, 1,100 over 91 live
+        // references is 12 or more.
+        locate(
+            catalog.segments(),
+            &Query::from_pairs([(7, 0), (8, 0)], None),
+            &mut runs,
+        );
+        assert!(!catalog.all_live(&loose, &runs));
+        for r in 0..9 {
+            assert!(catalog.remove(r));
+        }
+        assert!(catalog.all_live(&loose, &runs), "1,100 postings, 91 live");
+        let strict = SearchOptions {
+            min_best_votes: 0,
+            ..loose
+        };
+        assert!(!catalog.all_live(&strict, &runs), "no best-bin floor");
+        let above = SearchOptions {
+            min_total_votes: 17,
+            ..loose
+        };
+        assert!(!catalog.all_live(&above, &runs), "a total floor above it");
     }
 
     /// The survivors a best-bin pass leaves in `scratch`, before their bins
@@ -4418,6 +4713,11 @@ mod tests {
             let catalog = dense_catalog_coded(&mut rng, refs, coding);
             let mut scratch = Scratch::new();
             scratch.bin_pass = Some(true);
+            // [`flagged_votes`] finds the survivors through the totals pass,
+            // so the searches keep it too
+            // ([`leaving_out_the_totals_pass_finds_the_same`] holds a search
+            // without it to the same).
+            scratch.all_live = Some(false);
             for _ in 0..4 {
                 let pairs: Vec<(u32, u32)> = (0..=rng.below(80))
                     .map(|_| (rng.below(14) as u32, rng.below(150) as u32))

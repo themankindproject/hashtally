@@ -20,7 +20,7 @@ pub enum SearchError {
     },
     /// The survivors would scatter more votes than
     /// [`SearchOptions::max_votes`](crate::SearchOptions::max_votes) allows.
-    /// Detected after the totals pass; no histogram work was done.
+    /// Detected before any vote is written.
     ///
     /// Raise the limit, raise the vote floor, or lower the fanout.
     TooManyVotes {

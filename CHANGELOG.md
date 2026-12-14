@@ -121,6 +121,30 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- A search with a best-bin floor whose runs hold 12 postings or more per
+  live reference, and whose total floor is at or below the best-bin floor,
+  leaves out the totals pass and the survivor scan: every live reference
+  goes to the best-bin filter, and the exact totals of those it lets
+  through are counted from their postings in the histogram pass, where
+  `max_votes` is checked. So many postings bring nearly every reference to
+  the total floor (the slowest tenth of the real loose clips kept 90 to 98 %
+  of the references), and a reference with a bin at the best-bin floor
+  reaches it anyway, so the candidates and their totals are the same; a
+  search in which a total could overflow keeps the pass, so its error is the
+  same too. Which survivors without a bin at the floor get binned can
+  differ, and with them whether `max_votes` refuses a search near it (still
+  the same on every thread count). On the real catalog (499 million
+  postings, 120,329 references; loose searches with a total and a best-bin
+  floor of 16, each clip searched with the pass and without it in turn, on
+  an idle machine) the slowest tenth of 104 platform clips searched 21 %
+  faster on one thread and 20 % on four, and all 104 clips 15 % and 11 %;
+  the 60 matching queries 17 % and 14 %. Against the code before, the loose
+  clips run 11 % fewer instructions in all, the strict ones the same number
+  (−0.04 %), and every clip finds the same candidates on one thread and on
+  four. Below
+  10 postings per reference the pass pays for itself, which is why it stays
+  there: the smallest clips searched up to six times slower without it.
+
 - The best-bin pass runs on up to `SearchOptions::threads` threads when
   it reads and casts enough (a quarter of a million postings and votes a
   thread). The references are cut into blocks (at most 256), each block
