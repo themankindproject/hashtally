@@ -1166,15 +1166,18 @@ mod tests {
             io::ErrorKind::CrossesDevices,
             io::ErrorKind::PermissionDenied,
         ] {
+            // Every link from the third on fails. On Windows
+            // `PermissionDenied` is also how a file being removed answers,
+            // so there the call starts over until its attempts are spent.
             let calls = std::cell::Cell::new(0);
             let err = link_with(&src, &dst, |from, to| {
                 calls.set(calls.get() + 1);
-                if calls.get() == 3 {
+                if calls.get() >= 3 {
                     return Err(io::Error::from(kind));
                 }
                 fs::hard_link(from, to)
             })
-            .expect_err("the third link fails");
+            .expect_err("the links from the third on fail");
             assert!(
                 matches!(&err, StorageError::Io(e) if e.kind() == kind),
                 "{kind}: {err}"

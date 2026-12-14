@@ -4632,8 +4632,9 @@ mod tests {
                     .iter()
                     .zip(&totals)
                     .filter(|&(&r, _)| (r >> layout.span) as usize == b)
-                    .map(|(_, &t)| t as usize)
-                    .sum();
+                    // Saturating, as the layout's sums are: on a 32-bit
+                    // target the heavy totals pass `usize::MAX`.
+                    .fold(0, |n: usize, (_, &t)| n.saturating_add(t as usize));
                 assert_eq!(votes, want, "{n_refs} references: block {b}");
             }
             let last = survivors.last().copied().expect("a survivor");

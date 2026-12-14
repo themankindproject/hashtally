@@ -495,11 +495,15 @@ mod tests {
             .flatten()
             .map(|entry| {
                 let meta = entry.metadata().expect("metadata");
-                (
-                    entry.file_name().to_string_lossy().into_owned(),
-                    fs::read(entry.path()).expect("a file"),
-                    meta.modified().expect("a modification time"),
-                )
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // On Windows a lock file cannot be read while a store holds
+                // its lock; its name and time are enough.
+                let bytes = if name == manifest::LOCK {
+                    Vec::new()
+                } else {
+                    fs::read(entry.path()).expect("a file")
+                };
+                (name, bytes, meta.modified().expect("a modification time"))
             })
             .collect();
         all.sort();
