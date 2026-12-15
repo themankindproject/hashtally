@@ -167,6 +167,7 @@ candidates.
 | Whole blocks, run weights, overflow bound | A block of 64 counters is taken as an array, not a slice (a loop and a `memset`, about 230 instructions a block); a hash's vote weight is stored with its run instead of looked up for every run in every segment; the overflow bound counts at most `min(multiplicity, fanout)` postings per run. Instructions per 120 searches −4.5 % and −5.1 % on single segments, −11.1 % with six, −19.3 % (800 rows) and −30.3 % (30 rows) on 2,000,000 references |
 | One search on several threads | `SearchOptions::threads` gives each thread a share of the runs with about equal postings, and counters of its own; the calling thread adds the marked blocks and runs the rest as on one thread. It applies from 2,097,152 postings on (from 262,144, searches of 0.5 to 2 ms got 20 to 46 % slower). On the real catalog on the laptop, clips of 5 ms and more (12 or 13 of 104) got 21, 35 and 37 % faster with 2, 4 and 8 threads, those of 2 to 5 ms 1, 4 and 3 %, shorter ones none; all 104 clips summed −10 %, −18 % and −18 % |
 | A best-bin pass where every reference survives | The best-bin pass is compiled a second time without its look at the survivor bits, for a search in which every reference of the catalog survived the totals pass (the longest loose clips, which leave the totals pass out), and it copies the times of a run in decoded blocks of eight instead of one value at a time. The pass is bound by instructions, not by its counters: on the longest real clip (36,135 rows, 5.26 M votes) it ran 58 instructions per vote, 7.8 of them the survivor test and 5.6 the copy of the times, and now runs 42; the search went from 321.6 M to 238.5 M instructions. Loose (16 and 16), one thread, best of five summed over the 104 clips, two alternating rounds on the laptop: 478 to 417–423 ms, the 25 longest clips 361–362 to 304–309 ms (−15 %), the other 79 −2 %; strict unchanged |
+| Prefetching the best-bin counters | Where the AVX2 decoder runs, the best-bin pass asks for a vote's counter with `_mm_prefetch` and counts the vote 32 votes later (`BIN_AHEAD`), so the line arrives while the votes in between are decoded. It runs 10 more instructions per vote and pays off where the counters miss the cache: within noise on the laptop at 0.5 B postings, but on an AWS `m8id.2xlarge` (table below) a further −10 % at 0.5 B and −21 % at 2 B, where the counters of a long clip are four times as many. 8 votes ahead was 8 % slower than 16 or 32, and 64 slowed the short clips by a tenth |
 
 The first three together, on an AWS `m7i-flex.large`, generic x86-64 build,
 the real catalog and its 104 clips, three alternating rounds:
@@ -177,6 +178,23 @@ the real catalog and its 104 clips, three alternating rounds:
 | searches per second, two threads | 620 | 629 | 737 |
 | `read_from` / `map_from` | 2.8 / 1.8 s | 2.7 / 1.6 s | 2.1 / 1.0 s |
 | synthetic, 136 / 17 postings per hash, searches per second | 2,067 / 7,634 | 2,596 / 7,521 | 3,008 / 8,432 |
+
+The last two on an AWS `m8id.2xlarge` (Xeon 6975P-C, 4 cores of 2 threads),
+the real catalog (0.5 B postings) and the same grown four times (2 B, 481,316
+references), the 104 clips searched loose, best of five summed over the
+clips, three rounds in rotated order, candidates identical throughout:
+
+| | before | every reference survives, block copy | and the prefetch |
+|---|---|---|---|
+| 0.5 B, one thread | 432–437 ms | 398–401 ms | 358–364 ms |
+| 2 B, one thread | 1,955–1,962 ms | 1,619–1,623 ms | 1,274–1,283 ms |
+| 2 B, the 25 longest clips | 1,582–1,589 ms | 1,249–1,251 ms | 936–943 ms |
+| 2 B, one process per core (4) | 1,904–1,917 ms | 1,579–1,582 ms | 1,239–1,243 ms |
+| 2 B, one process per hardware thread (8) | 3,171–3,323 ms | 2,601–2,784 ms | 2,169–2,172 ms |
+| 2 B strict, one thread (unchanged) | 446.7 ms | 448.0 ms | 448.3 ms |
+
+The prefetch columns were measured 16 votes ahead; 32 summed 1,271–1,274 ms
+at 2 B and was equal to 16 at 0.5 B.
 
 ## A sparser directory for small segments
 
@@ -367,7 +385,6 @@ its own section below.
 | Checking a run's references and times as two streaming passes | A load a quarter slower, on runs of 17 postings and of 136 |
 | Cutting the reference ids between threads instead of the runs | Twice as slow at the median: finding where each run crosses a range is a binary search per run and thread whose probes wait on one another |
 | `madvise` with `MADV_WILLNEED` over the references, not `warm_references` | On this kernel it read the first 128 KiB of the range and no more; the first pass took as long as with nothing |
-| Prefetching the best-bin pass's counters (a `_mm_prefetch` from the AVX2 decoder, each vote counted 8, 16 or 32 votes after its counter was asked for) | Within noise on the real catalog on the laptop (0.5 B postings, the counters of a long clip 1 to 2 MB): the pass is bound by instructions, not by misses; not measured at 2 B postings, where the counters are four times as many |
 | AVX-512 decoding (sixteen values per block, one VBMI `vpermb` and one variable shift, chosen at run time ahead of AVX2) | Slower than AVX2 on an AWS `m7i-flex.large` (Xeon 8488C), five alternating rounds, huge pages on: summed clip latency +2 % loaded and +3 % mapped, `read_from` +6 %, `map_from` +9 %, synthetic searches per second −2 % on runs of 17 and −11 % on runs of 136; most likely a lower clock and a vector port given up under 512-bit instructions (no counters on this host to confirm); needs Rust 1.89 |
 
 ## Skipping runs that cannot reach the floor (left out)

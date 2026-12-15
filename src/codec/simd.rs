@@ -36,6 +36,21 @@ pub(crate) trait Decoder: Copy {
     /// block starts `phase` bits into its byte, if this decoder has one.
     /// A block is `bits` whole bytes, so the phase holds for a whole run.
     fn kernel(self, bits: u32, phase: usize) -> Option<Self::Kernel>;
+
+    /// Whether [`Decoder::prefetch`] asks the CPU for anything, so that a
+    /// pass holds work back to give a prefetch time only where it does.
+    const PREFETCH: bool = false;
+
+    /// Ask the CPU to bring the cache line that holds `byte` into its
+    /// nearest cache, without waiting for it.
+    #[inline(always)]
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "the byte's address is what is passed, not its value"
+    )]
+    fn prefetch(self, byte: &u8) {
+        let _ = byte;
+    }
 }
 
 /// The decoder without a kernel.
@@ -84,8 +99,9 @@ pub(crate) fn run<P: Pass>(pass: P) -> P::Out {
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 mod avx2 {
     use core::arch::x86_64::{
-        __m256i, _mm_set_epi64x, _mm256_and_si256, _mm256_extract_epi64, _mm256_set_epi64x,
-        _mm256_set_m128i, _mm256_set1_epi32, _mm256_shuffle_epi8, _mm256_srlv_epi32,
+        __m256i, _MM_HINT_T0, _mm_prefetch, _mm_set_epi64x, _mm256_and_si256, _mm256_extract_epi64,
+        _mm256_set_epi64x, _mm256_set_m128i, _mm256_set1_epi32, _mm256_shuffle_epi8,
+        _mm256_srlv_epi32,
     };
 
     use super::{Decoder, LANES, Pass, WINDOW};
@@ -161,17 +177,26 @@ mod avx2 {
     };
 
     /// A decoder whose kernels `prepare` builds: a closure made where AVX2
-    /// is enabled, which is what lets it call the kernel below.
+    /// is enabled, which is what lets it call the kernel below. Its
+    /// prefetch is such a closure too, made where SSE is enabled (as AVX2
+    /// implies), which is what lets it call `_mm_prefetch`.
     #[derive(Clone, Copy)]
-    struct Avx2<F>(F);
+    struct Avx2<F, P>(F, P);
 
-    impl<F, K> Decoder for Avx2<F>
+    impl<F, K, P> Decoder for Avx2<F, P>
     where
         F: Fn(&'static Phase, u32) -> K + Copy,
         K: Fn(&[u8; WINDOW]) -> [u32; LANES],
+        P: Fn(&u8) + Copy,
     {
         const BLOCKS: bool = true;
         type Kernel = K;
+        const PREFETCH: bool = true;
+
+        #[inline(always)]
+        fn prefetch(self, byte: &u8) {
+            (self.1)(byte);
+        }
 
         #[inline(always)]
         fn kernel(self, bits: u32, phase: usize) -> Option<K> {
@@ -183,15 +208,18 @@ mod avx2 {
     /// Run `pass` compiled for AVX2. The CPU must have it.
     #[target_feature(enable = "avx2")]
     pub(super) fn run<P: Pass>(pass: P) -> P::Out {
-        pass.run(Avx2(|phase: &'static Phase, mask: u32| {
-            let [s0, s1, s2, s3] = phase.shuffle;
-            let shuffle = _mm256_set_epi64x(s3, s2, s1, s0);
-            let [h0, h1, h2, h3] = phase.shift;
-            let shift = _mm256_set_epi64x(h3, h2, h1, h0);
-            let mask = _mm256_set1_epi32(mask as i32);
-            let high = phase.high;
-            move |window: &[u8; WINDOW]| unpack(window, high, shuffle, shift, mask)
-        }))
+        pass.run(Avx2(
+            |phase: &'static Phase, mask: u32| {
+                let [s0, s1, s2, s3] = phase.shuffle;
+                let shuffle = _mm256_set_epi64x(s3, s2, s1, s0);
+                let [h0, h1, h2, h3] = phase.shift;
+                let shift = _mm256_set_epi64x(h3, h2, h1, h0);
+                let mask = _mm256_set1_epi32(mask as i32);
+                let high = phase.high;
+                move |window: &[u8; WINDOW]| unpack(window, high, shuffle, shift, mask)
+            },
+            |byte: &u8| _mm_prefetch::<_MM_HINT_T0>(core::ptr::from_ref(byte).cast()),
+        ))
     }
 
     /// The little-endian word at `at`.

@@ -1267,9 +1267,10 @@ impl BinWork<'_> {
 /// packed run the pass finds them by halving it, and in a run coded as gaps
 /// it skips the blocks whose references lie outside.
 ///
-/// Most of the pass waits for counters to arrive from a table larger than
-/// a core's cache. Counting the votes in blocks of 32 KiB of counters
-/// instead, each vote held in its block's list until a megabyte of them
+/// On a large catalog much of the pass waits for counters to arrive from
+/// a table larger than a core's cache, which it prefetches `BIN_AHEAD`
+/// votes ahead where the decoder can. Counting the votes in blocks of
+/// 32 KiB of counters instead, each vote held in its block's list until a megabyte of them
 /// had gathered, ran no faster on 962,632 references and 8 % slower on the
 /// real catalog: writing and reading the lists cost what the misses
 /// had.
@@ -1403,6 +1404,10 @@ impl<const EVERY: bool> Pass for BinPass<'_, EVERY> {
     type Out = ();
 
     #[inline(always)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one loop that is inlined whole: counting through a type of its own cost 9 % more instructions"
+    )]
     fn run<D: Decoder>(self, decoder: D) {
         let Self {
             segments,
@@ -1423,18 +1428,31 @@ impl<const EVERY: bool> Pass for BinPass<'_, EVERY> {
         // With `EVERY`, every reference is a survivor.
         let is_survivor =
             |r: u32| EVERY || survivor_bits[(r >> 6) as usize] & (1u64 << (r & 63)) != 0;
+        // The counter and the reference of each vote cast whose counter is
+        // on its way, where the decoder prefetches: the last `BIN_AHEAD` of
+        // the `cast` so far, by `cast % BIN_AHEAD`.
+        let mut pending = [(0u32, 0u32); BIN_AHEAD];
+        let mut cast = 0usize;
         let mut count = |r: u32, delta: u32| {
             let pair = u64::from(r) << 32 | u64::from(delta);
             let block = blocks[(r >> span) as usize % BIN_BLOCKS];
-            let c = &mut counts
-                [block.base as usize + (pair.wrapping_mul(BIN_HASH) >> block.shift) as usize];
-            // A counter stops one short of `reach`: the vote that finds it
-            // there brings it to the floor, as does every one after it.
-            let n = *c + 1;
-            if n >= reach {
+            let at = block.base as usize + (pair.wrapping_mul(BIN_HASH) >> block.shift) as usize;
+            if D::PREFETCH {
+                // Ask for this vote's counter, and count the vote cast
+                // `BIN_AHEAD` votes ago, whose counter has had time to come.
+                decoder.prefetch(&counts[at]);
+                let slot = cast % BIN_AHEAD;
+                if cast >= BIN_AHEAD {
+                    let (was, from) = pending[slot];
+                    if bump(counts, was as usize, reach) {
+                        found[index[from as usize] as usize - 1 - first] = true;
+                    }
+                }
+                // Fewer counters than 2³² (`BIN_COUNTERS_MOST`).
+                pending[slot] = (at as u32, r);
+                cast += 1;
+            } else if bump(counts, at, reach) {
                 found[index[r as usize] as usize - 1 - first] = true;
-            } else {
-                *c = n;
             }
         };
         // As in `count_run!`: the largest multiplicity that proves no
@@ -1511,8 +1529,39 @@ impl<const EVERY: bool> Pass for BinPass<'_, EVERY> {
             }
             (now, ahead) = (ahead, now);
         }
+        // The votes still pending, in the order they were cast.
+        for k in cast.saturating_sub(BIN_AHEAD)..cast {
+            let (at, r) = pending[k % BIN_AHEAD];
+            if bump(counts, at as usize, reach) {
+                found[index[r as usize] as usize - 1 - first] = true;
+            }
+        }
     }
 }
+
+/// Count a vote in counter `at`, and say whether it brings the counter to
+/// `reach`. A counter stops one short of `reach`: the vote that finds it
+/// there brings it to the floor, as does every one after it.
+#[inline(always)]
+fn bump(counts: &mut [u8], at: usize, reach: u8) -> bool {
+    let c = &mut counts[at];
+    let n = *c + 1;
+    if n >= reach {
+        true
+    } else {
+        *c = n;
+        false
+    }
+}
+
+/// Votes the best-bin pass casts between asking for a vote's counter and
+/// counting the vote in it, where the decoder prefetches
+/// ([`Decoder::PREFETCH`]): the line arrives while the votes in between
+/// are decoded and counted. On an AWS `m8id.2xlarge` with the real
+/// catalog grown to 2 B postings, 8, 16, 32 and 64 votes ahead summed
+/// 1,379, 1,279, 1,271 and 1,319 ms over the clips; 16 and 32 were equal
+/// at 0.5 B.
+const BIN_AHEAD: usize = 32;
 
 /// Postings a search reads before it is cut across threads. Starting the
 /// threads and adding their counters together costs a few tenths of a
