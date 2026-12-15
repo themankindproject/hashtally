@@ -996,6 +996,7 @@ fn best_bin_filter(
     query: &Query,
     options: &SearchOptions,
     scratch: &mut Scratch,
+    references: usize,
 ) {
     let floor = options.min_best_votes;
     #[cfg(test)]
@@ -1080,6 +1081,8 @@ fn best_bin_filter(
         // A counter counts to 255 at most, which is then all it says of a
         // floor above that.
         reach: u8::try_from(floor).unwrap_or(u8::MAX),
+        // The survivors are distinct references of the catalog.
+        every: survivors.len() == references,
     };
     let counts = &mut bin_counts[..layout.counters];
     #[cfg(feature = "std")]
@@ -1130,6 +1133,9 @@ struct BinWork<'a> {
     blocks: &'a [BinBlock; BIN_BLOCKS],
     span: u32,
     reach: u8,
+    /// Every reference of the catalog is a survivor, so that a posting
+    /// needs no look at the survivor bits.
+    every: bool,
 }
 
 impl BinWork<'_> {
@@ -1145,7 +1151,26 @@ impl BinWork<'_> {
         found: &mut [bool],
         times: &mut Vec<u32>,
     ) {
-        simd::run(BinPass {
+        if self.every {
+            simd::run(self.pass::<true>(share, first, counts, found, times));
+        } else {
+            simd::run(self.pass::<false>(share, first, counts, found, times));
+        }
+        counts.fill(0);
+    }
+
+    /// The pass of [`BinWork::run_share`], compiled without the look at the
+    /// survivor bits when `EVERY` reference is a survivor.
+    #[inline(always)]
+    fn pass<'s, const EVERY: bool>(
+        &'s self,
+        share: Share,
+        first: usize,
+        counts: &'s mut [u8],
+        found: &'s mut [bool],
+        times: &'s mut Vec<u32>,
+    ) -> BinPass<'s, EVERY> {
+        BinPass {
             segments: self.segments,
             query: self.query,
             fanout: self.fanout,
@@ -1155,13 +1180,12 @@ impl BinWork<'_> {
             share,
             blocks: self.blocks,
             span: self.span,
-            counts: &mut *counts,
+            counts,
             reach: self.reach,
             found,
             first,
             times,
-        });
-        counts.fill(0);
+        }
     }
 
     /// [`BinWork::run_share`] on a thread for each of `groups`: a group
@@ -1249,7 +1273,7 @@ impl BinWork<'_> {
 /// had gathered, ran no faster on 962,632 references and 8 % slower on the
 /// real catalog: writing and reading the lists cost what the misses
 /// had.
-struct BinPass<'a> {
+struct BinPass<'a, const EVERY: bool> {
     segments: &'a [Reads<'a>],
     query: &'a Query,
     fanout: Option<usize>,
@@ -1318,13 +1342,23 @@ fn read_times<D: Decoder>(
     times: &mut Vec<u32>,
 ) {
     times.clear();
-    segments[run.segment as usize].times().for_each_in(
+    times.reserve(hi - lo);
+    let view = segments[run.segment as usize].times();
+    // Whole blocks as they come, then the values past the last one.
+    let rest = view.for_each_block(
         lo,
         hi,
         decoder,
         #[inline(always)]
-        |t| times.push(t),
+        |_, block, n| {
+            if n == LANES {
+                times.extend_from_slice(block);
+            } else {
+                times.extend_from_slice(&block[..n]);
+            }
+        },
     );
+    view.for_each(rest, hi, |t| times.push(t));
 }
 
 /// The entries of each run of the batch of `runs` from `from` that `share`
@@ -1365,7 +1399,7 @@ fn load_spans<D: Decoder>(
     core::hint::black_box(acc);
 }
 
-impl Pass for BinPass<'_> {
+impl<const EVERY: bool> Pass for BinPass<'_, EVERY> {
     type Out = ();
 
     #[inline(always)]
@@ -1386,7 +1420,9 @@ impl Pass for BinPass<'_> {
             first,
             times,
         } = self;
-        let is_survivor = |r: u32| survivor_bits[(r >> 6) as usize] & (1u64 << (r & 63)) != 0;
+        // With `EVERY`, every reference is a survivor.
+        let is_survivor =
+            |r: u32| EVERY || survivor_bits[(r >> 6) as usize] & (1u64 << (r & 63)) != 0;
         let mut count = |r: u32, delta: u32| {
             let pair = u64::from(r) << 32 | u64::from(delta);
             let block = blocks[(r >> span) as usize % BIN_BLOCKS];
@@ -2438,7 +2474,7 @@ impl Catalog {
             self.count_phase(segments, options, scratch)?;
         }
         if best_floor > 1 {
-            best_bin_filter(segments, query, options, scratch);
+            best_bin_filter(segments, query, options, scratch, self.reference_count());
         }
         if scratch.survivors.is_empty() {
             return Ok(());
@@ -4429,13 +4465,98 @@ mod tests {
         options: &SearchOptions,
         scratch: &mut Scratch,
     ) -> Vec<u32> {
+        flagged_among(cat, query, options, scratch, cat.reference_count()).1
+    }
+
+    /// [`flagged`], telling the pass the catalog has `references`
+    /// references; also the survivors of the totals pass.
+    #[cfg(feature = "std")]
+    fn flagged_among(
+        cat: &Catalog,
+        query: &Query,
+        options: &SearchOptions,
+        scratch: &mut Scratch,
+        references: usize,
+    ) -> (usize, Vec<u32>) {
         locate(cat.segments(), query, &mut scratch.runs);
         let segments: Vec<Reads<'_>> = cat.segments().map(Segment::reads).collect();
         scratch.fit(cat.reference_count());
         cat.count_phase(&segments, options, scratch)
             .expect("the totals pass");
-        best_bin_filter(&segments, query, options, scratch);
-        scratch.survivors.clone()
+        let before = scratch.survivors.len();
+        best_bin_filter(&segments, query, options, scratch, references);
+        (before, scratch.survivors.clone())
+    }
+
+    /// Where every reference of the catalog survives the totals pass, the
+    /// best-bin pass leaves out its look at the survivor bits, and flags
+    /// exactly the survivors the pass with it flags, on any threads and
+    /// counters, over references packed and coded as gaps.
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_pass_where_every_reference_survives_flags_what_the_bits_would() {
+        use crate::RefCoding;
+        for (seed, coding) in [
+            (0xB1_0401u64, RefCoding::Packed),
+            (0xB1_0402, RefCoding::Gaps),
+        ] {
+            let mut rng = Rng(seed);
+            // As `dense_catalog_coded` makes them, but with none removed.
+            let mut catalog = Catalog::new();
+            catalog.set_ref_coding(coding);
+            for _ in 0..3 {
+                let rows: Vec<Vec<(u32, u32)>> = (0..300)
+                    .map(|_| {
+                        (0..=rng.below(40))
+                            .map(|_| (rng.below(12) as u32, rng.below(150) as u32))
+                            .collect()
+                    })
+                    .collect();
+                catalog.add_many(rows);
+            }
+            let n = catalog.reference_count();
+            let mut scratch = Scratch::new();
+            let mut every = 0;
+            for _ in 0..6 {
+                // Every hash the catalog holds, at many times: every
+                // reference gets votes.
+                let pairs: Vec<(u32, u32)> = (0..14u32)
+                    .flat_map(|h| (0..4).map(move |k| (h, k * 37)))
+                    .chain(
+                        (0..=rng.below(60)).map(|_| (rng.below(14) as u32, rng.below(150) as u32)),
+                    )
+                    .collect();
+                let query = Query::from_pairs(pairs, Some(64));
+                let o = SearchOptions {
+                    min_total_votes: 1,
+                    min_best_votes: [3u32, 6, 40][rng.below(3) as usize],
+                    fanout: [Some(64), Some(3), None][rng.below(3) as usize],
+                    ..SearchOptions::default()
+                };
+                scratch.bin_pass = Some(true);
+                for counters in [2, 1 << 4, 1 << 12] {
+                    scratch.bin_counters = Some(counters);
+                    for threads in [1, 3] {
+                        scratch.bin_threads = Some(threads);
+                        let (before, fast) = flagged_among(&catalog, &query, &o, &mut scratch, n);
+                        assert_scratch_clean(&catalog, &scratch);
+                        // One more reference than the catalog has: never
+                        // every one, so the pass reads the bits.
+                        let (_, bits) = flagged_among(&catalog, &query, &o, &mut scratch, n + 1);
+                        assert_scratch_clean(&catalog, &scratch);
+                        assert_eq!(
+                            fast, bits,
+                            "{coding:?} seed {seed:#x}, {counters} counters, {threads} threads"
+                        );
+                        every += usize::from(before == n);
+                    }
+                }
+                scratch.bin_pass = None;
+                scratch.bin_counters = None;
+                scratch.bin_threads = None;
+            }
+            assert!(every > 0, "{coding:?}: no pass had every reference survive");
+        }
     }
 
     /// The pass on several threads flags every survivor that has a bin at

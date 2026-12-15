@@ -230,6 +230,7 @@ impl DeferredMerge {
     }
 
     /// What the catalog checks the result against.
+    #[cfg(feature = "mmap")]
     pub(crate) fn into_ticket(self) -> Ticket {
         self.ticket
     }
@@ -1262,6 +1263,7 @@ impl Catalog {
 
     /// Forget the pending merge `ticket` names, after it failed, so that
     /// a later change may leave it again.
+    #[cfg(feature = "mmap")]
     pub(crate) fn drop_merge(&mut self, ticket: &Ticket) {
         if self.deferral.epoch == ticket.epoch
             && self.deferral.pending.as_ref() == Some(&ticket.range)
