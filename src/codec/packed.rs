@@ -331,6 +331,34 @@ pub(crate) struct Blocks<'a, K> {
 }
 
 impl<K: Fn(&[u8; WINDOW]) -> [u32; LANES]> Blocks<'_, K> {
+    /// Decode blocks into `out`, one each, for as many as there are slots or
+    /// windows, and return how many: fewer than the slots only within a
+    /// window of the end of the bytes.
+    ///
+    /// The windows are taken from a slice that shrinks by a block's bytes
+    /// each time, so that a window is found by one comparison of the
+    /// slice's length and the step needs none.
+    #[inline(always)]
+    pub(crate) fn fill(&mut self, out: &mut [[u32; LANES]]) -> usize {
+        // A block is at most a window of bytes, so the step stays inside
+        // what is left of a slice that holds a window.
+        let step = self.step.min(WINDOW);
+        let Some(mut rest) = self.bytes.get(self.byte..) else {
+            return 0;
+        };
+        let mut done = 0;
+        for slot in out {
+            let Some(window) = rest.first_chunk::<WINDOW>() else {
+                break;
+            };
+            *slot = (self.kernel)(window);
+            rest = &rest[step..];
+            done += 1;
+        }
+        self.byte += done * self.step;
+        done
+    }
+
     /// The next [`LANES`] values, or `None` within a window of the end of
     /// the bytes, where the caller reads what is left one value at a
     /// time. Lanes past the array's length hold no particular value.
@@ -453,6 +481,74 @@ impl<'a> View<'a> {
             i += n;
         }
         i
+    }
+
+    /// Append entries `lo..hi` to `buf`, which holds `filled` entries, as
+    /// `decoder` decodes them: in blocks where it has a kernel and as a
+    /// stream otherwise. Whenever a block no longer fits, `f` is called with
+    /// the entries held and the buffer starts again; the entries left
+    /// at the end are the caller's.
+    ///
+    /// The whole blocks are decoded straight into the buffer a stretch at a
+    /// time, with nothing between them but the kernel; what is left of the
+    /// range (a last, partial block, or the values within a window of the
+    /// array's end) is decoded after them.
+    #[inline(always)]
+    pub(crate) fn fill_chunks<D: Decoder, const N: usize>(
+        &self,
+        lo: usize,
+        hi: usize,
+        decoder: D,
+        buf: &mut [u32; N],
+        filled: &mut usize,
+        mut f: impl FnMut(&[u32]),
+    ) {
+        const { assert!(N >= LANES) };
+        debug_assert!(lo <= hi && hi <= self.len, "{lo}..{hi} past {}", self.len);
+        debug_assert!(*filled <= N, "{filled} entries in a buffer of {N}");
+        let (mut at, mut left) = (lo, hi - lo);
+        let blocks = if left >= Packed::BLOCK_MIN {
+            self.blocks(lo, decoder)
+        } else {
+            None
+        };
+        if let Some(mut blocks) = blocks {
+            while left >= LANES {
+                if N - *filled < LANES {
+                    f(&buf[..*filled]);
+                    *filled = 0;
+                }
+                let (_, room) = buf.split_at_mut(*filled);
+                let (room, _) = room.as_chunks_mut::<LANES>();
+                let take = room.len().min(left / LANES);
+                let done = blocks.fill(&mut room[..take]);
+                *filled += done * LANES;
+                left -= done * LANES;
+                at += done * LANES;
+                if done < take {
+                    break;
+                }
+            }
+            if 0 < left && left < LANES {
+                if N - *filled < LANES {
+                    f(&buf[..*filled]);
+                    *filled = 0;
+                }
+                if let Some(block) = blocks.next() {
+                    buf[*filled..*filled + LANES].copy_from_slice(&block);
+                    *filled += left;
+                    at += left;
+                }
+            }
+        }
+        self.for_each(at, hi, |v| {
+            if *filled == N {
+                f(&buf[..]);
+                *filled = 0;
+            }
+            buf[*filled] = v;
+            *filled += 1;
+        });
     }
 
     /// Call `f` with entries `lo..hi` in order, decoded in blocks where
@@ -839,6 +935,91 @@ mod tests {
                 assert_eq!(got, values[lo..hi], "bits {bits}, {lo}..{hi}");
             }
         }
+    }
+
+    /// Fills a buffer of `N` through whatever decoder it is given, from a
+    /// buffer already holding `lead` marker values.
+    struct Fill<'a, const N: usize> {
+        view: View<'a>,
+        lo: usize,
+        hi: usize,
+        lead: usize,
+    }
+
+    impl<const N: usize> crate::codec::simd::Pass for Fill<'_, N> {
+        type Out = Vec<u32>;
+
+        #[inline(always)]
+        fn run<D: Decoder>(self, decoder: D) -> Vec<u32> {
+            let mut buf = [0u32; N];
+            for (i, slot) in buf[..self.lead].iter_mut().enumerate() {
+                *slot = MARK + i as u32;
+            }
+            let mut filled = self.lead;
+            let mut got = Vec::new();
+            self.view
+                .fill_chunks(self.lo, self.hi, decoder, &mut buf, &mut filled, |held| {
+                    got.extend_from_slice(held);
+                });
+            got.extend_from_slice(&buf[..filled]);
+            got
+        }
+    }
+
+    /// A value no entry of the arrays below can be, as bits 0 to 24 only.
+    const MARK: u32 = 1 << 30;
+
+    /// Every entry of the range comes out once and in order, between the
+    /// ones the buffer held to begin with, however the range falls on
+    /// blocks and however full the buffer is.
+    fn fill_chunks_agrees<const N: usize>() {
+        use crate::codec::simd::{self, Pass, Scalar};
+
+        let mut rng = Rng(0x00F1_11C4);
+        for bits in [0u32, 1, 7, 13, 17, 24] {
+            let values = random(&mut rng, 700, bits);
+            let p = Packed::pack(&values, bits, values.len());
+            for (lo, hi) in [
+                (0, 0),
+                (0, 1),
+                (0, 7),
+                (0, 8),
+                (0, 9),
+                (3, 4),
+                (3, 50),
+                (8, 16),
+                (5, 699),
+                (123, 321),
+                (0, 700),
+                (690, 700),
+                (699, 700),
+                (400, 400),
+            ] {
+                for lead in [0, 1, N / 2, N - LANES, N - LANES + 1, N - 1, N] {
+                    let want: Vec<u32> = (0..lead as u32)
+                        .map(|i| MARK + i)
+                        .chain(values[lo..hi].iter().copied())
+                        .collect();
+                    let fill = || Fill::<N> {
+                        view: p.view(),
+                        lo,
+                        hi,
+                        lead,
+                    };
+                    let what = format!("{bits} bits, {lo}..{hi}, {lead} held of {N}");
+                    assert_eq!(fill().run(Scalar), want, "scalar, {what}");
+                    assert_eq!(simd::run(fill()), want, "picked, {what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_chunks_matches_for_each_through_small_and_large_buffers() {
+        fill_chunks_agrees::<8>();
+        fill_chunks_agrees::<16>();
+        fill_chunks_agrees::<24>();
+        fill_chunks_agrees::<512>();
     }
 
     #[test]

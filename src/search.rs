@@ -1777,6 +1777,83 @@ impl Tally<'_> {
     }
 }
 
+/// [`Tally::carry`] on the parts of a tally, for the loops that hold them
+/// apart so as to keep their addresses in registers: add `add` to `r`'s high
+/// part, saturating, and list `r` in `carried` if it had none.
+#[cold]
+#[inline(never)]
+fn carry_into(high: &mut [u32], carried: &mut Vec<u32>, r: u32, add: u32) {
+    let h = &mut high[r as usize];
+    if *h == 0 {
+        carried.push(r);
+    }
+    *h = h.saturating_add(add);
+}
+
+/// How many runs ahead of the one a block-decoding totals pass is counting
+/// have their first lines asked for.
+const AHEAD_RUNS: usize = 6;
+/// How many lines of a run are asked for ahead; the rest of a long run
+/// arrives as the decoder streams through it.
+const AHEAD_LINES: usize = 4;
+
+/// References a block-decoding totals pass decodes before it counts them:
+/// a run of up to this many is decoded whole, a longer one in pieces.
+const STRETCH: usize = 512;
+
+/// Add `votes` to the counter of every reference in `refs`: the counting
+/// half of the totals pass, over references a decoder has just written.
+///
+/// Out of line and over a slice, so that the counters' address and length
+/// stay in registers for the whole loop: counted straight from a vector
+/// block's lanes inside the pass, they were reloaded from the stack for
+/// every reference.
+#[inline(never)]
+fn count_stretch<M: Marks>(
+    tally: &mut Tally<'_>,
+    marks: &mut M::Store<'_>,
+    refs: &[u32],
+    votes: u32,
+) {
+    let Tally { low, high, carried } = tally;
+    for &r in refs {
+        let slot = &mut low[r as usize];
+        let sum = u32::from(*slot) + votes;
+        *slot = sum as u8;
+        if sum > 0xFF {
+            carry_into(high, carried, r, sum >> 8);
+        }
+        M::mark(marks, r);
+    }
+}
+
+/// [`count_stretch`] for a vote of one, which is nearly every run: a counter
+/// is incremented and carries when it wraps, four references at a time
+/// so that the loop's own branch is one in four.
+#[inline(never)]
+fn count_ones<M: Marks>(tally: &mut Tally<'_>, marks: &mut M::Store<'_>, refs: &[u32]) {
+    let Tally { low, high, carried } = tally;
+    let (quads, rest) = refs.as_chunks::<4>();
+    for quad in quads {
+        for &r in quad {
+            let slot = &mut low[r as usize];
+            *slot = slot.wrapping_add(1);
+            if *slot == 0 {
+                carry_into(high, carried, r, 1);
+            }
+            M::mark(marks, r);
+        }
+    }
+    for &r in rest {
+        let slot = &mut low[r as usize];
+        *slot = slot.wrapping_add(1);
+        if *slot == 0 {
+            carry_into(high, carried, r, 1);
+        }
+        M::mark(marks, r);
+    }
+}
+
 /// Totals pass: each run adds `query_times × min(count, fanout)` to each
 /// reference in it.
 ///
@@ -1907,6 +1984,39 @@ macro_rules! count_run {
     }};
 }
 
+/// The arms of [`count_run`] for the block pass, with one call of `$each`
+/// where `count_run` has two: it is inlined where the pass that enabled the
+/// kernel's instructions is, which it is not with the arms' two calls.
+macro_rules! count_arm {
+    ($run:expr, $qc:expr, $mult:expr, $fanout:expr, $whole:expr, $decoder:expr, $tally:expr, $marks:expr, $each:expr) => {{
+        let (run, qc, mult): (CodedRun<'_>, u32, u8) = ($run, $qc, $mult);
+        // Every posting counts, which on real catalogs is nearly every
+        // run. One call of `$each`, so that it is inlined where the pass
+        // that enabled the kernel's instructions is.
+        if $fanout.is_none() || usize::from(mult) <= $whole {
+            $each(run, qc, &mut *$tally, &mut *$marks);
+        } else {
+            let f = $fanout.unwrap_or(usize::MAX);
+            // Unlike the first reference, so the first entry starts a
+            // streak.
+            let (mut last, mut streak) = (!run.first(), 0usize);
+            run.for_each_in(
+                $decoder,
+                // Forced in, as the plain pass's closure is: outside
+                // the function that enabled the kernel's instructions
+                // a block costs calls.
+                #[inline(always)]
+                |_, r| {
+                    streak = if r == last { streak + 1 } else { 0 };
+                    last = r;
+                    $tally.add(r, qc * u32::from(streak < f));
+                    M::mark(&mut *$marks, r);
+                },
+            );
+        }
+    }};
+}
+
 /// The totals pass with plain adds.
 struct CountPlain<'a, M: Marks> {
     segments: &'a [Reads<'a>],
@@ -1938,26 +2048,67 @@ impl<M: Marks> Pass for CountPlain<'_, M> {
             mut marks,
         } = counters;
         let (tally, marks) = (&mut tally, &mut marks);
-        let each = |run: CodedRun<'_>, qc: u32, tally: &mut Tally<'_>, marks: &mut M::Store<'_>| {
-            run.for_each_in(
+        // The references of the runs that vote once each are decoded into
+        // one buffer, which is counted whenever it is full: a count loop
+        // that runs for the length of a buffer rather than a run is
+        // mispredicted once in many runs. Zeroed once for the pass.
+        let mut stretch = [0u32; STRETCH];
+        let mut filled = 0usize;
+        let whole = fanout.map_or(0, |f| f.min(usize::from(u8::MAX) - 1));
+        let mut each =
+            |run: CodedRun<'_>, qc: u32, tally: &mut Tally<'_>, marks: &mut M::Store<'_>| {
+                if qc == 1 {
+                    run.fill_chunks(
+                        decoder,
+                        &mut stretch,
+                        &mut filled,
+                        // Forced in with the block loop around it: outside the
+                        // function that enabled the kernel's instructions a
+                        // block costs calls.
+                        #[inline(always)]
+                        |refs| count_ones::<M>(tally, marks, refs),
+                    );
+                } else {
+                    // Another weight is counted on its own, after what the
+                    // buffer holds: the order of the adds does not matter.
+                    count_ones::<M>(tally, marks, &stretch[..filled]);
+                    filled = 0;
+                    run.fill_chunks(
+                        decoder,
+                        &mut stretch,
+                        &mut filled,
+                        #[inline(always)]
+                        |refs| count_stretch::<M>(tally, marks, refs, qc),
+                    );
+                    count_stretch::<M>(tally, marks, &stretch[..filled], qc);
+                    filled = 0;
+                }
+            };
+        // Where the decoder prefetches, the first lines of the runs `AHEAD_RUNS`
+        // ahead are asked for as the pass goes: spread over the pass they
+        // overlap with its work, where loading a batch of runs at a time
+        // stalled it.
+        for next in runs.iter().take(AHEAD_RUNS) {
+            segments[next.segment as usize].prefetch_refs::<D, AHEAD_LINES>(decoder, next.at);
+        }
+        for (k, run) in runs.iter().enumerate() {
+            if let Some(next) = runs.get(k + AHEAD_RUNS) {
+                segments[next.segment as usize].prefetch_refs::<D, AHEAD_LINES>(decoder, next.at);
+            }
+            // A block reads a window from the byte its first gap starts in.
+            count_arm!(
+                run.refs(segments),
+                run.weight,
+                run.mult,
+                fanout,
+                whole,
                 decoder,
-                // Forced in with the block loop around it: outside the
-                // function that enabled the kernel's instructions a block
-                // costs calls.
-                #[inline(always)]
-                |_, r| {
-                    tally.add(r, qc);
-                    M::mark(marks, r);
-                },
+                tally,
+                marks,
+                each
             );
-        };
-        // A block reads a window from the byte its first gap starts in.
-        for_each_run!(
-            segments,
-            runs,
-            simd::WINDOW - 1,
-            count_run!(decoder, fanout, tally, marks, each)
-        );
+        }
+        count_ones::<M>(tally, marks, &stretch[..filled]);
     }
 }
 
@@ -3518,10 +3669,20 @@ mod tests {
         let seg = Segment::from_postings(rows);
         let n_refs = seg.max_reference().unwrap() as usize + 1;
         let segments = [seg.reads()];
-        let query = Query::from_pairs((0..48).flat_map(|h| [(h, 0), (h, 5)]), None);
+        // One, two and three times per hash, so the runs counted a vote at a
+        // time and those counted with a weight come in every order.
+        let query = Query::from_pairs(
+            (0..48).flat_map(|h| (0..1 + h % 3 + h / 24).map(move |t| (h, t * 5))),
+            None,
+        );
         let mut runs = Vec::new();
         locate(core::iter::once(&seg), &query, &mut runs);
         assert_eq!(runs.len(), 48);
+        assert!(
+            [1, 2, 3, 4]
+                .iter()
+                .all(|w| runs.iter().any(|r| r.weight == *w))
+        );
 
         for fanout in [Some(64), Some(3), Some(1), None] {
             let (mut scalar, mut picked) = (OwnedTally::new(n_refs), OwnedTally::new(n_refs));

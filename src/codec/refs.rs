@@ -321,6 +321,29 @@ impl<'a> RefsView<'a> {
         }
         u32::from(acc)
     }
+
+    /// Ask `decoder` to bring the first `LINES` cache lines of the stretch
+    /// that starts at bit `at` into the nearest cache without waiting for
+    /// them; a decoder that does not prefetch does nothing.
+    ///
+    /// The count of lines is fixed, so that there is no loop for a run's
+    /// length to mispredict: a run of the real catalogs is about as many
+    /// lines long, and what is past them is streamed in behind the decode
+    /// by the CPU's own prefetcher.
+    #[inline(always)]
+    pub(crate) fn prefetch<D: Decoder, const LINES: usize>(&self, decoder: D, at: u64) {
+        /// Bytes per cache line on the targets this is tuned for.
+        const LINE: usize = 64;
+        if !D::PREFETCH {
+            return;
+        }
+        let bytes = self.bits.raw();
+        let last = bytes.len() - 1;
+        let first = ((at >> 3) as usize).min(last);
+        for line in 0..LINES {
+            decoder.prefetch(&bytes[(first + line * LINE).min(last)]);
+        }
+    }
 }
 
 impl PartialEq for Refs {
@@ -413,6 +436,35 @@ impl<'a> Run<'a> {
                 );
             }
             Self::Gaps(run) => run.for_each_in(decoder, f),
+        }
+    }
+
+    /// Append every reference in order to `buf`, which holds `filled`
+    /// of them, as [`View::fill_chunks`] does: `f` is called with the
+    /// references held whenever the buffer is full, and what is left at the
+    /// end is the caller's.
+    #[inline(always)]
+    pub(crate) fn fill_chunks<D: Decoder, const N: usize>(
+        &self,
+        decoder: D,
+        buf: &mut [u32; N],
+        filled: &mut usize,
+        mut f: impl FnMut(&[u32]),
+    ) {
+        match self {
+            Self::Packed { refs, lo, hi } => refs.fill_chunks(*lo, *hi, decoder, buf, filled, f),
+            Self::Gaps(run) => run.for_each_in(
+                decoder,
+                #[inline(always)]
+                |_, r| {
+                    if *filled == N {
+                        f(&buf[..]);
+                        *filled = 0;
+                    }
+                    buf[*filled] = r;
+                    *filled += 1;
+                },
+            ),
         }
     }
 
@@ -918,6 +970,42 @@ mod tests {
         assert!(refs.bit_len() <= bound_bits(total, runs.len() as u64));
     }
 
+    /// A run, coded as gaps or packed, comes out of a buffer of any size
+    /// in order, whole, the way it does through the other readers.
+    #[test]
+    fn runs_fill_buffers_as_they_were_coded() {
+        use crate::codec::packed::Packed;
+        use crate::codec::simd::{self, Pass};
+
+        let runs = runs();
+        let (refs, starts) = coded(&runs);
+        for (k, want) in runs.iter().enumerate() {
+            let packed = Packed::from_values(want);
+            let as_packed = Run::Packed {
+                refs: packed.view(),
+                lo: 0,
+                hi: want.len(),
+            };
+            let as_gaps = Run::Gaps(gap_run(&refs, starts[k], want.len()));
+            for (name, run) in [("gaps", as_gaps), ("packed", as_packed)] {
+                let (mut tiny, mut big, mut chosen) = (Vec::new(), Vec::new(), Vec::new());
+                Fill::<8> {
+                    run,
+                    out: &mut tiny,
+                }
+                .run(Scalar);
+                Fill::<512> { run, out: &mut big }.run(Scalar);
+                simd::run(Fill::<24> {
+                    run,
+                    out: &mut chosen,
+                });
+                assert_eq!(tiny, *want, "{name} run {k}, 8");
+                assert_eq!(big, *want, "{name} run {k}, 512");
+                assert_eq!(chosen, *want, "{name} run {k}, 24, picked");
+            }
+        }
+    }
+
     /// No coding of runs outgrows the bound for their largest reference:
     /// at every width, with the references as far apart and the runs as
     /// short, and so as costly, as the width allows.
@@ -980,6 +1068,28 @@ mod tests {
                 assert_eq!(i, self.out.len(), "positions count up");
                 self.out.push(r);
             });
+        }
+    }
+
+    /// Fills a buffer of `N` with a run through whatever decoder it is
+    /// given, as the totals pass does.
+    struct Fill<'a, 'b, const N: usize> {
+        run: Run<'a>,
+        out: &'b mut Vec<u32>,
+    }
+
+    impl<const N: usize> crate::codec::simd::Pass for Fill<'_, '_, N> {
+        type Out = ();
+
+        #[inline(always)]
+        fn run<D: Decoder>(self, decoder: D) {
+            let mut buf = [0u32; N];
+            let mut filled = 0;
+            self.run
+                .fill_chunks(decoder, &mut buf, &mut filled, |held| {
+                    self.out.extend_from_slice(held);
+                });
+            self.out.extend_from_slice(&buf[..filled]);
         }
     }
 

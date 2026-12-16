@@ -5,6 +5,7 @@ use core::iter::FusedIterator;
 use crate::Posting;
 use crate::codec::packed::{Packed, PackedBuilder, View};
 use crate::codec::refs::{self, Layout, RefCoding, Refs, RefsView};
+use crate::codec::simd::Decoder;
 
 #[cfg(feature = "std")]
 mod parallel;
@@ -1340,6 +1341,14 @@ impl<'a> Reads<'a> {
     #[inline]
     pub(crate) fn times(&self) -> View<'a> {
         self.times
+    }
+
+    /// Ask `decoder` to bring the first `LINES` cache lines of the coded
+    /// references that start at bit `at` into the cache (see
+    /// [`RefsView::prefetch`]).
+    #[inline(always)]
+    pub(crate) fn prefetch_refs<D: Decoder, const LINES: usize>(&self, decoder: D, at: u64) {
+        self.refs.prefetch::<D, LINES>(decoder, at);
     }
 
     /// Load every cache line of the coded references of a run of `n`
