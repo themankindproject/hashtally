@@ -15,6 +15,10 @@ use hashtally_server::archive::{Archive, Credentials, Error, S3Archive, S3Config
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
+/// The Last-Modified time the fake's answers carry, 2013-05-24T00:00:00Z,
+/// as Unix seconds.
+const MODIFIED: u64 = 1_369_353_600;
+
 const MIB: usize = 1024 * 1024;
 
 /// What the server was sent.
@@ -484,7 +488,7 @@ async fn head_and_delete_read_the_answers() {
     assert_eq!((info.key.as_str(), info.size), ("there", 5));
     assert_eq!(
         info.modified,
-        std::time::UNIX_EPOCH + Duration::from_secs(1_369_353_600)
+        std::time::UNIX_EPOCH + Duration::from_secs(MODIFIED)
     );
     assert_eq!(a.head("nothing").await.expect("head"), None);
     let err = a.head("forbidden").await.expect_err("403 is not absence");
@@ -697,7 +701,7 @@ async fn a_listing_follows_its_continuation_tokens() {
     assert_eq!(seen, [("log/0002", 20), ("log/0003", 30), ("log/0004", 40)]);
     assert_eq!(
         listed[0].modified,
-        std::time::UNIX_EPOCH + Duration::from_secs(1_369_353_600)
+        std::time::UNIX_EPOCH + Duration::from_secs(MODIFIED)
     );
     assert_eq!(fake.requests().len(), 2);
 }

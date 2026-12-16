@@ -14,7 +14,7 @@ use super::{Archive, Error, ObjectInfo, Stored, check_key, check_prefix};
 const TMP: &str = ".tmp";
 
 /// A temporary file untouched for this long is left over from a crash.
-const STALE: Duration = Duration::from_secs(24 * 3600);
+const STALE: Duration = Duration::from_hours(24);
 
 /// An archive in a directory. A key is a path under the root, a part for
 /// each `/`, so the objects can be read with ordinary tools.

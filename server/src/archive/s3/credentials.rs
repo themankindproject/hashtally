@@ -23,7 +23,7 @@ use super::time::parse_iso8601;
 
 /// Credentials with this long or less to run are fetched again. Instance
 /// metadata offers new ones at least five minutes before the old expire.
-const REFRESH_BEFORE: Duration = Duration::from_secs(5 * 60);
+const REFRESH_BEFORE: Duration = Duration::from_mins(5);
 /// The most a metadata request may take: off EC2 nothing answers.
 const IMDS_WAIT: Duration = Duration::from_secs(2);
 /// The instance metadata service's address.

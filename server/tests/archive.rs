@@ -807,7 +807,7 @@ mod directory_only {
         let (old, fresh) = (tmp.join("old"), tmp.join("fresh"));
         std::fs::write(&old, b"x").expect("old");
         std::fs::write(&fresh, b"x").expect("fresh");
-        let two_days = SystemTime::now() - Duration::from_secs(2 * 24 * 3600);
+        let two_days = SystemTime::now() - Duration::from_hours(48);
         std::fs::File::options()
             .write(true)
             .open(&old)
