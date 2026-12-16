@@ -46,8 +46,8 @@ pub enum Error {
         /// The longest one the log takes.
         max: usize,
     },
-    /// A call the log's state cannot honour: a purge past its last record, a
-    /// truncation below its purge point, settings out of range.
+    /// A call the log's state cannot honour: a truncation below its purge
+    /// point, settings out of range.
     Invalid(String),
     /// The log's sync thread is gone, so the append may or may not be
     /// durable.

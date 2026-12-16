@@ -71,6 +71,8 @@ mod pool;
 mod preset;
 mod priority;
 #[cfg(unix)]
+pub mod raft;
+#[cfg(unix)]
 mod recover;
 mod refs;
 mod source;

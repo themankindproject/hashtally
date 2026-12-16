@@ -1,11 +1,11 @@
 //! The operations a write is made of, and the bytes they travel as.
 //!
 //! One encoding serves the write-ahead log, the body of
-//! `POST /v1/refs:batch` and, later, openraft's log: an operation is a **tag**
-//! and a **payload**. In the log the tag is the record's `kind` byte and the
-//! payload is the record's payload; in a batch body each operation is its
-//! tag byte followed by its payload, back to back. Integers are
-//! little-endian.
+//! `POST /v1/refs:batch` and openraft's log (an entry of it is one operation):
+//! an operation is a **tag** and a **payload**. In the log the tag is the
+//! record's `kind` byte and the payload is the record's payload; in a batch
+//! body each operation is its tag byte followed by its payload, back to back.
+//! Integers are little-endian.
 //!
 //! ```text
 //! operation   tag u8 | payload
@@ -20,9 +20,10 @@
 //!
 //! Tag 0 is never an operation, so a record of zeros is not one; the tags
 //! from 3 to 15 are left for the entries of the replication layer that are
-//! not operations (blank and membership entries). The count of a payload says
-//! how long it is, so a payload that is shorter or longer than its count is
-//! refused, in a batch and when a record of the log is applied.
+//! not operations: `raft::BLANK` = 3 and `raft::MEMBERSHIP` = 4 are in use.
+//! The count of a payload says how long it is, so a payload that is shorter
+//! or longer than its count is refused, in a batch and when a record of the
+//! log is applied.
 //!
 //! A reference of more than [`MAX_ROWS`] rows, and a request of more than
 //! [`MAX_BODY`] bytes, are refused when a request is read, not here: a log

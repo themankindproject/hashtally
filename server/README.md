@@ -815,8 +815,8 @@ buffers: 61–64 ms freezes, and a search p99.9 of 31 ms against 3.7 ms.
 ## Write-ahead log
 
 `hashtally_server::wal` is the log every write goes through, and that
-openraft's log store will be built on: every write is durable here before it
-is answered. Unix only.
+openraft's log store is built on (see [The raft log store](#the-raft-log-store)):
+every write is durable here before it is answered. Unix only.
 
 A log is a directory of segment files named by the index of their first
 record (`00000000000000000001.wal`) and a purge record (`purged`). A segment
@@ -832,9 +832,11 @@ Integers are little-endian.
 The record's checksum covers every byte after it, so a damaged length is
 caught like a damaged payload, and a record of zeros (a file a crash extended
 and never wrote) does not pass for an empty one. The term, the node id and
-the index are what openraft's log id holds. The tag is the caller's (blank,
-normal and membership entries, say) and the payload is opaque. The index is
-the log position the API answers as `lsn`.
+the index are what openraft's log id holds. The tag is the caller's and the
+payload is opaque: the write path puts an operation's tag and payload there
+(1 an upsert, 2 a removal), and the raft log store the tags of its blank (3)
+and membership (4) entries. The index is the log position the API answers as
+`lsn`.
 
 What it promises:
 
@@ -845,7 +847,10 @@ What it promises:
   were written. A call is cut into batches of at most 1 MiB; a larger record
   is a batch of its own. Nothing is copied per record: the heads are built on
   the stack and go to the kernel with the caller's payloads in one vectored
-  write. A call allocates once, for the channel its caller waits on.
+  write. A call allocates once, for the channel its caller waits on; a caller
+  that only passes the news on (the raft log store) gives a callback instead,
+  which the sync thread makes itself right after the `fdatasync`, so no task is
+  spawned and no thread woken to await it.
 - **A torn tail is cut on open.** In the last segment, the first record that
   is short, out of sequence or fails its checksum ends the log; the file is
   cut there and synced. Whatever followed was never acknowledged. A damaged
@@ -865,7 +870,9 @@ What it promises:
   log after a power cut and openraft refused to start (the spike's finding).
 - **A purge keeps its id** and a log may start after one: reads are clipped to
   the first index, and `Wal::seed` makes an empty log that starts after a
-  checkpoint's log id.
+  checkpoint's log id. A purge past the last record (a checkpoint installed
+  ahead of the log) drops every record and moves the end of the log to the
+  id.
 
 | Operation | |
 |---|---|
@@ -873,9 +880,10 @@ What it promises:
 | `Wal::seed(dir, purged: LogId) -> Result<(), Error>` | an empty log whose first record is `purged.index + 1` |
 | `append(&[Record]) -> Result<Pending, Error>` | at the next index; `Pending` is a future (`.await`) or `.wait()`s on a thread, and resolves to the indexes once durable |
 | `append_at(first, &[Record]) -> Result<Pending, Error>` | at a named index, which must follow the last record (`Error::Gap`) |
+| `append_at_then(first, &[Record], then) -> Result<Range<u64>, Error>` | as `append_at`, with `then(Result<(), Error>)` called on the sync thread once the records are durable instead of a `Pending` |
 | `read(Range<u64>, max_bytes) -> Result<Vec<Entry>, Error>` | clipped to the first index; one `pread` per segment, every checksum verified, payloads are slices of one buffer |
 | `truncate_after(Option<u64>) -> Result<(), Error>` | cut an uncommitted tail, durably |
-| `purge(LogId) -> Result<(), Error>` | drop records up to and including the id, keep the id |
+| `purge(LogId) -> Result<(), Error>` | drop records up to and including the id, keep the id; past the last record, empty the log and move its end to the id |
 | `first_index`, `last_index`, `last_id`, `purged`, `next_index` | where the log starts and ends |
 | `extent() -> Arc<Extent>` | the first and last index, the last one a sync made durable, and the bytes of the files, read from atomics without the log's lock |
 | `set_committed`, `committed` | the committed position, in memory |
@@ -898,6 +906,80 @@ Costs worth knowing:
   wait one sync every 64 MiB.
 - A sealed segment is opened when a read needs it, so only the last segment
   holds a descriptor.
+
+### The raft log store
+
+`hashtally_server::raft` is openraft's log storage (`RaftLogStorage` and
+`RaftLogReader`) on that log, and the type configuration every openraft type is
+instantiated with. openraft is pinned exactly, `=0.10.2`, without its default
+features (those add `clap`); it adds 38 packages to the lock file. The state
+machine, the peer transport and the node that runs them are not built yet, and
+the running server does not use the store: a node that takes writes still logs
+every operation as term 1 of node 1, as before.
+
+The store keeps everything in the log's directory:
+
+| openraft | Where |
+|---|---|
+| an entry | a WAL record: the entry's log id is the record's term, node id and index. A normal entry is **one operation**: its tag is the record's tag (1 an upsert, 2 a removal, the tags [`ops`](src/ops.rs) defines) and its payload is the record's payload, so the log holds the bytes the single-node write path logs, and a read hands a payload back as a slice of the buffer it filled. A blank entry is tag 3 with no payload, a membership change tag 4 with the membership as JSON (rare, and text keeps a log written by one release readable by the next). A normal entry whose tag is 0 or 3 to 15 is refused, and a record of any other tag is an error when read, not something to skip |
+| the vote | the file `vote`: term `u64`, node id `u64`, committed `u8`, CRC-32C `u32` (21 bytes), replaced atomically on every `save_vote` (written beside, synced, renamed over, the directory synced), so it is the old vote or the new one after a crash. Read once at open and kept; a vote that fails its checksum or is the wrong length stops the node, since one that forgot its vote could vote twice in a term |
+| `purge` | the log's purge record. A purge past the last record, which is what installing a checkpoint ahead of the log makes openraft ask for, empties the log and moves its end to that id |
+| `truncate_after` | `Wal::truncate_after`, durable when it returns, after waiting for the appends whose sync is still awaited, so that no entry it cuts is reported durable afterwards |
+| the committed position | memory only (`Wal::set_committed`): see the log's promises. After a restart `read_committed` is `None` and the group says what is committed again |
+| a seeded node | `LogStore::seed(dir, purged, vote)`: an empty log that starts after a checkpoint's log id, with, for a group restored from the archive, a vote in a term above every earlier one (without it openraft panics in replication) |
+
+The leader id is openraft's advanced one (a term and a node id), which is what
+the log's records carry; a log written under the other leader id type cannot
+be read under this one, so it is a format decision.
+
+**Byte caps.** openraft counts entries and the service's are up to 16 MiB, so
+the store caps by bytes, at the log's batch cap (1 MiB): an `append` is cut by
+the log into batches of at most that, each written with one vectored write,
+and `limited_get_log_entries` (what replication reads through) returns entries
+until that many bytes have been taken, at least one, so an entry over the cap
+is sent alone. `try_get_log_entries` is not capped: openraft's contract is to
+return every entry of the range.
+
+**Where the blocking happens.** An append is written on openraft's core task,
+into the page cache (the 11 µs of a 33 KiB entry below), and the log's sync
+thread calls openraft's `IOFlushed` callback itself right after the
+`fdatasync` that covers it, so the callback fires only once the entries are
+durable and appends that arrive during a sync share the next one. A segment
+roll syncs the segment it leaves before the append returns, once every 64 MiB.
+Reads, the vote, `truncate_after` and `purge` run on the blocking pool.
+
+**Tests.** `cargo test --test raft_log` runs openraft's own log-storage suite
+(`openraft::testing::log::Suite`, 46 cases, with a state machine that keeps
+only what the suite looks at) three times: with the log's own settings, with
+segments of 200 bytes and batches of 80 (so that every roll, every purge that
+removes files and every truncation across files happens), and with a segment
+that holds one record. The unit tests (`cargo test --lib raft`) hold what the
+suite does not: the three kinds of entry round-trip, refused tags, the vote
+file (every byte flipped and every cut), the committed position never written,
+seeding, the byte caps (batches seen through the sync reports), a callback
+that comes only after its sync (a sync gated shut), a truncation that waits for
+one, a failed sync reaching openraft, a purge past the end, a damaged record
+read back.
+
+**Cost.** `cargo run --release --example raft_log_bench -- DIR [ROUNDS]` times
+three ways to append one entry and wait for it to be durable, taking turns
+round by round: the log directly (`Wal::append` awaited), the store, and the
+store as it was first written (a task spawned to await the log and call
+openraft back). On tmpfs, where a sync costs nothing and what remains is the
+software, 15 rounds, median of rounds (the range of the rounds in brackets):
+
+| | log directly | store | task per append |
+|---|---|---|---|
+| one 33 KiB entry, call until woken, less its sync | 11.4 µs (11.3 to 11.7) | 11.5 µs (11.5 to 11.8) | 14.6 µs (13.0 to 14.8) |
+| 1 MiB batch of 31, call until woken, less its sync | 240 µs (221 to 259) | 221 µs (207 to 257) | 229 µs (224 to 265) |
+
+The store costs what the log costs, and the task per append cost a quarter
+more on a small entry: the thread wake-up the callback saves. On the NVMe the
+figure beyond the `fdatasync` is 20 to 170 µs and the same for all three: it
+is the wake-up from an idle core, and moves between those values from run to
+run. Reads, from the page cache: one entry 10.4 µs through the store against
+5.5 µs from the log (the hop to the blocking pool and the entry's decode), 31
+entries (1 MiB) 131 µs against 115 µs.
 
 ### Write-path metrics
 

@@ -19,9 +19,15 @@ arc-swap   = "1"
 # and the shared buffers its reads hand out (already in the tree through
 # hyper).
 crc32c     = "0.6"
-bytes      = "1"
+bytes      = { version = "1", features = ["serde"] }
 # The Stream trait, for the body of a streamed answer; axum already uses it.
 futures-core = "0.3"
+# Raft, pinned exactly: a new version is a release of its own (the spec's
+# upgrade rules). Without its default features: those add clap (command-line
+# flags for a Config nobody builds that way). tokio-rt is the runtime it runs
+# on; serde is the byte format of its messages and of a membership entry in
+# the log.
+openraft   = { version = "=0.10.2", default-features = false, features = ["tokio-rt", "serde"] }
 serde      = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The configuration file. Only the parser and serde: no writer, no
@@ -45,6 +51,8 @@ rustix = { version = "1", default-features = false, features = ["std", "process"
 
 [dev-dependencies]
 tower          = { version = "0.5", features = ["util"] }
+# The streams openraft hands a state machine; already in the tree through it.
+futures-util   = "0.3"
 
 [features]
 # A broken log, for the crash loops' mutation check (tests/crash) and for

@@ -1,6 +1,7 @@
 //! The sync thread: every batch written since its last sync is made durable
 //! by one `fdatasync`, and only then are the callers told.
 
+use std::fmt;
 use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
@@ -26,6 +27,38 @@ pub struct SyncReport {
     pub batches: usize,
 }
 
+/// What a caller is told when its records are durable, or cannot be.
+pub(crate) enum Done {
+    /// A [`Pending`](super::Pending) that is waiting.
+    Channel(oneshot::Sender<Result<(), Error>>),
+    /// A call made on the sync thread.
+    Call(Callback),
+}
+
+/// A call to make once a sync has covered the records, or failed to.
+pub(crate) type Callback = Box<dyn FnOnce(Result<(), Error>) + Send>;
+
+impl Done {
+    fn complete(self, result: Result<(), Error>) {
+        match self {
+            // A caller that stopped waiting is no reason to stop.
+            Self::Channel(done) => {
+                let _ = done.send(result);
+            }
+            Self::Call(call) => call(result),
+        }
+    }
+}
+
+impl fmt::Debug for Done {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Channel(_) => "Done::Channel",
+            Self::Call(_) => "Done::Call",
+        })
+    }
+}
+
 /// A batch written and waiting for its sync.
 #[derive(Debug)]
 pub(crate) struct Request {
@@ -38,7 +71,7 @@ pub(crate) struct Request {
     pub(crate) new_file: bool,
     /// Told when the batch is durable, or when it cannot be. Only the last
     /// batch of an append carries one.
-    pub(crate) done: Option<oneshot::Sender<Result<(), Error>>>,
+    pub(crate) done: Option<Done>,
 }
 
 #[derive(Debug, Default)]
@@ -152,8 +185,7 @@ fn run(queue: &Queue, options: &Options, dir: &File, extent: &Extent) {
         }
         for request in group.drain(..) {
             if let Some(done) = request.done {
-                // A caller that stopped waiting is no reason to stop.
-                let _ = done.send(result.clone().map_err(Error::from));
+                done.complete(result.clone().map_err(Error::from));
             }
         }
     }

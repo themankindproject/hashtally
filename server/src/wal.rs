@@ -38,6 +38,11 @@
 //! allocated per record, and a call allocates once, for the channel the
 //! sync thread answers on.
 //!
+//! A caller that only has to pass the news on (openraft's log store, which
+//! hands it to a callback) uses [`Wal::append_at_then`]: the sync thread makes
+//! the call itself, right after the `fdatasync`, and no task is spawned and no
+//! thread woken to await a [`Pending`].
+//!
 //! A write or sync that fails stops the log ([`Error::Failed`]): after a
 //! failed `fdatasync` the file's contents are unknown, and a retry could
 //! report success for bytes that never reached the disk.
@@ -102,7 +107,7 @@ pub use record::{Entry, LogId, MAX_PAYLOAD, Record};
 pub use recover::Recovery;
 
 use error::Failure;
-use flusher::{Flusher, Request, sync_file};
+use flusher::{Callback, Done, Flusher, Request, sync_file};
 use record::{HEAD_LEN, parse_head};
 use segment::{Handle, Segment, append_records, file_name, sync_dir, verify};
 
@@ -232,6 +237,9 @@ impl Options {
     }
 }
 
+/// The channel a sync thread answers an append on.
+type Answer = oneshot::Receiver<Result<(), Error>>;
+
 /// An append written and waiting for its sync. Resolves to the indexes the
 /// records got once they are durable; `.await` it, or [`wait`](Self::wait)
 /// for it on a thread.
@@ -242,7 +250,7 @@ impl Options {
 #[derive(Debug)]
 pub struct Pending {
     indexes: Range<u64>,
-    done: Option<oneshot::Receiver<Result<(), Error>>>,
+    done: Option<Answer>,
 }
 
 impl Pending {
@@ -516,7 +524,8 @@ impl Wal {
     /// [`Error::Failed`] once a write or sync has failed; [`Error::Io`]
     /// if a write fails, which also stops the log.
     pub fn append(&self, records: &[Record<'_>]) -> Result<Pending, Error> {
-        self.append_records(None, records)
+        let (indexes, done) = self.append_records(None, records, None)?;
+        Ok(Pending { indexes, done })
     }
 
     /// Append `records` as the indexes from `first`, which must be the
@@ -528,10 +537,45 @@ impl Wal {
     /// [`Error::Gap`] if `first` is not the next index; otherwise as
     /// [`Wal::append`].
     pub fn append_at(&self, first: u64, records: &[Record<'_>]) -> Result<Pending, Error> {
-        self.append_records(Some(first), records)
+        let (indexes, done) = self.append_records(Some(first), records, None)?;
+        Ok(Pending { indexes, done })
     }
 
-    fn append_records(&self, first: Option<u64>, records: &[Record<'_>]) -> Result<Pending, Error> {
+    /// Append `records` as [`append_at`](Self::append_at) does, and instead of
+    /// a [`Pending`] to wait on, call `then` once the records are durable (or
+    /// the sync that would have made them so failed). Returns the indexes the
+    /// records got.
+    ///
+    /// `then` runs on the sync thread, right after the `fdatasync` and before
+    /// the sync thread starts the next one: keep it short and lock-free, and do
+    /// not let it panic (it would stop the thread, and with it every write). It
+    /// is called once, whenever this returns `Ok`; never when it returns an
+    /// error. It saves a task and a thread wake-up a call over awaiting a
+    /// [`Pending`], for a caller that only has to pass the news on.
+    ///
+    /// # Errors
+    ///
+    /// As [`Wal::append_at`].
+    pub fn append_at_then(
+        &self,
+        first: u64,
+        records: &[Record<'_>],
+        then: impl FnOnce(Result<(), Error>) + Send + 'static,
+    ) -> Result<Range<u64>, Error> {
+        let then: Callback = Box::new(then);
+        self.append_records(Some(first), records, Some(then))
+            .map(|(indexes, _)| indexes)
+    }
+
+    /// Write `records` and queue them for their sync. Returns their indexes
+    /// and, unless `then` was given to be called instead, the channel the
+    /// sync thread answers on.
+    fn append_records(
+        &self,
+        first: Option<u64>,
+        records: &[Record<'_>],
+        then: Option<Callback>,
+    ) -> Result<(Range<u64>, Option<Answer>), Error> {
         self.check()?;
         if let Some(r) = records.iter().find(|r| r.payload.len() > MAX_PAYLOAD) {
             return Err(Error::TooLarge {
@@ -555,13 +599,27 @@ impl Wal {
             .checked_add(records.len() as u64)
             .ok_or_else(|| Error::Invalid("the indexes run past u64".into()))?;
         if records.is_empty() {
-            return Ok(Pending {
-                indexes: first..first,
-                done: None,
-            });
+            drop(state);
+            if let Some(then) = then {
+                then(Ok(()));
+            }
+            return Ok((first..first, None));
         }
-        let (done, wait) = oneshot::channel();
-        let mut done = Some(done);
+        let mut wait = None;
+        let mut early = None;
+        let mut done = match then {
+            // The mutant of the crash loops: a log that answers before its sync.
+            Some(then) if cfg!(feature = "mutant-ack-before-sync") => {
+                early = Some(then);
+                None
+            }
+            Some(then) => Some(Done::Call(then)),
+            None => {
+                let (done, receiver) = oneshot::channel();
+                wait = Some(receiver);
+                Some(Done::Channel(done))
+            }
+        };
         let mut from = 0;
         while from < records.len() {
             let to = from + batch_len(&records[from..], self.inner.options.max_batch_bytes);
@@ -573,12 +631,17 @@ impl Wal {
             self.write_batch(&mut state, first + from as u64, &records[from..to], done)?;
             from = to;
         }
+        drop(state);
+        if let Some(then) = early {
+            then(Ok(()));
+        }
         // The mutant of the crash loops: a log that answers before its sync.
-        let waiting = (!cfg!(feature = "mutant-ack-before-sync")).then_some(wait);
-        Ok(Pending {
-            indexes: first..end,
-            done: waiting,
-        })
+        let waiting = if cfg!(feature = "mutant-ack-before-sync") {
+            None
+        } else {
+            wait
+        };
+        Ok((first..end, waiting))
     }
 
     /// Write one batch at the tail, rolling to a new segment if it does not
@@ -588,7 +651,7 @@ impl Wal {
         state: &mut State,
         first: u64,
         records: &[Record<'_>],
-        done: Option<oneshot::Sender<Result<(), Error>>>,
+        done: Option<Done>,
     ) -> Result<(), Error> {
         let inner = &*self.inner;
         let bytes: u64 = records
@@ -818,9 +881,13 @@ impl Wal {
     /// A purge below the current purge point does nothing. After it, the
     /// log's first index is `id.index + 1`.
     ///
+    /// A purge past the last record drops every record and moves the end of
+    /// the log to `id`: the log is empty and takes `id.index + 1` next. That
+    /// is what installing a checkpoint ahead of the log does: openraft purges
+    /// up to the checkpoint's log id, which the log may not have reached.
+    ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] if `id` is past the last record;
     /// [`Error::Failed`] once a write or sync has failed; [`Error::Io`] if a
     /// file cannot be written or removed, which also stops the log.
     pub fn purge(&self, id: LogId) -> Result<(), Error> {
@@ -830,16 +897,14 @@ impl Wal {
         if state.purged.is_some_and(|p| id.index <= p.index) {
             return Ok(());
         }
-        let highest = state.last.or(state.purged).map(|l| l.index);
-        if highest.is_none_or(|h| id.index > h) {
-            return Err(Error::Invalid(format!(
-                "cannot purge through {}: the log ends at {highest:?}",
-                id.index
-            )));
-        }
+        let past_the_end = state.last.is_none_or(|last| id.index > last.index);
         let dropped = self.drop_purged(&mut state, id);
         state.recount();
         inner.extent.publish(&state);
+        if past_the_end {
+            // The purge record is synced: the log's end is durable up to it.
+            inner.extent.durable.0.fetch_max(id.index, Relaxed);
+        }
         dropped.map_err(|e| self.fail(e))
     }
 
