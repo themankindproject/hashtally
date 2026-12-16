@@ -11,9 +11,19 @@
 //!    log's own syncs, grouped for every batch written while one runs, are
 //!    what make the batch durable.
 //! 2. The **apply thread** waits for the batch to be durable, applies its
-//!    operations one by one to the store ([`Applier`]), publishes the
+//!    operations one by one to the store ([`Applier`](crate::apply::Applier)), publishes the
 //!    catalog, and answers the request with each operation's status and log
 //!    position.
+//!
+//! Two more threads serve the apply thread. The **merge thread** runs the
+//! merges an operation leaves that are too large to run inline, and hands
+//! the result back to be put in place. The **checkpoint thread** writes the
+//! checkpoints the apply thread freezes (see [`checkpoint`](crate::checkpoint))
+//! and hands them back to be finished, then clears what a finished one left
+//! and drops the log it covers. Both run at the lowest priority, and the
+//! apply thread only freezes and finishes: what a write waits for a
+//! checkpoint is a freeze, when nothing is in the write buffer or no write
+//! waits, and a rename with a directory sync.
 //!
 //! Appending the next batch while the last is being synced and applied keeps
 //! both busy, and since one thread appends and one applies, a batch is
@@ -93,6 +103,11 @@ struct Budget {
 }
 
 impl Budget {
+    /// Whether no batch is queued or in the path.
+    fn is_idle(&self) -> bool {
+        self.used.load(Relaxed) == 0
+    }
+
     /// Take `bytes`, if the queue has room; the first batch is always taken,
     /// so that a batch larger than the budget is not refused for ever.
     fn take(self: &Arc<Self>, bytes: usize) -> Option<Admission> {
@@ -145,12 +160,30 @@ pub(crate) type Snapshot = (hashtally::Catalog, hashtally::Keys);
 
 /// What the apply thread is handed: a batch in the order it was logged, a
 /// request for the store as it stands, a merge that ran on the merge
-/// thread, or the end of the log thread.
+/// thread, a checkpoint the checkpoint thread wrote, or the end of the log
+/// thread.
 enum Step {
     Batch(pipeline::Appended),
     Snapshot(oneshot::Sender<Snapshot>),
     Merged(hashtally::StoreMerged),
+    /// A checkpoint the checkpoint thread wrote, or failed to, and how
+    /// long that took.
+    Written(
+        Result<hashtally::Written, hashtally::StorageError>,
+        std::time::Duration,
+    ),
     Closed,
+}
+
+/// How the write path runs, besides its log and its store.
+#[derive(Debug)]
+pub(crate) struct Settings {
+    /// Bytes of batches that may wait in the path at once.
+    pub(crate) queue: usize,
+    /// When the store is checkpointed.
+    pub(crate) schedule: crate::checkpoint::Schedule,
+    /// The CPUs the threads of the path keep to; none for every CPU.
+    pub(crate) cpus: Vec<usize>,
 }
 
 /// The front of the write path: where a request queues its batch.
@@ -240,22 +273,25 @@ mod pipeline {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use tokio::sync::oneshot;
 
-    use hashtally::StoreMerge;
+    use hashtally::{Checkpoint, Leftovers, StorageError, StoreMerge, StoreMerged, Written};
 
-    use super::{Admission, Answer, Budget, Failure, Job, NODE, Outcome, Step, TERM, Writes};
+    use super::{
+        Admission, Answer, Budget, Failure, Job, NODE, Outcome, Settings, Step, TERM, Writes,
+    };
     use crate::apply::{Applier, Status};
+    use crate::checkpoint::{CHEAP_FLUSH, QUIET, Schedule};
     use crate::log::Log;
     use crate::metrics::Metrics;
     use crate::ops::Batch;
     use crate::priority;
-    use crate::wal::{Pending, Record, Wal};
+    use crate::wal::{LogId, Pending, Record, Wal};
 
     /// A batch whose records are in the log and whose sync is awaited.
     pub(super) struct Appended {
@@ -294,18 +330,26 @@ mod pipeline {
     }
 
     impl Writes {
-        /// Start the two threads over `wal` and `applier`. At most `queue`
-        /// bytes of batches wait in the path at once. `ready` is the node's,
-        /// which a failure clears.
+        /// Start the threads over `wal` and `applier`, as `settings` say.
+        /// `ready` is the node's, which a failure clears.
         pub(crate) fn start(
             wal: Wal,
             applier: Applier,
-            queue: usize,
+            settings: Settings,
             ready: Arc<AtomicBool>,
             log: Log,
             metrics: Arc<Metrics>,
-            cpus: Vec<usize>,
         ) -> io::Result<Self> {
+            let Settings {
+                queue,
+                schedule,
+                cpus,
+            } = settings;
+            let wal = Arc::new(wal);
+            let budget = Arc::new(Budget {
+                used: AtomicUsize::new(0),
+                limit: queue,
+            });
             let cpus: Arc<[usize]> = cpus.into();
             let fatal = Arc::new(Fatal {
                 failed: AtomicBool::new(false),
@@ -329,6 +373,19 @@ mod pipeline {
                     merge_all(&merging, &results, &fatal);
                 })?;
             }
+            let (to_checkpoint, checkpointing) = mpsc::channel();
+            let checkpoint_thread = {
+                // Joined after the apply thread, which hands it the last
+                // log to drop when the node stops.
+                let results = appended.clone();
+                let (fatal, cpus, wal) = (fatal.clone(), cpus.clone(), wal.clone());
+                thread::Builder::new()
+                    .name("checkpoint".into())
+                    .spawn(move || {
+                        priority::enter(priority::MERGE, &cpus);
+                        checkpoint_all(&checkpointing, &results, &wal, &fatal);
+                    })?
+            };
             let log_thread = {
                 let fatal = fatal.clone();
                 let cpus = cpus.clone();
@@ -337,18 +394,24 @@ mod pipeline {
                     append_all(&jobs, &wal, &appended, &fatal);
                 })?
             };
-            let apply_thread = thread::Builder::new().name("apply".into()).spawn(move || {
-                priority::enter(priority::WRITE, &cpus);
-                apply_all(&applying, applier, &merges, &fatal);
-            })?;
+            let apply_thread = {
+                let budget = budget.clone();
+                let checkpoints = Checkpoints {
+                    schedule,
+                    jobs: to_checkpoint,
+                    flight: None,
+                    last_batch: Instant::now(),
+                };
+                thread::Builder::new().name("apply".into()).spawn(move || {
+                    priority::enter(priority::WRITE, &cpus);
+                    apply_all(&applying, applier, &merges, checkpoints, &budget, &fatal);
+                })?
+            };
             Ok(Self {
                 front: Mutex::new(Some(front)),
                 control: Mutex::new(Some(control)),
-                budget: Arc::new(Budget {
-                    used: AtomicUsize::new(0),
-                    limit: queue,
-                }),
-                threads: Mutex::new(vec![log_thread, apply_thread]),
+                budget,
+                threads: Mutex::new(vec![log_thread, apply_thread, checkpoint_thread]),
             })
         }
     }
@@ -439,7 +502,9 @@ mod pipeline {
     }
 
     /// The apply thread: for each batch in the order it was appended, wait
-    /// for its sync, apply its operations, publish, and answer.
+    /// for its sync, apply its operations, publish, and answer; and put in
+    /// place what the merge and checkpoint threads hand back, and begin a
+    /// checkpoint when one is due.
     ///
     /// A batch waits first while [`Applier::must_wait`]: too many segments
     /// and a merge under way that will join some. It waits here, in order,
@@ -450,6 +515,8 @@ mod pipeline {
         steps: &Receiver<Step>,
         mut applier: Applier,
         merges: &Sender<StoreMerge>,
+        mut checkpoints: Checkpoints,
+        budget: &Budget,
         fatal: &Fatal,
     ) {
         // Whether an operation failed to apply, after which none is applied:
@@ -460,35 +527,44 @@ mod pipeline {
         // The batches waiting for a merge, with when each came and whether
         // it was counted as held.
         let mut held: VecDeque<(Appended, Instant, bool)> = VecDeque::new();
-        for step in steps {
+        loop {
+            // Without work, the thread wakes when a checkpoint falls due.
+            let step = match checkpoints.deadline(&applier) {
+                Some(at) => {
+                    match steps.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                        Ok(step) => Some(step),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                None => match steps.recv() {
+                    Ok(step) => Some(step),
+                    Err(_) => break,
+                },
+            };
             match step {
-                Step::Batch(appended) => held.push_back((appended, Instant::now(), false)),
-                Step::Snapshot(reply) => {
+                None => {}
+                Some(Step::Batch(appended)) => held.push_back((appended, Instant::now(), false)),
+                Some(Step::Snapshot(reply)) => {
                     let _ = reply.send(applier.snapshot());
                 }
-                Step::Merged(result) => {
+                Some(Step::Merged(result)) => {
                     if !stopped {
-                        // A merge that failed leaves the segments as they
-                        // were: the catalog is whole, only less merged.
-                        let started = Instant::now();
-                        let installed = applier.install_merge(result);
-                        fatal.metrics.writes.install.observe(started.elapsed());
-                        if let Err(e) = installed {
-                            fatal.metrics.writes.merge_errors.fetch_add(1, Relaxed);
-                            fatal
-                                .log
-                                .error("merge_failed", &[("error", e.to_string().as_str().into())]);
-                        }
+                        install(&mut applier, result, fatal);
                         hand_over(&mut applier, merges);
                     }
                 }
-                Step::Closed => {
+                Some(Step::Written(written, took)) => {
+                    checkpoints.written(&mut applier, written, took, fatal);
+                }
+                Some(Step::Closed) => {
                     // What waits was logged before the close: apply it as a
                     // node that never held it back would have.
                     for (appended, came, _) in held.drain(..) {
                         fatal.metrics.writes.hold.observe(came.elapsed());
                         stopped = answer(&mut applier, appended, stopped, merges, fatal);
                     }
+                    checkpoints.close(&mut applier, steps, fatal);
                     break;
                 }
             }
@@ -496,6 +572,7 @@ mod pipeline {
                 let (appended, came, _) = held.pop_front().expect("a batch waits");
                 fatal.metrics.writes.hold.observe(came.elapsed());
                 stopped = answer(&mut applier, appended, stopped, merges, fatal);
+                checkpoints.applied();
             }
             // The batch that came last, if it waits, was not counted yet.
             if let Some((_, _, counted)) = held.back_mut()
@@ -503,6 +580,265 @@ mod pipeline {
             {
                 *counted = true;
                 fatal.metrics.writes.held.fetch_add(1, Relaxed);
+            }
+            if !fatal.is_set() {
+                checkpoints.maybe_begin(&mut applier, budget.is_idle(), merges, fatal);
+            }
+        }
+    }
+
+    /// Put a merge's result in place. A merge that failed leaves the
+    /// segments as they were: the catalog is whole, only less merged.
+    fn install(applier: &mut Applier, result: StoreMerged, fatal: &Fatal) {
+        let started = Instant::now();
+        let installed = applier.install_merge(result);
+        fatal.metrics.writes.install.observe(started.elapsed());
+        if let Err(e) = installed {
+            fatal.metrics.writes.merge_errors.fetch_add(1, Relaxed);
+            fatal
+                .log
+                .error("merge_failed", &[("error", e.to_string().as_str().into())]);
+        }
+    }
+
+    /// What the checkpoint thread is given.
+    enum CheckpointJob {
+        /// Write a frozen checkpoint and hand the result to the apply thread.
+        Write(Box<Checkpoint>),
+        /// Clear what a finished checkpoint left, then drop the log it
+        /// covers, `through` its position.
+        Clear {
+            leftovers: Leftovers,
+            through: LogId,
+        },
+    }
+
+    /// The checkpoints, as the apply thread keeps them.
+    struct Checkpoints {
+        schedule: Schedule,
+        /// The checkpoint thread's queue.
+        jobs: Sender<CheckpointJob>,
+        /// The checkpoint being written, if one is.
+        flight: Option<Flight>,
+        /// When the last batch was applied, or the thread started.
+        last_batch: Instant,
+    }
+
+    /// A checkpoint being written.
+    struct Flight {
+        position: LogId,
+        /// The position the store on disk stands at until it is finished.
+        before: u64,
+        /// How long its freeze held the apply thread.
+        freeze: Duration,
+    }
+
+    impl Checkpoints {
+        /// When the apply thread, with no other work, must wake to begin a
+        /// checkpoint: when one is due, and with more in the write buffer
+        /// than a cheap flush, not before the quiet after the last batch.
+        fn deadline(&self, applier: &Applier) -> Option<Instant> {
+            if self.flight.is_some() {
+                return None;
+            }
+            let due = self.schedule.due_at(applier.applied())?;
+            Some(if applier.buffered() <= CHEAP_FLUSH {
+                due
+            } else {
+                due.max(self.last_batch + QUIET)
+            })
+        }
+
+        /// A batch was applied.
+        fn applied(&mut self) {
+            self.last_batch = Instant::now();
+        }
+
+        /// Begin a checkpoint, if one is due and the flush of the write
+        /// buffer its freeze begins with holds up no write: the buffer holds
+        /// little, or no write waits (`idle`) and none has come for a while.
+        fn maybe_begin(
+            &mut self,
+            applier: &mut Applier,
+            idle: bool,
+            merges: &Sender<StoreMerge>,
+            fatal: &Fatal,
+        ) {
+            let now = Instant::now();
+            let cheap = applier.buffered() <= CHEAP_FLUSH
+                || (idle && now.duration_since(self.last_batch) >= QUIET);
+            if self.flight.is_some() || !cheap || !self.schedule.due(applier.applied(), now) {
+                return;
+            }
+            if let Some(checkpoint) = self.freeze(applier, fatal) {
+                // The checkpoint thread goes only with the node.
+                let _ = self.jobs.send(CheckpointJob::Write(Box::new(checkpoint)));
+            }
+            // The flush of the write buffer may have left a merge.
+            hand_over(applier, merges);
+        }
+
+        /// Freeze the store for a checkpoint of what is applied; `None` when
+        /// nothing is, or when the freeze failed, which is counted and
+        /// logged.
+        fn freeze(&mut self, applier: &mut Applier, fatal: &Fatal) -> Option<Checkpoint> {
+            let started = Instant::now();
+            let frozen = applier.checkpoint();
+            let freeze = started.elapsed();
+            fatal.metrics.writes.checkpoint_freeze.observe(freeze);
+            let before = self.schedule.begin(applier.applied(), started);
+            match frozen {
+                Ok(Some((checkpoint, position))) => {
+                    self.flight = Some(Flight {
+                        position,
+                        before,
+                        freeze,
+                    });
+                    Some(checkpoint)
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    self.failed(before, applier.applied(), &e, fatal);
+                    None
+                }
+            }
+        }
+
+        /// The checkpoint in flight was written, or failed to be: finish it,
+        /// and pass what it left to the checkpoint thread.
+        fn written(
+            &mut self,
+            applier: &mut Applier,
+            written: Result<Written, StorageError>,
+            took: Duration,
+            fatal: &Fatal,
+        ) {
+            let Some(Flight {
+                position,
+                before,
+                freeze,
+            }) = self.flight.take()
+            else {
+                return;
+            };
+            let metrics = &fatal.metrics.writes;
+            let mut finish = Duration::ZERO;
+            let finished = written.and_then(|written| {
+                let started = Instant::now();
+                let finished = applier.finish(written);
+                finish = started.elapsed();
+                metrics.checkpoint_finish.observe(finish);
+                finished
+            });
+            let micros = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+            match finished {
+                Ok((saved, leftovers)) => {
+                    metrics.checkpoints.fetch_add(1, Relaxed);
+                    metrics.checkpoint_lsn.store(position.index, Relaxed);
+                    fatal.log.info(
+                        "checkpoint",
+                        &[
+                            ("lsn", position.index.into()),
+                            ("generation", saved.generation.into()),
+                            ("files_written", saved.files_written.into()),
+                            ("bytes_written", saved.bytes_written.into()),
+                            ("freeze_us", micros(freeze).into()),
+                            ("write_ms", (micros(took) / 1000).into()),
+                            ("finish_us", micros(finish).into()),
+                        ],
+                    );
+                    let _ = self.jobs.send(CheckpointJob::Clear {
+                        leftovers,
+                        through: position,
+                    });
+                }
+                Err(e) => self.failed(before, position.index, &e, fatal),
+            }
+        }
+
+        /// A checkpoint at `lsn` failed; the store on disk stays at
+        /// `before`. A failed sync leaves a disk whose contents are unknown,
+        /// and a conflict means another writer has the directory: the store
+        /// then saves nothing more, and the log would only grow, so the
+        /// write path stops. Other failures (a full disk) are tried again
+        /// later.
+        fn failed(&mut self, before: u64, lsn: u64, e: &StorageError, fatal: &Fatal) {
+            self.schedule.failed(before, Instant::now());
+            fatal.metrics.writes.checkpoint_errors.fetch_add(1, Relaxed);
+            if matches!(e, StorageError::SyncFailed(_) | StorageError::Conflict) {
+                fatal.set("checkpoint", &e.to_string());
+            } else {
+                fatal.log.error(
+                    "checkpoint_failed",
+                    &[
+                        ("lsn", lsn.into()),
+                        ("error", e.to_string().as_str().into()),
+                    ],
+                );
+            }
+        }
+
+        /// At a stop: finish the checkpoint in flight, then write one of
+        /// what was applied since, on this thread, so that the next start
+        /// replays nothing.
+        fn close(&mut self, applier: &mut Applier, steps: &Receiver<Step>, fatal: &Fatal) {
+            while self.flight.is_some() {
+                match steps.recv() {
+                    Ok(Step::Written(written, took)) => {
+                        self.written(applier, written, took, fatal);
+                    }
+                    Ok(Step::Merged(result)) => install(applier, result, fatal),
+                    Ok(Step::Snapshot(reply)) => {
+                        let _ = reply.send(applier.snapshot());
+                    }
+                    Ok(Step::Batch(_) | Step::Closed) => {}
+                    Err(_) => return,
+                }
+            }
+            if fatal.is_set() || !self.schedule.behind(applier.applied()) {
+                return;
+            }
+            let Some(checkpoint) = self.freeze(applier, fatal) else {
+                return;
+            };
+            let started = Instant::now();
+            let written = checkpoint.write();
+            let took = started.elapsed();
+            fatal.metrics.writes.checkpoint_write.observe(took);
+            self.written(applier, written, took, fatal);
+        }
+    }
+
+    /// The checkpoint thread: write each checkpoint the apply thread froze
+    /// and hand it back; clear what each finished one left, and drop the log
+    /// it covers.
+    fn checkpoint_all(
+        jobs: &Receiver<CheckpointJob>,
+        results: &Sender<Step>,
+        wal: &Wal,
+        fatal: &Fatal,
+    ) {
+        let metrics = &fatal.metrics.writes;
+        for job in jobs {
+            match job {
+                CheckpointJob::Write(checkpoint) => {
+                    let started = Instant::now();
+                    let written = checkpoint.write();
+                    let took = started.elapsed();
+                    metrics.checkpoint_write.observe(took);
+                    // Not finished when the apply thread is gone: the files
+                    // it wrote are removed by the next save.
+                    let _ = results.send(Step::Written(written, took));
+                }
+                CheckpointJob::Clear { leftovers, through } => {
+                    let started = Instant::now();
+                    let _ = leftovers.clear();
+                    // A purge that fails has stopped the log.
+                    if let Err(e) = wal.purge(through) {
+                        fatal.set("purge", &e.to_string());
+                    }
+                    metrics.purge.observe(started.elapsed());
+                }
             }
         }
     }
@@ -564,7 +900,12 @@ mod pipeline {
         let mut outcomes = Vec::with_capacity(batch.len());
         let mut failed = None;
         for ((tag, payload), lsn) in batch.iter().zip(indexes) {
-            match applier.apply(lsn, tag, payload) {
+            let id = LogId {
+                term: TERM,
+                node: NODE,
+                index: lsn,
+            };
+            match applier.apply(id, tag, payload) {
                 Ok(status) => {
                     let at = match status {
                         Status::Added => 0,

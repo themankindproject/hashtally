@@ -102,6 +102,14 @@ pub struct Config {
     /// writes wait for it: every search reads each segment, so past this
     /// the writes slow down rather than the searches. 0 for no bound.
     pub max_segments: usize,
+    /// A store is checkpointed once this long has passed since the last
+    /// checkpoint began, if anything was applied since; zero for no such
+    /// trigger.
+    pub checkpoint_every: Duration,
+    /// A store is checkpointed once this many operations were applied since
+    /// the last checkpoint began; zero for no such trigger. With both zero
+    /// a store is checkpointed only when the node stops.
+    pub checkpoint_entries: u64,
     /// The CPUs the threads that log, apply and merge keep to, and every
     /// other thread of the node keeps off (`split_cpus`); none to share
     /// every CPU, the writes at a lower priority. Give whole cores: both
@@ -154,6 +162,8 @@ impl Config {
             merge_limit: 1 << 20,
             buffer_postings: 1 << 20,
             max_segments: 16,
+            checkpoint_every: Duration::from_secs(300),
+            checkpoint_entries: 30_000,
             write_cpus: Vec::new(),
             merge_threads: 2,
             scratch_limit: 256 << 20,
@@ -221,6 +231,8 @@ impl Config {
                 "--merge-limit" => config.merge_limit = parse(&flag, &value()?)?,
                 "--buffer-postings" => config.buffer_postings = parse(&flag, &value()?)?,
                 "--max-segments" => config.max_segments = parse(&flag, &value()?)?,
+                "--checkpoint-ms" => config.checkpoint_every = millis(&flag, &value()?)?,
+                "--checkpoint-entries" => config.checkpoint_entries = parse(&flag, &value()?)?,
                 "--write-cpus" => {
                     config.write_cpus =
                         priority::parse_cpus(&value()?).map_err(|e| format!("{flag}: {e}"))?;
@@ -278,6 +290,11 @@ impl Config {
         set(&mut self.merge_limit, file.merge_limit);
         set(&mut self.buffer_postings, file.buffer_postings);
         set(&mut self.max_segments, file.max_segments);
+        set(
+            &mut self.checkpoint_every,
+            file.checkpoint_ms.map(Duration::from_millis),
+        );
+        set(&mut self.checkpoint_entries, file.checkpoint_entries);
         if let Some(cpus) = &file.write_cpus {
             self.write_cpus = priority::parse_cpus(cpus).map_err(|e| format!("write_cpus: {e}"))?;
         }
@@ -391,6 +408,8 @@ struct File {
     merge_limit: Option<usize>,
     buffer_postings: Option<usize>,
     max_segments: Option<usize>,
+    checkpoint_ms: Option<u64>,
+    checkpoint_entries: Option<u64>,
     write_cpus: Option<String>,
     merge_threads: Option<usize>,
     scratch_limit: Option<usize>,
@@ -463,6 +482,12 @@ serving
                         segment, 0 for a segment each (1048576)
   --max-segments N      segments past which writes wait for the merge that runs, so that
                         searches do not slow down; 0 for no bound (16)
+  --checkpoint-ms N     checkpoint the store N ms after the last checkpoint began, if anything
+                        was written since; 0 for no such trigger (300000)
+  --checkpoint-entries N
+                        checkpoint the store after N operations; 0 for no such trigger (30000).
+                        A checkpoint lets a restart replay only the log after it and drops the
+                        log it covers; the store is also checkpointed when the node stops
   --write-cpus LIST     CPUs the threads that log, apply and merge keep to, as taskset -c
                         takes them (3,7 or 6-7), and the rest of the node keeps off: give
                         whole cores. Linux only. (none: writes share every CPU, at a lower

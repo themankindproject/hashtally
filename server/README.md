@@ -25,6 +25,8 @@ target/release/hashtally-server --dir /data/catalog --listen 0.0.0.0:8080
 target/release/hashtally-server --dir /local/catalog --sync-from /mnt/writer/catalog
 # A snapshot file, reloaded when a new file is renamed over it:
 target/release/hashtally-server --snapshot /data/catalog.afc
+# A node that owns its catalog and takes writes (Unix only):
+target/release/hashtally-server --store /data/catalog --wal /data/wal
 ```
 
 `--help` lists every option. The ones that matter in production:
@@ -41,6 +43,8 @@ target/release/hashtally-server --snapshot /data/catalog.afc
 | `--drain-ms` | 0 | after SIGTERM, how long to keep answering while `/readyz` says no |
 | `--verify` | off | run every check of a load instead of the trusted load |
 | `--allow-keyless` | off | serve references that have no key, with `"key": null` |
+| `--checkpoint-ms` | 300000 | with `--store`: checkpoint this long after the last checkpoint began |
+| `--checkpoint-entries` | 30000 | with `--store`: checkpoint after this many operations |
 
 ## Configuration file
 
@@ -407,8 +411,9 @@ above it, and compares each reference's version below it. Compare the counts wit
 ClickHouse's own (`SELECT count(), uniqExact(audio_id), max(index_version) FROM
 <table>`, on the snapshot that was exported) before the directory is used; an
 export cut short between two rows cannot be told from a shorter one. The
-checkpoint has no log position yet: it stands before the first entry of the
-log, which does not exist until the write path does. Other members may be added
+directory has no log position: a store opened from it stands before the first
+entry of its log (see [Checkpoints and recovery](#checkpoints-and-recovery)).
+Other members may be added
 beside `import` in the same object.
 
 The library's `CatalogStoreBuilder::upsert` does the work: the directory is the
@@ -757,11 +762,58 @@ a small catalog (`-- 2000 300 50000 100 500`), the whole round trip adds
 is threads waking from idle. The laptop's timings move by tens of percent
 with its temperature.
 
+## Checkpoints and recovery
+
+A node started with `--store` writes every operation to its write-ahead log
+(`--wal`) and syncs it before applying and answering it. Every 5 minutes or
+30,000 operations, whichever comes first (`--checkpoint-ms`,
+`--checkpoint-entries`; 0 turns a trigger off), it **checkpoints** the store:
+the library's save in three steps, with the log id of the last operation
+applied recorded in the manifest in the same atomic rename. Then the log the
+checkpoint covers is dropped. A node that stops checkpoints once more, so it
+starts again without a replay.
+
+- **What a write waits for.** The apply thread only freezes the store
+  (a clone of the catalog) and finishes the checkpoint (a rename and a
+  directory sync); a thread of its own, at the lowest priority, writes the
+  files in between while writes go on. A freeze flushes the write buffer
+  first, about 135 ns a buffered posting, so a checkpoint that is due starts
+  only when the buffer holds at most 6,144 postings (right after a write's own
+  flush) or after a second without writes.
+- **Start.** The node opens the store at its checkpoint's position and replays
+  only the log after it. It refuses to start when the log does not go on from
+  that position: a log that was lost, that starts past it, or whose record at
+  the position is not the one the checkpoint names.
+- **Failures.** A checkpoint that fails to write (a full disk) is tried again
+  30 s later, and the log is kept meanwhile. A failed sync or another writer
+  on the directory stops the write path: the node answers writes with 503 and
+  reports itself not ready.
+- **Seen from outside.** Each checkpoint logs a `checkpoint` event (`lsn`,
+  `bytes_written`, `freeze_us`, `write_ms`, `finish_us`); `store_opened`
+  gives `checkpoint_lsn` and the `log_operations` replayed. Metrics:
+  `hashtally_checkpoint_{freeze,write,finish}_seconds`,
+  `hashtally_wal_purge_seconds`, `hashtally_checkpoints_total`,
+  `hashtally_checkpoint_errors_total` and `hashtally_checkpoint_lsn`.
+
+Measured on the laptop, writes of 4,150 rows at 150 a second with 50 searches
+a second, a checkpoint every 2,000 writes, two runs:
+
+| | checkpoints on | off |
+|---|---|---|
+| freeze (what a write waits) | 0.17–0.22 ms | |
+| finish | 0.04–0.07 ms (8 ms for a store's first) | |
+| write in the background | 0.6–2.0 s for 126–383 MiB | |
+| write p99 / p99.9 | 53.6–53.8 / 68.8–69.4 ms | 54.2 / 69.4 ms |
+| search p99 / p99.9 / max | 2.9 / 3.2 / 3.4 ms | 2.9 / 3.1 / 3.2 ms |
+
+A first version that froze whenever no write was queued flushed nearly full
+buffers: 61–64 ms freezes, and a search p99.9 of 31 ms against 3.7 ms.
+
 ## Write-ahead log
 
-`hashtally_server::wal` is the log that writes will go through and that
+`hashtally_server::wal` is the log every write goes through, and that
 openraft's log store will be built on: every write is durable here before it
-is answered. The node does not use it yet. Unix only.
+is answered. Unix only.
 
 A log is a directory of segment files named by the index of their first
 record (`00000000000000000001.wal`) and a purge record (`purged`). A segment

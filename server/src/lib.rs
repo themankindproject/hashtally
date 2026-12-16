@@ -33,8 +33,9 @@
 //! in openraft's log. A write goes to the node's write-ahead log ([`wal`]) and
 //! is made durable there; then the apply path, which owns the store, applies it
 //! in log order, publishes the catalog to searches and answers the request.
-//! Opening a store replays the log over it (see the `recover` module, which
-//! checkpoints will change).
+//! The store is checkpointed every few minutes on a thread of its own, and
+//! the log a checkpoint covers is dropped; opening a store replays the log
+//! after its last checkpoint (see the `checkpoint` and `recover` modules).
 //!
 //! Searches run on a fixed set of threads, each with its own
 //! [`hashtally::Scratch`], behind a bounded queue; the async runtime only
@@ -53,8 +54,11 @@ use arc_swap::ArcSwap;
 use axum::Router;
 use tokio::sync::watch;
 
+#[cfg(unix)]
 mod apply;
 pub mod archive;
+#[cfg(unix)]
+mod checkpoint;
 mod config;
 mod digests;
 mod http;
@@ -138,14 +142,22 @@ impl Node {
                 .map_err(|e| e.to_string())??;
             recover::log_opened(&config.log, &opened);
             let current = opened.applier.current().clone();
+            let settings = write::Settings {
+                queue: config.write_queue,
+                schedule: checkpoint::Schedule::new(
+                    config.checkpoint_every,
+                    config.checkpoint_entries,
+                    opened.replayed.checkpoint,
+                ),
+                cpus: config.write_cpus.clone(),
+            };
             let writes = write::Writes::start(
                 opened.wal,
                 opened.applier,
-                config.write_queue,
+                settings,
                 ready.clone(),
                 config.log.clone(),
                 metrics.clone(),
-                config.write_cpus.clone(),
             )
             .map_err(|e| format!("write threads: {e}"))?;
             return Self::serving(config, current, ready, metrics, Some(writes), None);

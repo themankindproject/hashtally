@@ -8,11 +8,14 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hashtally::{CatalogStore, Key, ReferenceDigest};
+use hashtally_server::wal::{self, LogId, Wal};
 use hashtally_server::{Config, Log, Node, Source};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -375,11 +378,12 @@ async fn a_store_with_a_catalog_is_served_and_written() {
     node.stop().await;
 }
 
-/// A node that stops and starts again replays its log onto its store: the
-/// same lookups, searches and digests, and the next write takes the next
-/// position.
+/// A node that stops and starts again serves what it was written: the same
+/// lookups, searches and digests, and the next write takes the next
+/// position. (It checkpoints as it stops; a start after a crash replays the
+/// log, see `checkpoints_drop_the_log_and_a_crash_replays_only_what_follows`.)
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restarted_node_replays_its_log() {
+async fn a_restarted_node_serves_what_it_was_written() {
     let scratch = TempDir::new("restart");
     let node = Node::start(writer(&scratch.0)).await.expect("a node");
     let router = node.router();
@@ -584,4 +588,197 @@ async fn merges_on_their_own_thread_change_nothing_a_reader_sees() {
     for node in nodes {
         node.stop().await;
     }
+}
+
+/// Log lines kept in memory, to read back.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    /// The fields of the first event named `name`.
+    fn event(&self, name: &str) -> Value {
+        let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        text.lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+            .find(|line| line["event"] == name)
+            .unwrap_or_else(|| panic!("no {name} event in:\n{text}"))
+    }
+}
+
+/// The value of the metric `name` (without labels) the node reports: a
+/// count or a log position.
+async fn metric(router: &Router, name: &str) -> u64 {
+    let request = Request::get("/metrics").body(Body::empty()).unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    text.lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("no metric {name}"))
+        .parse()
+        .expect("a number")
+}
+
+/// Copy directory `from` to `to`, as a crash would leave it: only files.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &to.join(entry.file_name()));
+        } else {
+            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+/// A node that stops checkpoints what it applied and drops the log the
+/// checkpoint covers, so that it starts again without a replay, where the
+/// next write takes the next position.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_stops_checkpoints_and_starts_again_without_a_replay() {
+    let scratch = TempDir::new("stop-checkpoint");
+    let node = Node::start(writer(&scratch.0)).await.expect("a node");
+    let router = node.router();
+    for r in 0..6 {
+        put(&router, r, 1, &rows(r)).await;
+    }
+    remove(&router, 3, 2).await;
+    put(&router, 1, 2, &rows(8)).await;
+    let before = state(&router).await;
+    assert_eq!(metric(&router, "hashtally_checkpoints_total").await, 0);
+    node.stop().await;
+
+    let log = Wal::open(scratch.0.join("wal"), wal::Options::default()).expect("the log");
+    assert_eq!(log.last_index(), None, "every record is dropped");
+    assert_eq!(log.purged().map(|id| id.index), Some(8));
+    drop(log);
+
+    let captured = Captured::default();
+    let mut config = writer(&scratch.0);
+    config.log = Log::to(captured.clone());
+    let node = Node::start(config).await.expect("a node again");
+    let opened = captured.event("store_opened");
+    assert_eq!(opened["checkpoint_lsn"], 8);
+    assert_eq!(opened["log_operations"], 0);
+    let router = node.router();
+    assert_eq!(state(&router).await, before);
+    assert_eq!(put(&router, 9, 1, &rows(9)).await, ("added".into(), 9));
+    node.stop().await;
+}
+
+/// A node checkpoints as it is written, every five operations here, and
+/// drops the log each checkpoint covers; a copy of its directories taken
+/// while it runs, as a crash leaves them, opens at the last checkpoint and
+/// replays only the log after it, to what the node serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoints_drop_the_log_and_a_crash_replays_only_what_follows() {
+    const EVERY: u64 = 5;
+    let scratch = TempDir::new("crash-checkpoint");
+    let mut config = writer(&scratch.0);
+    config.checkpoint_entries = EVERY;
+    config.checkpoint_every = Duration::ZERO;
+    let node = Node::start(config).await.expect("a node");
+    let router = node.router();
+    let mut last = 0;
+    for r in 0..23u32 {
+        last = if r % 6 == 5 {
+            remove(&router, r - 2, 2).await.1
+        } else {
+            put(&router, r % 17, u64::from(r) + 1, &rows(r)).await.1
+        };
+    }
+    // Nothing is due once the last checkpoint is fewer than EVERY behind,
+    // and none is in flight then, since each began EVERY after the last.
+    let started = Instant::now();
+    let checkpointed = loop {
+        let lsn = metric(&router, "hashtally_checkpoint_lsn").await;
+        let finished = metric(&router, "hashtally_checkpoints_total").await;
+        let purged = metric(&router, "hashtally_wal_purge_seconds_count").await;
+        if last - lsn < EVERY && finished == purged {
+            break lsn;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "checkpoints are slow"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert!(checkpointed >= EVERY);
+    if checkpointed == last {
+        // So that the copy has log after its checkpoint to replay.
+        last = put(&router, 30, 1, &rows(30)).await.1;
+    }
+    let crashed = scratch.0.join("crashed");
+    copy_dir(&scratch.0.join("store"), &crashed.join("store"));
+    copy_dir(&scratch.0.join("wal"), &crashed.join("wal"));
+    let before = state(&router).await;
+    node.stop().await;
+
+    let log = Wal::open(crashed.join("wal"), wal::Options::default()).expect("the log");
+    assert_eq!(
+        log.first_index(),
+        Some(checkpointed + 1),
+        "the covered log is dropped"
+    );
+    assert_eq!(log.last_index(), Some(last));
+    drop(log);
+    let captured = Captured::default();
+    let mut config = writer(&crashed);
+    config.log = Log::to(captured.clone());
+    let node = Node::start(config).await.expect("a node from the copy");
+    let opened = captured.event("store_opened");
+    assert_eq!(opened["checkpoint_lsn"], checkpointed);
+    assert_eq!(opened["log_operations"], last - checkpointed);
+    let router = node.router();
+    assert_eq!(state(&router).await, before);
+    assert_eq!(put(&router, 31, 1, &rows(31)).await.1, last + 1);
+    node.stop().await;
+}
+
+/// A store whose log does not go on from its checkpoint is not started: a
+/// log that was lost, and one that starts past the checkpoint.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_that_does_not_go_on_from_the_checkpoint_is_refused() {
+    let scratch = TempDir::new("log-gap");
+    let node = Node::start(writer(&scratch.0)).await.expect("a node");
+    let router = node.router();
+    for r in 0..6 {
+        put(&router, r, 1, &rows(r)).await;
+    }
+    node.stop().await;
+    let wal_dir = scratch.0.join("wal");
+
+    std::fs::remove_dir_all(&wal_dir).unwrap();
+    let refused = Node::start(writer(&scratch.0))
+        .await
+        .expect_err("a lost log");
+    assert!(
+        refused.contains("before the store's checkpoint at 6"),
+        "{refused}"
+    );
+
+    std::fs::remove_dir_all(&wal_dir).unwrap();
+    let purged = LogId {
+        term: 1,
+        node: 1,
+        index: 9,
+    };
+    Wal::seed(&wal_dir, purged).expect("a log that starts at 10");
+    let refused = Node::start(writer(&scratch.0)).await.expect_err("a gap");
+    assert!(
+        refused.contains("starts at position 10, and the store's checkpoint is at 6"),
+        "{refused}"
+    );
 }

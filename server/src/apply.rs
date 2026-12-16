@@ -28,11 +28,16 @@ use std::fmt;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use hashtally::{CatalogStore, StorageError, StoreMerge, StoreMerged, Upsert};
+use hashtally::{
+    CatalogStore, Checkpoint, Leftovers, Saved, StorageError, StoreMerge, StoreMerged, Upsert,
+    Written,
+};
 
+use crate::checkpoint;
 use crate::ops::{DecodeError, Kind, Operation, ROW_LEN};
 use crate::refs::{Entry, Recorded, Refs};
 use crate::source::Loaded;
+use crate::wal::LogId;
 
 /// What an operation did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +136,8 @@ pub(crate) struct Applier {
     current: Arc<ArcSwap<Loaded>>,
     /// The log position of the last operation applied; 0 before the first.
     applied: u64,
+    /// Its log id; `None` before the first.
+    position: Option<LogId>,
     /// The version of the catalog last published.
     version: u64,
     /// Where the rows of an upsert that did not arrive in order are sorted
@@ -141,10 +148,11 @@ pub(crate) struct Applier {
 }
 
 impl Applier {
-    /// Take over `store`, which stands at log position `applied`, and
-    /// publish it: the catalog served from then on is `store`'s. `refs`
-    /// holds what readers need of its references.
-    pub(crate) fn new(store: CatalogStore, refs: Refs, applied: u64) -> Self {
+    /// Take over `store`, which stands at log id `position` (`None` for
+    /// the start of the log), and publish it: the catalog served from then
+    /// on is `store`'s. `refs` holds what readers need of its references.
+    pub(crate) fn new(store: CatalogStore, refs: Refs, position: Option<LogId>) -> Self {
+        let applied = position.map_or(0, |p| p.index);
         let refs = Arc::new(refs);
         let first = Loaded::published(
             store.catalog().clone(),
@@ -158,6 +166,7 @@ impl Applier {
             refs,
             current: Arc::new(ArcSwap::from_pointee(first)),
             applied,
+            position,
             version: 1,
             scratch: Vec::new(),
             max_segments: 0,
@@ -174,18 +183,18 @@ impl Applier {
         self.applied
     }
 
-    /// Apply the operation of the log record at `index`, whose `tag` and
+    /// Apply the operation of the log record `id`, whose `tag` and
     /// `payload` are the record's.
     ///
     /// The change is in the store when this returns, and visible to searches
     /// at the next [`Applier::publish`].
     pub(crate) fn apply(
         &mut self,
-        index: u64,
+        id: LogId,
         tag: u8,
         payload: &[u8],
     ) -> Result<Status, ApplyError> {
-        let expected = self.applied + 1;
+        let (index, expected) = (id.index, self.applied + 1);
         if index != expected {
             return Err(ApplyError::Order {
                 expected,
@@ -198,7 +207,36 @@ impl Applier {
             Kind::Remove => self.remove(&op)?,
         };
         self.applied = index;
+        self.position = Some(id);
         Ok(status)
+    }
+
+    /// Freeze the store for a checkpoint at the position of the last
+    /// operation applied, which its manifest records: the first of the three
+    /// steps of a save, then [`Checkpoint::write`] on any thread and
+    /// [`Applier::finish`]. `None` before any operation was applied: the
+    /// store on disk is then at the start of the log already.
+    ///
+    /// Moves the write buffer into a segment first (see the `checkpoint`
+    /// module), and may leave a merge for [`Applier::take_merge`].
+    pub(crate) fn checkpoint(&mut self) -> Result<Option<(Checkpoint, LogId)>, StorageError> {
+        let Some(position) = self.position else {
+            return Ok(None);
+        };
+        self.store.set_metadata(checkpoint::encode(position));
+        Ok(Some((self.store.checkpoint()?, position)))
+    }
+
+    /// Make a written checkpoint the store on disk: a rename and a directory
+    /// sync. What it left (files no manifest names, segments it wrote to
+    /// files) is for another thread to clear.
+    pub(crate) fn finish(&mut self, written: Written) -> Result<(Saved, Leftovers), StorageError> {
+        self.store.finish_deferred(written)
+    }
+
+    /// The postings in the write buffer, which a freeze flushes first.
+    pub(crate) fn buffered(&self) -> usize {
+        self.store.catalog().buffered_postings()
     }
 
     fn upsert(&mut self, op: &Operation<'_>) -> Result<Status, ApplyError> {

@@ -121,6 +121,21 @@ pub(crate) struct WriteMetrics {
     pub(crate) merge_errors: AtomicU64,
     /// Batches that waited for a merge to catch up with the segments.
     pub(crate) held: AtomicU64,
+    /// Freezing the store for a checkpoint, on the apply thread: what a
+    /// write waits for it.
+    pub(crate) checkpoint_freeze: Histogram,
+    /// Writing a checkpoint's files, on the checkpoint thread.
+    pub(crate) checkpoint_write: Histogram,
+    /// Finishing a checkpoint (the manifest's rename and a directory sync),
+    /// on the apply thread: the other wait a write may have for it.
+    pub(crate) checkpoint_finish: Histogram,
+    /// Clearing what a checkpoint left and dropping the log it covers, on
+    /// the checkpoint thread.
+    pub(crate) purge: Histogram,
+    pub(crate) checkpoints: AtomicU64,
+    pub(crate) checkpoint_errors: AtomicU64,
+    /// The log position of the last checkpoint finished; 0 for none.
+    pub(crate) checkpoint_lsn: AtomicU64,
 }
 
 impl WriteMetrics {
@@ -203,6 +218,62 @@ impl WriteMetrics {
             let _ = writeln!(
                 out,
                 "# HELP {name} {help}\n# TYPE {name} counter\n{name} {n}"
+            );
+        }
+        self.render_checkpoints(out);
+    }
+
+    /// The checkpoints' part of [`WriteMetrics::render`].
+    fn render_checkpoints(&self, out: &mut String) {
+        let histograms = [
+            (
+                &self.checkpoint_freeze,
+                "hashtally_checkpoint_freeze_seconds",
+                "Freezing the store for a checkpoint, on the apply thread.",
+            ),
+            (
+                &self.checkpoint_write,
+                "hashtally_checkpoint_write_seconds",
+                "Writing a checkpoint's files, while writes go on.",
+            ),
+            (
+                &self.checkpoint_finish,
+                "hashtally_checkpoint_finish_seconds",
+                "Finishing a checkpoint, on the apply thread.",
+            ),
+            (
+                &self.purge,
+                "hashtally_wal_purge_seconds",
+                "Clearing what a checkpoint left and dropping the log it covers.",
+            ),
+        ];
+        for (histogram, name, help) in histograms {
+            histogram.render(out, name, help);
+        }
+        for (name, kind, help, value) in [
+            (
+                "hashtally_checkpoints_total",
+                "counter",
+                "Checkpoints of the store finished.",
+                &self.checkpoints,
+            ),
+            (
+                "hashtally_checkpoint_errors_total",
+                "counter",
+                "Checkpoints of the store that failed.",
+                &self.checkpoint_errors,
+            ),
+            (
+                "hashtally_checkpoint_lsn",
+                "gauge",
+                "The log position of the last checkpoint finished.",
+                &self.checkpoint_lsn,
+            ),
+        ] {
+            let n = value.load(Relaxed);
+            let _ = writeln!(
+                out,
+                "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {n}"
             );
         }
     }
