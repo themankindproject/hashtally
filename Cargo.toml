@@ -2,7 +2,7 @@
 name         = "hashtally"
 version      = "0.3.0"
 edition      = "2024"
-rust-version = "1.89"
+rust-version = "1.93"
 description  = "Exact in-memory inverted index for landmark audio fingerprints: sorted postings, a radix directory and a two-pass vote search"
 license      = "MIT"
 # Not on crates.io (deleted 2026-12-14): depend on it by git tag.

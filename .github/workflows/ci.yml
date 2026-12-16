@@ -125,9 +125,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
-      # The library's minimum: the examples' dev-dependency `audiofp` needs
-      # 1.93, so the tests and examples are checked on stable only.
+      - uses: dtolnay/rust-toolchain@1.93
+      # The library's minimum: the first release whose `_mm_prefetch` is a
+      # safe call (the AVX2 decoder's prefetch), and the one the examples'
+      # dev-dependency `audiofp` needs. Tests and examples run on stable.
       - run: cargo check --lib --all-features
       - run: cargo check --lib --no-default-features
 

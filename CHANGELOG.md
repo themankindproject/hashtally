@@ -6,6 +6,12 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- The minimum Rust version is 1.93 (was 1.89): the AVX2 decoder's
+  prefetch calls `_mm_prefetch`, a safe function from 1.93 on, so the
+  `simd` feature keeps its single `unsafe` block.
+
 ## [0.3.0] - 2026-12-14
 
 Not on crates.io: the crate was deleted from crates.io on 2026-12-14 and

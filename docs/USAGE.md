@@ -2061,8 +2061,7 @@ Segments are shared through `Arc` on targets with atomic pointers and
 is tested on 32-bit x86. `Catalog::from_segment` panics on a segment
 that holds the id `u32::MAX`, which no catalog assigns.
 
-**Minimum Rust version** 1.89 for the library. `examples/audiofp.rs`
-needs 1.93 (its dev-dependency `audiofp` does).
+**Minimum Rust version** 1.93, for the library and the examples.
 
 ---
 

@@ -2,7 +2,7 @@
 name         = "hashtally-server"
 version      = "0.1.0"
 edition      = "2024"
-rust-version = "1.89"
+rust-version = "1.93"
 description  = "A search node for hashtally catalogs over HTTP: binary queries, a bounded search pool, hot reloads"
 license      = "MIT"
 publish      = false
