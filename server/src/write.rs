@@ -295,7 +295,7 @@ mod pipeline {
     };
     use crate::apply::{Applier, Status};
     use crate::checkpoint::{CHEAP_FLUSH, QUIET, Schedule};
-    use crate::log::Log;
+    use crate::log::{Log, chain};
     use crate::metrics::Metrics;
     use crate::ops::Batch;
     use crate::priority;
@@ -472,8 +472,9 @@ mod pipeline {
                     }));
                 }
                 Err(e) => {
-                    fatal.set("append", &e.to_string());
-                    let _ = reply.send(Err(Failure::Log(e.to_string())));
+                    let error = chain(&e);
+                    fatal.set("append", &error);
+                    let _ = reply.send(Err(Failure::Log(error)));
                 }
             }
         }
@@ -610,7 +611,7 @@ mod pipeline {
             fatal.metrics.writes.merge_errors.fetch_add(1, Relaxed);
             fatal
                 .log
-                .error("merge_failed", &[("error", e.to_string().as_str().into())]);
+                .error("merge_failed", &[("error", chain(&e).as_str().into())]);
         }
     }
 
@@ -779,14 +780,11 @@ mod pipeline {
             self.schedule.failed(before, Instant::now());
             fatal.metrics.writes.checkpoint_errors.fetch_add(1, Relaxed);
             if matches!(e, StorageError::SyncFailed(_) | StorageError::Conflict) {
-                fatal.set("checkpoint", &e.to_string());
+                fatal.set("checkpoint", &chain(e));
             } else {
                 fatal.log.error(
                     "checkpoint_failed",
-                    &[
-                        ("lsn", lsn.into()),
-                        ("error", e.to_string().as_str().into()),
-                    ],
+                    &[("lsn", lsn.into()), ("error", chain(e).as_str().into())],
                 );
             }
         }
@@ -848,7 +846,7 @@ mod pipeline {
                     let _ = leftovers.clear();
                     // A purge that fails has stopped the log.
                     if let Err(e) = wal.purge(through) {
-                        fatal.set("purge", &e.to_string());
+                        fatal.set("purge", &chain(&e));
                     }
                     metrics.purge.observe(started.elapsed());
                 }
@@ -904,8 +902,9 @@ mod pipeline {
     ) -> Answer {
         let waited = Instant::now();
         let indexes = pending.wait().map_err(|e| {
-            fatal.set("sync", &e.to_string());
-            Failure::Log(e.to_string())
+            let error = chain(&e);
+            fatal.set("sync", &error);
+            Failure::Log(error)
         })?;
         let metrics = &fatal.metrics.writes;
         let applying = Instant::now();
@@ -930,8 +929,9 @@ mod pipeline {
                     outcomes.push(Outcome { status, lsn });
                 }
                 Err(e) => {
-                    fatal.set("apply", &e.to_string());
-                    failed = Some(Failure::Apply(e.to_string()));
+                    let error = chain(&e);
+                    fatal.set("apply", &error);
+                    failed = Some(Failure::Apply(error));
                     break;
                 }
             }

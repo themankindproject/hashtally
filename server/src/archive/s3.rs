@@ -37,6 +37,7 @@ pub use credentials::Credentials;
 
 use super::files::{TempFile, part_path};
 use super::{Archive, Error, ObjectInfo, Stored, check_key, check_prefix};
+use crate::log::chain;
 use http::{Client, ReqBody, client, read_small};
 use sigv4::{Canonical, Signer, UNSIGNED_PAYLOAD};
 
@@ -404,17 +405,6 @@ fn part_size(len: u64, asked: u64) -> u64 {
     asked
         .max(len.div_ceil(MAX_PARTS).next_multiple_of(MIB))
         .min(MAX_PART)
-}
-
-/// An error and the errors under it, on one line.
-fn chain(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        let _ = write!(text, ": {cause}");
-        source = cause.source();
-    }
-    text
 }
 
 impl Inner {

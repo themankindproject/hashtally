@@ -495,7 +495,7 @@ and `event`, then the fields of the event:
 |---|---|---|---|
 | `loaded` | info | a catalog is served: at start and at each reload | `version`, `generation` (null for a snapshot), `postings`, `references`, `keys` |
 | `ready` | info | readiness changes: at the end of the start, at a signal | `ready` |
-| `listening` | info | the listener is bound | `addr` (the address bound), `server_version` |
+| `listening` | info | the listener is bound | `addr` (the address bound), `server_version`, `open_files` (the limit on open files: the server raises its soft limit to the hard one at start, Linux only; every connection takes one) |
 | `draining` | info | a signal arrived | `drain_ms` |
 | `stopped` | info | the last search is answered | |
 | `slow_search` | warn | a search took `slow_search_ms` or longer, arrival to answer | `preset`, `rows`, `outcome` (as in `/metrics`), `status`, `request_us`, `search_us` (on its thread; 0 if it never ran), `candidates` |

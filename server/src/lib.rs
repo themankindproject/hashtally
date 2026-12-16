@@ -63,6 +63,7 @@ mod config;
 mod digests;
 mod http;
 pub mod import;
+mod limits;
 mod log;
 mod metrics;
 pub mod ops;
@@ -315,6 +316,7 @@ async fn serve(config: Config) -> Result<(), String> {
     let listen = config.listen;
     let drain = config.drain;
     let log = config.log.clone();
+    let open_files = limits::raise_open_files();
     let node = Node::start(config).await?;
     let listener = tokio::net::TcpListener::bind(listen)
         .await
@@ -332,6 +334,7 @@ async fn serve(config: Config) -> Result<(), String> {
         &[
             ("addr", bound.as_str().into()),
             ("server_version", env!("CARGO_PKG_VERSION").into()),
+            ("open_files", open_files.unwrap_or(u64::MAX).into()),
         ],
     );
     let app = node.app.clone();
