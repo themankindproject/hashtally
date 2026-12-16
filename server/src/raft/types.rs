@@ -7,6 +7,8 @@ use openraft::impls::{BasicNode, leader_id_adv};
 use openraft::type_config::alias::{EntryOf, LogIdOf, MembershipOf, VoteOf};
 use serde::{Deserialize, Serialize};
 
+use crate::apply::Status;
+
 /// The `kind` of the log record of a blank entry, the one a new leader
 /// appends: no payload. One of the tags [`crate::ops`] leaves to the
 /// replication layer.
@@ -91,6 +93,53 @@ impl fmt::Display for Operation {
     }
 }
 
+/// What applying an entry answers: for an operation, what it did, the status
+/// of the `{status, lsn}` a write is answered with (the `lsn` is the log
+/// position of the entry, which the answer of openraft's `client_write`
+/// carries as its `log_id`).
+///
+/// The answer is made when the entry is applied, on every node, from the store
+/// and not from anything the leader decided earlier: the version rule
+/// ([`crate::ops`]) is the store's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Applied {
+    /// A blank entry or a membership change: nothing was written to the
+    /// catalog.
+    NoOperation,
+    /// An upsert of a key that had no live reference.
+    Added,
+    /// An upsert that replaced the reference of an older version.
+    Replaced,
+    /// A removal: the key stands removed at the version.
+    Removed,
+    /// The key has the version or a later one: nothing changed.
+    Ignored,
+}
+
+impl Applied {
+    /// The word an answer carries: `added`, `replaced`, `removed` or
+    /// `ignored`; `None` for an entry that is no operation.
+    #[must_use]
+    pub fn word(self) -> Option<&'static str> {
+        match self {
+            Self::NoOperation => None,
+            Self::Added => Some("added"),
+            Self::Replaced => Some("replaced"),
+            Self::Removed => Some("removed"),
+            Self::Ignored => Some("ignored"),
+        }
+    }
+
+    pub(crate) fn of(status: Status) -> Self {
+        match status {
+            Status::Added => Self::Added,
+            Status::Replaced => Self::Replaced,
+            Status::Removed => Self::Removed,
+            Status::Ignored => Self::Ignored,
+        }
+    }
+}
+
 openraft::declare_raft_types!(
     /// The type configuration of the service's group.
     ///
@@ -98,7 +147,8 @@ openraft::declare_raft_types!(
     /// that a membership change carries where to reach the node it adds, and a
     /// log written now still reads when the transport needs addresses. The
     /// entry payload is an [`Operation`]. What applying an entry answers is
-    /// the state machine's to decide: until it does, the answer is `()`.
+    /// an [`Applied`]; it is not on disk, so it may change with the state
+    /// machine.
     ///
     /// The leader id is openraft's advanced one (a term and a node id: several
     /// candidates may lead in one term, and the total order on the pair keeps
@@ -107,7 +157,7 @@ openraft::declare_raft_types!(
     /// default.
     pub TypeConfig:
         D = Operation,
-        R = (),
+        R = Applied,
         NodeId = u64,
         Node = BasicNode,
         Term = u64,

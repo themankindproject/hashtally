@@ -1,12 +1,14 @@
-//! Raft over the write-ahead log: openraft's type configuration and its log
-//! store.
+//! Raft over the write-ahead log: openraft's type configuration, its log store
+//! and its state machine.
 //!
 //! Replication is openraft, pinned exactly (`=0.10.2`), with the service's own
-//! [`wal`](crate::wal) as its log. This module is the log half of that: the
-//! [`TypeConfig`] every openraft type is instantiated with, and [`LogStore`],
+//! [`wal`](crate::wal) as its log. This module holds the storage half of that:
+//! the [`TypeConfig`] every openraft type is instantiated with; [`LogStore`],
 //! which implements openraft's `RaftLogStorage` (and, in [`LogReader`], its
-//! `RaftLogReader`) on a [`Wal`](crate::wal::Wal). The state machine, the
-//! peer transport and the node that runs them are not here.
+//! `RaftLogReader`) on a [`Wal`](crate::wal::Wal); and [`StateMachine`], its
+//! `RaftStateMachine` over the catalog store, whose snapshots are the store's
+//! checkpoints (see the `machine` module's documentation, below). The peer
+//! transport and the node that runs them are not here.
 //!
 //! # What is kept where
 //!
@@ -93,15 +95,42 @@
 //! for a group restored from the archive, a vote in a term above every earlier
 //! one (without it openraft panics in replication).
 //!
+//! # The state machine
+//!
+//! [`StateMachine`] applies the entries openraft commits to a
+//! [`CatalogStore`](hashtally::CatalogStore) with the apply path a node that
+//! leads its own log runs, and answers the request that wrote an entry from
+//! the apply: the entry's response is an [`Applied`], what the operation did.
+//! openraft's first entry (the membership a group is started with) is at log
+//! index 0, where the log of a single node starts at 1, and blank entries and
+//! membership changes only move the applied position on.
+//!
+//! Its snapshots are the store's checkpoints: built on request from a freeze of
+//! the catalog, written by a thread of its own while entries go on being
+//! applied, and then **pinned** by hard links, so that what a peer copies out
+//! of band stays as it was whatever the store does next (see [`Pinned`]). A
+//! snapshot a peer sent is installed by checking it, linking it into a new
+//! generation of the store and swapping that in, which takes as long as the
+//! checks and the row count: no byte of the checkpoint goes through openraft.
+//!
 //! Unix only, like the WAL.
 
+#[cfg(test)]
+mod cluster;
 mod log;
+mod machine;
+#[cfg(test)]
+mod machine_tests;
+mod pins;
 #[cfg(test)]
 mod tests;
 mod types;
 mod vote;
 
 pub use log::{LogReader, LogStore};
+pub use machine::{Seeded, Snapshot, SnapshotBuilder, StateMachine};
+pub use pins::{Pinned, SnapshotMeta, StoredMembership};
 pub use types::{
-    BLANK, Entry, LogId, MEMBERSHIP, Membership, Operation, TypeConfig, Vote, is_operation_tag,
+    Applied, BLANK, Entry, LogId, MEMBERSHIP, Membership, Operation, TypeConfig, Vote,
+    is_operation_tag,
 };

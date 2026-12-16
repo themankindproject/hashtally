@@ -24,10 +24,10 @@ fn assert_empty<T: std::fmt::Debug>(items: impl AsRef<[T]>) {
 }
 
 /// A directory removed at the end of the test.
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "hashtally-server-raft-{name}-{}-{}",
@@ -38,7 +38,7 @@ impl TempDir {
         Self(dir)
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }

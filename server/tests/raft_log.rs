@@ -4,8 +4,8 @@
 //! The suite checks a log store and a state machine together, so it needs a
 //! state machine. The one here keeps what the suite looks at (the last applied
 //! log id, the membership, a snapshot) in memory and applies nothing else: the
-//! service's state machine is a separate piece of work, and the log store is
-//! what is under test.
+//! log store is what is under test. The service's own state machine runs the
+//! same suite, with the log store, in the crate's unit tests (`raft::machine_tests`).
 //!
 //! It runs three times: with the WAL's own settings, and with segments and
 //! batches of a few records, so that every roll, every purge that removes
@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
-use hashtally_server::raft::{LogId, LogStore, TypeConfig};
+use hashtally_server::raft::{Applied, LogId, LogStore, TypeConfig};
 use hashtally_server::wal::Options;
 use openraft::StorageError;
 use openraft::entry::RaftEntry;
@@ -120,7 +120,7 @@ impl RaftStateMachine<TypeConfig> for MemoryStateMachine {
                 }
             }
             if let Some(responder) = responder {
-                responder.send(());
+                responder.send(Applied::NoOperation);
             }
         }
         Ok(())

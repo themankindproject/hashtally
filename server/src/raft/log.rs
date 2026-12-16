@@ -334,7 +334,7 @@ fn bounds(range: &impl RangeBounds<u64>) -> Range<u64> {
     start..end
 }
 
-fn to_wal(id: LogId) -> wal::LogId {
+pub(super) fn to_wal(id: LogId) -> wal::LogId {
     wal::LogId {
         term: id.leader_id.term,
         node: id.leader_id.node_id,
@@ -342,7 +342,7 @@ fn to_wal(id: LogId) -> wal::LogId {
     }
 }
 
-fn from_wal(id: wal::LogId) -> LogId {
+pub(super) fn from_wal(id: wal::LogId) -> LogId {
     LogId::new(
         LeaderId {
             term: id.term,

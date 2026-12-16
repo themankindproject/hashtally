@@ -913,9 +913,10 @@ Costs worth knowing:
 `RaftLogReader`) on that log, and the type configuration every openraft type is
 instantiated with. openraft is pinned exactly, `=0.10.2`, without its default
 features (those add `clap`); it adds 38 packages to the lock file. The state
-machine, the peer transport and the node that runs them are not built yet, and
-the running server does not use the store: a node that takes writes still logs
-every operation as term 1 of node 1, as before.
+machine is [below](#the-raft-state-machine); the peer transport and the node that
+runs them are not built yet, and the running server does not use the store or
+the state machine: a node that takes writes still logs every operation as term 1
+of node 1, as before.
 
 The store keeps everything in the log's directory:
 
@@ -950,7 +951,8 @@ Reads, the vote, `truncate_after` and `purge` run on the blocking pool.
 
 **Tests.** `cargo test --test raft_log` runs openraft's own log-storage suite
 (`openraft::testing::log::Suite`, 46 cases, with a state machine that keeps
-only what the suite looks at) three times: with the log's own settings, with
+only what the suite looks at; the service's own state machine runs it too, with
+the log store, in `raft::machine_tests`) three times: with the log's own settings, with
 segments of 200 bytes and batches of 80 (so that every roll, every purge that
 removes files and every truncation across files happens), and with a segment
 that holds one record. The unit tests (`cargo test --lib raft`) hold what the
@@ -980,6 +982,151 @@ is the wake-up from an idle core, and moves between those values from run to
 run. Reads, from the page cache: one entry 10.4 µs through the store against
 5.5 µs from the log (the hop to the blocking pool and the entry's decode), 31
 entries (1 MiB) 131 µs against 115 µs.
+
+### The raft state machine
+
+`hashtally_server::raft::StateMachine` is openraft's `RaftStateMachine` over the
+catalog store, and its snapshots are the store's checkpoints. It is the other
+mode of the apply path, not a change to it: a node that leads its own log runs
+exactly what it ran, and a node of a group runs the same `Applier` on the
+entries openraft commits.
+
+**Applying.** openraft hands `apply` the entries of one or more commits, already
+read; the state machine passes them to a thread of its own (priority of the
+write path's apply thread), which owns the store, and returns when they are
+applied. The thread works in groups of at most 64 entries: apply each, publish
+the catalog once, then answer each entry's responder.
+
+| entry | what it does | what the request that wrote it is answered |
+|---|---|---|
+| an operation (tag 1 or 2) | decoded as the log's records are, applied by version: an upsert or a removal | `Applied`: `Added`, `Replaced`, `Removed` or `Ignored`, the status of a single node's write, with the entry's log id as the `lsn` |
+| a blank entry | the position moves on | `NoOperation` |
+| a membership change | the position moves on, and the membership as of it is remembered | `NoOperation` |
+
+The answer is sent only after the catalog is published, so a search that starts
+after a write was answered sees it, as on a single node. An entry no request
+waits for, which is every entry on a follower, has no responder. Merges that
+are too large to run between two entries go to a merge thread and the apply
+thread holds entries back when there are too many segments, as on a single node.
+openraft's first entry (the membership a group starts with) is at index 0, where a
+single node's log starts at 1, so the `Applier` counts from 0 in this mode.
+**An entry that cannot be applied** (a payload that does not decode, a store
+error, a position that is not the next) stops the state machine for good: it and
+every call after it return the error, which stops openraft, and the node reports
+itself not ready. A node that skipped an entry would differ from the others, and
+the check is the one that makes a log that lost an entry loud. The leader must
+refuse a payload that does not decode before it appends it, since every node
+would stop on it.
+
+**Transient.** What was applied since the last checkpoint is in memory only; the
+log holds it and is replayed after a restart. `applied_state` reports the position
+and membership of the store's last checkpoint (both are in its manifest's metadata:
+format 2 of the checkpoint metadata, which a node of its own log refuses to open),
+and openraft applies the log from
+there as the group tells it what is committed.
+
+**A snapshot is a checkpoint.** openraft builds one when its policy says
+(`SnapshotPolicy::LogsSinceLast`), when the node asks (`trigger().snapshot()`, for
+a timer), and when a peer needs one. The builder makes the library's checkpoint
+in three steps, the same ones a single node's checkpoint takes: a **freeze** on
+the apply thread between two entries (the catalog and keys as of the last entry
+applied, with that log id and the membership in the manifest), a **write** on a
+thread of its own (lowest priority) while entries go on being applied, and a
+**finish** on the apply thread, the rename of the manifest. A freeze begins when
+the write buffer is small or no write has come for a second, or at once when a
+peer is waiting. Then the checkpoint thread **pins** it: it hard-links the
+store's files into `pins/<index>-<n>/`, the manifest last, and removes from the
+store's directory the files the checkpoint made unneeded. The pin is the
+snapshot's data (an `Arc<Pinned>`): a directory that stays as it is whatever the
+store merges and saves next, for as long as a handle does, and the newest one is
+what `get_current_snapshot` returns. One checkpoint is in flight at a time and a
+request that comes during one gets its pin. A stop makes a last checkpoint, so the
+next start has nothing to replay (a crash does not, and the log is replayed).
+The log up to the snapshot is purged by openraft (`max_in_snapshot_log_to_keep`,
+`purge_batch_size`); a node that keeps the log longer for the archive sets the
+policy to purge nothing and purges itself.
+
+**Out of band, and a small install.** The pin is what a peer copies (`replica::sync`
+from the pin's directory into `StateMachine::receive_dir()` on the receiver's file
+system: file by file, verified, resumable) while the sender goes on writing; openraft
+is then given the copy (`Pinned::received`) and installs it:
+
+1. its manifest must say what openraft says (log id and membership) and
+   `verify::dir` must find it clean, or the snapshot is refused and the node is as
+   it was;
+2. its files are hard-linked into a new generation of the store directory
+   (`live-<n>`), which is opened and its rows counted;
+3. `LIVE` is replaced to name it (a crash before leaves the old store, a crash after
+   the new one), and the apply thread swaps it in, publishes it, and the checkpoint
+   thread removes the old directory.
+
+Searches go on on the old catalog until the swap and finish on it after; no byte of
+a checkpoint goes through openraft, whose snapshot data is a path. An install waits
+for a checkpoint in flight. A node can also start from a copied checkpoint:
+`StateMachine::seed(dir, checkpoint)` makes its directory and `LogStore::seed` its log.
+
+```text
+<dir>/LIVE            the number n of the store directory in use, replaced atomically
+<dir>/live-<n>/       the store: a catalog directory, the one the apply thread writes
+<dir>/pins/<i>-<m>/   pinned checkpoints, and copies received before they are installed
+```
+
+`pins` must be on the file system of the store, for hard links: a link the file
+system refuses is an error, and nothing is copied instead. A start keeps the newest
+whole pin and removes the others, and any `live-*` the `LIVE` file does not name.
+
+**Seen from outside.** Events: `state_machine_opened` (`lsn`, `generation`,
+`count_ms`), `checkpoint` (as a single node's), `pinned` (`lsn`, `pin_us`),
+`snapshot_installed` (`verify_ms`, `link_ms`, `count_ms`, `total_ms`),
+`snapshot_swapped` (`swap_us`), `merge`, and `checkpoint_failed`,
+`write_failed`, `pin_failed` and `merge_failed` as errors. The state machine counts
+what it does in the write path's metrics (operations by status, apply, merges,
+checkpoint writes); a node that runs it serves them.
+
+**Tests.** `cargo test --lib raft::machine_tests` holds them:
+
+- three nodes in one process (a router in place of the network, `Link`) fed 600
+  random operations by four concurrent clients (a pool of 40 keys, versions that
+  are new, a little old and sometimes the same, one removal in eight, 1 to 40
+  rows from an alphabet small enough that searches find several references), with
+  a snapshot every 60 entries. They end with the same keys, versions, liveness,
+  per-reference digests and results of 24 searches, read from the catalog of
+  each node's apply path and from what it published to readers; the answers the
+  clients were given are the ones a single apply of the leader's log gives, and
+  so is the final state. The seed is printed (`HASHTALLY_SEED` repeats a run);
+- a follower cut off while the others write past what they keep of the log is
+  sent a checkpoint (copied out of band) and installs it; restarts (a stop, a
+  crash, the leader) take up from the last checkpoint and the log; a learner that
+  starts from a seeded checkpoint is brought up from the log alone;
+- the state machine alone: the answers, the position and membership, a
+  failure that stops it for good, a pin that stays as it was while the store
+  moves on and is removed with its last handle, an install (and a restart after
+  it), a snapshot that does not say what its manifest says or is damaged, seeding,
+  a stop's last checkpoint, merges off the apply thread;
+- openraft's suite (`Suite::test_all`, 46 cases) three times, over the log store
+  and this state machine, which is built to let entries skip positions in this
+  one test (the suite applies entries from wherever it likes, as no group does).
+
+**Cost.** `cargo test --release --lib raft::machine_tests::costs -- --ignored
+--nocapture` (`HASHTALLY_BENCH_DIR` names a directory; tmpfs here) applies the same
+entries to the `Applier` as a single node's batch does it (apply each, publish once
+in 64, merges run inline) and to the state machine, taking turns, median of 5
+rounds (`HASHTALLY_BENCH_ROUNDS`; 7 by default):
+
+| entries | `Applier` | state machine, 64 entries a call | state machine, 1 a call |
+|---|---|---|---|
+| 20,000 of 40 rows, default buffers (a few buffered per entry) | 0.8 µs | 1.6 µs | 19.7 µs |
+| 20,000 of 40 rows, tiny buffers (a merge every few entries) | 20.7 µs | 23.5 µs | 39.9 µs |
+| 600 of 4,150 rows, default buffers | 336 µs | 264 µs | 268 µs |
+
+The overhead is the hop to the apply thread and back (about 20 µs a call, two
+wake-ups) and under a microsecond an entry; at real sizes it is not seen, and the
+state machine is faster because merges run beside the apply instead of in it. A
+snapshot of 2,000 references of 4,150 rows (54 MiB): the first checkpoint, written
+and pinned, 140 to 180 ms; the next, after one more entry, 0.4 to 4 ms (only what
+changed is written, the rest is linked); the out-of-band copy 120 to 150 ms; the
+install 230 to 290 ms: 80 ms to verify, 0.1 ms to link, about 100 ms to open and
+106 ms to count the rows, on one thread (about 12 ns a posting here, 8.3 million).
 
 ### Write-path metrics
 
