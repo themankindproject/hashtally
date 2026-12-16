@@ -8,6 +8,30 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- With the `simd` feature on a CPU with AVX2, the totals pass and the
+  directory lookups of a search are faster, and so are strict searches,
+  which are all totals pass. The totals pass decodes the references of the
+  runs that vote once each (nearly all of them) into a buffer of 512 and
+  counts the buffer in a loop of its own, four counters an iteration, where
+  counting straight from a vector block's lanes reloaded the counters'
+  address and length from the stack for every reference (14.0 instructions
+  a posting down to 9.4). The runs ahead are asked for with prefetch
+  instructions, the first four lines of the run six places on, in place of a
+  burst of loads of every line of sixteen runs, the lookups ask for the
+  directory slots of the hash 32 places on the same way (two slots each, for
+  a slot may straddle a line), and so does the histogram pass's search for a
+  survivor in each run. Candidates are identical, on one thread and
+  on any number, packed or gap-coded; the pass without `simd`, or on a CPU
+  without AVX2, is the code it was. On the real catalog (499 million
+  postings, 120,329 references, 104 real clips; strict is `vote_floor(rows,
+  16, 0.02)` and a fanout of 64; a laptop core, the builds run alternately,
+  the median of the pairs) a strict search of the clips took 0.79 of the
+  time (129.2 to 101.8 ms summed), 0.82 on four threads, 0.88 on the same
+  catalog grown twice, 0.95 with references coded as gaps; a loose search
+  0.92, 0.96 on the grown catalog and with gaps. Memory is as it
+  was: the buffer is 2 KB of a search thread's stack and nothing on the heap
+  (`Scratch::heap_bytes` is unchanged). Measurements and what was tried and
+  left out are in docs/PERFORMANCE.md.
 - The minimum Rust version is 1.93 (was 1.89): the AVX2 decoder's
   prefetch calls `_mm_prefetch`, a safe function from 1.93 on, so the
   `simd` feature keeps its single `unsafe` block.

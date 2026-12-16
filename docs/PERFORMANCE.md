@@ -42,8 +42,14 @@ arithmetic. The passes are arranged for that. A hash resolves in one
 directory read whose address depends only on the hash. Each pass loads its
 next batch of lines (32 directory slots, every line of 16 runs, 32 vote
 groups; half that costs 13 % of search time, double gains nothing more)
-before working on the current batch. The totals pass decodes each run as a
-bit stream, answers the fanout test from a ring of the last 64 references
+before working on the current batch; with `simd` the first two are prefetch
+instructions: the lookups ask for the two slots of the hash 32 places on as
+each hash resolves, and the totals pass asks for the first four lines of the
+run six places on as each run is counted, so the requests are a steady
+stream that holds nothing up, where a batch of loads held the instructions
+behind it until the lines arrived. The totals pass decodes each run as a
+bit stream (with `simd`, into a buffer of 512 references that a loop of its
+own counts), answers the fanout test from a ring of the last 64 references
 instead of a second read, and uses plain adds whenever no counter can
 overflow; a run where no reference has as many postings as the fanout (every
 run but 2 % of postings on the real catalog) skips the fanout test in both
@@ -160,7 +166,7 @@ candidates.
 
 | change | design and measured effect |
 |---|---|
-| Every line of a run | The totals pass loads every line of the next 16 runs ahead of time (and the line past a run shorter than two lines), not just each run's first and last entry: a fifth off the p95 and a ninth off the summed latency on the real clips |
+| Every line of a run | The totals pass loads every line of the next 16 runs ahead of time (and the line past a run shorter than two lines), not just each run's first and last entry: a fifth off the p95 and a ninth off the summed latency on the real clips. This is the pass of the default build and of the scalar decoder; with `simd` the pass prefetches instead (below) |
 | Vector instructions (`simd`) | On x86-64 the totals pass, the search for a survivor's group in a short run and the load check of every run decode eight values at a time with AVX2 (widths up to 25 bits) when the CPU has it; table below |
 | Parallel loads | A large segment's runs are checked on every core and `map_from` checksums the packed arrays on a core of its own: little on two hardware threads of one core, more cores were not measured |
 | Scanning only the counters a search wrote | A search records the blocks its totals pass writes (about four instructions per posting) and the survivor scan reads only those, when the postings are fewer than the blocks. A 30-row query on 2,000,000 references: 276,462,986 to 21,270,841 instructions per 120 searches (13 times fewer), no longer growing with the catalog from 65,536 references up; an 800-row query −5 % at 1,048,576 references and −29 % at 2,000,000, within 0.2 % of before below that |
@@ -168,6 +174,10 @@ candidates.
 | One search on several threads | `SearchOptions::threads` gives each thread a share of the runs with about equal postings, and counters of its own; the calling thread adds the marked blocks and runs the rest as on one thread. It applies from 2,097,152 postings on (from 262,144, searches of 0.5 to 2 ms got 20 to 46 % slower). On the real catalog on the laptop, clips of 5 ms and more (12 or 13 of 104) got 21, 35 and 37 % faster with 2, 4 and 8 threads, those of 2 to 5 ms 1, 4 and 3 %, shorter ones none; all 104 clips summed −10 %, −18 % and −18 % |
 | A best-bin pass where every reference survives | The best-bin pass is compiled a second time without its look at the survivor bits, for a search in which every reference of the catalog survived the totals pass (the longest loose clips, which leave the totals pass out), and it copies the times of a run in decoded blocks of eight instead of one value at a time. The pass is bound by instructions, not by its counters: on the longest real clip (36,135 rows, 5.26 M votes) it ran 58 instructions per vote, 7.8 of them the survivor test and 5.6 the copy of the times, and now runs 42; the search went from 321.6 M to 238.5 M instructions. Loose (16 and 16), one thread, best of five summed over the 104 clips, two alternating rounds on the laptop: 478 to 417–423 ms, the 25 longest clips 361–362 to 304–309 ms (−15 %), the other 79 −2 %; strict unchanged |
 | Prefetching the best-bin counters | Where the AVX2 decoder runs, the best-bin pass asks for a vote's counter with `_mm_prefetch` and counts the vote 32 votes later (`BIN_AHEAD`), so the line arrives while the votes in between are decoded. It runs 10 more instructions per vote and pays off where the counters miss the cache: within noise on the laptop at 0.5 B postings, but on an AWS `m8id.2xlarge` (table below) a further −10 % at 0.5 B and −21 % at 2 B, where the counters of a long clip are four times as many. 8 votes ahead was 8 % slower than 16 or 32, and 64 slowed the short clips by a tenth |
+| Counting from a decoded buffer | With `simd` the totals pass decodes the references of the runs that vote once each (a weight of one: nearly every run) into one buffer of 512 and counts the buffer in a function of its own, `count_ones`: four counters an iteration, a byte that wraps carrying into the high part. Counted straight from a vector block's lanes, the counters' address and length were reloaded from the stack for every reference (14.0 instructions a posting, with a bounds check and a carry test each); over a slice they stay in registers and the loop is `inc byte [counter]; je` (9.4 instructions a posting in all, 5.4 of them the count, for the 84.1 M postings of the 104 clips; callgrind, totals pass 1,176.8 M to 791.6 M instructions, −33 %). The decode writes whole blocks into the buffer with nothing between them but the kernel (`Blocks::fill`), and the buffer carries over from run to run, so the count loop runs for a buffer and not for a run: the exit of a loop over a run, whose length varies (140 postings on average here), mispredicts about once a run, the exit of a loop over a buffer once in several. A run of another weight is counted on its own by `count_stretch`, after what the buffer holds: the order of the adds does not matter. The buffer is 2 KB of stack for the pass and nothing on the heap: `Scratch::heap_bytes` is as it was |
+| Prefetch instructions for the runs ahead | Where the AVX2 decoder runs, the totals pass asks for the first four lines (`AHEAD_LINES`) of the run six places on (`AHEAD_RUNS`) with `_mm_prefetch` as each run is counted, in place of loading every line of the next 16 runs in one burst, whose loads held up retirement until the lines arrived. Four lines are about a run on the real catalog (140 postings of 17 bits, 300 bytes) and the rest of a longer run streams in behind the decode. The pass without any prefetch was 33–35 % slower. Two to twelve runs ahead were within noise of six (paired ratios 0.97 to 1.02), two lines or eight a run instead of four 8 % slower (1.09 and 1.08); a first version that kept a budget of 512 postings ahead, up to eight lines a run, was a little behind the fixed count, with more instructions in the loop that issues the prefetches |
+| Prefetching the directory slots | The lookups ask for the slots of the hash 32 places on (`LOOKUP_AHEAD`) as each hash resolves, with a prefetch instruction where the decoder has one, rather than loading each batch of 32 slots while the one before it resolves. A slot is 12 bytes, so one in eight straddles a line, and a probe that misses its home slot goes on to the next: both slots are asked for, which was worth 7–10 % of the lookups. The lookups of the 104 clips (best of six, one thread, at the TSC rate): loads in batches 12.9 ms, prefetches in the same batches of two slots 11.6 ms, prefetched 32 ahead 9.6 ms; 8 ahead was 6 % slower than 16 to 48, which were within noise. 4.4 ms of the lookups' time is the instructions (the same lookups with the directory cached), the rest the misses. The scalar decoder keeps the batches of loads |
+| Prefetching the runs of the histogram pass | The pass that finds each survivor's groups visits every run of the search, and with a few survivors (0.7 a clip on average for the strict clips here) that is one binary search per run: a chain of dependent loads into runs that the clip read in the totals pass but not all of which the L2 still holds. Where the decoder can prefetch, it asks for the first four lines of the run six places on as each run is searched, as the totals pass does. The pass over the 104 clips took 10.8 ms and takes 7.5 (best of three, one thread, `rdtsc` at the TSC rate, on a loaded machine); the strict search 0.97 of the time (paired median of 16) and the loose one, whose survivors are many, gained more |
 
 The first three together, on an AWS `m7i-flex.large`, generic x86-64 build,
 the real catalog and its 104 clips, three alternating rounds:
@@ -195,6 +205,56 @@ clips, three rounds in rotated order, candidates identical throughout:
 
 The prefetch columns were measured 16 votes ahead; 32 summed 1,271–1,274 ms
 at 2 B and was equal to 16 at 0.5 B.
+
+The last four together, on the laptop (i5-1135G7, one thread pinned to one
+core, nothing else running, the two builds alternating and the ratio the
+median of the pairs), the real catalog (0.5 B postings, 120,329 references)
+and the same grown twice (1.0 B postings, 240,658 references), the 104
+clips, candidates identical in every run (strict: floor
+`vote_floor(rows, 16, 0.02)`, fanout 64; loose: 16 total, 16 best). Best of
+the rounds, summed over the clips, in milliseconds, and the ratio of after
+to before:
+
+| search, one thread | before | after | median ratio |
+|---|---|---|---|
+| 0.5 B strict | 129.2 | 101.8 | 0.79 (14 pairs, all 0.73–0.82) |
+| 0.5 B loose | 381.1 | 350.9 | 0.92 (10 pairs, 0.88–0.96) |
+| 1.0 B strict | 230.2 | 201.3 | 0.88 (10 pairs, 0.87–0.89) |
+| 1.0 B loose | 687.9 | 650.0 | 0.96 (6 pairs, 0.94–1.18) |
+| 0.5 B strict, references coded as gaps | 160.8 | 152.4 | 0.95 (8 pairs) |
+| 0.5 B loose, references coded as gaps | 436.3 | 418.6 | 0.96 (6 pairs) |
+| 0.5 B strict, four threads (`SearchOptions::threads`) | 116.7 | 92.6 | 0.82 (10 pairs) |
+| 0.5 B loose, four threads | 339.7 | 306.1 | 0.93 (6 pairs) |
+| 0.5 B strict, no `simd` (the scalar decoder) | 186.5 | 191.1 | 1.01 (10 pairs, 0.87–1.11) |
+| 0.5 B loose, no `simd` | 540.3 | 543.5 | 1.00 (8 pairs) |
+
+The scalar decoder is the code it was (identical instruction counts in
+callgrind). The loose search shares the totals pass and the search for
+groups and gains from them where its time is in those; where the best-bin
+pass is the time it does not change. The laptop's clock moves between 2.4
+and 4.15 GHz within seconds, so the builds were run in alternation and the
+ratios are those of the pairs; an estimate in cycles (milliseconds times a
+clock measured around each round) disagreed with the milliseconds by 7 to
+10 % in several pairs, even on the same code, and was not used.
+
+Instructions (callgrind, one strict pass over the 104 clips, 84.1 M
+postings): 2,714.6 M to 2,290.2 M (−15.6 %); the totals pass 1,176.8 M to
+791.6 M, 14.0 to 9.4 a posting. Data-cache read misses fell from 70.5 M to
+15.8 M and write misses rose from 7.9 M to 59.3 M: the count is a
+read-modify-write of one counter byte now, which the cache simulator books
+as a write miss; the two together are the same, a miss for each posting.
+
+Where a strict search's time goes, from a build of the change with every run
+replaced by one of 256 cached runs and parts of the pass taken out in turn
+(timing only; the answers are wrong; cycles are estimated from the clock, so
+read the shares, not the totals): of 333 Mcyc, the count 155 (47 %, 1.8
+cycles a posting: a counter line is read and written for each posting, and
+the 120 KB of counters are larger than the 48 KB L1), the decode 63 (19 %),
+issuing the prefetches 26 (8 %; fewer since), visiting the runs 11, and
+everything outside the totals pass (lookups, survivors, bookkeeping) 78
+(23 %). The same build with the real runs took 373, 12 % more than with
+cached ones, which is what is left of the memory stalls. It is the count loop
+and the cache traffic of its counters that remain, not the decode.
 
 ## A sparser directory for small segments
 
@@ -377,6 +437,11 @@ its own section below.
 | A bucketed histogram for the totals pass (scatter postings by the high bits of the reference, count each bucket in L1) | 62 % more instructions per search on the real clips, which are bound by instruction throughput (three per cycle), not by the counter array |
 | Staging counting postings in a buffer per 8,192 references, to keep the counters in L1 with right answers | 2.3 times slower: a run's references ascend, so consecutive postings wait on one buffer's length. Folding every reference into 4,096 counters (wrong answers, timing only) took a third off the totals pass with `simd`, so the counter array is that much of it |
 | Loading runs 32 or 64 ahead instead of 16 | Within noise |
+| A branch-free binary search (`partition_point` with a select a step) for a survivor in a run | Within noise (paired ratio 1.01 over 16 pairs): the steps are a chain of loads either way, and the branchy search's speculation already overlaps the next run's |
+| Prefetching the counters of the buffered references (L2 to L1) a few references ahead of the count | Slower in a counting micro-benchmark: an instruction more a posting for lines the out-of-order window already has in flight |
+| A buffer of 256 or 1,024 references instead of 512 | Within noise (paired ratios 1.00 and 1.01) |
+| Counters of 16 bits, or a read-modify-write of a word, in the counting micro-benchmark | No faster than bytes: the loop is bound by the counter lines moving between the L2 and the L1, not by its instructions |
+| A coarse counter per group of references, to skip the postings of groups no survivor can come from, and a bound on the longest lists (T-occurrence, MaxScore) | Judged from the shape of the real runs, not built: they are close to uniform over the references, so at a vote floor of 16 nearly every group and every reference stays a possible survivor |
 | Loading the line past a run whatever its length | 8 % faster on runs of 17 postings, 2.5 % slower on runs of 136; hence the two-line limit |
 | Reading up to 64 entries of a run in blocks to find a survivor, or halving a longer run to 32 first | A sixth to a half more of that pass than halving alone; only ranges of 24 entries or fewer are read in blocks |
 | Masking the counter index (`totals[r & (n - 1)]`) to drop the totals pass's bounds check | The check is 4 instructions per posting and a quarter of a search, but LLVM keeps it in a standalone build of the loop and removing it takes `unsafe` |
