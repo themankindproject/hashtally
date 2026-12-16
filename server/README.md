@@ -45,6 +45,7 @@ target/release/hashtally-server --store /data/catalog --wal /data/wal
 | `--allow-keyless` | off | serve references that have no key, with `"key": null` |
 | `--checkpoint-ms` | 300000 | with `--store`: checkpoint this long after the last checkpoint began |
 | `--checkpoint-entries` | 30000 | with `--store`: checkpoint after this many operations |
+| `--wal-segment-bytes` | 67108864 | with `--store`: close a log segment once the next batch would pass this; the log drops whole segments, so small ones are for tests |
 
 ## Configuration file
 
@@ -995,6 +996,95 @@ and p99 28.9 ms (the disk's, here; the spike's calm laptop measured 1.0 and
 33 KiB append (a plain write is 20 us), 36 us until the caller is woken, 0.49
 ms for a MiB (the plain write 0.41 ms; the difference is the checksum at
 about 12 GB/s).
+
+## Crash loops
+
+`tests/crash/` is the standing crash test of the write path (specification,
+"Phases and gates"): the real server binary, killed again and again and cut
+off from power, must lose no write it answered, and must hold what a model of
+its writes says. A log that answers before its sync must fail it.
+
+```bash
+cargo test --test crash                      # a few rounds of each: part of cargo test
+cargo test --release --test crash -- --ignored --nocapture kill_loop power_cut_loop mutant
+```
+
+- **A round.** The node starts over a store and a log kept from round to
+  round, and is checked before it takes a write (below). Four writers send it
+  upserts at new, equal and old versions, removals and batches from a seeded
+  stream, each on keys of its own and one request at a time, and write down
+  every answer: its status must be the one the version rule gives, its log
+  positions must be consecutive and new. Then SIGKILL: after a random time, or
+  from the shim (below) at the n-th sync, rename or unlink of a file, which
+  lands kills inside a checkpoint or a log purge, where a timer almost never
+  does; a few rounds are killed while the node opens its store. The flags make
+  the node checkpoint every 3 to 80 operations, flush its write buffer every
+  few references, merge on its own thread and roll its log every 1 KiB to
+  32 KiB, or never (`--wal-segment-bytes`), so most kills fall on a node that
+  is doing one of those. A store lasts 50 rounds, then a new one starts.
+- **What a node may hold after a kill.** Every operation that was answered, at
+  its log position, and no other change but a prefix of each request that was
+  sent and not answered: a request's operations are appended together, so a
+  crash keeps none of them, a part from the start, or all. Writers' keys do
+  not overlap, so the order of their writes in the log changes no key. The
+  next start is checked for exactly that: a lookup of every key (live, version,
+  row count), every live reference's digest (`GET /v1/admin/digests`: the
+  distinct rows and their checksum, computed from the model by the library's
+  `ReferenceDigest::row_checksum`), and the log positions add up (the position
+  the node recovered to is the last checked one, plus the operations answered
+  since, plus those it kept of the requests cut off). What the node kept of
+  the cut-off requests becomes the model, since the node has decided it.
+  Not seen: which of two writers' cut-off requests came first in the log, and
+  (beyond its log position) a kept write that changed nothing.
+- **Power cuts.** SIGKILL keeps the page cache, so it cannot lose a byte that
+  was written and not synced. In a power cut round the node runs under an
+  `LD_PRELOAD` shim (`tests/crash/shim.c`, built with `cc`) that journals each
+  `fsync` and `fdatasync` as it returns (the file and the length it covered),
+  each truncation and each removal. After the kill every file of the store and
+  the log is put back as a disk that kept only what was synced would hold it:
+  cut to its synced length (a file never synced is emptied or removed), or kept
+  a random part of its unsynced tail longer (a record torn in the middle), or
+  kept as long with the tail zeroed (a file the crash extended and never
+  wrote). Chosen at random for each round: the first half of the time, the
+  others a quarter each. The shim sees the log's and the library's store's
+  calls alike, so neither has a test hook. Its limits: only the bytes of files
+  are modelled (a create, rename or unlink counts as durable at once, so a
+  missing directory sync is not found, and neither is a rename that a real disk
+  could undo); a synced byte that is overwritten in place stays (the log never
+  does that, and the library's merge writer only before a file's last sync, so
+  what is hidden is a missing last sync of such a file); hard links are ignored;
+  a call that goes round libc, or a static binary, is invisible. Linux with
+  glibc only.
+- **The mutation check.** `--features mutant-ack-before-sync` makes the log
+  answer an append before its sync (`Wal::append_records` returns a `Pending`
+  that is already resolved). The test builds the server that way, runs 20 kill
+  rounds, which must pass (nothing it wrote is lost to a kill), and then power
+  cuts that drop every unsynced byte, which must fail within
+  `CRASH_MUTANT_ROUNDS` (100) with a finding about the node (a lost write, a
+  state no kill explains), not with an error of the harness. It fails in round
+  1 to 5 in practice.
+- **Settings**, as environment variables: `CRASH_KILL_ROUNDS` (1000),
+  `CRASH_POWER_ROUNDS` (200), `CRASH_SEED`, `CRASH_ROUNDS_PER_STORE` (50),
+  `CRASH_DIR` (where the stores are made; the default is cargo's scratch
+  directory), `CRASH_PROGRESS` (print a line every this many rounds),
+  `CRASH_SERVER` (another server binary than the one cargo built) and
+  `CRASH_MUTANT_SERVER` (a prebuilt mutant). The seed repeats the writes of a
+  run, not the instant of a kill; a failed run keeps its store and says where,
+  with the journal of the round and of the one before it (`journal.bin`,
+  `journal.prev`), what the last power cut took (`last-revert.txt`), and the
+  files as they were before it took it (`pre-revert/`).
+- **Cost.** About 0.13 s a round with the stores on tmpfs (1,000 kills in 125 s,
+  200 power cuts in 33 s) and 0.15 to 0.26 s a round on an NVMe disk (1,000
+  kills in 152 to 258 s, 200 power cuts in 25 s), on a laptop doing other work.
+  The shim does not need a disk that syncs: it decides what a sync made
+  durable, so tmpfs tests the same thing with more writes a second; the disk
+  gives the syncs their real duration. The loops fail unless they covered what
+  they are for: answered writes, checkpoints, starts from a checkpoint and from
+  a log, kills by the shim, cut-off writes the node kept, files left half
+  written, and (power cuts) bytes lost.
+
+`.github/workflows/nightly.yml` runs 1,000 kills and 200 power cuts on tmpfs and
+on the runner's disk, then the mutation check, every night.
 
 ## Container
 

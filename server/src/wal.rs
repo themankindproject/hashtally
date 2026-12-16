@@ -573,9 +573,11 @@ impl Wal {
             self.write_batch(&mut state, first + from as u64, &records[from..to], done)?;
             from = to;
         }
+        // The mutant of the crash loops: a log that answers before its sync.
+        let waiting = (!cfg!(feature = "mutant-ack-before-sync")).then_some(wait);
         Ok(Pending {
             indexes: first..end,
-            done: Some(wait),
+            done: waiting,
         })
     }
 

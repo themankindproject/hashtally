@@ -46,6 +46,12 @@ rustix = { version = "1", default-features = false, features = ["std", "process"
 [dev-dependencies]
 tower          = { version = "0.5", features = ["util"] }
 
+[features]
+# A broken log, for the crash loops' mutation check (tests/crash) and for
+# nothing else: appends are answered before their sync. Never build a node
+# that serves with it.
+mutant-ack-before-sync = []
+
 # Its own workspace, so the library's builds, lockfile and minimum Rust
 # version never see the server's dependencies.
 [workspace]

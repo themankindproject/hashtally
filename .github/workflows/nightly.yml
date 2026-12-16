@@ -1,13 +1,28 @@
 name: Nightly
 
-# The library's tests on macOS, once a night on main and by hand: CI on pull
-# requests and pushes runs them on Ubuntu, Windows and 32-bit x86 only,
-# because macOS runners are the slowest to start and to finish. The steps
-# are those of ci.yml's `test` job; change both together.
+# Once a night on main and by hand.
+#
+# `test-macos`: the library's tests on macOS. CI on pull requests and pushes
+# runs them on Ubuntu, Windows and 32-bit x86 only, because macOS runners are
+# the slowest to start and to finish. The steps are those of ci.yml's `test`
+# job; change both together.
+#
+# `crash-loops`: the server's standing crash tests (specification, "Phases
+# and gates"), which take too long for every push.
 on:
   schedule:
     - cron: "30 2 * * *"
   workflow_dispatch:
+    inputs:
+      seed:
+        description: "Seed of the writes (default: the run's id)"
+        required: false
+      kill_rounds:
+        description: "Rounds ended by kill -9"
+        default: "1000"
+      power_rounds:
+        description: "Rounds ended by a simulated power cut"
+        default: "200"
 
 permissions:
   contents: read
@@ -38,3 +53,62 @@ jobs:
       - run: cargo run --release --features mmap,simd --example lifecycle -- 300 400 20000 60
       # Audio fingerprinted by `audiofp`, indexed and searched here.
       - run: cargo run --release --example audiofp
+
+  # The server killed again and again, and cut off from power: no answered
+  # write is lost and the catalog equals a model of the writes (server/tests/
+  # crash, server/README.md "Crash loops"). Each loop runs twice: on tmpfs,
+  # where a sync is free and a round holds hundreds of times the writes and
+  # checkpoints, and on the runner's disk, where syncs take their real time.
+  # The mutation check builds the server a second time with a log that
+  # answers before its sync, and passes only if the power cuts catch it.
+  # Linux only: the power cut shim is an LD_PRELOAD library.
+  crash-loops:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: server
+    env:
+      CRASH_SEED: ${{ inputs.seed || github.run_id }}
+      CRASH_KILL_ROUNDS: ${{ inputs.kill_rounds || '1000' }}
+      CRASH_POWER_ROUNDS: ${{ inputs.power_rounds || '200' }}
+      CRASH_PROGRESS: "100"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      # The release profile as it is deployed (fat LTO): the binary under
+      # test is the real one.
+      - run: cargo build --release --locked --bin hashtally-server
+      - name: kill -9 rounds, tmpfs
+        env:
+          CRASH_DIR: /dev/shm/crash
+        run: cargo test --release --locked --test crash -- --ignored --nocapture kill_loop
+      - name: Simulated power cuts, tmpfs
+        env:
+          CRASH_DIR: /dev/shm/crash
+        run: cargo test --release --locked --test crash -- --ignored --nocapture power_cut_loop
+      # The `runner` context is not available in a job's `env`, only in steps.
+      - name: kill -9 rounds, disk
+        env:
+          CRASH_DIR: ${{ runner.temp }}/crash
+        run: cargo test --release --locked --test crash -- --ignored --nocapture kill_loop
+      - name: Simulated power cuts, disk
+        env:
+          CRASH_DIR: ${{ runner.temp }}/crash
+        run: cargo test --release --locked --test crash -- --ignored --nocapture power_cut_loop
+      - name: A log that answers before its sync must fail the power cuts
+        run: cargo test --release --locked --test crash -- --ignored --nocapture mutant
+      # The directory of the store that failed is kept, with the journal and
+      # what the last power cut took.
+      - name: Keep the failed store
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-loop-store
+          path: |
+            ${{ runner.temp }}/crash
+            /dev/shm/crash
+          retention-days: 14

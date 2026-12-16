@@ -92,6 +92,7 @@ pub(crate) fn open(
         checkpoint::decode(store.metadata()).map_err(|e| format!("{}: {e}", dir.display()))?;
     let options = wal::Options {
         observer: Some(metrics.sync_observer()),
+        segment_bytes: config.wal_segment_bytes,
         ..wal::Options::default()
     };
     let wal = Wal::open(log, options).map_err(|e| format!("{}: {e}", log.display()))?;

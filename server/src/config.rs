@@ -110,6 +110,10 @@ pub struct Config {
     /// the last checkpoint began; zero for no such trigger. With both zero
     /// a store is checkpointed only when the node stops.
     pub checkpoint_entries: u64,
+    /// A segment of the write-ahead log is closed once the next batch would
+    /// pass this many bytes: 64 MiB. The log drops whole segments only, so
+    /// a small one is for tests that must see it roll and purge.
+    pub wal_segment_bytes: u64,
     /// The CPUs the threads that log, apply and merge keep to, and every
     /// other thread of the node keeps off (`split_cpus`); none to share
     /// every CPU, the writes at a lower priority. Give whole cores: both
@@ -164,6 +168,7 @@ impl Config {
             max_segments: 16,
             checkpoint_every: Duration::from_secs(300),
             checkpoint_entries: 30_000,
+            wal_segment_bytes: 64 << 20,
             write_cpus: Vec::new(),
             merge_threads: 2,
             scratch_limit: 256 << 20,
@@ -233,6 +238,7 @@ impl Config {
                 "--max-segments" => config.max_segments = parse(&flag, &value()?)?,
                 "--checkpoint-ms" => config.checkpoint_every = millis(&flag, &value()?)?,
                 "--checkpoint-entries" => config.checkpoint_entries = parse(&flag, &value()?)?,
+                "--wal-segment-bytes" => config.wal_segment_bytes = parse(&flag, &value()?)?,
                 "--write-cpus" => {
                     config.write_cpus =
                         priority::parse_cpus(&value()?).map_err(|e| format!("{flag}: {e}"))?;
@@ -295,6 +301,7 @@ impl Config {
             file.checkpoint_ms.map(Duration::from_millis),
         );
         set(&mut self.checkpoint_entries, file.checkpoint_entries);
+        set(&mut self.wal_segment_bytes, file.wal_segment_bytes);
         if let Some(cpus) = &file.write_cpus {
             self.write_cpus = priority::parse_cpus(cpus).map_err(|e| format!("write_cpus: {e}"))?;
         }
@@ -410,6 +417,7 @@ struct File {
     max_segments: Option<usize>,
     checkpoint_ms: Option<u64>,
     checkpoint_entries: Option<u64>,
+    wal_segment_bytes: Option<u64>,
     write_cpus: Option<String>,
     merge_threads: Option<usize>,
     scratch_limit: Option<usize>,
@@ -488,6 +496,8 @@ serving
                         checkpoint the store after N operations; 0 for no such trigger (30000).
                         A checkpoint lets a restart replay only the log after it and drops the
                         log it covers; the store is also checkpointed when the node stops
+  --wal-segment-bytes N close a log segment once the next batch would pass N bytes; the log
+                        drops whole segments, so small ones are for tests (67108864)
   --write-cpus LIST     CPUs the threads that log, apply and merge keep to, as taskset -c
                         takes them (3,7 or 6-7), and the rest of the node keeps off: give
                         whole cores. Linux only. (none: writes share every CPU, at a lower
