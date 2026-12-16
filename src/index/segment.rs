@@ -6,6 +6,8 @@ use crate::Posting;
 use crate::codec::packed::{Packed, PackedBuilder, View};
 use crate::codec::refs::{self, Layout, RefCoding, Refs, RefsView};
 use crate::codec::simd::Decoder;
+#[cfg(feature = "mmap")]
+use crate::codec::simd::Scalar;
 
 #[cfg(feature = "std")]
 mod parallel;
@@ -255,6 +257,10 @@ fn probe<T: Stored>(table: &[T], mut i: usize, hash: u32) -> Option<Slot> {
 
 /// The most hashes [`Segment::locate_each`] looks up per batch.
 const LOOKUP_MOST: usize = 64;
+
+/// How many hashes ahead of the one being resolved [`Segment::locate_each`]
+/// asks for the slots of, where it can prefetch.
+const LOOKUP_AHEAD: usize = 32;
 
 /// Keys per batch when the directory is built or walked in key order. A
 /// key's slot is a cache miss of its own in a directory larger than the
@@ -1121,26 +1127,36 @@ impl<F> Source<'_, '_, F> {
 
 impl Segment {
     /// Locate each of `hashes` in turn, calling `f` with its index and
-    /// its run for those the segment holds. The slots of each batch of
-    /// `batch` hashes are loaded while the batch before it resolves, so the
-    /// lookups' cache misses overlap; the loop is compiled for the kind of
-    /// slot the directory holds, which a lookup then does not test.
-    #[inline]
-    pub(crate) fn locate_each(
+    /// its run for those the segment holds.
+    ///
+    /// A directory larger than the cache makes each lookup a cache miss of
+    /// its own, so the slots are asked for before they are needed and the
+    /// misses overlap. Where `decoder` prefetches, the slots of the hash
+    /// `LOOKUP_AHEAD` places on are asked for with a prefetch as each hash
+    /// is resolved: a prefetch holds nothing up, so a steady stream of them
+    /// keeps the line fill buffers full where a burst of them queues
+    /// behind the buffers. Elsewhere the slots of each batch of `batch`
+    /// hashes are loaded while the batch before it resolves. The loop is
+    /// compiled for the kind of slot the directory holds, which a lookup
+    /// then does not test.
+    #[inline(always)]
+    pub(crate) fn locate_each<D: Decoder>(
         &self,
+        decoder: D,
         hashes: &[u32],
         batch: usize,
         mut f: impl FnMut(usize, Located),
     ) {
         match &self.table {
-            Table::Short(t) => self.locate_in(t, hashes, batch, &mut f),
-            Table::Whole(t) => self.locate_in(t, hashes, batch, &mut f),
+            Table::Short(t) => self.locate_in(decoder, t, hashes, batch, &mut f),
+            Table::Whole(t) => self.locate_in(decoder, t, hashes, batch, &mut f),
         }
     }
 
     #[inline(always)]
-    fn locate_in<T: Stored>(
+    fn locate_in<T: Stored, D: Decoder>(
         &self,
+        decoder: D,
         table: &[T],
         hashes: &[u32],
         batch: usize,
@@ -1151,6 +1167,24 @@ impl Segment {
             return;
         }
         let width = u64::from(self.refs.layout().array_width());
+        if D::PREFETCH {
+            // A slot is 12 bytes in the short directory, so one may start
+            // in a line and end in the next, and a probe that misses its
+            // home slot goes on to the next: both lines are asked for.
+            let ask = |hash: u32| {
+                let home = slot_of(hash, slots);
+                decoder.prefetch(&table[home]);
+                decoder.prefetch(&table[(home + 1).min(slots - 1)]);
+            };
+            hashes.iter().take(LOOKUP_AHEAD).for_each(|&hash| ask(hash));
+            for (k, &hash) in hashes.iter().enumerate() {
+                if let Some(&ahead) = hashes.get(k + LOOKUP_AHEAD) {
+                    ask(ahead);
+                }
+                self.resolve(table, width, slot_of(hash, slots), k, hash, f);
+            }
+            return;
+        }
         let batch = batch.clamp(1, LOOKUP_MOST);
         // The home slots of a batch, worked out once: loading them ahead
         // and probing from them both need them.
@@ -1173,17 +1207,32 @@ impl Segment {
             let (current, next) = if b % 2 == 0 { (even, odd) } else { (odd, even) };
             homes_of(next, end);
             for (i, (&hash, &home)) in hashes[k..end].iter().zip(current.iter()).enumerate() {
-                let Some(slot) = probe(table, home, hash) else {
-                    continue;
-                };
-                let at = if T::REFS {
-                    self.pages[(slot.start() >> PAGE_BITS) as usize] + u64::from(slot.refs)
-                } else {
-                    slot.start() * width
-                };
-                f(k + i, self.located(&slot, hash, at));
+                self.resolve(table, width, home, k + i, hash, f);
             }
         }
+    }
+
+    /// Probe for `hash` from its `home` slot and, if the directory holds
+    /// it, call `f` with `index` and its run.
+    #[inline(always)]
+    fn resolve<T: Stored>(
+        &self,
+        table: &[T],
+        width: u64,
+        home: usize,
+        index: usize,
+        hash: u32,
+        f: &mut impl FnMut(usize, Located),
+    ) {
+        let Some(slot) = probe(table, home, hash) else {
+            return;
+        };
+        let at = if T::REFS {
+            self.pages[(slot.start() >> PAGE_BITS) as usize] + u64::from(slot.refs)
+        } else {
+            slot.start() * width
+        };
+        f(index, self.located(&slot, hash, at));
     }
 
     /// Call `f(hash, reference, time)` for every posting of the runs of the
@@ -1207,7 +1256,7 @@ impl Segment {
         let hashes = &self.keys[keys];
         let reads = self.reads();
         let times = reads.times();
-        self.locate_each(hashes, AHEAD, |i, run| {
+        self.locate_each(Scalar, hashes, AHEAD, |i, run| {
             let hash = hashes[i];
             let mut at = run.lo;
             reads
@@ -2156,6 +2205,83 @@ mod tests {
 
     fn p(h: u32, r: u32, t: u32) -> Posting {
         Posting::new(h, r, t)
+    }
+
+    /// Locates `hashes` in a segment through whatever decoder it is given.
+    struct Lookups<'a, 'b> {
+        seg: &'a Segment,
+        hashes: &'a [u32],
+        batch: usize,
+        out: &'b mut Vec<(usize, usize, usize, u64, u8)>,
+    }
+
+    impl crate::codec::simd::Pass for Lookups<'_, '_> {
+        type Out = ();
+
+        #[inline(always)]
+        fn run<D: Decoder>(self, decoder: D) {
+            self.seg
+                .locate_each(decoder, self.hashes, self.batch, |i, run| {
+                    self.out.push((i, run.lo, run.hi, run.at, run.mult));
+                });
+        }
+    }
+
+    /// A batch of lookups finds what single lookups do, in order, through
+    /// the scalar decoder (batches of loads) and the one a CPU picks
+    /// (prefetches `LOOKUP_AHEAD` hashes ahead): hashes the segment holds
+    /// and hashes it does not, repeats, none at all and fewer or more than
+    /// a batch, in both codings of the references.
+    #[test]
+    fn lookups_agree_across_decoders_and_with_single_ones() {
+        use crate::codec::simd::{self, Pass, Scalar};
+
+        let mut rng = Rng(0x00C0_FFEE_1234);
+        let mut rows = Vec::new();
+        for k in 0..400u32 {
+            for r in 0..=k % 5 {
+                rows.push(p(k * 7919, r * 3 + k % 11, k % 4));
+            }
+        }
+        for coding in [RefCoding::Packed, RefCoding::Gaps] {
+            let seg = Segment::from_postings_coded(rows.clone(), coding);
+            // Every other hash is one the segment holds.
+            let pool: Vec<u32> = (0..900u32)
+                .map(|k| {
+                    if k % 2 == 0 {
+                        (k % 400) * 7919
+                    } else {
+                        k * 104_729 + 1
+                    }
+                })
+                .collect();
+            for n in [0, 1, 2, 31, 32, 33, 34, 64, 65, 200, 900] {
+                let hashes: Vec<u32> = (0..n).map(|_| pool[rng.below(900) as usize]).collect();
+                let want: Vec<_> = hashes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &h)| seg.locate(h).map(|r| (i, r.lo, r.hi, r.at, r.mult)))
+                    .collect();
+                for batch in [1, 7, 32, 64] {
+                    let (mut scalar, mut picked) = (Vec::new(), Vec::new());
+                    Lookups {
+                        seg: &seg,
+                        hashes: &hashes,
+                        batch,
+                        out: &mut scalar,
+                    }
+                    .run(Scalar);
+                    simd::run(Lookups {
+                        seg: &seg,
+                        hashes: &hashes,
+                        batch,
+                        out: &mut picked,
+                    });
+                    assert_eq!(scalar, want, "{coding:?}, {n} hashes, batch {batch}");
+                    assert_eq!(picked, want, "{coding:?}, {n} hashes, picked");
+                }
+            }
+        }
     }
 
     #[test]

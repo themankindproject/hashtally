@@ -41,15 +41,11 @@ pub(crate) trait Decoder: Copy {
     /// pass holds work back to give a prefetch time only where it does.
     const PREFETCH: bool = false;
 
-    /// Ask the CPU to bring the cache line that holds `byte` into its
+    /// Ask the CPU to bring the cache line that holds `value` into its
     /// nearest cache, without waiting for it.
     #[inline(always)]
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "the byte's address is what is passed, not its value"
-    )]
-    fn prefetch(self, byte: &u8) {
-        let _ = byte;
+    fn prefetch<T>(self, value: &T) {
+        let _ = value;
     }
 }
 
@@ -179,7 +175,8 @@ mod avx2 {
     /// A decoder whose kernels `prepare` builds: a closure made where AVX2
     /// is enabled, which is what lets it call the kernel below. Its
     /// prefetch is such a closure too, made where SSE is enabled (as AVX2
-    /// implies), which is what lets it call `_mm_prefetch`.
+    /// implies), which is what lets it call `_mm_prefetch`: it is handed the
+    /// address of what to fetch.
     #[derive(Clone, Copy)]
     struct Avx2<F, P>(F, P);
 
@@ -187,15 +184,15 @@ mod avx2 {
     where
         F: Fn(&'static Phase, u32) -> K + Copy,
         K: Fn(&[u8; WINDOW]) -> [u32; LANES],
-        P: Fn(&u8) + Copy,
+        P: Fn(*const u8) + Copy,
     {
         const BLOCKS: bool = true;
         type Kernel = K;
         const PREFETCH: bool = true;
 
         #[inline(always)]
-        fn prefetch(self, byte: &u8) {
-            (self.1)(byte);
+        fn prefetch<T>(self, value: &T) {
+            (self.1)(core::ptr::from_ref(value).cast());
         }
 
         #[inline(always)]
@@ -218,7 +215,7 @@ mod avx2 {
                 let high = phase.high;
                 move |window: &[u8; WINDOW]| unpack(window, high, shuffle, shift, mask)
             },
-            |byte: &u8| _mm_prefetch::<_MM_HINT_T0>(core::ptr::from_ref(byte).cast()),
+            |address: *const u8| _mm_prefetch::<_MM_HINT_T0>(address.cast()),
         ))
     }
 

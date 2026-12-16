@@ -1636,32 +1636,59 @@ const SCAN_BLOCK: usize = 64;
 /// Locate every query hash's run in every segment.
 ///
 /// A lookup is one directory slot whose address depends only on the hash,
-/// so the lookups are independent: each batch's slots are loaded while the
-/// batch before it resolves. Hashes the query kept no times for cast no
-/// votes and are not located.
+/// so the lookups are independent: the slots of the hashes ahead are asked
+/// for while the one before resolves (see [`Segment::locate_each`]). Hashes
+/// the query kept no times for cast no votes and are not located.
 ///
 /// Kept out of line, as the other phases are: the lookup loops then
 /// compile the same whatever the search around them does.
 #[inline(never)]
 fn locate<'a>(segments: impl Iterator<Item = &'a Segment>, query: &Query, runs: &mut Vec<RunLoc>) {
-    runs.clear();
-    // A hash keeps no times only when the cap is zero, and then none does.
-    if query.is_empty() {
-        return;
-    }
-    let hashes = query.hashes();
-    for (si, seg) in segments.enumerate() {
-        seg.locate_each(hashes, LOOKUP_BATCH, |qi, run| {
-            runs.push(RunLoc {
-                segment: si as u32,
-                hash: qi as u32,
-                lo: run.lo,
-                hi: run.hi,
-                at: run.at,
-                mult: run.mult,
-                weight: u32::try_from(query.times(qi).len()).unwrap_or(u32::MAX),
+    simd::run(Locate {
+        segments,
+        query,
+        runs,
+    });
+}
+
+/// [`locate`] as a pass, so that where the CPU can prefetch it asks for the
+/// slots ahead with a prefetch, which holds nothing up, where loading them
+/// held the instructions after the load up until they arrived.
+struct Locate<'a, 'q, I: Iterator<Item = &'a Segment>> {
+    segments: I,
+    query: &'q Query,
+    runs: &'q mut Vec<RunLoc>,
+}
+
+impl<'a, I: Iterator<Item = &'a Segment>> Pass for Locate<'a, '_, I> {
+    type Out = ();
+
+    #[inline(always)]
+    fn run<D: Decoder>(self, decoder: D) {
+        let Self {
+            segments,
+            query,
+            runs,
+        } = self;
+        runs.clear();
+        // A hash keeps no times only when the cap is zero, and then none does.
+        if query.is_empty() {
+            return;
+        }
+        let hashes = query.hashes();
+        for (si, seg) in segments.enumerate() {
+            seg.locate_each(decoder, hashes, LOOKUP_BATCH, |qi, run| {
+                runs.push(RunLoc {
+                    segment: si as u32,
+                    hash: qi as u32,
+                    lo: run.lo,
+                    hi: run.hi,
+                    at: run.at,
+                    mult: run.mult,
+                    weight: u32::try_from(query.times(qi).len()).unwrap_or(u32::MAX),
+                });
             });
-        });
+        }
     }
 }
 
