@@ -9,8 +9,11 @@ const BOUNDS: [f64; 14] = [
     0.000_25, 0.000_5, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
 ];
 
-/// A latency histogram.
+/// A latency histogram. Each starts on a cache line of its own: the threads
+/// of the write path count into neighbours, and a line two of them write is
+/// taken from one by the other at every count.
 #[derive(Debug, Default)]
+#[repr(align(64))]
 pub(crate) struct Histogram {
     /// Observations per bucket, the last one past every bound.
     buckets: [AtomicU64; BOUNDS.len() + 1],
@@ -40,6 +43,53 @@ impl Histogram {
         let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {seen}");
         let sum = self.sum_micros.load(Relaxed) as f64 / 1e6;
         let _ = writeln!(out, "{name}_sum {sum}\n{name}_count {seen}");
+    }
+}
+
+/// How many size buckets a [`Sizes`] has before its last, which holds
+/// whatever is past every bound.
+const SIZE_BUCKETS: usize = 12;
+
+/// A histogram of whole numbers, counts or bytes. The bounds start at
+/// 2^FIRST and grow fourfold, so that a few buckets cover a count of
+/// operations or a size in bytes, and a value's bucket takes no search to
+/// find, only a `leading_zeros`. Aligned as [`Histogram`] is.
+#[derive(Debug, Default)]
+#[repr(align(64))]
+pub(crate) struct Sizes<const FIRST: u32> {
+    /// Observations per bucket, the last one past every bound.
+    buckets: [AtomicU64; SIZE_BUCKETS + 1],
+    sum: AtomicU64,
+}
+
+impl<const FIRST: u32> Sizes<FIRST> {
+    pub(crate) fn observe(&self, value: u64) {
+        const { assert!((FIRST as usize) + 2 * SIZE_BUCKETS < 64) };
+        // `bits` is the exponent of the least power of two that holds `value`.
+        // A bound's exponent is FIRST plus an even number, so the bucket is
+        // the distance from FIRST, halved and rounded up.
+        let bits = u64::BITS - value.saturating_sub(1).leading_zeros();
+        let at = (bits.saturating_sub(FIRST) as usize)
+            .div_ceil(2)
+            .min(SIZE_BUCKETS);
+        self.buckets[at].fetch_add(1, Relaxed);
+        self.sum.fetch_add(value, Relaxed);
+    }
+
+    fn render(&self, out: &mut String, name: &str, help: &str) {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
+        let mut seen = 0;
+        for (i, bucket) in self.buckets[..SIZE_BUCKETS].iter().enumerate() {
+            seen += bucket.load(Relaxed);
+            let bound = 1u64 << (FIRST + 2 * i as u32);
+            let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {seen}");
+        }
+        seen += self.buckets[SIZE_BUCKETS].load(Relaxed);
+        let sum = self.sum.load(Relaxed);
+        let _ = writeln!(
+            out,
+            "{name}_bucket{{le=\"+Inf\"}} {seen}\n{name}_sum {sum}\n{name}_count {seen}"
+        );
     }
 }
 
@@ -108,6 +158,18 @@ pub(crate) struct WriteMetrics {
     /// A batch appended, until the log has it on disk, as the apply thread
     /// waits for it.
     pub(crate) sync: Histogram,
+    /// One sync of the log (`fdatasync` of its files and, for a new segment,
+    /// of its directory), on the sync thread.
+    pub(crate) fdatasync: Histogram,
+    /// Batches of the log that one sync covered: above one when writes
+    /// arrived while the last sync ran.
+    pub(crate) sync_batches: Sizes<0>,
+    /// Bytes of records that one sync made durable.
+    pub(crate) sync_bytes: Sizes<6>,
+    /// Operations in each batch written, on the log thread.
+    pub(crate) batch_operations: Sizes<0>,
+    /// Bytes of each batch written, as the request sent them.
+    pub(crate) batch_bytes: Sizes<6>,
     /// A batch on the apply thread, until it is applied: above zero when it
     /// was held back while a merge caught up with the segments.
     pub(crate) hold: Histogram,
@@ -139,6 +201,15 @@ pub(crate) struct WriteMetrics {
 }
 
 impl WriteMetrics {
+    /// A sync of the log has returned: the log's observer, on the sync
+    /// thread, which these few atomic adds do not hold up.
+    #[cfg(unix)]
+    fn synced(&self, report: &crate::wal::SyncReport) {
+        self.fdatasync.observe(report.took);
+        self.sync_batches.observe(report.batches as u64);
+        self.sync_bytes.observe(report.bytes);
+    }
+
     fn render(&self, out: &mut String) {
         out.push_str(
             "# HELP hashtally_writes_total Write requests by the class of their status.\n",
@@ -220,7 +291,37 @@ impl WriteMetrics {
                 "# HELP {name} {help}\n# TYPE {name} counter\n{name} {n}"
             );
         }
+        self.render_log(out);
         self.render_checkpoints(out);
+    }
+
+    /// The log's and the batches' part of [`WriteMetrics::render`].
+    fn render_log(&self, out: &mut String) {
+        self.fdatasync.render(
+            out,
+            "hashtally_wal_fdatasync_seconds",
+            "Syncs of the log, on the sync thread: the disk's part of a write.",
+        );
+        self.sync_batches.render(
+            out,
+            "hashtally_wal_sync_batches",
+            "Batches of the log each sync covered.",
+        );
+        self.sync_bytes.render(
+            out,
+            "hashtally_wal_sync_bytes",
+            "Bytes of records each sync made durable.",
+        );
+        self.batch_operations.render(
+            out,
+            "hashtally_write_batch_operations",
+            "Operations in each batch written.",
+        );
+        self.batch_bytes.render(
+            out,
+            "hashtally_write_batch_bytes",
+            "Bytes of each batch written, as sent.",
+        );
     }
 
     /// The checkpoints' part of [`WriteMetrics::render`].
@@ -280,6 +381,13 @@ impl WriteMetrics {
 }
 
 impl Metrics {
+    /// What the log calls after each sync, for the sync thread to count it.
+    #[cfg(unix)]
+    pub(crate) fn sync_observer(self: &std::sync::Arc<Self>) -> crate::wal::SyncObserver {
+        let metrics = self.clone();
+        std::sync::Arc::new(move |report| metrics.writes.synced(report))
+    }
+
     pub(crate) fn count(&self, outcome: Outcome) {
         self.outcomes[outcome as usize].fetch_add(1, Relaxed);
     }
@@ -341,5 +449,78 @@ impl Metrics {
             );
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `le` of the first bucket of `sizes`, as rendered, that holds an
+    /// observation, and the sum and count lines.
+    fn rendered<const FIRST: u32>(sizes: &Sizes<FIRST>) -> (String, String, String) {
+        let mut out = String::new();
+        sizes.render(&mut out, "x", "help");
+        let first = out
+            .lines()
+            .find_map(|l| l.strip_prefix("x_bucket{le=\"")?.split_once("\"} 1"))
+            .map(|(le, _)| le.to_owned())
+            .expect("a bucket holds it");
+        let line = |name: &str| {
+            out.lines()
+                .find_map(|l| l.strip_prefix(name))
+                .expect("a line")
+                .to_owned()
+        };
+        (first, line("x_sum "), line("x_count "))
+    }
+
+    /// The bound a value belongs under, by looking at every bound in turn.
+    fn bound_of<const FIRST: u32>(value: u64) -> String {
+        (0..SIZE_BUCKETS)
+            .map(|i| 1u64 << (FIRST + 2 * i as u32))
+            .find(|&bound| value <= bound)
+            .map_or_else(|| "+Inf".to_owned(), |bound| bound.to_string())
+    }
+
+    #[test]
+    fn a_size_lands_in_the_first_bucket_that_holds_it() {
+        let mut values = vec![0, 1, 2, 3, 4, 5, 15, 16, 17, 63, 64, 65, 255, 256, 257];
+        for shift in 0..40 {
+            for delta in [-1i64, 0, 1] {
+                values.push((1u64 << shift).saturating_add_signed(delta));
+            }
+        }
+        values.extend([u64::MAX - 1, u64::MAX]);
+        for value in values {
+            let sizes = Sizes::<0>::default();
+            sizes.observe(value);
+            assert_eq!(rendered(&sizes).0, bound_of::<0>(value), "{value} from 1");
+            let sizes = Sizes::<6>::default();
+            sizes.observe(value);
+            assert_eq!(rendered(&sizes).0, bound_of::<6>(value), "{value} from 64");
+        }
+    }
+
+    #[test]
+    fn sizes_render_cumulative_buckets_with_their_sum_and_count() {
+        let sizes = Sizes::<0>::default();
+        for value in [1, 3, 3, 40, 5_000_000] {
+            sizes.observe(value);
+        }
+        let mut out = String::new();
+        sizes.render(&mut out, "hashtally_x", "Things.");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "# HELP hashtally_x Things.");
+        assert_eq!(lines[1], "# TYPE hashtally_x histogram");
+        assert_eq!(lines[2], "hashtally_x_bucket{le=\"1\"} 1");
+        assert_eq!(lines[3], "hashtally_x_bucket{le=\"4\"} 3");
+        assert_eq!(lines[4], "hashtally_x_bucket{le=\"16\"} 3");
+        assert_eq!(lines[5], "hashtally_x_bucket{le=\"64\"} 4");
+        assert_eq!(lines[13], "hashtally_x_bucket{le=\"4194304\"} 4");
+        assert_eq!(lines[14], "hashtally_x_bucket{le=\"+Inf\"} 5");
+        assert_eq!(lines[15], "hashtally_x_sum 5000047");
+        assert_eq!(lines[16], "hashtally_x_count 5");
+        assert_eq!(lines.len(), 17);
     }
 }

@@ -137,9 +137,12 @@ impl Node {
             // other cores to the searches.
             hashtally::set_max_threads(config.merge_threads);
             let (path, wal, opening) = (path.clone(), wal.clone(), config.clone());
-            let opened = tokio::task::spawn_blocking(move || recover::open(&opening, &path, &wal))
-                .await
-                .map_err(|e| e.to_string())??;
+            let counting = metrics.clone();
+            let opened = tokio::task::spawn_blocking(move || {
+                recover::open(&opening, &path, &wal, &counting)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
             recover::log_opened(&config.log, &opened);
             let current = opened.applier.current().clone();
             let settings = write::Settings {

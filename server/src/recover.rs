@@ -18,6 +18,7 @@
 //! the store are not of one history, and the node does not start.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hashtally::{CatalogStore, Manifest, StorageError};
@@ -25,6 +26,7 @@ use hashtally::{CatalogStore, Manifest, StorageError};
 use crate::apply::Applier;
 use crate::checkpoint;
 use crate::config::Config;
+use crate::metrics::Metrics;
 use crate::refs::{Refs, count_rows};
 use crate::wal::{self, LogId, Wal};
 
@@ -61,7 +63,12 @@ pub(crate) struct Opened {
 /// Reads and checks the whole log and the whole store, and counts every
 /// posting of the store once (about 5 ns each): minutes for a log or a
 /// store of the design size.
-pub(crate) fn open(config: &Config, store: &Path, log: &Path) -> Result<Opened, String> {
+pub(crate) fn open(
+    config: &Config,
+    store: &Path,
+    log: &Path,
+    metrics: &Arc<Metrics>,
+) -> Result<Opened, String> {
     let dir = store;
     let (mut store, created) = open_store(dir, config.verify)?;
     // Written references wait in memory until they fill a segment: the
@@ -83,8 +90,11 @@ pub(crate) fn open(config: &Config, store: &Path, log: &Path) -> Result<Opened, 
     }
     let position =
         checkpoint::decode(store.metadata()).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let wal =
-        Wal::open(log, wal::Options::default()).map_err(|e| format!("{}: {e}", log.display()))?;
+    let options = wal::Options {
+        observer: Some(metrics.sync_observer()),
+        ..wal::Options::default()
+    };
+    let wal = Wal::open(log, options).map_err(|e| format!("{}: {e}", log.display()))?;
     follows(&wal, position).map_err(|e| format!("{} and {}: {e}", log.display(), dir.display()))?;
     let started = Instant::now();
     let rows = count_rows(store.catalog());

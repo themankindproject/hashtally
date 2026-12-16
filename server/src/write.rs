@@ -194,9 +194,17 @@ pub(crate) struct Writes {
     control: Mutex<Option<Sender<Step>>>,
     budget: Arc<Budget>,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    /// Where the log stands, for the gauges: it reads without the log's lock
+    /// and outlives the log.
+    extent: Arc<crate::wal::Extent>,
 }
 
 impl Writes {
+    /// Where the log stands, without waiting for the threads that write it.
+    pub(crate) fn extent(&self) -> &crate::wal::Extent {
+        &self.extent
+    }
+
     /// Queue `batch`; the receiver gets the answer. A batch that is queued
     /// is logged and applied whether or not anyone waits for the answer; one
     /// whose `deadline` has passed by the time the log thread reaches it is
@@ -345,6 +353,7 @@ mod pipeline {
                 schedule,
                 cpus,
             } = settings;
+            let extent = wal.extent();
             let wal = Arc::new(wal);
             let budget = Arc::new(Budget {
                 used: AtomicUsize::new(0),
@@ -412,6 +421,7 @@ mod pipeline {
                 control: Mutex::new(Some(control)),
                 budget,
                 threads: Mutex::new(vec![log_thread, apply_thread, checkpoint_thread]),
+                extent,
             })
         }
     }
@@ -450,6 +460,9 @@ mod pipeline {
             };
             match written {
                 Ok(pending) => {
+                    let metrics = &fatal.metrics.writes;
+                    metrics.batch_operations.observe(batch.len() as u64);
+                    metrics.batch_bytes.observe(batch.as_bytes().len() as u64);
                     // The apply thread is gone only when the node is stopping.
                     let _ = appended.send(Step::Batch(Appended {
                         batch,

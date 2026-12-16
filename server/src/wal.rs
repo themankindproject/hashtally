@@ -61,6 +61,15 @@
 //! the entries is durable, so a copy written ahead of the sync pointed past the
 //! end of the log after a power cut and openraft refused to start.
 //!
+//! # Where the log stands
+//!
+//! [`Wal::extent`] is a handle on the first and last index, the last index a
+//! sync has made durable and the bytes of the segment files, read from
+//! atomics: the log stores them under the lock it holds to change what it
+//! has (three relaxed stores an append) and the sync thread stores the
+//! durable one after each sync. A gauge reads them without waiting for an
+//! append, a purge or a sync.
+//!
 //! Unix only: positional reads, directory syncs.
 
 use std::fmt;
@@ -71,7 +80,7 @@ use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Release};
+use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 
@@ -106,6 +115,65 @@ pub type SyncObserver = Arc<dyn Fn(&SyncReport) + Send + Sync>;
 
 #[cfg(test)]
 type SyncHook = Arc<dyn Fn(&Handle) -> io::Result<()> + Send + Sync>;
+
+/// Where the log stands, readable without its lock: for gauges, which must
+/// not wait for an append or a purge that holds it. [`Wal::extent`] hands out
+/// the handle, which stays valid, frozen at the last change, after the log is
+/// dropped.
+///
+/// The log publishes it with every change to what it holds, a few relaxed
+/// stores under the lock it holds already, and the sync thread publishes
+/// `durable` after each sync. The fields are written one after another, so a
+/// read may see one of a change without another.
+#[derive(Debug, Default)]
+pub struct Extent {
+    first: AtomicU64,
+    last: AtomicU64,
+    bytes: AtomicU64,
+    durable: Alone,
+}
+
+/// A counter on a cache line of its own: the sync thread stores `durable` once
+/// a sync, and every append stores the others, so on one line each would take
+/// the line from the other.
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct Alone(AtomicU64);
+
+impl Extent {
+    /// The lowest index a read returns, or the index the next append is given
+    /// when the log holds no record.
+    pub fn first(&self) -> u64 {
+        self.first.load(Relaxed)
+    }
+
+    /// The index of the last record appended, or of the purge point when none
+    /// remains; 0 for a log that never held one.
+    pub fn last(&self) -> u64 {
+        self.last.load(Relaxed)
+    }
+
+    /// The index of the last record a sync has made durable. A log that was
+    /// opened counts the records it found as durable: it read them back from
+    /// the disk.
+    pub fn durable(&self) -> u64 {
+        self.durable.0.load(Relaxed)
+    }
+
+    /// Bytes of the segment files, headers included.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Relaxed)
+    }
+
+    /// Publish what `state` holds.
+    fn publish(&self, state: &State) {
+        let last = state.last.or(state.purged).map_or(0, |id| id.index);
+        self.first
+            .store(state.first_index().unwrap_or(last + 1), Relaxed);
+        self.last.store(last, Relaxed);
+        self.bytes.store(state.bytes, Relaxed);
+    }
+}
 
 /// The log's settings.
 #[derive(Clone)]
@@ -226,9 +294,17 @@ struct State {
     /// The last record present.
     last: Option<LogId>,
     committed: Option<LogId>,
+    /// The bytes of the segment files: kept as records are appended, so that
+    /// publishing it costs nothing.
+    bytes: u64,
 }
 
 impl State {
+    /// Count the segments' bytes again, after a change that is not an append.
+    fn recount(&mut self) {
+        self.bytes = self.segments.iter().map(|s| s.end).sum();
+    }
+
     /// No record has ever been written, or all were cut: the first one
     /// appended may take any index.
     fn is_fresh(&self) -> bool {
@@ -319,6 +395,7 @@ struct Inner {
     generation: AtomicU64,
     flusher: Flusher,
     recovery: Recovery,
+    extent: Arc<Extent>,
 }
 
 impl Drop for Inner {
@@ -370,20 +447,27 @@ impl Wal {
             stats,
         } = recover::recover(&dir)?;
         let options = Arc::new(options);
-        let flusher = Flusher::start(options.clone(), File::open(&dir)?)?;
+        let mut state = State {
+            segments,
+            purged,
+            last,
+            committed: None,
+            bytes: 0,
+        };
+        state.recount();
+        let extent = Arc::new(Extent::default());
+        extent.publish(&state);
+        extent.durable.0.store(extent.last(), Relaxed);
+        let flusher = Flusher::start(options.clone(), File::open(&dir)?, extent.clone())?;
         Ok(Self {
             inner: Arc::new(Inner {
                 dir,
                 options,
-                state: RwLock::new(State {
-                    segments,
-                    purged,
-                    last,
-                    committed: None,
-                }),
+                state: RwLock::new(state),
                 generation: AtomicU64::new(0),
                 flusher,
                 recovery: stats,
+                extent,
             }),
         })
     }
@@ -412,6 +496,12 @@ impl Wal {
     /// What opening this log found and cut.
     pub fn recovery(&self) -> Recovery {
         self.inner.recovery
+    }
+
+    /// A handle on where the log stands, which reads without its lock: see
+    /// [`Extent`].
+    pub fn extent(&self) -> Arc<Extent> {
+        self.inner.extent.clone()
     }
 
     /// Append `records` after the last one, giving them the next indexes.
@@ -521,6 +611,7 @@ impl Wal {
         let segment = state.segments.last_mut().expect("a segment to append to");
         let handle = segment.handle.clone().expect("the last segment is open");
         append_records(&handle.file, first, records).map_err(|e| self.fail(e))?;
+        let last_index = first + records.len() as u64 - 1;
         let mut at = segment.end;
         for record in records {
             segment.offsets.push(at as u32);
@@ -531,11 +622,14 @@ impl Wal {
         state.last = Some(LogId {
             term: tail.term,
             node: tail.node,
-            index: first + records.len() as u64 - 1,
+            index: last_index,
         });
+        state.bytes += bytes + if roll { segment::HEADER_LEN } else { 0 };
+        inner.extent.publish(state);
         inner.flusher.queue().submit(Request {
             handle,
             bytes,
+            last: last_index,
             new_file: roll,
             done,
         });
@@ -653,7 +747,16 @@ impl Wal {
             return Ok(());
         }
         inner.generation.fetch_add(1, Release);
-        self.cut(&mut state, cut_from).map_err(|e| self.fail(e))
+        let cut = self.cut(&mut state, cut_from);
+        state.recount();
+        inner.extent.publish(&state);
+        // What was durable above the cut is gone.
+        inner
+            .extent
+            .durable
+            .0
+            .fetch_min(inner.extent.last(), Relaxed);
+        cut.map_err(|e| self.fail(e))
     }
 
     fn cut(&self, state: &mut State, cut_from: u64) -> io::Result<()> {
@@ -733,6 +836,8 @@ impl Wal {
             )));
         }
         let dropped = self.drop_purged(&mut state, id);
+        state.recount();
+        inner.extent.publish(&state);
         dropped.map_err(|e| self.fail(e))
     }
 

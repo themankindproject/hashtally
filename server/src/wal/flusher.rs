@@ -3,7 +3,7 @@
 
 use std::fs::File;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering::Acquire, Ordering::Release};
+use std::sync::atomic::{AtomicBool, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 
 use super::error::Failure;
 use super::segment::Handle;
-use super::{Error, Options};
+use super::{Error, Extent, Options};
 
 /// What one sync of the log's flusher covered.
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +31,8 @@ pub struct SyncReport {
 pub(crate) struct Request {
     pub(crate) handle: Arc<Handle>,
     pub(crate) bytes: u64,
+    /// The index of the batch's last record, which the sync makes durable.
+    pub(crate) last: u64,
     /// The batch is the first in a new segment file, whose directory entry the
     /// sync must also make durable.
     pub(crate) new_file: bool,
@@ -96,13 +98,13 @@ pub(crate) struct Flusher {
 }
 
 impl Flusher {
-    pub(crate) fn start(options: Arc<Options>, dir: File) -> io::Result<Self> {
+    pub(crate) fn start(options: Arc<Options>, dir: File, extent: Arc<Extent>) -> io::Result<Self> {
         let queue = Arc::new(Queue::default());
         let thread = {
             let queue = queue.clone();
             thread::Builder::new()
                 .name("wal-flusher".into())
-                .spawn(move || run(&queue, &options, &dir))?
+                .spawn(move || run(&queue, &options, &dir, &extent))?
         };
         Ok(Self {
             queue,
@@ -126,7 +128,7 @@ impl Flusher {
 
 /// Sync the requests queued since the last round, together, then tell their
 /// callers. Requests arriving while the sync runs wait for the next round.
-fn run(queue: &Queue, options: &Options, dir: &File) {
+fn run(queue: &Queue, options: &Options, dir: &File, extent: &Extent) {
     // Swapped with the queue's vector each round, so neither is allocated
     // again once it has grown to the most requests a round has held.
     let mut group: Vec<Request> = Vec::new();
@@ -143,7 +145,7 @@ fn run(queue: &Queue, options: &Options, dir: &File) {
         }
         let result = match queue.failure.get() {
             Some(failure) => Err(failure.clone()),
-            None => sync_group(&group, options, dir),
+            None => sync_group(&group, options, dir, extent),
         };
         if let Err(failure) = &result {
             queue.fail(failure.clone());
@@ -157,7 +159,12 @@ fn run(queue: &Queue, options: &Options, dir: &File) {
     }
 }
 
-fn sync_group(group: &[Request], options: &Options, dir: &File) -> Result<(), Failure> {
+fn sync_group(
+    group: &[Request],
+    options: &Options,
+    dir: &File,
+    extent: &Extent,
+) -> Result<(), Failure> {
     let started = Instant::now();
     let mut bytes = 0;
     let mut new_file = false;
@@ -173,6 +180,12 @@ fn sync_group(group: &[Request], options: &Options, dir: &File) -> Result<(), Fa
     }
     if new_file {
         dir.sync_all().map_err(|e| Failure::from(&e))?;
+    }
+    // Requests are queued in the order their records were written, under the
+    // log's lock: the last one holds the highest index. Published before the
+    // callers are told, so that none sees a position behind its own.
+    if let Some(last) = group.last() {
+        extent.durable.0.store(last.last, Relaxed);
     }
     if let Some(observe) = &options.observer {
         observe(&SyncReport {

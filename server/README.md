@@ -267,7 +267,9 @@ and every key is unknown to `GET /v1/refs/{key}`.
   postings, references, segments, heap bytes, queued searches).
 - `GET /metrics`: Prometheus text: searches by outcome, request and search
   latency histograms, queued searches, reloads and their failures, sync
-  failures, and the catalog's gauges.
+  failures, and the catalog's gauges. A node that writes adds the write
+  path's: its latencies, batches, log positions and checkpoints (see
+  [Write-path metrics](#write-path-metrics)).
 
 ### The contract
 
@@ -874,12 +876,13 @@ What it promises:
 | `truncate_after(Option<u64>) -> Result<(), Error>` | cut an uncommitted tail, durably |
 | `purge(LogId) -> Result<(), Error>` | drop records up to and including the id, keep the id |
 | `first_index`, `last_index`, `last_id`, `purged`, `next_index` | where the log starts and ends |
+| `extent() -> Arc<Extent>` | the first and last index, the last one a sync made durable, and the bytes of the files, read from atomics without the log's lock |
 | `set_committed`, `committed` | the committed position, in memory |
 | `recovery`, `is_failed` | what open found and cut; whether a write has failed |
 
 `Options` holds the segment size (64 MiB), the batch cap (1 MiB) and an
 optional observer called after each sync with how long it took, the bytes and
-batches it covered: the hook for the sync latency metric.
+batches it covered: the hook the server's sync metrics hang on.
 
 Costs worth knowing:
 
@@ -894,6 +897,67 @@ Costs worth knowing:
   wait one sync every 64 MiB.
 - A sealed segment is opened when a read needs it, so only the last segment
   holds a descriptor.
+
+### Write-path metrics
+
+A node that writes reports these besides the checkpoints' (see [Checkpoints
+and recovery](#checkpoints-and-recovery)) and the latencies of a write, its
+queue, its wait for the log, its apply and the merges
+(`hashtally_write_seconds`, `hashtally_write_queue_seconds`,
+`hashtally_wal_sync_seconds`, `hashtally_write_hold_seconds`,
+`hashtally_apply_seconds`, `hashtally_merge_*`):
+
+| Metric | Type | What |
+|---|---|---|
+| `hashtally_wal_fdatasync_seconds` | histogram | each sync of the log, on the sync thread: the disk's share of a write (`hashtally_wal_sync_seconds` is what a batch waits, from its append to on disk) |
+| `hashtally_wal_sync_batches` | histogram | batches of the log each sync covered: above 1 when writes arrived while the last sync ran |
+| `hashtally_wal_sync_bytes` | histogram | bytes of records each sync made durable |
+| `hashtally_write_batch_operations`, `hashtally_write_batch_bytes` | histogram | operations in, and bytes of, each batch written (the body as sent) |
+| `hashtally_applied_lsn` | gauge | the log position of the last operation applied and served |
+| `hashtally_wal_appended_lsn`, `hashtally_wal_durable_lsn` | gauge | the last position appended to the log, and the last a sync has made durable |
+| `hashtally_wal_first_lsn` | gauge | the first position the log still holds (one past the last when it holds none): a checkpoint's purge moves it |
+| `hashtally_wal_bytes` | gauge | bytes of the log's segment files |
+
+The sizes are histograms in steps of four: `le` 1, 4, 16 and so on for
+counts, 64 B, 256 B, 1 KiB and so on for bytes. Their `_sum` and `_count`
+give the totals: the syncs made, the operations and bytes written. The
+positions give the lags by subtraction: appended less applied is the batches
+the apply thread has not reached, appended less durable is the records
+waiting for a sync, applied less `hashtally_checkpoint_lsn` is the log a
+restart would replay, and appended less first is the log kept. They are read
+from atomics at the scrape, so a scrape never waits for a write or a purge,
+and a node that only reads has none of the gauges.
+
+All of it is relaxed atomic adds and stores, no lock. A batch costs the log
+thread two size counts (9 ns each, measured) and three stores under the lock
+it holds already (1.3 ns) to publish the positions; a sync costs the sync
+thread three counts and a store, shared by every batch it covers; the apply
+thread, the search threads and the routes of a search do nothing new. The
+scrape renders in 21 µs, 3.7 µs of it the new part, for 20 KB of text. Each
+set of counters starts on a cache line of its own: with them packed, the sync
+thread, the log thread and the apply thread took the lines from each other,
+and the sync thread's CPU a write rose by 6 to 7 %.
+
+Measured on the laptop, release builds, with and without them taking turns
+(8 rounds after one that is dropped), on tmpfs so that the sync costs nothing
+and the counters are as large a share as they get. 16 writers of 20-row
+upserts with 200 searches a second (42,000 writes a second, 1.4 batches a
+sync):
+
+| | without | with |
+|---|---|---|
+| writes a second, median of rounds (range) | 41,657 (41,236 to 41,942) | 41,540 (40,013 to 41,938) |
+| write p50 / p99 | 0.33 / 0.69 ms | 0.32 / 0.68 ms |
+| search p50 / p99 | 1.01 / 2.12 ms | 0.99 / 2.11 ms |
+| CPU a write: log thread / sync thread | 6.39 / 2.99 µs | 6.49 / 3.08 µs |
+| CPU a write, all threads | 75.7 µs | 76.2 µs |
+
+And 4 writers of 4,150-row upserts with 300 searches a second (6 rounds):
+1,160 and 1,186 writes a second, search p50 1.79 and 1.80 ms, CPU a search
+661 and 672 µs (the rounds of each span 630 to 990 µs): no difference larger
+than the rounds' own spread, and the search path is not touched. On the
+laptop's disk, shared with other jobs, a sync swung between 1.5 and 50 ms from
+run to run, which hides anything here; the metric shows it.
 
 ### Measuring the log
 

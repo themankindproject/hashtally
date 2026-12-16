@@ -705,6 +705,51 @@ async fn status(State(app): State<Arc<App>>) -> Json<Status> {
     })
 }
 
+/// A gauge of `/metrics`: its name, its help, and its value.
+type Gauge = (&'static str, &'static str, f64);
+
+/// The gauges of a node that writes, none for one that only reads: the log
+/// position it has applied and where its log stands, whose differences are
+/// the lags (appended and applied, durable and appended) and whose first
+/// position shows how much log is kept. Read from atomics: a scrape waits for
+/// no write.
+fn write_gauges(app: &App, applied: Option<u64>) -> Vec<Gauge> {
+    #[cfg(unix)]
+    if let (Some(writes), Some(applied)) = (&app.writes, applied) {
+        let extent = writes.extent();
+        return vec![
+            (
+                "hashtally_applied_lsn",
+                "The log position of the last operation applied and served.",
+                applied as f64,
+            ),
+            (
+                "hashtally_wal_appended_lsn",
+                "The log position of the last record appended.",
+                extent.last() as f64,
+            ),
+            (
+                "hashtally_wal_durable_lsn",
+                "The log position of the last record a sync has made durable.",
+                extent.durable() as f64,
+            ),
+            (
+                "hashtally_wal_first_lsn",
+                "The first log position the log still holds; one past the last when it holds none.",
+                extent.first() as f64,
+            ),
+            (
+                "hashtally_wal_bytes",
+                "Bytes of the log's segment files.",
+                extent.bytes() as f64,
+            ),
+        ];
+    }
+    #[cfg(not(unix))]
+    let _ = (app, applied);
+    Vec::new()
+}
+
 /// `GET /metrics`: Prometheus text.
 async fn metrics(State(app): State<Arc<App>>) -> Response {
     let loaded = app.current.load();
@@ -713,7 +758,7 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
         .at
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64());
-    let gauges = [
+    let mut gauges = vec![
         (
             "hashtally_ready",
             "1 when a catalog is loaded and the server is not draining.",
@@ -760,6 +805,7 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
             catalog.heap_bytes() as f64,
         ),
     ];
+    gauges.extend(write_gauges(&app, loaded.lsn));
     let text = app.metrics.render(&gauges);
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text).into_response()
 }

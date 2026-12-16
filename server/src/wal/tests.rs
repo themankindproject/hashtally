@@ -938,6 +938,86 @@ fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
+/// The extent says what the log and its files say.
+#[track_caller]
+fn assert_extent(wal: &Wal, dir: &Path) {
+    let extent = wal.extent();
+    let last = wal.last_id().or(wal.purged()).map_or(0, |id| id.index);
+    assert_eq!(extent.last(), last, "last");
+    assert_eq!(
+        extent.first(),
+        wal.first_index().unwrap_or_else(|| wal.next_index()),
+        "first"
+    );
+    let on_disk: u64 = recover::list(dir)
+        .unwrap()
+        .into_iter()
+        .map(|first| fs::metadata(dir.join(file_name(first))).unwrap().len())
+        .sum();
+    assert_eq!(extent.bytes(), on_disk, "bytes");
+}
+
+#[test]
+fn the_extent_follows_appends_rolls_purges_and_truncations() {
+    let dir = TempDir::new("extent");
+    let wal = open_small(dir.path(), 300);
+    let extent = wal.extent();
+    // A log that holds nothing: its first record is index 1.
+    assert_eq!(
+        (
+            extent.first(),
+            extent.last(),
+            extent.durable(),
+            extent.bytes()
+        ),
+        (1, 0, 0, 0)
+    );
+    let specs: Vec<Spec> = (0..20).map(|i| Spec::new(i, 40)).collect();
+    for chunk in specs.chunks(3) {
+        wal.append(&records(chunk)).unwrap().wait().unwrap();
+        // Answered, so a sync has covered what was appended.
+        assert_eq!(extent.durable(), wal.last_index().unwrap());
+        assert_extent(&wal, dir.path());
+    }
+    assert!(recover::list(dir.path()).unwrap().len() >= 3, "it rolled");
+    wal.purge(id_of(&wal, 9)).unwrap();
+    assert_eq!(extent.first(), 10);
+    assert_extent(&wal, dir.path());
+    // A cut takes the durable position down with the last.
+    wal.truncate_after(Some(15)).unwrap();
+    assert_eq!((extent.last(), extent.durable()), (15, 15));
+    assert_extent(&wal, dir.path());
+    // A log whose every record is purged starts after the last.
+    wal.purge(id_of(&wal, 15)).unwrap();
+    assert_eq!((extent.first(), extent.last(), extent.bytes()), (16, 15, 0));
+    assert_extent(&wal, dir.path());
+    drop(wal);
+
+    // Opened again, it counts what it found as durable, and holds the same.
+    let wal = open_small(dir.path(), 300);
+    let extent = wal.extent();
+    assert_eq!(
+        (
+            extent.first(),
+            extent.last(),
+            extent.durable(),
+            extent.bytes()
+        ),
+        (16, 15, 15, 0)
+    );
+    wal.append(&records(&specs[..4])).unwrap().wait().unwrap();
+    assert_eq!((extent.last(), extent.durable()), (19, 19));
+    assert_extent(&wal, dir.path());
+    drop(wal);
+    let wal = open_small(dir.path(), 300);
+    assert_eq!(wal.extent().first(), 16);
+    assert_extent(&wal, dir.path());
+    // The handle outlives the log, at its last values.
+    let extent = wal.extent();
+    drop(wal);
+    assert_eq!((extent.first(), extent.last()), (16, 19));
+}
+
 #[test]
 fn a_caller_is_answered_only_after_a_sync_that_covers_its_records() {
     let dir = TempDir::new("ack");
@@ -956,8 +1036,10 @@ fn a_caller_is_answered_only_after_a_sync_that_covers_its_records() {
         })
     };
     wait_until("the sync to start", || gate.syncs.load(SeqCst) == 1);
-    // Written, so a read sees the record, but the sync has not returned.
+    // Written, so a read sees the record, but the sync has not returned: the
+    // extent has the record appended and not durable.
     assert_eq!(wal.last_index(), Some(1));
+    assert_eq!((wal.extent().last(), wal.extent().durable()), (1, 0));
     assert_holds(&wal, 1, std::slice::from_ref(&spec));
     assert!(
         answer.recv_timeout(Duration::from_millis(150)).is_err(),
@@ -972,6 +1054,7 @@ fn a_caller_is_answered_only_after_a_sync_that_covers_its_records() {
         1..2
     );
     writer.join().unwrap();
+    assert_eq!(wal.extent().durable(), 1);
     // The sync began after the record was written.
     assert!(gate.synced_len.load(SeqCst) >= HEADER_LEN + (HEAD_LEN + 5_000) as u64);
 }

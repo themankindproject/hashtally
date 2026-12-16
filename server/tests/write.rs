@@ -630,6 +630,160 @@ async fn metric(router: &Router, name: &str) -> u64 {
         .expect("a number")
 }
 
+/// After some writes the node reports the batches it took and the syncs that
+/// made them durable, and where its log stands: every figure here follows from
+/// the writes made, so that a count that drifted would show.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_metrics_report_the_batches_the_syncs_and_the_log() {
+    use hashtally_server::ops::{HEAD_LEN, ROW_LEN};
+
+    /// What a record adds to the log besides its payload: its head, in bytes.
+    const RECORD_HEAD: u64 = 33;
+    /// A segment file's header.
+    const SEGMENT_HEADER: u64 = 20;
+
+    let scratch = TempDir::new("write-metrics");
+    let node = Node::start(writer(&scratch.0)).await.expect("a node");
+    let router = node.router();
+    for name in [
+        "hashtally_applied_lsn",
+        "hashtally_wal_appended_lsn",
+        "hashtally_wal_durable_lsn",
+        "hashtally_wal_bytes",
+        "hashtally_write_batch_operations_count",
+        "hashtally_write_batch_bytes_count",
+        "hashtally_wal_sync_batches_count",
+        "hashtally_wal_sync_bytes_count",
+        "hashtally_wal_fdatasync_seconds_count",
+    ] {
+        assert_eq!(metric(&router, name).await, 0, "{name} before any write");
+    }
+    // The log holds nothing and starts at 1.
+    assert_eq!(metric(&router, "hashtally_wal_first_lsn").await, 1);
+
+    // Six batches of eight operations: four upserts of one reference each,
+    // a batch of two upserts and a removal, and a removal.
+    for r in 0..4 {
+        put(&router, r, 1, &rows(r)).await;
+    }
+    let (status, answer) = batch(
+        &router,
+        BatchBody::default()
+            .upsert(4, 1, &rows(4))
+            .upsert(5, 1, &rows(5))
+            .remove(0, 2),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (_, last) = remove(&router, 1, 2).await;
+    assert_eq!(last, 8);
+    let (batches, operations, upserts) = (6u64, 8u64, 6u64);
+
+    // What each batch is as sent: a tag, a head and the rows; and as logged:
+    // the tag moves into the record's head.
+    let upsert = (1 + HEAD_LEN + rows(0).len() * ROW_LEN) as u64;
+    let removal = (1 + HEAD_LEN) as u64;
+    let sent = upserts * upsert + (operations - upserts) * removal;
+    let logged = sent + operations * (RECORD_HEAD - 1);
+    assert_eq!(
+        metric(&router, "hashtally_write_batch_bytes_sum").await,
+        sent
+    );
+    assert_eq!(
+        metric(&router, "hashtally_write_batch_bytes_count").await,
+        batches
+    );
+    assert_eq!(
+        metric(&router, "hashtally_write_batch_operations_sum").await,
+        operations
+    );
+    assert_eq!(
+        metric(&router, "hashtally_write_batch_operations_count").await,
+        batches
+    );
+    // Five batches of one operation, one of three; the buckets are cumulative.
+    let operations_le =
+        |le: &str| format!("hashtally_write_batch_operations_bucket{{le=\"{le}\"}}");
+    assert_eq!(metric(&router, &operations_le("1")).await, 5);
+    assert_eq!(metric(&router, &operations_le("4")).await, 6);
+    assert_eq!(metric(&router, &operations_le("+Inf")).await, 6);
+    // Every record of the six batches went through a sync, however they
+    // were grouped: the sums are what was written, the counts are the syncs.
+    assert_eq!(
+        metric(&router, "hashtally_wal_sync_batches_sum").await,
+        batches
+    );
+    assert_eq!(
+        metric(&router, "hashtally_wal_sync_bytes_sum").await,
+        logged
+    );
+    let syncs = metric(&router, "hashtally_wal_sync_batches_count").await;
+    assert!((1..=batches).contains(&syncs), "{syncs} syncs");
+    assert_eq!(
+        metric(&router, "hashtally_wal_sync_bytes_count").await,
+        syncs
+    );
+    assert_eq!(
+        metric(&router, "hashtally_wal_fdatasync_seconds_count").await,
+        syncs
+    );
+    // The batches as the apply thread waited for them: one each.
+    assert_eq!(
+        metric(&router, "hashtally_wal_sync_seconds_count").await,
+        batches
+    );
+
+    // Everything is appended, durable and applied at the last position the
+    // writes were answered with, and the log is one segment.
+    for name in [
+        "hashtally_applied_lsn",
+        "hashtally_wal_appended_lsn",
+        "hashtally_wal_durable_lsn",
+    ] {
+        assert_eq!(metric(&router, name).await, last, "{name}");
+    }
+    assert_eq!(metric(&router, "hashtally_wal_first_lsn").await, 1);
+    assert_eq!(
+        metric(&router, "hashtally_wal_bytes").await,
+        SEGMENT_HEADER + logged
+    );
+    node.stop().await;
+}
+
+/// A node that only reads has no log and no position to report.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_a_log_reports_none() {
+    let scratch = TempDir::new("read-only-metrics");
+    let dir = scratch.0.join("catalog");
+    let mut store = CatalogStore::create(&dir).expect("a store");
+    store.set_spill_postings(0);
+    store.upsert(key_of(0), 1, rows(0)).expect("an upsert");
+    store.save().expect("a save");
+    let mut config = Config::new(Source::Dir {
+        path: dir,
+        sync_from: None,
+    });
+    config.search_threads = 1;
+    config.log = Log::off();
+    let node = Node::start(config).await.expect("a node");
+    let router = node.router();
+    let request = Request::get("/metrics").body(Body::empty()).unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    for name in [
+        "hashtally_applied_lsn",
+        "hashtally_wal_appended_lsn",
+        "hashtally_wal_durable_lsn",
+        "hashtally_wal_first_lsn",
+        "hashtally_wal_bytes",
+    ] {
+        assert!(!text.contains(name), "{name} on a node without a log");
+    }
+    assert!(text.contains("hashtally_wal_fdatasync_seconds_count 0"));
+    node.stop().await;
+}
+
 /// Copy directory `from` to `to`, as a crash would leave it: only files.
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
@@ -716,6 +870,13 @@ async fn checkpoints_drop_the_log_and_a_crash_replays_only_what_follows() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
     assert!(checkpointed >= EVERY);
+    // The log's first position follows the purge, and what is left of it is
+    // the log after the checkpoint.
+    assert_eq!(
+        metric(&router, "hashtally_wal_first_lsn").await,
+        checkpointed + 1
+    );
+    assert_eq!(metric(&router, "hashtally_wal_appended_lsn").await, last);
     if checkpointed == last {
         // So that the copy has log after its checkpoint to replay.
         last = put(&router, 30, 1, &rows(30)).await.1;
