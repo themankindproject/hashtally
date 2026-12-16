@@ -2247,7 +2247,17 @@ impl Pass for FindGroups<'_> {
         debug_assert!(survivors.is_sorted(), "survivors ascend");
         let n_surv = survivors.len();
         let is_survivor = |r: u32| survivor_bits[(r >> 6) as usize] & (1u64 << (r & 63)) != 0;
-        for run in runs {
+        // The runs were read by the totals pass, but a clip reads more of
+        // them than the cache holds and a search for a reference in a run
+        // is a chain of dependent loads: the first lines of the runs ahead
+        // are asked for, as in the totals pass.
+        for next in runs.iter().take(AHEAD_RUNS) {
+            segments[next.segment as usize].prefetch_refs::<D, AHEAD_LINES>(decoder, next.at);
+        }
+        for (k, run) in runs.iter().enumerate() {
+            if let Some(next) = runs.get(k + AHEAD_RUNS) {
+                segments[next.segment as usize].prefetch_refs::<D, AHEAD_LINES>(decoder, next.at);
+            }
             let (run_lo, run_hi) = (run.lo, run.hi);
             let len = run_hi - run_lo;
             // Groups as entries of the segment.
