@@ -199,7 +199,10 @@ version and the rows it holds, from the catalog as loaded:
 ```
 
 A key that was removed is still known, at the version of its removal:
-`"live": false`, `"rows": null`. `rows` counts each `(hash, time)` row once.
+`"live": false`, `"rows": null`. On a node that writes, the lookup reads the
+table of keys as it is, which can hold an operation that was applied and not yet
+published to searches (a batch is published when it is done): the answer can be
+a state ahead of its `lsn`, never behind it. `rows` counts each `(hash, time)` row once.
 Status: 200, 400 for a key that is not a hyphenated UUID, 404 for a key the
 catalog has never had.
 
@@ -1958,6 +1961,187 @@ cargo test --release --test crash -- --ignored --nocapture kill_loop power_cut_l
 
 `.github/workflows/nightly.yml` runs 1,000 kills and 200 power cuts on tmpfs and
 on the runner's disk, then the mutation check, every night.
+
+## Network faults
+
+`tests/faults/` is the standing test of the replicated group (specification,
+"Phases and gates", phase 2): three real server processes in containers, the
+network between them made to misbehave, and the history of every write and
+search checked by a model of what a correct service does. A node that answers a
+write that was not committed, or a search that does not wait for the position it
+was told to, must fail it.
+
+```bash
+cargo test --release --test faults -- --ignored --nocapture smoke    # every fault once, about 2 minutes
+cargo test --release --test faults -- --ignored --nocapture full     # FAULTS_SECONDS (600) of random faults, a node replaced
+cargo test --release --test faults -- --ignored --nocapture mutant   # both broken nodes must be caught
+```
+
+It needs Linux, `docker` (the containers take `NET_ADMIN`; the host needs the
+`sch_netem`, `sch_prio` and `cls_u32` modules) and `go` (the checker is built
+from `tests/faults/checker` into the run's directory; its two dependencies are
+pinned in its `go.sum`). Nothing is left behind: the containers, volumes,
+network and image of a run are labelled and removed when it ends or fails.
+
+- **The cluster.** A bridge network of its own (a subnet nobody else uses) with
+  a fixed address a node, and a small image: `debian:bookworm-slim`, `iproute2`
+  and `iptables`, the server binary the test was pointed at (the host's release
+  binary: `FAULTS_SERVER`, or the one cargo built) and a certificate each. A
+  container has 512 MB, 2 CPUs and a volume of its own for its store and its
+  log; it runs `hashtally-server` with the group flags, a short checkpoint
+  period and a short log (`--checkpoint-entries 400 --raft-log-keep 50`), so that
+  a node that was away is sent a checkpoint. The driver, on the host, reaches
+  each node's client port on the container's address. Node 1 is started with
+  `--bootstrap`.
+- **The faults.** Applied from the host with `docker exec`, in the container's
+  own network namespace, to the peer port (7000) only, so that the driver's
+  requests are not part of what is broken.
+  - *netem* (a `prio` qdisc, a filter for the peer port, `netem` on its third
+    band): a delay with jitter (up to 100 ms and 60), loss (up to 5%),
+    duplication (2%) and reordering (10%), a different draw on every node at
+    every round, or none.
+  - *iptables* (a chain `HT` that drops by destination address): the leader
+    isolated from the others, a follower isolated, a pair cut both ways
+    (a bridge), one direction cut (`a` cannot send to `b`, `b` can to `a`),
+    each healed after 4 to 12 s.
+  - *processes*: `docker kill -s KILL` of the leader or a follower and a start
+    again (the container's network is made again, and the faults put back), and
+    `docker pause` of either.
+  - *membership*, once in a full run: a node is killed and lost with its disk,
+    another node's newest checkpoint is copied out of its volume, a new node
+    is seeded from it (`hashtally-server seed`), joins as a learner, is cut off
+    from the group for four seconds while it catches up, is promoted, and the lost
+    node is removed (ticket 24's routes), all under the same writes and netem.
+  A round makes one fault, holds it, lifts it, waits until every node is up and
+  agrees on a leader and none is far behind, and rests a few seconds. The
+  smoke run is a fixed script (a quiet round, the leader isolated, the leader
+  killed, a bridge, a follower paused, one way, a follower isolated); a full run
+  is drawn from the seed (`FAULTS_SEED`), which repeats the faults and the
+  workload but not the instant of anything.
+- **The workload.** Six writer threads (`FAULTS_WRITERS`) send upserts at
+  growing versions, removals, batches and, now and again, a write that the
+  version rule turns away (an old version, or the last one again), to any of the
+  nodes, a private slot of keys each and a few hot keys all share; a request that
+  is not answered (a timeout, a 503, a reset) is sent again, to any node, until
+  it is. Five reader threads send searches that carry `x-min-lsn` (strong: the
+  highest position any answer has named so far; session: the reader's own) and
+  lookups (`GET /v1/refs/{key}`), to any node, with a deadline. A key at version
+  *v* is written with *v*+1 rows `(hash, t)` for `t` from 0 to *v*, so that a
+  search for the one row `(hash, 0)` (the `probe` preset: `min_floor = 1`,
+  `min_total_votes = 1`) answers *v*+1 votes: the search tells the version it
+  saw, from the catalog at exactly the position it names.
+- **The model** (Porcupine, one register for each key, `checker/model.go`). The
+  state is the version and whether the key is live; an upsert at a version above
+  the latest is `added` or `replaced` and sets it, one at or below it is
+  `ignored`; a removal at a version above the latest is `removed`, otherwise
+  `ignored`. A write that was answered is an operation that returned that status. A
+  write that was **not** answered (a 503 from a node that could not reach a
+  leader, a timeout, a connection lost) is indeterminate, as it must be: it may
+  have been committed or not, and when: it is an operation that never returns
+  (its return is after the last event), so the checker may place it anywhere
+  after its call, or never. Retries of one write are one operation whose answer
+  is the last attempt's: an `ignored` answer to a retry is allowed to hide an
+  `added` that the first attempt did and did not report. A search that
+  carried a position (`strong`) is a read of the register, and must be
+  linearizable with the writes: it is held to the real time order of the writes
+  that were answered before it began, and sees a state that some order of the
+  others (in flight, indeterminate) can explain.
+- **What else is checked** (`checker/invariants.go`), each of which needs no
+  model of the register and holds on any correct run: log positions are unique
+  and follow real time (a write answered after another was invoked has the higher
+  position; so does one begun after a read that was answered); a search answered
+  at a position below its `x-min-lsn` (`stale-read`), and the final reads, which
+  must be at the position the group rested at; a read that does not see a write
+  at or below its own position (`read-misses-write`), a version or content no
+  write sent (`phantom-value`, `content-mismatch`: the rows of a version are
+  known); two reads at one position that disagree, or a key whose version goes
+  backwards as the position grows (`replica-divergence`, `version-backwards`);
+  a node's position going down while its process lives (`lsn-backwards`; a start
+  after a kill is a new process, and begins again from its checkpoint); a
+  write answered 200 by a node that had been isolated before the write began
+  (`ack-while-isolated`: an isolated node must answer 503, and does); the digests
+  of every node at the end (`GET /v1/admin/digests`: rows are *v*+1 and their
+  checksum is the one recomputed from the version, and every node's is the same).
+  A lookup reads the node's key table as it is, which can be ahead of the position
+  it names by the operations applied and not yet published (never behind it),
+  so a lookup is held to those checks that a later state does not break.
+- **The nightly job** (`.github/workflows/nightly.yml`, `network-faults`): installs
+  the netem modules on the runner, runs the checker's own tests, builds the server
+  and the two mutants, runs the smoke run, a full run of 20 minutes
+  (`FAULTS_SECONDS`, the `fault_seconds` input; the seed is the run's id, or the
+  `seed` input) and the mutation check, and keeps the history, the nodes' logs
+  and the checker's drawing of the keys that are not linearizable (`FAULTS_KEEP`,
+  an artifact) of a failed run. A clean run is no anomalies, and also a run
+  that covered what it is for (below).
+- **The mutation check.** `--features mutant-ack-before-replication` makes a
+  leader answer a write 100 ms after it handed it to the log even if it was not
+  committed, with a position that it guesses; `--features mutant-ignore-min-lsn`
+  makes a search answer at once without waiting for its `x-min-lsn`. The test
+  runs the smoke script against each (`FAULTS_MUTANT_ACK_SERVER`,
+  `FAULTS_MUTANT_MINLSN_SERVER`, prebuilt) and fails unless the checker finds
+  anomalies: 150 for the first (duplicate positions, positions out of order,
+  reads that miss a write that was answered, a register that is not
+  linearizable, writes answered by an isolated node), 1,924 for the second
+  (searches answered below their `x-min-lsn`, not linearizable).
+- **Settings**, as environment variables: `FAULTS_SECONDS` (600), `FAULTS_SEED`,
+  `FAULTS_WRITERS` (6), `FAULTS_READERS` (5), `FAULTS_VMAX` (100: a key's last
+  version before its slot moves to a new one), `FAULTS_REPLACE=0` (no node
+  replaced), `FAULTS_NETEM=0` (no netem), `FAULTS_WRITE_PACE_MIN_MS` and
+  `_MAX_MS` (15 and 60), `FAULTS_READ_PACE_MIN_MS` and `_MAX_MS` (10 and 40),
+  `FAULTS_TAKEOVER_S` (25: how long the others have to elect a leader after
+  the leader is isolated, killed or paused), `FAULTS_DIR` (where a run keeps its
+  history; the default is cargo's scratch directory), `FAULTS_KEEP` (keep it
+  when the run is clean), `FAULTS_SERVER`, `FAULTS_CHECKER` (a prebuilt checker).
+  A run that finds an anomaly says where its history is; the checker reads it
+  alone: `checker -history history.jsonl -viz dir -show 50`.
+- **What it must cover.** The test fails unless every fault of the schedule was
+  made, answers were got from every node, the leader was isolated and its writes
+  were answered 503 and none 200, a new leader took over in time (a takeover is
+  measured and printed: about 5 to 7 s with a 250 ms heartbeat and a 1.5 to
+  3 s election, under netem on every node), the node that was replaced was
+  replaced, and every node was read at rest.
+- **A busy machine.** What is about the clock gets time, and what is about safety
+  does not. The group's own formation says how slow the machine is (a few
+  seconds is normal), and the takeover and start-up limits are given that many
+  times as long (up to 12) when it is not. A group that has to settle after a fault
+  is waited for as long as something moves (the slowest node's position, the
+  leader, the term): it fails the run only if nothing has for 90 s, or after
+  nine minutes in all. The checker's invariants take no account of time except
+  the order of real time. It was checked with 24 busy
+  loops and 4 writers that sync (a load average of 35 to 45 on 8 cores): the
+  invariants held (no anomaly in 37,000 operations while the group formed in
+  200 s and answered one write in ten), and it was the limits that failed
+  until they were scaled. The older tests got the same care: a crash round's
+  delay is counted from the first write the node answers (so that a node that is
+  slow to start is not a round of nothing), a 504 from a node whose disk will not
+  sync ("held back too long, nothing applied") is not a finding of the crash test,
+  and the group tests' elections take a second or two, not 300 ms, and wait for
+  "answered", not for a number of seconds.
+- **Cost, and results.** About 2 minutes for the smoke run, with the image built
+  (`debian:bookworm-slim` is a 116 MB layer; the server binary 15 MB); a full run
+  is its `FAULTS_SECONDS` and 30 to 60 s more (the group is brought to rest, then
+  every node is read for every key and its digests taken); the nightly's 1,200 s
+  are about 21 minutes. Runs on a laptop that was doing other work, all with 0
+  anomalies: 300 s, seeds 4 and 5, a node replaced in each: 11,800 and 12,500
+  writes (of which 380 and 660 needed a second try), 130 keys, 33,000 and 36,000
+  operations for Porcupine; 900 s, seed 6: 39,100 writes (28,000 requests answered
+  and 4,200 not), 63,400 reads (61,000 answered), 388 keys, 107,600 operations for
+  Porcupine (a quarter of a second), 24 isolations (15 of the leader: none of the
+  writes begun at the old leader after the cut was answered 200), 12 kills, 12 pauses, 8
+  bridges, 5 one-way cuts, a node replaced, and 27 takeovers of 3.2 to 8.8 s (a
+  250 ms heartbeat, an election of 1.5 to 3 s, and the netem on the links). The
+  node replacement takes 9 to 40 s from a copy of a checkpoint to a promoted
+  learner (the longer when the disk was busy with other work). The two mutants: the
+  smoke script finds 150 anomalies in the first and 1,900 in the second, in about
+  2 minutes each.
+- **Limits.** The workload is small (hundreds of operations a second): it
+  looks for ordering bugs, not throughput; the model is one register for each key,
+  so that nothing is said of the order of writes to two keys beyond their log
+  positions (a batch's operations have consecutive positions, which is
+  checked); the faults are on the peer port and on whole processes, not on the
+  disk (the power cuts are the crash test's); and a bug that needs a particular
+  instant is found as often as that instant is hit, which the seeds and the
+  nightly's length are for.
 
 ## Container
 
