@@ -806,6 +806,7 @@ impl fmt::Debug for Packed {
 mod tests {
     use super::*;
     use crate::util::test_util::Rng;
+    use alloc::format;
     use core::iter::once;
 
     /// `n` random values of at most `bits` bits.
