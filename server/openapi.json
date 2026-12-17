@@ -1175,7 +1175,7 @@
         }
       },
       "Unavailable": {
-        "description": "The node is not ready (starting or draining, or its write path has failed) or, for a search, every search thread is busy and the queue is full or, for the digests, a pass is already running or, for a write, the writes waiting fill the write queue or the node is stopping. Try again, here or on another node.",
+        "description": "The node is not ready (starting or draining, or its write path has failed) or, for a search, every search thread is busy and the queue is full or, for the digests, a pass is already running or, for a write, the writes waiting fill the write queue or the node is stopping, or, on a node of a replicated group, no leader is known (an election is under way) or the leader cannot be reached or cannot take the write now. Try again, here or on another node: the write goes through when a leader is known, and is answered `ignored` if the first try had landed.",
         "headers": {
           "Retry-After": {
             "$ref": "#/components/headers/RetryAfter"

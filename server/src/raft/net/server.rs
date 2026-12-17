@@ -5,6 +5,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
+use bytes::Bytes;
 use futures_util::StreamExt;
 use openraft::raft::{AppendEntriesRequest, TransferLeaderRequest, VoteRequest};
 use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf, split};
@@ -14,12 +15,17 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
 use super::wire::{self, Out, PROTOCOL, Role, kind};
-use super::{HANDSHAKE, Net, SERVER_IDLE, copy, keep_alive};
+use super::{HANDSHAKE, Net, SERVER_IDLE, copy, forward, keep_alive};
 use crate::raft::{Raft, StateMachine, TypeConfig};
 
 /// The most connections a node takes at once: a group has a few nodes and
 /// each holds a few connections to this one.
 const MAX_CONNECTIONS: usize = 64;
+
+/// The most forwarded writes a node takes in flight at once, from every
+/// follower: past it a connection is not read until a write is answered, and
+/// the follower waits (a write holds its body in memory while it waits).
+pub(crate) const MAX_FORWARDS: usize = 1024;
 
 /// What the connections of the peer port share.
 #[derive(Debug)]
@@ -27,6 +33,11 @@ pub(crate) struct Shared {
     pub(crate) net: Arc<Net>,
     pub(crate) raft: Raft,
     pub(crate) machine: StateMachine,
+    /// The most rows of one reference a forwarded write may carry: the
+    /// node's own limit, which the batch is checked against again here.
+    pub(crate) max_rows: usize,
+    /// Forwarded writes in flight: [`MAX_FORWARDS`] permits.
+    pub(crate) forwards: Arc<Semaphore>,
     /// One checkpoint is received at a time.
     pub(crate) receiving: Semaphore,
 }
@@ -182,6 +193,38 @@ async fn accepted(net: &Net, tcp: TcpStream) -> io::Result<Accepted> {
     })
 }
 
+/// Write the frames queued, in order, until the queue ends or an error frame
+/// has gone out, then close.
+async fn write_frames(mut writer: WriteHalf<Tls>, mut queue: mpsc::Receiver<Out>) {
+    while let Some(mut frame) = queue.recv().await {
+        let last = frame.kind() == kind::ERROR;
+        if frame.write(&mut writer).await.is_err() || last {
+            break;
+        }
+    }
+    let _ = writer.shutdown().await;
+}
+
+/// Start a forwarded write, to be answered on `out` whenever it is applied,
+/// in whatever order, by the id it came with. False when the node is stopping.
+async fn take_forward(shared: &Arc<Shared>, out: &mpsc::Sender<Out>, body: Bytes) -> bool {
+    // Not read past the limit: the connection waits for an answer to go out,
+    // and so does the follower.
+    let Ok(permit) = shared.forwards.clone().acquire_owned().await else {
+        return false;
+    };
+    let (shared, out) = (shared.clone(), out.clone());
+    tokio::spawn(async move {
+        let _permit = permit;
+        let reply = match forward::serve(&shared, body).await {
+            Ok(reply) => reply,
+            Err(e) => Out::error(&e.to_string()),
+        };
+        let _ = out.send(reply).await;
+    });
+    true
+}
+
 /// Serve one peer's connection until it ends.
 async fn connection(
     shared: &Arc<Shared>,
@@ -191,21 +234,13 @@ async fn connection(
     let net = &shared.net;
     let Accepted {
         mut reader,
-        mut writer,
+        writer,
         peer,
         role,
     } = accepted(net, tcp).await?;
 
-    let (out, mut queue) = mpsc::channel::<Out>(16);
-    let writing = tokio::spawn(async move {
-        while let Some(mut frame) = queue.recv().await {
-            let last = frame.kind() == kind::ERROR;
-            if frame.write(&mut writer).await.is_err() || last {
-                break;
-            }
-        }
-        let _ = writer.shutdown().await;
-    });
+    let (out, queue) = mpsc::channel::<Out>(16);
+    let writing = tokio::spawn(write_frames(writer, queue));
     let (ended, mut session_ended) = mpsc::channel::<()>(1);
     let mut session: Option<Session> = None;
 
@@ -258,6 +293,16 @@ async fn connection(
                         Err(e) => Out::error(&e.to_string()),
                     };
                     if out.send(reply).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                kind::FORWARD => {
+                    if role != Role::Forward {
+                        return Err(wire::invalid(
+                            "a forwarded write on a connection that is not for one",
+                        ));
+                    }
+                    if !take_forward(shared, &out, frame.body).await {
                         return Ok(());
                     }
                 }

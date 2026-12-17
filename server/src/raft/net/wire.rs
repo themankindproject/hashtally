@@ -26,6 +26,11 @@
 //! conflict    1 | log id | hint u8 | ids u32 | log id...          (the request's prev log id; the hint's ids)
 //! higher vote 2 | vote
 //! hello       protocol u16 | node u64 | role u8
+//! forward     id u64 | batch                                      (the body of `POST /v1/refs:batch`)
+//! forwarded   id u64 | 0 | count u32 | (status u8 | lsn u64)...   (every operation's answer)
+//!             id u64 | 1 or 2 | known u8 | node u64               (not the leader; the entry was dropped)
+//!             id u64 | 3 or 4 | text                              (stopped; failed)
+//!             id u64 | 5 | too large u8 | text                    (the leader refuses the batch)
 //! ```
 //!
 //! An entry's `kind` and payload are those of its log record (see the
@@ -44,7 +49,10 @@ use openraft::impls::leader_id_adv::LeaderId;
 use openraft::raft::{AppendEntriesRequest, AppendError, AppendResult, ConflictHint};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::raft::{BLANK, Entry, LogId, MEMBERSHIP, Operation, TypeConfig, Vote, is_operation_tag};
+use crate::raft::{
+    Answer, Applied, BLANK, Done, Entry, LogId, MEMBERSHIP, Operation, Refusal, TypeConfig, Vote,
+    is_operation_tag,
+};
 
 /// The version of this protocol. A node refuses a peer whose version is more
 /// than one away from its own: the upgrade rules of the specification.
@@ -74,6 +82,9 @@ pub(crate) mod kind {
     pub(crate) const SNAPSHOT_DATA: u8 = 7;
     /// Every file is sent: verify, and install.
     pub(crate) const SNAPSHOT_COMMIT: u8 = 8;
+    /// A write a follower sends the leader, to be answered with the leader's
+    /// answer to it.
+    pub(crate) const FORWARD: u8 = 9;
     /// Set on the kind of the answer to a request.
     pub(crate) const REPLY: u8 = 0x80;
     /// A request that cannot be answered, with the reason as text. The
@@ -91,6 +102,9 @@ pub(crate) enum Role {
     Heartbeat = 2,
     /// A checkpoint.
     Snapshot = 3,
+    /// Writes a follower forwards to the leader, many at a time, each
+    /// answered by its id.
+    Forward = 4,
 }
 
 impl Role {
@@ -99,6 +113,7 @@ impl Role {
             1 => Some(Self::Replication),
             2 => Some(Self::Heartbeat),
             3 => Some(Self::Snapshot),
+            4 => Some(Self::Forward),
             _ => None,
         }
     }
@@ -108,6 +123,7 @@ impl Role {
             Self::Replication => "replication",
             Self::Heartbeat => "heartbeat",
             Self::Snapshot => "snapshot",
+            Self::Forward => "forward",
         }
     }
 }
@@ -565,4 +581,145 @@ pub(crate) fn decode_hello(body: Bytes) -> io::Result<(u16, u64, Role)> {
         Role::from_byte(reader.u8()?).ok_or_else(|| invalid("a hello with an unknown role"))?;
     reader.finish()?;
     Ok((protocol, node, role))
+}
+
+/// A write a follower forwards, as a frame: its id, which the answer carries
+/// back, and the batch's body, set in shared and not copied.
+pub(crate) fn encode_forward(id: u64, batch: &Bytes) -> Out {
+    let mut out = Out::new(kind::FORWARD, 8);
+    out.put_u64(id);
+    out.put_shared(batch);
+    out
+}
+
+/// The id and the batch body of a forward frame; the body is a slice of the
+/// frame's buffer.
+pub(crate) fn decode_forward(body: Bytes) -> io::Result<(u64, Bytes)> {
+    let mut reader = Reader::new(body);
+    let id = reader.u64()?;
+    let rest = reader.rest().len();
+    Ok((id, reader.bytes(rest)?))
+}
+
+fn status_byte(applied: Applied) -> u8 {
+    match applied {
+        Applied::NoOperation => 0,
+        Applied::Added => 1,
+        Applied::Replaced => 2,
+        Applied::Removed => 3,
+        Applied::Ignored => 4,
+    }
+}
+
+fn status_of(byte: u8) -> io::Result<Applied> {
+    match byte {
+        1 => Ok(Applied::Added),
+        2 => Ok(Applied::Replaced),
+        3 => Ok(Applied::Removed),
+        4 => Ok(Applied::Ignored),
+        other => Err(invalid(format!("an answer with status {other}"))),
+    }
+}
+
+/// The leader's answer to forward `id`, as a frame. A refusal only the
+/// forwarding node can make (no leader known, a connection that broke) is not
+/// the leader's to send: it is a failure if it is ever sent.
+pub(crate) fn encode_forward_reply(id: u64, answer: &Answer) -> Out {
+    let mut out = Out::new(kind::FORWARD | kind::REPLY, 16);
+    out.put_u64(id);
+    let known = |out: &mut Out, leader: Option<u64>| {
+        out.put_u8(u8::from(leader.is_some()));
+        out.put_u64(leader.unwrap_or(0));
+    };
+    match answer {
+        Ok(done) => {
+            out.put_u8(0);
+            out.put_u32(done.len() as u32);
+            for d in done {
+                out.put_u8(status_byte(d.applied));
+                out.put_u64(d.lsn);
+            }
+        }
+        Err(Refusal::NotLeader(leader)) => {
+            out.put_u8(1);
+            known(&mut out, *leader);
+        }
+        Err(Refusal::Discarded(leader)) => {
+            out.put_u8(2);
+            known(&mut out, *leader);
+        }
+        Err(Refusal::Stopped(text)) => {
+            out.put_u8(3);
+            out.put_slice(text.as_bytes());
+        }
+        Err(Refusal::Failed(text) | Refusal::Unreachable(text)) => {
+            out.put_u8(4);
+            out.put_slice(text.as_bytes());
+        }
+        Err(Refusal::NoLeader) => {
+            out.put_u8(4);
+            out.put_slice(b"the leader knows no leader");
+        }
+        Err(Refusal::Invalid { too_large, message }) => {
+            out.put_u8(5);
+            out.put_u8(u8::from(*too_large));
+            out.put_slice(message.as_bytes());
+        }
+    }
+    out
+}
+
+/// The id and the answer a forward reply frame holds.
+pub(crate) fn decode_forward_reply(body: Bytes) -> io::Result<(u64, Answer)> {
+    let mut reader = Reader::new(body);
+    let id = reader.u64()?;
+    let known = |reader: &mut Reader| -> io::Result<Option<u64>> {
+        let present = reader.u8()?;
+        let node = reader.u64()?;
+        match present {
+            0 => Ok(None),
+            1 => Ok(Some(node)),
+            other => Err(invalid(format!("a leader flag of {other}"))),
+        }
+    };
+    let text = |reader: &Reader| String::from_utf8_lossy(reader.rest()).into_owned();
+    let answer = match reader.u8()? {
+        0 => {
+            let count = reader.u32()? as usize;
+            if count > reader.rest().len() / 9 {
+                return Err(invalid("an answer with more operations than it holds"));
+            }
+            let mut done = Vec::with_capacity(count);
+            for _ in 0..count {
+                let applied = status_of(reader.u8()?)?;
+                done.push(Done {
+                    applied,
+                    lsn: reader.u64()?,
+                });
+            }
+            reader.finish()?;
+            Ok(done)
+        }
+        1 => {
+            let leader = known(&mut reader)?;
+            reader.finish()?;
+            Err(Refusal::NotLeader(leader))
+        }
+        2 => {
+            let leader = known(&mut reader)?;
+            reader.finish()?;
+            Err(Refusal::Discarded(leader))
+        }
+        3 => Err(Refusal::Stopped(text(&reader))),
+        4 => Err(Refusal::Failed(text(&reader))),
+        5 => {
+            let too_large = reader.u8()? != 0;
+            Err(Refusal::Invalid {
+                too_large,
+                message: text(&reader),
+            })
+        }
+        other => return Err(invalid(format!("a forward answer of kind {other}"))),
+    };
+    Ok((id, answer))
 }

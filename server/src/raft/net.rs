@@ -5,7 +5,8 @@
 //! in a TLS 1.3 connection that both ends have authenticated against the
 //! group's authority ([`tls`]). What passes is what openraft sends: append
 //! entries and heartbeats, votes (and pre-votes), a leadership transfer, and
-//! a checkpoint as a snapshot.
+//! a checkpoint as a snapshot, and the one thing that is not openraft's: the
+//! writes a follower forwards to the leader ([`forward`]).
 //!
 //! # Connections
 //!
@@ -19,7 +20,10 @@
 //! - a **heartbeat** connection of its own, so that a heartbeat is never held
 //!   behind a request of a megabyte, as openraft asks for;
 //! - a **snapshot** connection for the copy of a checkpoint, so that gigabytes
-//!   of files never stand in front of either.
+//!   of files never stand in front of either;
+//! - a **forward** connection from a follower to the leader, the one kind that
+//!   is shared: it carries the writes of every client of the follower at once,
+//!   each with an id of its own (see below).
 //!
 //! A connection stays open between uses and is handed on: a link that is done
 //! with one that is whole gives it to the peer's small pool, and a link that
@@ -33,6 +37,19 @@
 //! request that is being written never stops its answers from being read
 //! (and the other way round: neither end can wait for the other to read
 //! before it reads).
+//!
+//! # Forwarded writes
+//!
+//! A write that reaches a follower goes to the leader over a forward connection
+//! and the leader's answer comes back as the follower's own. Many writes are in
+//! flight on the one connection, so it is the exception to "a reply is the next
+//! frame": a request is an id and the body of a `/v1/refs:batch` (the follower
+//! hands over the bytes it read, and the leader decodes them again before it
+//! appends anything), and the reply names the id and says, for each operation,
+//! what it did and at which log position, or why it was refused (not the leader,
+//! discarded in a change of leader, bad, too large, failed). The connection is
+//! dialed when a write needs it, and closed when the leader changes or goes
+//! silent for `--peer-timeout-ms`; see [`forward`].
 //!
 //! # Append requests
 //!
@@ -68,6 +85,7 @@
 pub(crate) mod append;
 pub(crate) mod client;
 pub(crate) mod copy;
+pub(crate) mod forward;
 pub(crate) mod server;
 pub(crate) mod tls;
 pub(crate) mod wire;
@@ -83,6 +101,7 @@ use tokio::task::AbortHandle;
 
 use crate::config::GroupConfig;
 use crate::log::Log;
+use crate::metrics::Histogram;
 use tls::Tls;
 
 /// How long a connection that no one used is trusted: past it a link dials
@@ -166,6 +185,15 @@ pub(crate) struct Stats {
     pub(crate) snapshot_files_received: AtomicU64,
     pub(crate) snapshot_bytes_received: AtomicU64,
     pub(crate) snapshot_faults: AtomicU64,
+    /// Writes this node sent to the leader, the ones that got no answer from
+    /// it (the leader could not be reached, or the connection broke or fell
+    /// silent), and the round trip of each.
+    pub(crate) forwards_sent: AtomicU64,
+    pub(crate) forward_failures: AtomicU64,
+    pub(crate) forward: Histogram,
+    /// Writes this node took from a follower, and the ones it refused.
+    pub(crate) forwards_received: AtomicU64,
+    pub(crate) forwards_refused: AtomicU64,
 }
 
 impl Stats {
@@ -248,13 +276,54 @@ impl Stats {
                 &self.snapshot_faults,
             ),
         ];
-        for (name, help, counter) in counters {
-            let _ = writeln!(
-                out,
-                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}",
-                counter.load(Relaxed)
-            );
-        }
+        counter_lines(out, counters);
+        self.render_forwards(out);
+    }
+
+    /// The counters and the histogram of writes forwarded to the leader.
+    fn render_forwards(&self, out: &mut String) {
+        let counters: [(&str, &str, &AtomicU64); 4] = [
+            (
+                "hashtally_forwarded_writes_total",
+                "Writes this node sent to the leader.",
+                &self.forwards_sent,
+            ),
+            (
+                "hashtally_forward_failures_total",
+                "Forwarded writes the leader did not answer: unreachable, broken or silent.",
+                &self.forward_failures,
+            ),
+            (
+                "hashtally_forwards_received_total",
+                "Writes this node took from followers.",
+                &self.forwards_received,
+            ),
+            (
+                "hashtally_forwards_refused_total",
+                "Writes taken from followers that were refused: not the leader, or a bad batch.",
+                &self.forwards_refused,
+            ),
+        ];
+        counter_lines(out, counters);
+        self.forward.render(
+            out,
+            "hashtally_forward_seconds",
+            "A write forwarded to the leader, from its send to the answer.",
+        );
+    }
+}
+
+/// Counters in the Prometheus text format.
+fn counter_lines<'a>(
+    out: &mut String,
+    counters: impl IntoIterator<Item = (&'a str, &'a str, &'a AtomicU64)>,
+) {
+    for (name, help, counter) in counters {
+        let _ = writeln!(
+            out,
+            "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}",
+            counter.load(Relaxed)
+        );
     }
 }
 

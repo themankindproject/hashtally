@@ -324,8 +324,10 @@ fn answer_of(outcomes: Vec<crate::write::Outcome>, shape: Shape) -> Response {
 
 /// Write `batch` through the group the node is a member of: on the leader it
 /// is appended to the log, replicated, committed and applied before the answer;
-/// anywhere else it is refused with a 503 that names the leader if the node
-/// knows it, for the caller to try again there (forwarding is not here).
+/// on a follower it is sent to the leader and the leader's answer is given. A
+/// write that cannot be made for want of a leader (an election is under way,
+/// the leader cannot be reached, or leadership moved under it) is refused with
+/// a 503 and a `Retry-After`, and is safe to send again: its version decides.
 #[cfg(unix)]
 async fn submit_to_group(
     app: &Arc<App>,
@@ -361,10 +363,29 @@ async fn submit_to_group(
             }
         }
         Ok(Err(Refusal::NotLeader(Some(leader)))) => unavailable_with(format!(
-            "this node is not the leader: node {leader} is, send the write there"
+            "leadership moved to node {leader} as the write was made: send it again"
         )),
-        Ok(Err(Refusal::NotLeader(None))) => unavailable("no leader is known"),
+        Ok(Err(Refusal::NoLeader)) => unavailable("no leader is known: an election is under way"),
+        Ok(Err(Refusal::NotLeader(None))) => unavailable(
+            "the leader cannot take the write now (no quorum has answered it lately): \
+             send it again",
+        ),
+        Ok(Err(Refusal::Discarded(_))) => unavailable(
+            "leadership moved as the write was made, and whether it landed is not known: \
+             sending it again is safe, its version decides",
+        ),
+        Ok(Err(Refusal::Unreachable(why))) => {
+            unavailable_with(format!("the leader could not be reached: {why}"))
+        }
         Ok(Err(Refusal::Stopped(why))) => unavailable_with(format!("the node is stopping: {why}")),
+        Ok(Err(Refusal::Invalid { too_large, message })) => error(
+            if too_large {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            },
+            message,
+        ),
         Ok(Err(Refusal::Failed(why))) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("the write failed: {why}"),

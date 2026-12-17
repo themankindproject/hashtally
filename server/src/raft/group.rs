@@ -5,53 +5,38 @@
 //! what the last run left), binds the peer port, starts openraft over them
 //! and, with `--bootstrap`, initializes a group that has no log yet. The node
 //! then serves searches from the state machine's catalog, as a node that
-//! leads its own log serves them from its apply path's; a write goes to
-//! openraft's `client_write` on the leader. Where a follower sends a write
-//! (forwarding) and what the routes answer during an election are not here.
+//! leads its own log serves them from its apply path's. A write goes to the
+//! leader, through this node when another leads (see [`Writes`]), and a node
+//! that knows no leader refuses it. A task of its own checkpoints the node on a
+//! clock and purges its log (see the `upkeep` module).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use arc_swap::ArcSwap;
-use bytes::Bytes;
-use openraft::errors::{ClientWriteError, InitializeError, RaftError};
+use openraft::errors::{InitializeError, RaftError};
 use openraft::impls::BasicNode;
-use openraft::raft::WriteOption;
 use openraft::type_config::async_runtime::WatchReceiver;
 use openraft::{ServerState, SnapshotPolicy};
 use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 
-use super::net::server::{Server, Shared};
+use super::net::server::{MAX_FORWARDS, Server, Shared};
 use super::net::{Net, Options, client::Factory, tls::Tls};
-use super::{Applied, LogStore, Operation, Raft, StateMachine, TypeConfig};
+use super::upkeep::{self, Counters, Policy};
+use super::{Answer, LogStore, Raft, StateMachine, Writes};
 use crate::apply::Applier;
 use crate::config::{Config, GroupConfig, Source};
 use crate::metrics::Metrics;
 use crate::ops::Batch;
 use crate::source::Loaded;
 use crate::wal;
-
-/// Why a write got no answer.
-#[derive(Debug)]
-pub(crate) enum Refusal {
-    /// This node is not the leader: the leader if it is known.
-    NotLeader(Option<u64>),
-    /// openraft stopped.
-    Stopped(String),
-    /// The write could not be made.
-    Failed(String),
-}
-
-/// What an operation did and the log position it took.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Done {
-    pub(crate) applied: Applied,
-    pub(crate) lsn: u64,
-}
 
 /// What a node of the group says of itself, in `/status`.
 #[derive(Debug, Serialize)]
@@ -79,7 +64,11 @@ pub(crate) struct Group {
     raft: Raft,
     machine: StateMachine,
     net: Arc<Net>,
+    writes: Arc<Writes>,
     server: Mutex<Option<Server>>,
+    /// The task that checkpoints on a clock and purges the log.
+    upkeep: Mutex<Option<JoinHandle<()>>>,
+    counters: Arc<Counters>,
     peer_addr: SocketAddr,
     node: u64,
 }
@@ -106,7 +95,9 @@ fn raft_config(config: &Config, group: &GroupConfig) -> Result<Arc<openraft::Con
         election_timeout_min: millis(group.election_min),
         election_timeout_max: millis(group.election_max),
         snapshot_policy,
-        max_in_snapshot_log_to_keep: group.log_keep,
+        // openraft purges nothing: the node does, by the clock (see
+        // `upkeep`).
+        max_in_snapshot_log_to_keep: u64::MAX,
         ..openraft::Config::default()
     }
     .validate()
@@ -176,6 +167,8 @@ impl Group {
             net: net.clone(),
             raft: raft.clone(),
             machine: machine.clone(),
+            max_rows: config.max_rows,
+            forwards: Arc::new(Semaphore::new(MAX_FORWARDS)),
             receiving: Semaphore::new(1),
         });
         let peer_addr = listener.local_addr().map_err(|e| e.to_string())?;
@@ -201,11 +194,28 @@ impl Group {
                 Err(e) => return Err(format!("initializing the group: {e}")),
             }
         }
+        let writes = Arc::new(Writes::new(group.node_id, &raft, net.clone()));
+        let counters = Arc::new(Counters::default());
+        let upkeep = upkeep::start(
+            raft.clone(),
+            writes.clone(),
+            Policy {
+                checkpoint_every: config.checkpoint_every,
+                keep_for: group.log_keep_for,
+                keep_entries: group.log_keep,
+            },
+            machine.snapshot_age(),
+            counters.clone(),
+            config.log.clone(),
+        );
         Ok(Self {
             raft,
             machine,
             net,
+            writes,
             server: Mutex::new(Some(server)),
+            upkeep: Mutex::new(Some(upkeep)),
+            counters,
             peer_addr,
             node: group.node_id,
         })
@@ -217,40 +227,10 @@ impl Group {
         self.machine.current().clone()
     }
 
-    /// Write the operations of `batch` through the group, in order, and
-    /// answer when each is applied: on the leader, or not at all.
-    pub(crate) async fn write(&self, batch: &Batch) -> Result<Vec<Done>, Refusal> {
-        // The payloads are slices of the body the request arrived in.
-        let shared: Bytes = batch.shared_body();
-        let mut operations: Vec<Operation> = Vec::with_capacity(batch.len());
-        for (tag, payload) in batch {
-            operations.push(Operation::new(tag, shared.slice_ref(payload)));
-        }
-        if let [operation] = operations.as_slice() {
-            let operation = operation.clone();
-            let done = self.raft.client_write(operation).await.map_err(refusal)?;
-            return Ok(vec![Done {
-                applied: done.data,
-                lsn: done.log_id.index,
-            }]);
-        }
-        let mut results = self
-            .raft
-            .client_write_many(operations, WriteOption::default())
-            .await
-            .map_err(|e| Refusal::Stopped(e.to_string()))?;
-        let mut done = Vec::with_capacity(batch.len());
-        while let Some(result) = futures_util::StreamExt::next(&mut results).await {
-            let result = result.map_err(|e| Refusal::Stopped(e.to_string()))?;
-            match result {
-                Ok(response) => done.push(Done {
-                    applied: response.response,
-                    lsn: response.log_id.index,
-                }),
-                Err(e) => return Err(client_refusal(e)),
-            }
-        }
-        Ok(done)
+    /// Write the operations of `batch` through the group, in order, and answer
+    /// when each is applied: on the leader, or through the leader.
+    pub(crate) async fn write(&self, batch: &Batch) -> Answer {
+        self.writes.write(batch).await
     }
 
     /// What this node knows of the group.
@@ -319,6 +299,11 @@ impl Group {
                 index(metrics.local_committed.as_ref()),
             ),
             (
+                "hashtally_raft_applied_index",
+                "The last log position this node's state machine applied.",
+                index(metrics.last_applied.as_ref()),
+            ),
+            (
                 "hashtally_raft_snapshot_index",
                 "The log position of this node's snapshot.",
                 index(metrics.snapshot.as_ref()),
@@ -331,15 +316,79 @@ impl Group {
         ]
     }
 
-    /// The transport's counters, in the text of `/metrics`.
+    /// The transport's counters, what the node's own tasks have done, and
+    /// each follower's place in the leader's log, in the text of `/metrics`.
     pub(crate) fn render_metrics(&self, out: &mut String) {
         self.net.stats.render(out);
+        for (name, help, value) in [
+            (
+                "hashtally_raft_leader_changes_total",
+                "Times this node found it had another leader than before.",
+                &self.counters.leaders,
+            ),
+            (
+                "hashtally_raft_snapshots_triggered_total",
+                "Checkpoints asked for because the checkpoint interval passed.",
+                &self.counters.triggered,
+            ),
+            (
+                "hashtally_raft_purges_total",
+                "Purges of the log asked for: past the checkpoint and the time the log is kept.",
+                &self.counters.purges,
+            ),
+        ] {
+            let _ = writeln!(
+                out,
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}",
+                value.load(Relaxed)
+            );
+        }
+        // On the leader: how far each peer has matched its log. A node that
+        // does not lead has no peers to report.
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        let Some(replication) = &metrics.replication else {
+            return;
+        };
+        let last = metrics.last_log_index;
+        out.push_str(
+            "# HELP hashtally_raft_replication_matched_index The last log position the peer is known to have, as the leader sees it.\n# TYPE hashtally_raft_replication_matched_index gauge\n",
+        );
+        for (node, matched) in replication {
+            let _ = writeln!(
+                out,
+                "hashtally_raft_replication_matched_index{{node=\"{node}\"}} {}",
+                matched.as_ref().map_or(0, |id| id.index)
+            );
+        }
+        out.push_str(
+            "# HELP hashtally_raft_replication_lag Log entries the peer is behind the leader's last.\n# TYPE hashtally_raft_replication_lag gauge\n",
+        );
+        for (node, matched) in replication {
+            let behind = match (last, matched) {
+                (Some(last), Some(id)) => last.saturating_sub(id.index),
+                (Some(last), None) => last + 1,
+                (None, _) => 0,
+            };
+            let _ = writeln!(
+                out,
+                "hashtally_raft_replication_lag{{node=\"{node}\"}} {behind}"
+            );
+        }
     }
 
     /// Stop: close the peer port, shut openraft down, and stop the state
     /// machine, which makes a last checkpoint. Blocks for that: call it where
     /// blocking is allowed (a blocking task). Safe to call twice.
     pub(crate) async fn stop(&self) {
+        let upkeep = self
+            .upkeep
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(upkeep) = upkeep {
+            upkeep.abort();
+        }
         let server = self
             .server
             .lock()
@@ -351,19 +400,5 @@ impl Group {
         let _ = self.raft.shutdown().await;
         let machine = self.machine.clone();
         let _ = tokio::task::spawn_blocking(move || machine.stop()).await;
-    }
-}
-
-fn refusal(e: RaftError<TypeConfig, ClientWriteError<TypeConfig>>) -> Refusal {
-    match e {
-        RaftError::APIError(e) => client_refusal(e),
-        RaftError::Fatal(e) => Refusal::Stopped(e.to_string()),
-    }
-}
-
-fn client_refusal(e: ClientWriteError<TypeConfig>) -> Refusal {
-    match e {
-        ClientWriteError::ForwardToLeader(forward) => Refusal::NotLeader(forward.leader_id),
-        other => Refusal::Failed(other.to_string()),
     }
 }

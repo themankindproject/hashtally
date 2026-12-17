@@ -198,9 +198,13 @@ pub struct GroupConfig {
     /// The most bytes a second the files of a checkpoint are sent at to a peer,
     /// 0 for no limit: 256 MiB.
     pub copy_rate: u64,
-    /// How many log entries behind a checkpoint openraft keeps for peers that
-    /// are a little behind: 1000.
+    /// How many log entries before the checkpoint that decides what the log
+    /// keeps are kept too, for peers that are a little behind: 1000.
     pub log_keep: u64,
+    /// How long the log is kept past the checkpoint that covers it: an hour. A
+    /// peer that was away less long catches up from the log, a peer that was
+    /// away longer from a copy of a checkpoint.
+    pub log_keep_for: Duration,
 }
 
 impl GroupConfig {
@@ -232,6 +236,7 @@ impl GroupConfig {
             window_bytes: 16 << 20,
             copy_rate: 256 << 20,
             log_keep: 1000,
+            log_keep_for: Duration::from_hours(1),
         }
     }
 }
@@ -455,6 +460,7 @@ impl Config {
                     window_bytes: file.peer_window_bytes,
                     copy_rate: file.copy_rate,
                     log_keep: file.raft_log_keep,
+                    log_keep_for: file.raft_log_keep_ms.map(Duration::from_millis),
                 },
             ))
         } else {
@@ -567,6 +573,7 @@ struct File {
     peer_window_bytes: Option<usize>,
     copy_rate: Option<u64>,
     raft_log_keep: Option<u64>,
+    raft_log_keep_ms: Option<u64>,
     #[serde(default)]
     presets: BTreeMap<String, Settings>,
 }
@@ -592,6 +599,7 @@ struct GroupParts {
     window_bytes: Option<usize>,
     copy_rate: Option<u64>,
     log_keep: Option<u64>,
+    log_keep_for: Option<Duration>,
 }
 
 impl GroupParts {
@@ -620,6 +628,7 @@ impl GroupParts {
             "--peer-window-bytes" => self.window_bytes = Some(parse(flag, &value()?)?),
             "--copy-rate" => self.copy_rate = Some(parse(flag, &value()?)?),
             "--raft-log-keep" => self.log_keep = Some(parse(flag, &value()?)?),
+            "--raft-log-keep-ms" => self.log_keep_for = Some(millis(flag, &value()?)?),
             _ => return Ok(false),
         }
         Ok(true)
@@ -651,6 +660,7 @@ impl GroupParts {
             window_bytes: flags.window_bytes.or(self.window_bytes),
             copy_rate: flags.copy_rate.or(self.copy_rate),
             log_keep: flags.log_keep.or(self.log_keep),
+            log_keep_for: flags.log_keep_for.or(self.log_keep_for),
         }
     }
 
@@ -675,6 +685,7 @@ impl GroupParts {
             window_bytes,
             copy_rate,
             log_keep,
+            log_keep_for,
         } = self;
         let named = node_id.is_some()
             || peer_listen.is_some()
@@ -695,7 +706,8 @@ impl GroupParts {
                 || window.is_some()
                 || window_bytes.is_some()
                 || copy_rate.is_some()
-                || log_keep.is_some();
+                || log_keep.is_some()
+                || log_keep_for.is_some();
             return if tuned {
                 Err(
                     "a group option is set without a group: --node-id, --peer-listen, \
@@ -752,6 +764,7 @@ impl GroupParts {
         set(&mut group.window_bytes, window_bytes);
         set(&mut group.copy_rate, copy_rate);
         set(&mut group.log_keep, log_keep);
+        set(&mut group.log_keep_for, log_keep_for);
         check(&group)?;
         Ok(Some(group))
     }
@@ -870,7 +883,11 @@ group (replication over --store and --wal; the peer port is mutual TLS)
   --peer-window N       append requests in flight to one peer (16)
   --peer-window-bytes N bytes of append requests in flight to one peer, one request over (16777216)
   --copy-rate N         bytes a second a checkpoint is sent to a peer at, 0 for no limit (268435456)
-  --raft-log-keep N     log entries kept behind a checkpoint for peers a little behind (1000)
+  --raft-log-keep N     log entries kept before the checkpoint that decides what the log keeps, for
+                        peers a little behind (1000)
+  --raft-log-keep-ms N  how long the log is kept past the checkpoint that covers it, so that a
+                        peer that was away less long catches up from the log, not from a copy of
+                        a checkpoint; 0 purges up to the newest checkpoint (3600000)
 
 search
   --default-preset NAME the preset of searches that name none (default)
@@ -1147,11 +1164,12 @@ mod tests {
         assert_eq!(group.election_max, Duration::from_millis(3000));
         assert_eq!((group.window, group.window_bytes), (16, 16 << 20));
         assert_eq!((group.copy_rate, group.log_keep), (256 << 20, 1000));
+        assert_eq!(group.log_keep_for, Duration::from_hours(1));
 
         let tuned = args(&format!(
             "{GROUP} --bootstrap --peer-name raft.internal --heartbeat-ms 40 --election-min-ms 200 \
              --election-max-ms 400 --peer-connect-ms 500 --peer-timeout-ms 1500 --peer-window 4 \
-             --peer-window-bytes 65536 --copy-rate 0 --raft-log-keep 50"
+             --peer-window-bytes 65536 --copy-rate 0 --raft-log-keep 50 --raft-log-keep-ms 90000"
         ))
         .unwrap()
         .unwrap()
@@ -1166,6 +1184,7 @@ mod tests {
         assert_eq!(tuned.timeout, Duration::from_millis(1500));
         assert_eq!((tuned.window, tuned.window_bytes), (4, 65536));
         assert_eq!((tuned.copy_rate, tuned.log_keep), (0, 50));
+        assert_eq!(tuned.log_keep_for, Duration::from_secs(90));
     }
 
     #[test]
@@ -1230,6 +1249,7 @@ mod tests {
             peer_window = 8
             copy_rate = 1000
             raft_log_keep = 20
+            raft_log_keep_ms = 0
             "#,
         );
         let group = args(&file.arg()).unwrap().unwrap().group.expect("a group");
@@ -1243,6 +1263,7 @@ mod tests {
             (group.window, group.copy_rate, group.log_keep),
             (8, 1000, 20)
         );
+        assert_eq!(group.log_keep_for, Duration::ZERO);
 
         // A flag replaces what the file says, the list of peers whole.
         let group = args(&format!(

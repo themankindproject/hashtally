@@ -443,6 +443,14 @@ impl StateMachine {
         &self.shared.current
     }
 
+    /// How long ago the snapshot the node holds was made, by the time of its
+    /// directory: `None` when it holds none or its clock went back.
+    pub(crate) fn snapshot_age(&self) -> Option<Duration> {
+        let (_, pinned) = self.shared.inner.pins.current()?;
+        let modified = fs::metadata(pinned.path()).ok()?.modified().ok()?;
+        std::time::SystemTime::now().duration_since(modified).ok()
+    }
+
     /// Run `read` on the apply path between two entries, and give what it
     /// returns; `None` once the state machine has stopped. It holds up the
     /// entries behind it, so it must not be slow: copy what is needed out (as

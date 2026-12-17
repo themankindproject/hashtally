@@ -23,6 +23,7 @@ use openraft::impls::EntryPayload;
 use openraft::impls::leader_id_adv::LeaderId;
 use openraft::raft::{AppendEntriesRequest, AppendError, ConflictHint};
 use openraft::storage::RaftLogStorage;
+use openraft::type_config::async_runtime::WatchReceiver;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -34,12 +35,16 @@ use super::tls::Tls;
 use super::wire::{self, Frame, MAX_FRAME, Out, PROTOCOL, Role, kind, read_frame};
 use super::{Net, Options, Stats};
 use crate::log::Log;
+use crate::ops::{Batch, BatchBuilder, MAX_ROWS};
 use crate::raft::cluster::{self, Node, Rng};
 use crate::raft::machine_tests::{
     applied_everywhere, assert_equal, clips, random_ops, seed, write, write_all,
 };
 use crate::raft::tests::TempDir;
-use crate::raft::{Entry, LogId, LogStore, Membership, Operation, Raft, StateMachine, Vote};
+use crate::raft::{
+    Answer, Applied, Done, Entry, LogId, LogStore, Membership, Operation, Raft, Refusal,
+    StateMachine, Vote, Writes,
+};
 use crate::wal;
 
 #[path = "../../../tests/group/certs.rs"]
@@ -319,6 +324,8 @@ struct Running {
     node: Node,
     net: Arc<Net>,
     server: Server,
+    /// What a write to this node goes through.
+    writes: Arc<Writes>,
 }
 
 impl Harness {
@@ -399,16 +406,27 @@ impl Harness {
             net: net.clone(),
             raft: raft.clone(),
             machine: machine.clone(),
+            max_rows: crate::ops::MAX_ROWS,
+            forwards: Arc::new(Semaphore::new(super::server::MAX_FORWARDS)),
             receiving: Semaphore::new(1),
         });
         let server = Server::start(listener, shared);
+        let writes = Arc::new(Writes::new(id, &raft, net.clone()));
         let node = Node {
             id,
             raft,
             machine,
             reader,
         };
-        self.running.insert(id, Running { node, net, server });
+        self.running.insert(
+            id,
+            Running {
+                node,
+                net,
+                server,
+                writes,
+            },
+        );
     }
 
     async fn start_all(&mut self) {
@@ -1233,4 +1251,590 @@ fn certificates_and_keys_that_cannot_be_used_are_refused_with_the_name_of_the_fi
     let error =
         Tls::load(&a.ca, &a.cert, &a.key, "not a name!").expect_err("a name that is no DNS name");
     assert!(error.contains("not a name"), "{error}");
+} // Forwarded writes.
+
+fn row_bytes(rows: &[(u32, u32)]) -> Vec<u8> {
+    rows.iter()
+        .flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
+        .collect()
+}
+
+/// A batch of one upsert of reference `n`.
+fn upsert(n: u64, version: u64, rows: &[(u32, u32)]) -> Batch {
+    Batch::upsert(&cluster::key_of(n), version, &row_bytes(rows))
+}
+
+/// Wait until every node of `h` takes the same node to lead, and say which.
+async fn agree_on_the_leader(h: &Harness) -> u64 {
+    for _ in 0..400 {
+        let seen: Vec<Option<u64>> = h.running.values().map(|r| r.writes.leader()).collect();
+        if let Some(Some(leader)) = seen.first().copied()
+            && seen.iter().all(|&s| s == Some(leader))
+        {
+            return leader;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the nodes do not agree on a leader");
+}
+
+/// Write `batch` through `writes`, sending it again while it is refused for
+/// a reason that says to: a leader that was just elected takes no write until
+/// a quorum has answered it.
+async fn made_eventually(writes: &Writes, batch: &Batch) -> Vec<Done> {
+    let started = std::time::Instant::now();
+    loop {
+        match writes.write(batch).await {
+            Err(
+                Refusal::NoLeader
+                | Refusal::Unreachable(_)
+                | Refusal::NotLeader(_)
+                | Refusal::Discarded(_),
+            ) if started.elapsed() < Duration::from_secs(20) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            answer => return made(answer),
+        }
+    }
+}
+
+/// What `answer` is when it is a write that was made.
+fn made(answer: Answer) -> Vec<Done> {
+    match answer {
+        Ok(done) => done,
+        Err(refused) => panic!("the write was refused: {refused:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_forwarded_write_and_its_answers_are_the_same_after_the_wire() {
+    use super::wire::{decode_forward, decode_forward_reply, encode_forward, encode_forward_reply};
+
+    // Small, copied into the frame; and large, written from its own buffer.
+    for rows in [2, 4_150] {
+        let rows: Vec<(u32, u32)> = (0..rows).map(|i| (i * 7, i)).collect();
+        let batch = upsert(7, 3, &rows).shared_body();
+        let frame = through(encode_forward(41, &batch)).await;
+        assert_eq!(frame.kind, kind::FORWARD);
+        let (id, body) = decode_forward(frame.body).expect("a forward");
+        assert_eq!(id, 41);
+        assert_eq!(body, batch);
+    }
+
+    let done = vec![
+        Done {
+            applied: Applied::Added,
+            lsn: 9,
+        },
+        Done {
+            applied: Applied::Replaced,
+            lsn: 10,
+        },
+        Done {
+            applied: Applied::Removed,
+            lsn: 11,
+        },
+        Done {
+            applied: Applied::Ignored,
+            lsn: u64::MAX,
+        },
+    ];
+    let same = |answer: Answer| async move {
+        let frame = through(encode_forward_reply(5, &answer)).await;
+        assert_eq!(frame.kind, kind::FORWARD | kind::REPLY);
+        let (id, decoded) = decode_forward_reply(frame.body).expect("an answer");
+        assert_eq!(id, 5);
+        decoded
+    };
+    assert_eq!(same(Ok(done.clone())).await.expect("done"), done);
+    assert_eq!(
+        same(Ok(Vec::new())).await.expect("done"),
+        Vec::<Done>::new()
+    );
+    assert!(matches!(
+        same(Err(Refusal::NotLeader(Some(3)))).await,
+        Err(Refusal::NotLeader(Some(3)))
+    ));
+    assert!(matches!(
+        same(Err(Refusal::NotLeader(None))).await,
+        Err(Refusal::NotLeader(None))
+    ));
+    assert!(matches!(
+        same(Err(Refusal::Discarded(Some(2)))).await,
+        Err(Refusal::Discarded(Some(2)))
+    ));
+    assert!(matches!(
+        same(Err(Refusal::Stopped("going down".into()))).await,
+        Err(Refusal::Stopped(text)) if text == "going down"
+    ));
+    assert!(matches!(
+        same(Err(Refusal::Failed("no disk".into()))).await,
+        Err(Refusal::Failed(text)) if text == "no disk"
+    ));
+    assert!(matches!(
+        same(Err(Refusal::Invalid { too_large: true, message: "big".into() })).await,
+        Err(Refusal::Invalid { too_large: true, message }) if message == "big"
+    ));
+    assert!(matches!(
+        same(Err(Refusal::Invalid {
+            too_large: false,
+            message: "odd".into()
+        }))
+        .await,
+        Err(Refusal::Invalid {
+            too_large: false,
+            ..
+        })
+    ));
+    // What only a forwarding node can say is a failure on the wire.
+    assert!(matches!(
+        same(Err(Refusal::NoLeader)).await,
+        Err(Refusal::Failed(_))
+    ));
+    assert!(matches!(
+        same(Err(Refusal::Unreachable("x".into()))).await,
+        Err(Refusal::Failed(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_forwarded_answer_that_is_cut_short_or_lies_is_refused_not_followed() {
+    use super::wire::{decode_forward, decode_forward_reply, encode_forward_reply};
+
+    let done = vec![
+        Done {
+            applied: Applied::Added,
+            lsn: 9,
+        },
+        Done {
+            applied: Applied::Replaced,
+            lsn: 10,
+        },
+        Done {
+            applied: Applied::Removed,
+            lsn: 11,
+        },
+        Done {
+            applied: Applied::Ignored,
+            lsn: u64::MAX,
+        },
+    ];
+    let whole = through(encode_forward_reply(5, &Ok(done))).await.body;
+    for len in 0..whole.len() {
+        assert!(
+            decode_forward_reply(whole.slice(..len)).is_err(),
+            "{len} of {} bytes",
+            whole.len()
+        );
+    }
+    let mut lying = whole.to_vec();
+    lying[9..13].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(decode_forward_reply(Bytes::from(lying)).is_err());
+    let mut odd = whole.to_vec();
+    odd[13] = 9;
+    assert!(
+        decode_forward_reply(Bytes::from(odd)).is_err(),
+        "a status that is none"
+    );
+    let mut odd = whole.to_vec();
+    odd[8] = 77;
+    assert!(
+        decode_forward_reply(Bytes::from(odd)).is_err(),
+        "an answer of no kind"
+    );
+    assert!(decode_forward(Bytes::from_static(&[1, 2, 3])).is_err());
+}
+
+/// Bring a group that has just agreed on its leader to where writes are taken:
+/// the leader takes none until a quorum has answered it, and a follower
+/// forwards none until it knows the members. A write of the leader's own and
+/// one through each follower are made, and the counters of forwarded writes are
+/// set to 0 again, so that a test counts only its own.
+async fn warmed_up(h: &Harness, leader: u64, followers: &[u64]) {
+    made_eventually(&h.running[&leader].writes, &upsert(9_999, 1, &[(9, 9)])).await;
+    for &id in followers {
+        made_eventually(&h.running[&id].writes, &upsert(9_990 + id, 1, &[(9, 9)])).await;
+    }
+    for id in [1, 2, 3] {
+        let stats = h.stats(id);
+        for counted in [
+            &stats.forwards_sent,
+            &stats.forward_failures,
+            &stats.forwards_received,
+            &stats.forwards_refused,
+        ] {
+            counted.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_forwards_writes_to_the_leader_and_answers_as_the_leader_does() {
+    let mut h = Harness::new(
+        "forwarding",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let leader = agree_on_the_leader(&h).await;
+    let followers: Vec<u64> = [1, 2, 3].into_iter().filter(|&id| id != leader).collect();
+    warmed_up(&h, leader, &followers).await;
+    let mut rng = Rng(seed());
+    let mut rows = Vec::new();
+    let rows_of = |n: usize, rng: &mut Rng| -> Vec<(u32, u32)> {
+        (0..n as u32).map(|i| (rng.below(300) as u32, i)).collect()
+    };
+
+    // Written through each node in turn: the same answers, at positions that
+    // grow; written again, ignored, at later ones.
+    let mut last = 0;
+    for (n, id) in [leader, followers[0], followers[1]].into_iter().enumerate() {
+        let these = rows_of(30 + n, &mut rng);
+        let batch = upsert(n as u64, 1, &these);
+        let first = made(h.running[&id].writes.write(&batch).await);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].applied, Applied::Added, "through node {id}");
+        assert!(first[0].lsn > last, "positions grow");
+        last = first[0].lsn;
+        let again = made(h.running[&id].writes.write(&batch).await);
+        assert_eq!(again[0].applied, Applied::Ignored, "through node {id}");
+        assert!(again[0].lsn > last);
+        last = again[0].lsn;
+        rows.push(these);
+    }
+
+    // A batch through a follower: each operation's answer, in order, at the
+    // positions the leader gave them.
+    let mut builder = BatchBuilder::new();
+    builder
+        .upsert(&cluster::key_of(10), 1, rows_of(20, &mut rng))
+        .upsert(&cluster::key_of(11), 1, rows_of(20, &mut rng))
+        .remove(&cluster::key_of(10), 2)
+        .remove(&cluster::key_of(12), 1);
+    let batch = Batch::parse(Bytes::from(builder.finish()), MAX_ROWS).expect("a batch");
+    let done = made(h.running[&followers[0]].writes.write(&batch).await);
+    let statuses: Vec<Applied> = done.iter().map(|d| d.applied).collect();
+    assert_eq!(
+        statuses,
+        [
+            Applied::Added,
+            Applied::Added,
+            Applied::Removed,
+            Applied::Removed
+        ]
+    );
+    for pair in done.windows(2) {
+        assert_eq!(pair[1].lsn, pair[0].lsn + 1, "consecutive positions");
+    }
+    assert!(done[0].lsn > last);
+    last = done[3].lsn;
+
+    // Many at once through one follower share its connection to the leader.
+    let writes = h.running[&followers[0]].writes.clone();
+    let mut tasks = Vec::new();
+    for n in 0..100u64 {
+        let writes = writes.clone();
+        let batch = upsert(100 + n, 1, &rows_of(25, &mut rng));
+        tasks.push(tokio::spawn(
+            async move { made(writes.write(&batch).await) },
+        ));
+    }
+    let mut positions = std::collections::BTreeSet::new();
+    for task in tasks {
+        let done = task.await.expect("a write");
+        assert_eq!(done[0].applied, Applied::Added);
+        assert!(
+            positions.insert(done[0].lsn),
+            "every write has a position of its own"
+        );
+        last = last.max(done[0].lsn);
+    }
+    assert_eq!(positions.len(), 100);
+
+    let nodes = Arc::new(h.nodes());
+    applied_everywhere(&nodes, last).await;
+    let queries = clips(&mut rng, &rows);
+    assert_equal(&nodes, &queries).await;
+
+    // What was counted: this follower sent 2 + 1 + 100, the other 2, and the
+    // leader took all 105 and sent none.
+    assert_eq!(counter(&h.stats(followers[0]).forwards_sent), 103);
+    assert_eq!(counter(&h.stats(followers[1]).forwards_sent), 2);
+    assert_eq!(counter(&h.stats(leader).forwards_received), 105);
+    assert_eq!(counter(&h.stats(leader).forwards_sent), 0);
+    for id in [1, 2, 3] {
+        assert_eq!(counter(&h.stats(id).forward_failures), 0);
+        assert_eq!(counter(&h.stats(id).forwards_refused), 0);
+    }
+    h.stop_all().await;
+}
+
+/// A forward frame for the batch body `batch`, id 1.
+fn forward_frame(batch: &[u8]) -> Out {
+    super::wire::encode_forward(1, &Bytes::copy_from_slice(batch))
+}
+
+/// The answer to a forward frame on `conn`.
+async fn forward_answer(conn: &mut super::client::Conn, frame: Out) -> Answer {
+    conn.send(frame).await.expect("sent");
+    let reply = conn.recv(Duration::from_secs(10)).await.expect("a reply");
+    assert_eq!(reply.kind, kind::FORWARD | kind::REPLY);
+    let (id, answer) = super::wire::decode_forward_reply(reply.body).expect("an answer");
+    assert_eq!(id, 1);
+    answer
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_leader_appends_nothing_it_has_not_decoded() {
+    let mut h = Harness::new(
+        "undecodable",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let leader = agree_on_the_leader(&h).await;
+    let follower = [1, 2, 3]
+        .into_iter()
+        .find(|&id| id != leader)
+        .expect("a follower");
+    let last_log = |h: &Harness| {
+        h.running[&leader]
+            .node
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_log_index
+    };
+    // A peer's connection, as a follower makes it.
+    let mut conn = super::client::Conn::open(
+        &h.running[&follower].net,
+        &h.listen[&leader].to_string(),
+        Role::Forward,
+    )
+    .await
+    .expect("a connection");
+
+    let good = upsert(1, 1, &[(1, 1), (2, 2)]);
+    let good = good.as_bytes();
+    let mut removal_with_rows = vec![2u8];
+    removal_with_rows.extend_from_slice(&[0; 16]);
+    removal_with_rows.extend_from_slice(&1u64.to_le_bytes());
+    removal_with_rows.extend_from_slice(&1u32.to_le_bytes());
+    removal_with_rows.extend_from_slice(&[0; 8]);
+    let mut no_rows = good[..29].to_vec();
+    no_rows[25..29].copy_from_slice(&0u32.to_le_bytes());
+    let mut too_many = good[..29].to_vec();
+    too_many[25..29].copy_from_slice(&(MAX_ROWS as u32 + 1).to_le_bytes());
+    let mut after = good.to_vec();
+    after.push(1);
+    let bad: [(&str, Vec<u8>, bool); 7] = [
+        ("an empty batch", Vec::new(), false),
+        ("cut short", good[..good.len() - 1].to_vec(), false),
+        (
+            "an operation that is none",
+            [vec![9u8], good[1..].to_vec()].concat(),
+            false,
+        ),
+        ("a removal with rows", removal_with_rows, false),
+        ("an upsert with no rows", no_rows, false),
+        ("a tag and nothing after it", after, false),
+        ("more rows than the limit", too_many, true),
+    ];
+    // The leader takes no write until a quorum has answered it.
+    made_eventually(&h.running[&leader].writes, &upsert(9_998, 1, &[(9, 9)])).await;
+    let before = last_log(&h);
+    for (what, body, big) in bad {
+        match forward_answer(&mut conn, forward_frame(&body)).await {
+            Err(Refusal::Invalid { too_large, message }) => {
+                assert_eq!(too_large, big, "{what}: {message}");
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+    assert_eq!(last_log(&h), before, "nothing was appended");
+    assert_eq!(counter(&h.stats(leader).forwards_refused), 7);
+
+    // The connection is as good as it was: a whole batch is written.
+    let answer = forward_answer(&mut conn, forward_frame(good)).await;
+    assert_eq!(made(answer)[0].applied, Applied::Added);
+    assert_eq!(last_log(&h), before.map(|n| n + 1));
+
+    // A frame that is not even a forward of an id is no write, and ends the
+    // connection with a reason.
+    conn.send(Out::with_body(kind::FORWARD, &[1, 2, 3]))
+        .await
+        .expect("sent");
+    assert!(conn.recv(Duration::from_secs(10)).await.is_err());
+    // And a forwarded write on a connection that is not for writes ends it.
+    let mut replication = super::client::Conn::open(
+        &h.running[&follower].net,
+        &h.listen[&leader].to_string(),
+        Role::Replication,
+    )
+    .await
+    .expect("a connection");
+    replication.send(forward_frame(good)).await.expect("sent");
+    assert!(replication.recv(Duration::from_secs(10)).await.is_err());
+    assert_eq!(last_log(&h), before.map(|n| n + 1), "still nothing else");
+    h.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_knows_no_leader_refuses_a_write_at_once_and_one_whose_leader_is_gone_does_not_dial_again_and_again()
+ {
+    let mut h = Harness::new(
+        "no-leader",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    // Started, not initialized: nobody leads and nobody will.
+    h.start_all().await;
+    let batch = upsert(1, 1, &[(1, 1)]);
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        h.running[&1].writes.write(&batch).await,
+        Err(Refusal::NoLeader)
+    ));
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "refused at once"
+    );
+    h.stop_all().await;
+
+    // A leader that nobody answers for: the first write dials and fails; the
+    // ones that follow are refused without a dial for a moment.
+    let net = h.net(1);
+    let forwarder = super::forward::Forwarder::new(net.clone());
+    let nowhere = || Some("127.0.0.1:1".to_string());
+    let body = batch.shared_body();
+    for _ in 0..3 {
+        assert!(matches!(
+            forwarder.forward(2, nowhere, &body).await,
+            Err(Refusal::Unreachable(_))
+        ));
+    }
+    assert_eq!(
+        counter(&net.stats.dial_failures),
+        1,
+        "one dial for three writes"
+    );
+    assert_eq!(counter(&net.stats.forwards_sent), 3);
+    assert_eq!(counter(&net.stats.forward_failures), 3);
+    // Another leader is another matter, and so is a leader that is not a member.
+    assert!(matches!(
+        forwarder.forward(3, nowhere, &body).await,
+        Err(Refusal::Unreachable(_))
+    ));
+    assert_eq!(counter(&net.stats.dial_failures), 2);
+    assert!(matches!(
+        forwarder.forward(4, || None, &body).await,
+        Err(Refusal::Unreachable(why)) if why.contains("not a member")
+    ));
+    // After the moment, the dial is tried again.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(matches!(
+        forwarder.forward(2, nowhere, &body).await,
+        Err(Refusal::Unreachable(_))
+    ));
+    assert_eq!(counter(&net.stats.dial_failures), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_to_a_follower_while_the_leader_is_replaced_are_refused_to_be_tried_again_and_then_succeed()
+ {
+    let mut h = Harness::new(
+        "election",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let leader = agree_on_the_leader(&h).await;
+    let survivors: Vec<u64> = [1, 2, 3].into_iter().filter(|&id| id != leader).collect();
+    made_eventually(&h.running[&survivors[0]].writes, &upsert(1, 1, &[(1, 1)])).await;
+
+    // Something is in flight to the leader as it stops: its answer is a
+    // refusal that says to try again, or the leader's own; never a loss the
+    // caller is not told of.
+    let writes = h.running[&survivors[0]].writes.clone();
+    let pending = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        for n in 0..200u64 {
+            seen.push(writes.write(&upsert(1_000 + n, 1, &[(n as u32, 1)])).await);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        seen
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.stop(leader).await;
+
+    // A client that tries again gets through once another node leads.
+    let started = std::time::Instant::now();
+    let mut refusals = 0;
+    let done = loop {
+        match h.running[&survivors[1]]
+            .writes
+            .write(&upsert(2, 1, &[(2, 2)]))
+            .await
+        {
+            Ok(done) => break done,
+            Err(
+                Refusal::NoLeader
+                | Refusal::Unreachable(_)
+                | Refusal::NotLeader(_)
+                | Refusal::Discarded(_),
+            ) => refusals += 1,
+            Err(other) => panic!("a refusal that is not one to try again: {other:?}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "no leader in 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(done[0].applied, Applied::Added);
+    let new_leader = agree_on_the_leader(&h).await;
+    assert_ne!(new_leader, leader);
+    eprintln!("{refusals} refusals over {:?}", started.elapsed());
+
+    // What the first follower sent while it happened: every write either has
+    // its answer or was refused for the client to send again; sent again, each
+    // lands (ignored when it had).
+    let seen = pending.await.expect("the writer ends");
+    assert!(seen.iter().any(Result::is_ok), "some were written before");
+    for (n, answer) in seen.iter().enumerate() {
+        match answer {
+            Ok(_)
+            | Err(
+                Refusal::NoLeader
+                | Refusal::Unreachable(_)
+                | Refusal::NotLeader(_)
+                | Refusal::Discarded(_),
+            ) => {}
+            Err(other) => panic!("write {n}: {other:?}"),
+        }
+        let again = h.running[&survivors[0]]
+            .writes
+            .write(&upsert(1_000 + n as u64, 1, &[(n as u32, 1)]))
+            .await;
+        let again = made(again);
+        assert!(matches!(
+            again[0].applied,
+            Applied::Added | Applied::Ignored
+        ));
+        if answer.is_ok() {
+            assert_eq!(again[0].applied, Applied::Ignored, "write {n} had landed");
+        }
+    }
+    h.stop_all().await;
 }

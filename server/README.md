@@ -1160,14 +1160,16 @@ no extra thread or counter, the same flags, answers and write path). Only Unix.
 | `--peer-window`, `--peer-window-bytes` | 16, 16 MiB | append requests in flight to a peer, and their bytes (one request over) |
 | `--copy-rate` | 268435456 | bytes a second a checkpoint is sent at; 0 for no limit |
 | `--raft-log-keep` | 1000 | log entries kept behind a checkpoint for peers that are a little behind |
+| `--raft-log-keep-ms` | 3600000 (an hour) | how long the log is kept behind a checkpoint: only what a checkpoint at least this old covers, less `--raft-log-keep` entries, is purged; 0 for no wait |
 
 The options are in the configuration file as `node_id`, `peer_listen`, `peers` (a
 list of `"ID=ADDR"`), `peer_ca`, `peer_cert`, `peer_key`, `peer_name`, `bootstrap`,
 `heartbeat_ms`, `election_min_ms`, `election_max_ms`, `peer_connect_ms`,
-`peer_timeout_ms`, `peer_window`, `peer_window_bytes`, `copy_rate` and
-`raft_log_keep`. They need `--store` and `--wal`; naming part of a group, or tuning
+`peer_timeout_ms`, `peer_window`, `peer_window_bytes`, `copy_rate`,
+`raft_log_keep` and `raft_log_keep_ms`. They need `--store` and `--wal`; naming part of a group, or tuning
 one that is not named, stops the node at start with the list of what is missing.
-`--checkpoint-entries` is the snapshot policy (openraft's `LogsSinceLast`).
+`--checkpoint-entries` and `--checkpoint-ms` are the snapshot policy (see
+*Checkpoints and the log* below).
 
 A group of three, certificates from one authority (the name is what `--peer-name`
 checks, so it is in each certificate's subject alternative names, and a node both
@@ -1212,8 +1214,10 @@ and a checkpoint's meta are JSON.
 used by one thing at a time, so a reply is the next frame back and nothing needs an
 id: a **replication** connection per peer (appends, pipelined, and the votes of an
 election between them), a **heartbeat** connection of its own, so that a heartbeat is
-never held behind a request of megabytes, and a **snapshot** connection for a
-checkpoint. Connections persist: one that is whole and idle goes to the peer's pool
+never held behind a request of megabytes, a **snapshot** connection for a
+checkpoint, and, from a follower to the leader, a **forward** connection that carries
+the writes of the follower's clients (the one kind that is shared, see below).
+Connections persist: one that is whole and idle goes to the peer's pool
 (up to 4) for the next link that needs one; one with a request unanswered or half
 written, or one that failed, is closed, never reused; one that nobody used for a
 minute is not trusted and is dialed anew (the accepting end closes after 5 minutes
@@ -1261,42 +1265,141 @@ the second pass is the state machine's own and is where the install spends 80 ms
 **Seen from outside.** Events: `peer_listening` (`addr`, `node`), `group_initialized`,
 `peer_connection_failed` and `peer_connection_refused` as warnings,
 `snapshot_sent` (`lsn`, `files`, `skipped`, `bytes`, `transfer_ms`, `ms`) on the sender and
-`snapshot_received` (`lsn`, `skipped`, `copy_ms`, `ms`) on the receiver. `/metrics` adds
+`snapshot_received` (`lsn`, `skipped`, `copy_ms`, `ms`) on the receiver, and `snapshot_triggered`
+(`applied`, `reason`: the clock) and `purge_requested` (`upto`) from the node's own task.
+`/metrics` adds
 `hashtally_peer_*_total` counters (connections dialed, dial failures, accepted;
 appends sent and received and their bytes; checkpoints sent and installed, files and
-bytes sent and received, files skipped, checkpoints that failed verification) and
-`hashtally_raft_*` gauges (leader, current leader, term, last log, committed,
-snapshot and purged positions), and `/v1/admin/digests` reads the state machine's
+bytes sent and received, files skipped, checkpoints that failed verification),
+`hashtally_raft_*` gauges (leader, current leader, term, last log, committed, applied,
+snapshot and purged positions) and counters (leader changes this node saw, checkpoints
+the clock asked for, purges asked for), on the leader
+`hashtally_raft_replication_matched_index{node}` and `hashtally_raft_replication_lag{node}`
+(entries a follower is behind), and for writes through a follower
+`hashtally_forwarded_writes_total` and `hashtally_forward_failures_total` (writes that did
+not reach the leader or got no answer), the `hashtally_forward_seconds` histogram (a forwarded
+write as the follower saw it: from the send to the leader's answer, so the leader's apply
+and replication included) and, on the leader, `hashtally_forwards_received_total` and
+`hashtally_forwards_refused_total` (forwarded writes that did not decode or were refused).
+`/v1/admin/digests` reads the state machine's
 catalog between two entries. A node not in a group has none of these.
 
-**What a write does in a group.** `PUT`, `DELETE` and `POST /v1/refs:batch` go to openraft's
-`client_write` (one operation) or `client_write_many` (a batch, which is one log
-entry for each operation, in order) on the leader and are answered when applied,
-with the log position of each. A follower answers 503 with the leader's id in the
-message and `retry-after`; forwarding the write and the answers during an election
-are the next step. Searches are served by every node from the catalog its
-apply path publishes.
+**What a write does in a group.** `PUT`, `DELETE` and `POST /v1/refs:batch` are taken by
+**every node**, and answered as the leader answers them: what each operation did and
+its log position, the statuses and versions of a single node, an idempotent retry
+(`ignored`) at a later position. On the leader they go to openraft's `client_write` (one
+operation) or `client_write_many` (a batch: one log entry for each operation, in
+order, and one round trip to the followers for all) and are answered when applied. On a
+follower the node **forwards** the write to the leader and returns what the leader
+answers (below). A node that knows no leader, or whose leader cannot be reached, answers
+**503 with `Retry-After: 1`**, the way an election is told to a client; the same write
+sent again goes through when a leader is known, and is `ignored` if the first had
+landed. Searches are served by every node from the catalog its apply path publishes.
+
+The routing is a read of openraft's server metrics (a watch channel; nothing is
+asked of the raft core): a node that leads appends, a follower or learner whose
+committed vote names another node forwards to it, and the others answer 503 at once
+(an uninitialized group, or one that has just lost its leader: a follower of a dead
+leader goes on naming it until its election timeout, and its forwards fail as
+unreachable, which is also a 503). A leader that cannot take the write at the moment (it
+is handing leadership over, or a quorum has not answered it for a lease, as in the first
+second after an election) refuses it; when it names the leader to go to the node tries
+that one, once, and any other refusal is a 503. `LogEntryDiscarded`
+(the entry was cut off in a change of leader, so what became of it is not known) is a
+503 too, not a failure: the client's retry settles it, and its version makes that safe.
+A write that is refused for what it is, not for where it was sent, keeps its own
+status: a body that does not decode is 400 and one past the limits 413, from the node
+that got it and, if it got that far, from the leader that checked it again.
+
+**Forwarding.** A follower sends the write over the peer port on a **forward** connection
+(hello role 4, frame kind 9), and not by redirecting the client or proxying it over HTTP,
+because the clients of a node reach that node's client port and may not reach the
+leader's (a redirect would have to name an address the client cannot use), and a second
+TLS handshake and HTTP parse for each write is what the peer connection already has paid
+for. The connection is made when a write needs it, shared by every write in flight (each
+carries an id, the answers come back in any order, so the writes of many clients are in
+the leader's log together instead of waiting for the sync of the one before) and closed
+when the node's leader changes (checked every 500 ms and on every failure) or nothing is
+heard on it for `--peer-timeout-ms` while a write waits; every write waiting on a connection
+that broke is answered 503 at once. After a dial that fails, writes to that leader are
+refused for 250 ms without a dial. A write's frame is `id` and the body exactly as the
+client sent it to `/v1/refs:batch` (a single `PUT` is a batch of one), held in the buffer it
+was read into and written to the connection from it, with no copy; the reply is `id` and,
+for each operation, a status and a log position, or a refusal. **The leader decodes the
+batch again (`Batch::parse`, with its own limits) before it appends any of it**: an entry
+that cannot be applied stops every node's state machine, so nothing the leader has not
+decoded is ever appended, whether it came from a client or from a peer. The leader takes
+up to 1,024 forwarded writes at a time (a task for each, the rest wait on the connection,
+which is the follower's window) and never forwards: a node that is not the leader answers
+that it is not and names who it thinks is.
+
+**Batching.** One write is one log entry for each operation, because each operation has a
+log position of its own that a client holds to its search (`x-min-lsn`) and because the
+state machine applies the log entry by entry; a batch of small writes (`POST
+/v1/refs:batch`) pays the round trip to the followers once for all its entries
+(`client_write_many`). Putting several operations in one entry would save an entry header
+(about 40 bytes; no CPU difference showed above the noise in a batch of 100 operations: 26.9
+us an operation on the leader and 26 on the followers against 31 on a single node) and would
+cost the operations a position each; the measurements below show where the time goes, which
+is the three applies on the same cores and, for a write alone, the round trip, neither of
+which an entry holding several operations changes.
+
+**Checkpoints and the log.** A group's snapshot is a checkpoint (see the state machine). openraft asks for one after
+`--checkpoint-entries` entries, and a clock asks for one **`--checkpoint-ms` (5 minutes)
+after the newest** if anything was applied since, so that a node that gets few writes
+still has a checkpoint to start from and to send a peer. The log is **not** purged by
+openraft's own policy (`max_in_snapshot_log_to_keep` is set so that it purges nothing);
+a task that wakes every 500 ms purges it, to the newest checkpoint that is at least
+`--raft-log-keep-ms` (an hour) old, less `--raft-log-keep` entries (1,000), so that a
+follower that is down for a while or a little behind finds what it needs in the log and
+only one that is further behind is sent a checkpoint. A checkpoint is never purged past:
+openraft purges only what a snapshot covers. The archive of the log (a segment is purged
+once it is archived too) is the next step and adds a bound to this one. The same task
+counts leader changes and, on the leader, reports how far behind each follower is.
 
 **Tests.** The wire (append requests and answers round-trip, cut or lying frames
 are refused at every length, a frame past the limit is refused unread, the window
-holds its numbers), the TLS (a member connects; a certificate of another authority,
-a node that trusts another authority, another name, no certificate, plain TCP and a
-hello two protocols away are all refused and leave the port as it was; each unusable
-file is named), the options (`cargo test --lib config`) and, in `raft::net::tests`,
-groups of three nodes in one process over loopback TLS: they elect, replicate 150
-random operations from four clients and three of 4,150 rows and end equal; a leader
-transfers leadership; a node that was stopped is sent a checkpoint and installs it;
-a copy cut by a proxy after the first files is resumed with the files that
-arrived (skipped on the sender's counter), with one of them damaged in its middle
-(found by the checksums, sent again) and ends equal. `cargo test --test group` starts
-three `hashtally-server` processes with certificates made by the test: they elect,
-the followers refuse writes and name the leader, 60 references (every fifth of 4,150
-rows) are written to the leader and every node holds the same digests and answers
-the same searches, a node that was killed while the leader wrote past its log is
-sent a checkpoint and installs it (one installed, counted on the leader and the
-node), the leader is killed and the other two elect and take writes while the old
-leader comes back and catches up, and all three stop on SIGTERM (exit 0) and start
-again. A node without a group has no `group` in its status and no peer counters.
+holds its numbers; a forwarded write and each kind of answer to it round-trip, and a
+reply cut at any length, one that claims four billion operations, one with a status
+that is none or an answer of no kind is refused), the TLS (a member connects; a
+certificate of another authority, a node that trusts another authority, another name,
+no certificate, plain TCP and a hello two protocols away are all refused and leave the
+port as it was; each unusable file is named), the options (`cargo test --lib config`)
+and, in `raft::net::tests`, groups of three nodes in one process over loopback TLS: they
+elect, replicate 150 random operations from four clients and three of 4,150 rows and
+end equal; a leader transfers leadership; a node that was stopped is sent a checkpoint
+and installs it; a copy cut by a proxy after the first files is resumed with the files
+that arrived (skipped on the sender's counter), with one of them damaged in its middle
+(found by the checksums, sent again) and ends equal. For forwarding: a write through
+each of the three nodes is answered the same (added, then ignored at a later position),
+a batch through a follower gets its operations' statuses at consecutive positions, 100
+concurrent writes through one follower each get a position of their own over one
+connection, the counters are exact (103 sent, 105 received by the leader, none sent by
+it); the leader appends nothing it cannot decode (an empty batch, one cut short, an
+operation that is none, a removal with rows, an upsert with none, a tag with bytes
+after it, more rows than the limit: refused as invalid, the last as too large, the
+leader's last log position unchanged and the connection still good for a whole write;
+a frame that is not a forward ends the connection, and so does a forward on a
+replication connection); a node that knows no leader refuses at once and one whose
+leader does not answer dials once, not for every write; and with the leader stopped while
+a follower writes, every answer is one to try again (or the write's own), and the write
+goes through when sent again, ignored if it had landed. The upkeep task's choice of what
+to purge (to the newest checkpoint an hour old, less the entries kept) is tested with a
+clock that is told the time. `cargo test --test group` starts `hashtally-server`
+processes with certificates made by the test: three elect, every node takes writes (a
+put, the same put again, a newer one, a removal and a batch through a follower; the
+answers and positions are the leader's, and the counters say which node forwarded), 60
+references (every fifth of 4,150 rows) are written to the leader and every node holds the
+same digests and answers the same searches, a node that was killed while the leader
+wrote past its log is sent a checkpoint and installs it (one installed, counted on the
+leader and the node), the leader is killed and the other two elect and take writes while
+the old leader comes back and catches up, and all three stop on SIGTERM (exit 0) and
+start again; with two of three stopped the one left answers every write for 3 s with 503
+and a `retry-after` (first as the leader it cannot reach, then as a node that knows none),
+and when they are back the same write goes through and, sent again, is ignored; a node
+of one with a clock of 1.5 s and a log kept 6 s is checkpointed by the clock alone and
+purges its log to the checkpoint less the 5 entries kept, not before 3 s have passed. A
+node without a group has no `group` in its status and no peer counters.
 
 **Cost.** Laptop, 8 threads, shared and noisy (load average 5 to 7, the disk's
 fsync swings between 1 and 60 ms from minute to minute), runs interleaved,
@@ -1333,6 +1436,39 @@ node, and 245 us (leader) and 170 us (followers) on one of 40 rows. A group on
 three machines applies in parallel. The leader sends 37.7 MB/s of rows to each
 follower at 1,135 writes a second of 4,150 rows. One write is one log entry,
 so small writes pay a round trip each; batches (`POST /v1/refs:batch`) pay it once.
+
+**Writes through a follower.** Tmpfs, one client at a time (closed loop, medians of 4 to
+5 interleaved rounds of 6 s), the node the client talks to named:
+
+| writes | single node | group, through the leader | group, through a follower |
+|---|---|---|---|
+| 40 rows: p50 / mean | 0.05 / 0.05 ms | 0.17 / 0.21 ms | 0.20 / 0.23 ms |
+| 4,150 rows: p50 / mean | 0.32 / 0.71 ms | 0.80 / 1.65 ms | 0.87 / 1.69 ms |
+| 40 rows, 16 clients: writes a second | 42,400 | 18,000 | 15,100 |
+| CPU per write, 16 clients: the leader / the followers (through a follower: the leader / the follower written to / the other) | 83 us (the one) | 133 / 74 / 75 us | 147 / 133 / 89 us |
+
+Forwarding adds one hop on loopback and TLS to what the leader does: 30 to 70 us at the
+median (a frame each way, a task and a wake-up on each side). At saturation the follower
+that takes the clients' writes spends 133 us of CPU on each (HTTP, the batch, the forward
+and the answer, where the leader spends 133 on the write, the replication and the apply,
+and a follower that is only replicated to 74), and the leader 147 instead of 133 (the
+forwarded frame and its answer, the task it runs on); the other follower's 89 us is the
+smaller appends it gets at the lower rate. The rate through a follower is 84 % of the
+leader's here, on the same eight cores that run the load generator and the three nodes.
+A write through a follower of 4,150 rows reads its body once on the follower and once on
+the leader, with no copy in between. The same runs on the build before forwarding (through
+the leader, which is all it could do): 0.17 ms and 0.16 to 0.17 ms for 40 rows, 0.81 and 0.80
+ms for 4,150, 131 / 74 / 74 us at saturation; at one client the later build's rate was 3 %
+lower in the rounds after the first (4,630 against 4,790 writes a second, p50 equal), at 16
+clients and at 4,150 rows it was the same (CPU per write of the three nodes: 129 to 133
+against 131 to 133 us in four rounds each, and 3,413 against 3,379 us), and the single node's
+CPU (83 against 82 us) and rate (42,400 against 41,700) are the same to the percent. The 3 %
+at one client is inside what moving the code around moves (the followers, which this change
+does not touch on the path of a write, show it too). With the disk (fsync as it was in a
+good mood, 330 writes a second at one client, 4,150 rows) the leader's p50 was 2.36 ms
+before and 2.38 ms after, and a follower's 2.48 ms; the disk's other mood (16 to 25 writes a
+second, p50 35 to 55 ms) came and went from one run to the next whichever build ran, which
+says nothing about either.
 
 A checkpoint (`--copy-rate 0` unless said; the sender goes on writing meanwhile):
 687 MB in 16 files at the default 256 MiB/s limit: 2.56 s to send (268 MB/s, the

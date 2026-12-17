@@ -128,12 +128,15 @@ mod pins;
 #[cfg(test)]
 mod tests;
 mod types;
+mod upkeep;
 mod vote;
+mod write;
 
-pub(crate) use group::{Group, GroupStatus, Refusal};
+pub(crate) use group::{Group, GroupStatus};
 pub use log::{LogReader, LogStore};
 pub use machine::{Seeded, Snapshot, SnapshotBuilder, StateMachine};
 pub use pins::{Pinned, SnapshotMeta, StoredMembership};
+pub(crate) use write::{Answer, Done, Refusal, Writes, append};
 
 /// openraft over the service's types: what a node of a group runs.
 pub type Raft = openraft::Raft<TypeConfig, StateMachine>;

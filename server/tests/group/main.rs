@@ -8,8 +8,9 @@
 //! digest of every reference (`GET /v1/admin/digests`) and the answer to a
 //! search must be the same on all of them.
 //!
-//! Writes go to the leader's client port; what a follower does with a write
-//! (forward it) is not built yet, and a follower answers 503.
+//! A write may go to any node's client port: a follower forwards it to the
+//! leader and answers as the leader does; a node that knows no leader answers
+//! 503 with a `Retry-After`, and the write succeeds when it is sent again.
 
 #![cfg(target_os = "linux")]
 
@@ -458,18 +459,31 @@ impl Rng {
     }
 }
 
-/// Write reference `n` at `version` through node `id`'s client port: the
-/// log position of the write.
-fn put(group: &Group, id: u64, n: u32, version: u64, rows: &[(u32, u32)]) -> u64 {
-    let answer = group
-        .client(id)
-        .send(
-            "PUT",
-            &format!("/v1/refs/{}", uuid(&key(n))),
-            &[("x-version", version.to_string())],
-            &row_bytes(rows),
-        )
-        .unwrap_or_else(|e| panic!("a write to node {id}: {e}"));
+/// Write reference `n` at `version` through node `id`'s client port: what the
+/// write did and its log position. A 503 is sent again, as the API tells a
+/// caller to: a leader that was just elected takes no write until a quorum has
+/// answered it.
+fn put_status(group: &Group, id: u64, n: u32, version: u64, rows: &[(u32, u32)]) -> (String, u64) {
+    let started = Instant::now();
+    let answer = loop {
+        let answer = group
+            .client(id)
+            .send(
+                "PUT",
+                &format!("/v1/refs/{}", uuid(&key(n))),
+                &[("x-version", version.to_string())],
+                &row_bytes(rows),
+            )
+            .unwrap_or_else(|e| panic!("a write to node {id}: {e}"));
+        if answer.status != 503 || started.elapsed() > PATIENCE {
+            break answer;
+        }
+        assert!(
+            answer.header("retry-after").is_some(),
+            "a 503 says when to try again"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(
         answer.status,
         200,
@@ -477,7 +491,15 @@ fn put(group: &Group, id: u64, n: u32, version: u64, rows: &[(u32, u32)]) -> u64
         String::from_utf8_lossy(&answer.body)
     );
     let body: Value = serde_json::from_slice(&answer.body).expect("JSON");
-    body["lsn"].as_u64().expect("a log position")
+    (
+        body["status"].as_str().expect("a status").to_owned(),
+        body["lsn"].as_u64().expect("a log position"),
+    )
+}
+
+/// The log position of the write of reference `n` at `version` through node `id`.
+fn put(group: &Group, id: u64, n: u32, version: u64, rows: &[(u32, u32)]) -> u64 {
+    put_status(group, id, n, version, rows).1
 }
 
 /// Write the references `from..to`: every fifth of 4150 rows (the size of a
@@ -525,20 +547,90 @@ fn start_group(group: &mut Group) -> u64 {
     leader
 }
 
-/// A follower does not take a write: it says who leads.
-fn a_follower_refuses_and_names_the_leader(group: &Group, follower: u64, leader: u64) {
-    let refused = group
+/// Every node takes a write and answers as the leader does: what the write
+/// did, and a log position that grows; sent again, it is ignored, at a later
+/// position; a removal and a batch through a follower answer too. The last
+/// position.
+fn every_node_takes_writes(group: &Group, leader: u64, follower: u64) -> u64 {
+    let rows = [(1, 1), (2, 2), (3, 3)];
+    let mut last = 0;
+    for (n, id) in [leader, follower, 6 - leader - follower]
+        .into_iter()
+        .enumerate()
+    {
+        let n = 900 + n as u32;
+        let (status, lsn) = put_status(group, id, n, 1, &rows);
+        assert_eq!(status, "added", "through node {id}");
+        assert!(lsn > last, "positions grow: {lsn} after {last}");
+        let (status, again) = put_status(group, id, n, 1, &rows);
+        assert_eq!(status, "ignored", "the same write through node {id}");
+        assert!(again > lsn, "an ignored write has a position too");
+        let (status, newer) = put_status(group, id, n, 2, &[(9, 9)]);
+        assert_eq!(status, "replaced", "a newer version through node {id}");
+        assert!(newer > again);
+        last = newer;
+    }
+    // A removal through the follower, a batch through the follower.
+    let removed = group
         .client(follower)
         .send(
-            "PUT",
-            &format!("/v1/refs/{}", uuid(&key(0))),
-            &[("x-version", "1".into())],
-            &row_bytes(&[(1, 1)]),
+            "DELETE",
+            &format!("/v1/refs/{}?version=3", uuid(&key(900))),
+            &[],
+            &[],
         )
         .expect("an answer");
-    let body = String::from_utf8_lossy(&refused.body);
-    assert_eq!(refused.status, 503, "{body}");
-    assert!(body.contains(&format!("node {leader}")), "{body}");
+    assert_eq!(
+        removed.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&removed.body)
+    );
+    let removed: Value = serde_json::from_slice(&removed.body).expect("JSON");
+    assert_eq!(removed["status"], "removed");
+    assert!(removed["lsn"].as_u64().expect("a position") > last);
+    let mut batch = Vec::new();
+    for (n, version) in [(910u32, 1u64), (911, 1)] {
+        batch.push(1u8);
+        batch.extend_from_slice(&key(n));
+        batch.extend_from_slice(&version.to_le_bytes());
+        batch.extend_from_slice(&2u32.to_le_bytes());
+        batch.extend_from_slice(&row_bytes(&[(5, 5), (6, 6)]));
+    }
+    batch.push(2u8);
+    batch.extend_from_slice(&key(910));
+    batch.extend_from_slice(&2u64.to_le_bytes());
+    batch.extend_from_slice(&0u32.to_le_bytes());
+    let answer = group
+        .client(follower)
+        .send("POST", "/v1/refs:batch", &[], &batch)
+        .expect("an answer");
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    let answer: Value = serde_json::from_slice(&answer.body).expect("JSON");
+    let results = answer["results"].as_array().expect("results");
+    let statuses: Vec<&str> = results
+        .iter()
+        .map(|r| r["status"].as_str().expect("status"))
+        .collect();
+    assert_eq!(statuses, ["added", "added", "removed"]);
+    let positions: Vec<u64> = results
+        .iter()
+        .map(|r| r["lsn"].as_u64().expect("lsn"))
+        .collect();
+    assert_eq!(positions[1], positions[0] + 1);
+    assert_eq!(positions[2], positions[0] + 2);
+    // A bad write through a follower is the follower's 400, as on the leader.
+    let bad = group
+        .client(follower)
+        .send("POST", "/v1/refs:batch", &[], &[1, 2, 3])
+        .expect("an answer");
+    assert_eq!(bad.status, 400);
+    positions[2]
 }
 
 /// A node that is away while the group writes past what its log keeps is sent
@@ -602,6 +694,8 @@ fn three_processes_elect_replicate_copy_a_checkpoint_and_elect_again() {
             "20",
             "--raft-log-keep",
             "10",
+            "--raft-log-keep-ms",
+            "0",
             "--wal-segment-bytes",
             "262144",
         ],
@@ -611,7 +705,14 @@ fn three_processes_elect_replicate_copy_a_checkpoint_and_elect_again() {
         .into_iter()
         .find(|&id| id != leader)
         .expect("a follower");
-    a_follower_refuses_and_names_the_leader(&group, follower, leader);
+    let last = every_node_takes_writes(&group, leader, follower);
+    group.applied(last);
+    assert!(
+        group.counter(follower, "hashtally_forwarded_writes_total") > 0,
+        "the follower forwarded"
+    );
+    assert_eq!(group.counter(leader, "hashtally_forwarded_writes_total"), 0);
+    assert!(group.counter(leader, "hashtally_forwards_received_total") > 0);
 
     // What the leader is written is on every node.
     let mut rng = Rng(7);
@@ -686,4 +787,162 @@ fn a_node_without_a_group_is_as_it_was_and_its_status_has_no_group() {
         "a single node has no peer counters"
     );
     assert!(!metrics.contains("hashtally_raft_"));
+}
+
+/// A write to `id` that is refused: its answer and its `retry-after`.
+fn refused_write(group: &Group, id: u64, n: u32) -> (u16, String, Option<String>) {
+    let answer = group
+        .client(id)
+        .send(
+            "PUT",
+            &format!("/v1/refs/{}", uuid(&key(n))),
+            &[("x-version", "1".into())],
+            &row_bytes(&[(n, n)]),
+        )
+        .unwrap_or_else(|e| panic!("a write to node {id}: {e}"));
+    (
+        answer.status,
+        String::from_utf8_lossy(&answer.body).into_owned(),
+        answer.header("retry-after").map(str::to_owned),
+    )
+}
+
+#[test]
+fn writes_during_an_election_get_503_and_succeed_when_sent_again() {
+    let mut group = Group::new(
+        "election",
+        &[1, 2, 3],
+        &[
+            "--heartbeat-ms",
+            "50",
+            "--election-min-ms",
+            "300",
+            "--election-max-ms",
+            "600",
+        ],
+    );
+    let leader = start_group(&mut group);
+    let mut others = [1, 2, 3].into_iter().filter(|&id| id != leader);
+    let (survivor, away) = (
+        others.next().expect("a node"),
+        others.next().expect("a node"),
+    );
+    let mut rng = Rng(11);
+    let (clip, last) = fill(&group, survivor, &mut rng, 0, 20);
+    group.applied(last);
+
+    // Two nodes of three are gone: no leader can be elected. The node that is
+    // left refuses writes with a 503 that says when to come back, from the
+    // moment the leader is gone (it still takes the dead one for the leader, and
+    // cannot reach it) and for as long as the election lasts (it knows none).
+    group.stop(leader);
+    group.stop(away);
+    let started = Instant::now();
+    let mut seen_unreachable = false;
+    let mut seen_no_leader = false;
+    let mut n = 100;
+    while started.elapsed() < Duration::from_secs(3) {
+        let (status, body, retry) = refused_write(&group, survivor, n);
+        n += 1;
+        assert_eq!(status, 503, "{body}");
+        assert!(retry.is_some(), "a 503 that says when to try again: {body}");
+        seen_unreachable |= body.contains("could not be reached");
+        seen_no_leader |= body.contains("no leader is known");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(seen_unreachable, "the dead leader is found out");
+    assert!(seen_no_leader, "and then no leader is known");
+
+    // The others are back: a quorum elects, and the write that was refused
+    // goes through when sent again, as does one that landed (ignored).
+    group.start(leader, false);
+    group.start(away, false);
+    let mut refusals = 0;
+    let lsn = group.wait("a write to go through", |g| {
+        let (status, body, _) = refused_write(g, survivor, 5_000);
+        match status {
+            200 => Some(
+                serde_json::from_str::<Value>(&body).expect("JSON")["lsn"]
+                    .as_u64()
+                    .expect("a position"),
+            ),
+            503 => {
+                refusals += 1;
+                None
+            }
+            other => panic!("{other}: {body}"),
+        }
+    });
+    assert!(lsn > last);
+    eprintln!("{refusals} more refusals until a write went through");
+    let again = put_status(&group, survivor, 5_000, 1, &[(5_000, 5_000)]);
+    assert_eq!(again.0, "ignored");
+    group.applied(again.1);
+    group.assert_equal(&[clip]);
+}
+
+#[test]
+fn the_clock_checkpoints_a_node_and_the_log_is_kept_for_a_time_past_the_checkpoint() {
+    // No checkpoint by entries: only the clock makes one, 1.5 s after the last.
+    // The log behind a checkpoint is kept 6 s, and 5 entries before it.
+    let mut group = Group::new(
+        "clock",
+        &[1],
+        &[
+            "--heartbeat-ms",
+            "50",
+            "--election-min-ms",
+            "300",
+            "--election-max-ms",
+            "600",
+            "--checkpoint-entries",
+            "0",
+            "--checkpoint-ms",
+            "1500",
+            "--raft-log-keep",
+            "5",
+            "--raft-log-keep-ms",
+            "6000",
+            "--wal-segment-bytes",
+            "1024",
+        ],
+    );
+    group.start(1, true);
+    group.elected();
+    let mut rng = Rng(3);
+    let (_, last) = fill(&group, 1, &mut rng, 0, 30);
+    group.applied(last);
+    assert!(
+        group.status(1)["group"]["snapshot"].is_null()
+            || group.status(1)["group"]["snapshot"].as_u64() < Some(last)
+    );
+
+    // The clock makes a checkpoint of what was applied (there is no other
+    // trigger), and counts it.
+    let snapshot = group.wait("the clock's checkpoint", |g| {
+        g.status(1)["group"]["snapshot"]
+            .as_u64()
+            .filter(|&s| s >= last)
+    });
+    let seen = Instant::now();
+    assert!(group.counter(1, "hashtally_raft_snapshots_triggered_total") >= 1);
+    // The log behind it is kept: not purged yet, and not for most of the time.
+    assert!(
+        group.status(1)["group"]["purged"].is_null()
+            || group.status(1)["group"]["purged"].as_u64() == Some(0)
+    );
+    let purged = group.wait("the log to be purged past the time it is kept", |g| {
+        g.status(1)["group"]["purged"].as_u64().filter(|&p| p > 0)
+    });
+    assert!(
+        seen.elapsed() >= Duration::from_secs(3),
+        "the log was kept {:?} past the checkpoint (the clock says 6 s, less the time to see it)",
+        seen.elapsed()
+    );
+    assert_eq!(
+        purged,
+        snapshot - 5,
+        "purged up to the checkpoint, less the entries kept"
+    );
+    assert!(group.counter(1, "hashtally_raft_purges_total") >= 1);
 }

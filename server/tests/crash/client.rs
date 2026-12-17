@@ -15,6 +15,19 @@ pub struct Response {
     pub status: u16,
     /// The body, whole: a chunked answer is joined.
     pub body: Vec<u8>,
+    /// The headers, names in lower case, in the order sent.
+    pub headers: Vec<(String, String)>,
+}
+
+impl Response {
+    /// The value of the header `name` (in lower case), if the answer has it.
+    #[allow(dead_code, reason = "the tests that use this client use it or do not")]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 /// One connection to a node. A request that fails leaves it unusable.
@@ -84,23 +97,30 @@ impl Client {
             .and_then(|code| code.parse::<u16>().ok())
             .ok_or_else(|| invalid(format!("no status in {head:?}")))?;
         let (mut length, mut chunked) = (None, false);
+        let mut headers = Vec::new();
         for line in lines {
             let Some((name, value)) = line.split_once(':') else {
                 continue;
             };
             let value = value.trim();
-            match name.to_ascii_lowercase().as_str() {
+            let name = name.to_ascii_lowercase();
+            match name.as_str() {
                 "content-length" => length = value.parse::<usize>().ok(),
                 "transfer-encoding" => chunked = value.eq_ignore_ascii_case("chunked"),
                 _ => {}
             }
+            headers.push((name, value.to_owned()));
         }
         let body = if chunked {
             self.read_chunks()?
         } else {
             self.take(length.unwrap_or(0))?
         };
-        Ok(Response { status, body })
+        Ok(Response {
+            status,
+            body,
+            headers,
+        })
     }
 
     /// The body of a chunked answer: sizes in hex, each chunk and the end
