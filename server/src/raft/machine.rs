@@ -385,14 +385,7 @@ impl StateMachine {
     /// start again.
     pub fn seed(dir: impl AsRef<Path>, checkpoint: impl AsRef<Path>) -> io::Result<Seeded> {
         let (dir, checkpoint) = (dir.as_ref(), checkpoint.as_ref());
-        let manifest = hashtally::Manifest::read(checkpoint).map_err(storage_error)?;
-        let recorded = checkpoint::read(manifest.metadata()).map_err(invalid)?;
-        if recorded.is_none_or(|r| r.membership.is_none()) {
-            return Err(invalid(
-                "the checkpoint was not written by a node of a group: it records no membership",
-            ));
-        }
-        let meta = pins::meta_of(manifest.metadata())?;
+        let seeded = Self::seeded_by(checkpoint)?;
         let report = verify::dir(checkpoint);
         if let Some(fault) = report.faults.first() {
             return Err(invalid(format!("the checkpoint is damaged: {fault:?}")));
@@ -408,6 +401,26 @@ impl StateMachine {
         let _ = fs::remove_dir_all(&store);
         replica::link(checkpoint, &store).map_err(storage_error)?;
         write_live(dir, 1)?;
+        Ok(seeded)
+    }
+
+    /// What seeding a node from `checkpoint` would start it at: the log id it
+    /// is as of and the membership it records, read from the manifest alone
+    /// (nothing is verified or linked: see [`StateMachine::seed`]).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidData` for a checkpoint that is not a group's, and the errors of
+    /// reading its manifest.
+    pub fn seeded_by(checkpoint: impl AsRef<Path>) -> io::Result<Seeded> {
+        let manifest = hashtally::Manifest::read(checkpoint.as_ref()).map_err(storage_error)?;
+        let recorded = checkpoint::read(manifest.metadata()).map_err(invalid)?;
+        if recorded.is_none_or(|r| r.membership.is_none()) {
+            return Err(invalid(
+                "the checkpoint was not written by a node of a group: it records no membership",
+            ));
+        }
+        let meta = pins::meta_of(manifest.metadata())?;
         Ok(Seeded {
             position: meta.last_log_id,
             membership: meta.last_membership,

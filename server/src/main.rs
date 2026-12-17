@@ -9,6 +9,9 @@ fn main() -> ExitCode {
     if args.next_if(|first| first == "import").is_some() {
         return run_import(args);
     }
+    if args.next_if(|first| first == "seed").is_some() {
+        return run_seed(args);
+    }
     let config = match Config::from_args(args) {
         Ok(Some(config)) => config,
         Ok(None) => {
@@ -37,6 +40,43 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
+}
+
+/// `hashtally-server seed`: the directories of a node that starts from a
+/// checkpoint. Exit code 2 for a command line it cannot read, 1 for a seed that
+/// failed.
+#[cfg(unix)]
+fn run_seed(args: impl Iterator<Item = String>) -> ExitCode {
+    use hashtally_server::Log;
+    use hashtally_server::raft::seed;
+
+    let config = match seed::Config::from_args(args) {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            print!("{}", seed::USAGE);
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("hashtally-server seed: {e}\n\n{}", seed::USAGE);
+            return ExitCode::from(2);
+        }
+    };
+    match seed::run(&config) {
+        Ok(summary) => {
+            seed::log_seeded(&Log::stdout(), &config, &summary);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("hashtally-server seed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn run_seed(_args: impl Iterator<Item = String>) -> ExitCode {
+    eprintln!("hashtally-server seed: a node of a group needs a Unix host");
+    ExitCode::FAILURE
 }
 
 /// `hashtally-server import`: a catalog directory built offline from an export.

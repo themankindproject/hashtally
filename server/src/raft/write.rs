@@ -33,7 +33,8 @@ use openraft::raft::WriteOption;
 use openraft::type_config::alias::WatchReceiverOf;
 use openraft::type_config::async_runtime::WatchReceiver;
 
-use super::net::{Net, forward::Forwarder};
+use super::net::Net;
+use super::net::forward::{Forwarder, Members};
 use super::{Applied, Operation, Raft, TypeConfig};
 use crate::ops::Batch;
 
@@ -147,6 +148,28 @@ impl std::fmt::Debug for Writes {
     }
 }
 
+/// Where the node's membership puts a member: a read of what openraft
+/// publishes, no more.
+impl Members for Writes {
+    fn is_at(&self, node: u64, addr: &str) -> bool {
+        let status = self.status.borrow_watched();
+        status
+            .membership_config
+            .membership()
+            .get_node(&node)
+            .is_some_and(|member| member.addr == addr)
+    }
+
+    fn address(&self, node: u64) -> Option<String> {
+        let status = self.status.borrow_watched();
+        status
+            .membership_config
+            .membership()
+            .get_node(&node)
+            .map(|member| member.addr.clone())
+    }
+}
+
 impl Writes {
     pub(crate) fn new(node: u64, raft: &Raft, net: Arc<Net>) -> Self {
         Self {
@@ -169,29 +192,20 @@ impl Writes {
         }
     }
 
-    /// The peer address of `node`, from the membership.
-    fn address(&self, node: u64) -> Option<String> {
-        let status = self.status.borrow_watched();
-        status
-            .membership_config
-            .membership()
-            .get_node(&node)
-            .map(|member| member.addr.clone())
-    }
-
     /// The leader this node knows of.
     pub(crate) fn leader(&self) -> Option<u64> {
         self.status.borrow_watched().current_leader
     }
 
-    /// Let go of the connection to a leader that is no longer one.
+    /// Let go of the connection to a leader that is no longer one, or that
+    /// the membership has moved.
     pub(crate) fn follow(&self) {
-        self.forwarder.follow(self.leader());
+        self.forwarder.follow(self.leader(), self);
     }
 
     async fn forward(&self, leader: u64, batch: &Batch) -> Answer {
         self.forwarder
-            .forward(leader, || self.address(leader), &batch.shared_body())
+            .forward(leader, self, &batch.shared_body())
             .await
     }
 

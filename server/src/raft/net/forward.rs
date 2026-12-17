@@ -13,7 +13,10 @@
 //!
 //! [`Forwarder`] holds the connection to the leader, made when the first write
 //! needs it (several that arrive meanwhile wait for the one dial) and let go
-//! of when it breaks or the node learns another node leads. A reader task
+//! of when it breaks, when the node learns another node leads, or when the
+//! membership puts the leader at another address (a connection is to an
+//! address: the ids alone would keep a write going to the place the leader
+//! left). A reader task
 //! hands each answer to the request that waits for it. A request ends in
 //! one of three ways: the leader answers it (whatever the answer is), the
 //! connection breaks (every request waiting on it ends as unreachable), or
@@ -242,10 +245,31 @@ async fn read_answers(mut conn: Conn, state: Arc<State>) {
     state.fail(&why);
 }
 
-/// A connection to a leader, and who that is.
+/// Where the members of the group are, as the node's membership says.
+pub(crate) trait Members {
+    /// Whether the membership puts `node` at `addr`.
+    fn is_at(&self, node: u64, addr: &str) -> bool;
+
+    /// The address the membership gives `node`.
+    fn address(&self, node: u64) -> Option<String>;
+}
+
+impl<F: Fn(u64) -> Option<String>> Members for F {
+    fn is_at(&self, node: u64, addr: &str) -> bool {
+        self(node).is_some_and(|at| at == addr)
+    }
+
+    fn address(&self, node: u64) -> Option<String> {
+        self(node)
+    }
+}
+
+/// A connection to a leader, and who that is and where.
 #[derive(Debug)]
 struct Link {
     leader: u64,
+    /// The address it was dialed at.
+    addr: String,
     mux: Mux,
 }
 
@@ -256,8 +280,9 @@ pub(crate) struct Forwarder {
     current: ArcSwapOption<Link>,
     /// One dial at a time: the writes that come meanwhile wait for it.
     dialing: tokio::sync::Mutex<()>,
-    /// The leader that could not be dialed, and until when not to try.
-    down: Mutex<Option<(u64, Instant)>>,
+    /// The leader that could not be dialed, the address that was tried, and
+    /// until when not to try it again.
+    down: Mutex<Option<(u64, String, Instant)>>,
 }
 
 impl Forwarder {
@@ -271,35 +296,42 @@ impl Forwarder {
     }
 
     /// Let go of the connection when `leader`, which the node now takes to
-    /// lead, is not the one it goes to: what waits on it ends at once instead
-    /// of when its silence is noticed.
-    pub(crate) fn follow(&self, leader: Option<u64>) {
-        if let Some(link) = self.current.load_full()
-            && Some(link.leader) != leader
-        {
-            self.current.store(None);
-            link.mux.state.fail("the leader changed");
-        }
+    /// lead, is not the one it goes to, or the membership puts that node
+    /// somewhere else than where the connection goes: what waits on it ends at
+    /// once instead of when its silence is noticed.
+    pub(crate) fn follow(&self, leader: Option<u64>, members: &impl Members) {
+        let Some(link) = self.current.load_full() else {
+            return;
+        };
+        let why = if Some(link.leader) != leader {
+            "the leader changed"
+        } else if !members.is_at(link.leader, &link.addr) {
+            "the leader's address changed"
+        } else {
+            return;
+        };
+        // Not a link that has been made since: it is the one that was seen.
+        self.current
+            .compare_and_swap(&Some(link.clone()), None::<Arc<Link>>);
+        link.mux.state.fail(why);
     }
 
-    /// The connection to `leader`, dialed at the address `address` gives if
-    /// none is held.
-    async fn link(
-        &self,
-        leader: u64,
-        address: impl FnOnce() -> Option<String>,
-    ) -> Result<Arc<Link>, String> {
+    /// The connection to `leader`, dialed at the address `members` gives if
+    /// none is held that goes there.
+    async fn link(&self, leader: u64, members: &impl Members) -> Result<Arc<Link>, String> {
         let held = |this: &Self| {
-            this.current
-                .load_full()
-                .filter(|link| link.leader == leader && !link.mux.broken())
+            this.current.load_full().filter(|link| {
+                link.leader == leader && !link.mux.broken() && members.is_at(leader, &link.addr)
+            })
         };
         if let Some(link) = held(self) {
             return Ok(link);
         }
-        if let Some((down, until)) = *self.down.lock().unwrap_or_else(PoisonError::into_inner)
-            && down == leader
-            && Instant::now() < until
+        if let Some((down, addr, until)) =
+            &*self.down.lock().unwrap_or_else(PoisonError::into_inner)
+            && *down == leader
+            && Instant::now() < *until
+            && members.is_at(leader, addr)
         {
             return Err(format!("node {leader} could not be reached a moment ago"));
         }
@@ -307,16 +339,18 @@ impl Forwarder {
         if let Some(link) = held(self) {
             return Ok(link);
         }
-        let addr = address().ok_or_else(|| format!("node {leader} is not a member"))?;
+        let addr = members
+            .address(leader)
+            .ok_or_else(|| format!("node {leader} is not a member"))?;
         match Mux::connect(&self.net, &addr).await {
             Ok(mux) => {
-                let link = Arc::new(Link { leader, mux });
+                let link = Arc::new(Link { leader, addr, mux });
                 self.current.store(Some(link.clone()));
                 Ok(link)
             }
             Err(e) => {
                 *self.down.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some((leader, Instant::now() + DOWN));
+                    Some((leader, addr.clone(), Instant::now() + DOWN));
                 Err(format!("node {leader} at {addr}: {e}"))
             }
         }
@@ -327,7 +361,7 @@ impl Forwarder {
     pub(crate) async fn forward(
         &self,
         leader: u64,
-        address: impl FnOnce() -> Option<String>,
+        members: &impl Members,
         batch: &Bytes,
     ) -> Answer {
         let stats = &self.net.stats;
@@ -337,7 +371,7 @@ impl Forwarder {
             stats.forward_failures.fetch_add(1, Relaxed);
             Err(Refusal::Unreachable(why))
         };
-        let link = match self.link(leader, address).await {
+        let link = match self.link(leader, members).await {
             Ok(link) => link,
             Err(why) => return unreachable(why),
         };

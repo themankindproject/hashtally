@@ -116,6 +116,7 @@
 //!
 //! Unix only, like the WAL.
 
+mod admin;
 #[cfg(test)]
 mod cluster;
 mod group;
@@ -125,6 +126,7 @@ mod machine;
 mod machine_tests;
 pub(crate) mod net;
 mod pins;
+pub mod seed;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -132,6 +134,7 @@ mod upkeep;
 mod vote;
 mod write;
 
+pub(crate) use admin::{MAX_LAG as MAX_PROMOTE_LAG, Refused as MembershipRefusal, Roster};
 pub(crate) use group::{Group, GroupStatus};
 pub use log::{LogReader, LogStore};
 pub use machine::{Seeded, Snapshot, SnapshotBuilder, StateMachine};

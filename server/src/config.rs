@@ -151,7 +151,7 @@ pub struct Config {
 /// who it is, who the others are, where it listens for them, and the
 /// certificates that make them trust each other. Written on the command line
 /// as `--node-id`, `--peer-listen`, `--peer`, `--peer-ca`, `--peer-cert` and
-/// `--peer-key` (the first six are required together), or in the file.
+/// `--peer-key` (required together; `--peer` only to bootstrap), or in the file.
 #[derive(Clone, Debug)]
 pub struct GroupConfig {
     /// This node's id: a number, the same for ever, one in the group.
@@ -159,8 +159,10 @@ pub struct GroupConfig {
     /// The address of the peer port, where the other nodes connect over
     /// mutual TLS.
     pub peer_listen: SocketAddr,
-    /// The members: node id and the address the others reach it at. The same
-    /// list on every node, this one included.
+    /// The members the group is initialized with: node id and the address the
+    /// others reach it at. The same list on every node, this one included.
+    /// Empty for a node that joins a group that is running: it learns the
+    /// membership from the log.
     pub members: BTreeMap<u64, String>,
     /// The PEM file of the certificate authority every node's certificate is
     /// signed by: what a node checks the other's certificate against, whether it
@@ -718,34 +720,21 @@ impl GroupParts {
                 Ok(None)
             };
         }
-        let need = "a group needs --node-id, --peer-listen, --peer (one for each member, this \
-                    node included), --peer-ca, --peer-cert and --peer-key";
-        let (Some(node_id), Some(peer_listen), Some(peers), Some(ca), Some(cert), Some(key)) =
-            (node_id, peer_listen, peers, ca, cert, key)
+        let need = "a group needs --node-id, --peer-listen, --peer-ca, --peer-cert and --peer-key, \
+                    and --peer (one for each member, this node included) to bootstrap";
+        let (Some(node_id), Some(peer_listen), Some(ca), Some(cert), Some(key)) =
+            (node_id, peer_listen, ca, cert, key)
         else {
             return Err(need.into());
         };
-        let mut members = BTreeMap::new();
-        for peer in &peers {
-            let (id, addr) = peer
-                .split_once('=')
-                .ok_or_else(|| format!("--peer {peer:?} is not ID=ADDR"))?;
-            let id: u64 = id
-                .trim()
-                .parse()
-                .map_err(|_| format!("--peer {peer:?}: {id:?} is not a node id"))?;
-            let addr = addr.trim();
-            if addr.is_empty() {
-                return Err(format!("--peer {peer:?} has no address"));
-            }
-            if members.insert(id, addr.to_owned()).is_some() {
-                return Err(format!("--peer names node {id} twice"));
-            }
-        }
-        if !members.contains_key(&node_id) {
-            return Err(format!(
-                "--node-id {node_id} is not among the --peer members: list this node too"
-            ));
+        // The members are what a group is initialized with: a node that joins
+        // a group that is running (it was seeded from a checkpoint and is added
+        // by the leader) has no use for them.
+        let members = members(&peers.unwrap_or_default(), node_id)?;
+        if bootstrap == Some(true) && members.is_empty() {
+            return Err(
+                "--bootstrap initializes the group with the --peer members: there are none".into(),
+            );
         }
         let mut group = GroupConfig::new(node_id, peer_listen, members, ca, cert, key);
         if let Some(name) = tls_name {
@@ -768,6 +757,34 @@ impl GroupParts {
         check(&group)?;
         Ok(Some(group))
     }
+}
+
+/// The members the `--peer` flags name: `ID=ADDR` each, this node's among them
+/// unless there are none.
+fn members(peers: &[String], node_id: u64) -> Result<BTreeMap<u64, String>, String> {
+    let mut members = BTreeMap::new();
+    for peer in peers {
+        let (id, addr) = peer
+            .split_once('=')
+            .ok_or_else(|| format!("--peer {peer:?} is not ID=ADDR"))?;
+        let id: u64 = id
+            .trim()
+            .parse()
+            .map_err(|_| format!("--peer {peer:?}: {id:?} is not a node id"))?;
+        let addr = addr.trim();
+        if addr.is_empty() {
+            return Err(format!("--peer {peer:?} has no address"));
+        }
+        if members.insert(id, addr.to_owned()).is_some() {
+            return Err(format!("--peer names node {id} twice"));
+        }
+    }
+    if !peers.is_empty() && !members.contains_key(&node_id) {
+        return Err(format!(
+            "--node-id {node_id} is not among the --peer members: list this node too"
+        ));
+    }
+    Ok(members)
 }
 
 /// An error for a group whose timers or windows cannot work.
@@ -868,7 +885,9 @@ group (replication over --store and --wal; the peer port is mutual TLS)
   --node-id N           this node's id, a number that never changes, one in the group
   --peer-listen ADDR    the address of the peer port
   --peer ID=ADDR        a member of the group and the address the others reach it at; one for
-                        each member, this node included, the same list on every node
+                        each member, this node included, the same list on every node. Only
+                        --bootstrap needs them: a node that joins a running group (see `seed`)
+                        has none
   --peer-ca FILE        PEM: the authority the certificates of all the nodes are signed by
   --peer-cert FILE      PEM: this node's certificate chain
   --peer-key FILE       PEM: this node's private key
@@ -1188,6 +1207,18 @@ mod tests {
     }
 
     #[test]
+    fn a_node_that_joins_a_group_that_is_running_needs_no_list_of_members() {
+        let none = GROUP.replace(" --peer 1=a:7000 --peer 2=b:7000 --peer 3=c:7000", "");
+        let group = args(&none).unwrap().unwrap().group.expect("a group");
+        assert_eq!(group.node_id, 2);
+        assert!(group.members.is_empty());
+        assert!(!group.bootstrap);
+        // A list it does give must have it in it, as ever.
+        assert!(args(&format!("{none} --peer 1=a:7000")).is_err());
+        assert!(args(&format!("{none} --peer 2=b:7000")).unwrap().is_some());
+    }
+
+    #[test]
     fn a_group_that_is_not_whole_or_says_two_things_is_refused() {
         for line in [
             // Part of a group.
@@ -1222,6 +1253,12 @@ mod tests {
         ] {
             assert!(args(&format!("{GROUP} {tuning}")).is_err(), "{tuning:?}");
         }
+        // A group that bootstraps has members to start with.
+        let none = GROUP.replace(" --peer 1=a:7000 --peer 2=b:7000 --peer 3=c:7000", "");
+        assert!(
+            args(&format!("{none} --bootstrap")).is_err(),
+            "bootstrap without members"
+        );
         // A group is of stores: there is no log to replicate without one.
         let dir = GROUP.replace("--store /s --wal /w", "--dir /c");
         assert!(args(&dir).is_err(), "a group with a directory to read");

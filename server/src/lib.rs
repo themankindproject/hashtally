@@ -55,6 +55,8 @@ use axum::Router;
 use tokio::sync::watch;
 
 #[cfg(unix)]
+mod admin_api;
+#[cfg(unix)]
 mod apply;
 pub mod archive;
 #[cfg(unix)]

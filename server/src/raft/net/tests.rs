@@ -30,12 +30,14 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use super::client::Factory;
+use super::forward::Members as _;
 use super::server::{Server, Shared};
 use super::tls::Tls;
 use super::wire::{self, Frame, MAX_FRAME, Out, PROTOCOL, Role, kind, read_frame};
 use super::{Net, Options, Stats};
 use crate::log::Log;
 use crate::ops::{Batch, BatchBuilder, MAX_ROWS};
+use crate::raft::admin::{Admin, Refused};
 use crate::raft::cluster::{self, Node, Rng};
 use crate::raft::machine_tests::{
     applied_everywhere, assert_equal, clips, random_ops, seed, write, write_all,
@@ -310,6 +312,9 @@ struct Harness {
     authority: certs::Authority,
     config: Arc<RaftConfig>,
     options: Options,
+    /// The nodes the group is initialized with: the others are spares, which
+    /// start as nodes of no group and are added to it.
+    initial: Vec<u64>,
     /// Where each node's peer port listens.
     listen: BTreeMap<u64, SocketAddr>,
     /// The addresses of the membership: those of the peer ports, unless a
@@ -326,13 +331,27 @@ struct Running {
     server: Server,
     /// What a write to this node goes through.
     writes: Arc<Writes>,
+    /// What a change of the membership through this node goes through.
+    admin: Arc<Admin>,
 }
 
 impl Harness {
     async fn new(name: &str, ids: &[u64], config: Arc<RaftConfig>, options: Options) -> Self {
+        Self::with_spares(name, ids, &[], config, options).await
+    }
+
+    /// A harness of the nodes `ids`, which the group starts with, and `spares`,
+    /// which are started to be added to it.
+    async fn with_spares(
+        name: &str,
+        ids: &[u64],
+        spares: &[u64],
+        config: Arc<RaftConfig>,
+        options: Options,
+    ) -> Self {
         let mut listen = BTreeMap::new();
         let mut spare = BTreeMap::new();
-        for &id in ids {
+        for &id in ids.iter().chain(spares) {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
             listen.insert(id, listener.local_addr().expect("an address"));
             spare.insert(id, listener);
@@ -342,6 +361,7 @@ impl Harness {
             authority: certs::Authority::new("hashtally test authority"),
             config,
             options,
+            initial: ids.to_vec(),
             dial: listen.clone(),
             listen,
             spare,
@@ -412,6 +432,7 @@ impl Harness {
         });
         let server = Server::start(listener, shared);
         let writes = Arc::new(Writes::new(id, &raft, net.clone()));
+        let admin = Arc::new(Admin::new(id, &raft, Log::off()));
         let node = Node {
             id,
             raft,
@@ -425,6 +446,7 @@ impl Harness {
                 net,
                 server,
                 writes,
+                admin,
             },
         );
     }
@@ -462,6 +484,7 @@ impl Harness {
     fn members(&self) -> BTreeMap<u64, BasicNode> {
         self.dial
             .iter()
+            .filter(|(id, _)| self.initial.contains(id))
             .map(|(&id, addr)| (id, BasicNode::new(addr.to_string())))
             .collect()
     }
@@ -486,6 +509,15 @@ impl Harness {
 
     fn nodes(&self) -> Vec<Node> {
         self.running.values().map(|r| r.node.clone()).collect()
+    }
+
+    /// The running nodes that are not spares.
+    fn members_running(&self) -> Vec<Node> {
+        self.running
+            .values()
+            .filter(|r| self.initial.contains(&r.node.id))
+            .map(|r| r.node.clone())
+            .collect()
     }
 
     fn leader(&self) -> &Running {
@@ -733,6 +765,8 @@ struct Proxy {
     limit: Arc<AtomicU64>,
     held: Arc<AtomicBool>,
     cuts: Arc<AtomicU64>,
+    /// Connections passed on to the node.
+    accepted: Arc<AtomicU64>,
     task: JoinHandle<()>,
 }
 
@@ -743,7 +777,8 @@ impl Proxy {
         let limit = Arc::new(AtomicU64::new(u64::MAX));
         let held = Arc::new(AtomicBool::new(false));
         let cuts = Arc::new(AtomicU64::new(0));
-        let (l, hd, c) = (limit.clone(), held.clone(), cuts.clone());
+        let accepted = Arc::new(AtomicU64::new(0));
+        let (l, hd, c, a) = (limit.clone(), held.clone(), cuts.clone(), accepted.clone());
         let task = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 if hd.load(SeqCst) {
@@ -752,6 +787,7 @@ impl Proxy {
                 let Ok(server) = TcpStream::connect(target).await else {
                     continue;
                 };
+                a.fetch_add(1, SeqCst);
                 tokio::spawn(pipe(client, server, l.clone(), hd.clone(), c.clone()));
             }
         });
@@ -760,6 +796,7 @@ impl Proxy {
             limit,
             held,
             cuts,
+            accepted,
             task,
         }
     }
@@ -1713,11 +1750,11 @@ async fn a_node_that_knows_no_leader_refuses_a_write_at_once_and_one_whose_leade
     // ones that follow are refused without a dial for a moment.
     let net = h.net(1);
     let forwarder = super::forward::Forwarder::new(net.clone());
-    let nowhere = || Some("127.0.0.1:1".to_string());
+    let nowhere = |_: u64| Some("127.0.0.1:1".to_string());
     let body = batch.shared_body();
     for _ in 0..3 {
         assert!(matches!(
-            forwarder.forward(2, nowhere, &body).await,
+            forwarder.forward(2, &nowhere, &body).await,
             Err(Refusal::Unreachable(_))
         ));
     }
@@ -1730,18 +1767,18 @@ async fn a_node_that_knows_no_leader_refuses_a_write_at_once_and_one_whose_leade
     assert_eq!(counter(&net.stats.forward_failures), 3);
     // Another leader is another matter, and so is a leader that is not a member.
     assert!(matches!(
-        forwarder.forward(3, nowhere, &body).await,
+        forwarder.forward(3, &nowhere, &body).await,
         Err(Refusal::Unreachable(_))
     ));
     assert_eq!(counter(&net.stats.dial_failures), 2);
     assert!(matches!(
-        forwarder.forward(4, || None, &body).await,
+        forwarder.forward(4, &|_: u64| None, &body).await,
         Err(Refusal::Unreachable(why)) if why.contains("not a member")
     ));
     // After the moment, the dial is tried again.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(matches!(
-        forwarder.forward(2, nowhere, &body).await,
+        forwarder.forward(2, &nowhere, &body).await,
         Err(Refusal::Unreachable(_))
     ));
     assert_eq!(counter(&net.stats.dial_failures), 3);
@@ -1835,6 +1872,501 @@ async fn writes_to_a_follower_while_the_leader_is_replaced_are_refused_to_be_tri
         if answer.is_ok() {
             assert_eq!(again[0].applied, Applied::Ignored, "write {n} had landed");
         }
+    }
+    h.stop_all().await;
+}
+
+// Membership.
+
+/// Wait until `condition` gives something, for up to 30 s.
+async fn eventually<T>(what: &str, mut condition: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..600 {
+        if let Some(found) = condition() {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("gave up waiting for {what}");
+}
+
+/// The leader the running nodes `ids` agree on.
+async fn leader_of(h: &Harness, ids: &[u64]) -> u64 {
+    eventually("the nodes to agree on a leader", || {
+        let seen: Vec<Option<u64>> = ids.iter().map(|id| h.running[id].writes.leader()).collect();
+        let leader = seen.first().copied().flatten()?;
+        (seen.iter().all(|&s| s == Some(leader))
+            && h.running
+                .get(&leader)
+                .is_some_and(|r| r.node.raft.is_leader()))
+        .then_some(leader)
+    })
+    .await
+}
+
+fn addr(h: &Harness, id: u64) -> String {
+    h.dial[&id].to_string()
+}
+
+/// A TCP proxy that counts what connects to it.
+fn counted(proxy: &Proxy) -> u64 {
+    proxy.accepted.load(SeqCst)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_dials_a_leader_that_the_membership_moves_and_lets_go_of_the_old_address() {
+    let mut h = Harness::new(
+        "moved",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let leader = agree_on_the_leader(&h).await;
+    let follower = [1, 2, 3]
+        .into_iter()
+        .find(|&id| id != leader)
+        .expect("a follower");
+    warmed_up(&h, leader, &[follower]).await;
+    let writes = h.running[&follower].writes.clone();
+    let dialed = |h: &Harness| counter(&h.stats(follower).dialed);
+
+    // The leader is at a proxy, as far as the membership says. The follower
+    // holds a connection to the address it had; the write that comes next
+    // goes to the new one, though the leader is the same node.
+    let proxy = Proxy::start(h.listen[&leader]).await;
+    let admin = h.running[&leader].admin.clone();
+    assert!(
+        admin
+            .put(leader, &proxy.addr.to_string())
+            .await
+            .expect("a change")
+    );
+    eventually("the follower to learn of the move", || {
+        writes.is_at(leader, &proxy.addr.to_string()).then_some(())
+    })
+    .await;
+    assert_eq!(counted(&proxy), 0);
+    made(writes.write(&upsert(1, 1, &[(1, 1)])).await);
+    assert_eq!(counted(&proxy), 1, "the write went through the new address");
+
+    // And back. The task that looks every half second is what lets go of
+    // the connection to the proxy, before any write needs another.
+    assert!(
+        admin
+            .put(leader, &addr(&h, leader))
+            .await
+            .expect("a change")
+    );
+    eventually("the follower to learn of the move back", || {
+        writes.is_at(leader, &addr(&h, leader)).then_some(())
+    })
+    .await;
+    writes.follow();
+    let before = dialed(&h);
+    made(writes.write(&upsert(2, 1, &[(2, 2)])).await);
+    assert_eq!(
+        dialed(&h),
+        before + 1,
+        "a connection to the old address was dialed"
+    );
+    assert_eq!(counted(&proxy), 1, "and the proxy was not used again");
+    // The same address held is not dialed again.
+    made(writes.write(&upsert(3, 1, &[(3, 3)])).await);
+    assert_eq!(dialed(&h), before + 1);
+    h.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one group walked through every change a member goes through"
+)]
+async fn a_node_is_added_as_a_learner_promoted_and_removed_one_change_at_a_time() {
+    let mut rng = Rng(seed());
+    let mut h = Harness::with_spares(
+        "members",
+        &[1, 2, 3],
+        &[4],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    for id in [1, 2, 3] {
+        h.start(id).await;
+    }
+    h.initialize().await;
+    let leader = leader_of(&h, &[1, 2, 3]).await;
+    let follower = [1, 2, 3]
+        .into_iter()
+        .find(|&id| id != leader)
+        .expect("a follower");
+    let mut versions = HashMap::new();
+    let (ops, mut rows) = random_ops(&mut rng, 60, 20, &mut versions);
+    let answers = write_all(&Arc::new(h.members_running()), ops, 3).await;
+    applied_everywhere(
+        &h.members_running(),
+        *answers.keys().max().expect("answers"),
+    )
+    .await;
+
+    // Only the leader changes the membership, and says who does.
+    let admin = h.running[&leader].admin.clone();
+    assert!(matches!(
+        h.running[&follower].admin.put(4, &addr(&h, 4)).await,
+        Err(Refused::NotLeader(Some(l))) if l == leader
+    ));
+    let view = admin.members();
+    assert!(view.settled);
+    assert_eq!(view.members.len(), 3);
+    assert!(view.members.iter().all(|m| m.role == "voter"));
+    assert_eq!(
+        view.members
+            .iter()
+            .find(|m| m.id == leader)
+            .expect("the leader")
+            .lag,
+        Some(0)
+    );
+    assert!(
+        h.running[&follower]
+            .admin
+            .members()
+            .members
+            .iter()
+            .all(|m| m.lag.is_none())
+    );
+
+    // A node that is not in the group is added as a learner, and asked again it
+    // is added already.
+    h.start(4).await;
+    assert!(admin.put(4, &addr(&h, 4)).await.expect("added"));
+    assert!(!admin.put(4, &addr(&h, 4)).await.expect("added already"));
+    let learner = |h: &Harness| {
+        let view = h.running[&leader].admin.members();
+        view.members.into_iter().find(|m| m.id == 4)
+    };
+    assert_eq!(learner(&h).expect("a member").role, "learner");
+    // It takes up from the start of the log: nothing was purged, nothing sent
+    // as a checkpoint.
+    let caught_up = eventually("the learner to catch up", || {
+        learner(&h).filter(|m| m.lag == Some(0) && m.matched.is_some())
+    })
+    .await;
+    assert!(caught_up.matched >= answers.keys().max().copied());
+    assert_eq!(counter(&h.stats(leader).snapshots_sent), 0);
+    let status = h.running[&leader]
+        .node
+        .raft
+        .metrics()
+        .borrow_watched()
+        .clone();
+    let replicas = crate::raft::admin::replicas(&status).expect("the leader reports");
+    assert!(
+        replicas
+            .iter()
+            .any(|r| r.node == 4 && r.role == "learner" && r.lag == 0)
+    );
+
+    // An address is one member's.
+    assert!(matches!(
+        admin.put(5, &addr(&h, 4)).await,
+        Err(Refused::AddressTaken(4))
+    ));
+    assert!(matches!(
+        admin.put(4, &addr(&h, 1)).await,
+        Err(Refused::AddressTaken(1))
+    ));
+
+    // Promotion needs a member that is caught up; a voter is one already.
+    assert!(matches!(
+        admin.promote(9, 1_000).await,
+        Err(Refused::NotAMember)
+    ));
+    assert!(matches!(
+        admin.promote(9, 1_000).await,
+        Err(Refused::NotAMember)
+    ));
+    assert!(!admin.promote(leader, 0).await.expect("a voter already"));
+    assert!(
+        admin
+            .put(5, "127.0.0.1:1")
+            .await
+            .expect("a learner that is not there")
+    );
+    assert!(matches!(
+        admin.promote(5, 1_000).await,
+        Err(Refused::NotCaughtUp {
+            lag: None,
+            max_lag: 1_000
+        })
+    ));
+    assert!(admin.remove(5).await.expect("removed"));
+    assert!(!admin.remove(5).await.expect("removed already"));
+    assert!(admin.promote(4, 0).await.expect("promoted"));
+    assert!(!admin.promote(4, 0).await.expect("promoted already"));
+    let view = admin.members();
+    assert!(view.settled);
+    assert_eq!(
+        view.members
+            .iter()
+            .filter(|m| m.role == "voter")
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(
+        counter(&h.stats(leader).snapshots_sent),
+        0,
+        "no checkpoint was sent to anyone"
+    );
+
+    // A voter leaves: the group of the others goes on and takes writes.
+    let gone = [1, 2, 3]
+        .into_iter()
+        .find(|&id| id != leader && id != follower)
+        .unwrap_or(follower);
+    assert!(admin.remove(gone).await.expect("removed"));
+    assert!(!admin.remove(gone).await.expect("removed already"));
+    h.stop(gone).await;
+    let others: Vec<u64> = [1, 2, 3, 4].into_iter().filter(|&id| id != gone).collect();
+    let (ops, more) = random_ops(&mut rng, 20, 20, &mut versions);
+    rows.extend(more);
+    let mut last = 0;
+    for op in &ops {
+        let key_done = made_eventually(
+            &h.running[&leader].writes,
+            &Batch::parse(Bytes::from(op_body(op)), MAX_ROWS).expect("a batch"),
+        )
+        .await;
+        last = last.max(key_done[0].lsn);
+    }
+    let nodes: Vec<Node> = others.iter().map(|id| h.running[id].node.clone()).collect();
+    applied_everywhere(&nodes, last).await;
+    let queries = clips(&mut rng, &rows);
+    assert_equal(&Arc::new(nodes), &queries).await;
+
+    // The leader itself leaves: the others elect, and the group is settled.
+    assert!(admin.remove(leader).await.expect("the leader leaves"));
+    h.stop(leader).await;
+    let rest: Vec<u64> = others.iter().copied().filter(|&id| id != leader).collect();
+    let next = leader_of(&h, &rest).await;
+    assert_ne!(next, leader);
+    let view = eventually("the new leader to be settled", || {
+        let view = h.running[&next].admin.members();
+        view.settled.then_some(view)
+    })
+    .await;
+    assert_eq!(view.members.len(), rest.len());
+    assert!(
+        view.members
+            .iter()
+            .all(|m| m.role == "voter" && m.id != leader && m.id != gone)
+    );
+    made_eventually(&h.running[&next].writes, &upsert(777, 1, &[(7, 7)])).await;
+    h.stop_all().await;
+}
+
+/// The body of the batch an operation is, as a client sends it.
+fn op_body(op: &Operation) -> Vec<u8> {
+    let mut body = vec![op.tag()];
+    body.extend_from_slice(op.payload());
+    body
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_change_is_refused_while_one_is_in_progress_and_a_change_that_cannot_commit_is_timed_out()
+ {
+    let mut h = Harness::with_spares(
+        "one-at-a-time",
+        &[1, 2, 3],
+        &[],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let leader = agree_on_the_leader(&h).await;
+    made_eventually(&h.running[&leader].writes, &upsert(1, 1, &[(1, 1)])).await;
+    let admin = h.running[&leader].admin.clone();
+
+    // Two at once: the first is made, the second is not queued behind it.
+    let (first, second) = tokio::join!(admin.put(10, "127.0.0.1:1"), admin.put(11, "127.0.0.1:2"));
+    assert!(matches!(first, Ok(true)), "{first:?}");
+    assert!(matches!(second, Err(Refused::InProgress)), "{second:?}");
+    // Asked again once the first is committed, the second is made.
+    assert!(admin.put(11, "127.0.0.1:2").await.expect("made"));
+
+    // A quorum that does not answer: the change is in the log and is not
+    // committed, and the request is told so when its wait is up. Until it is
+    // committed no other is made, whichever way it goes through.
+    let followers: Vec<u64> = [1, 2, 3].into_iter().filter(|&id| id != leader).collect();
+    let impatient = Admin::waiting(
+        leader,
+        &h.running[&leader].node.raft,
+        Log::off(),
+        Duration::from_millis(400),
+    );
+    for &id in &followers {
+        h.stop(id).await;
+    }
+    assert!(matches!(
+        impatient.put(12, "127.0.0.1:3").await,
+        Err(Refused::Timeout)
+    ));
+    assert!(!impatient.members().settled);
+    assert!(matches!(
+        impatient.put(13, "127.0.0.1:4").await,
+        Err(Refused::InProgress)
+    ));
+    assert!(matches!(
+        impatient.remove(10).await,
+        Err(Refused::InProgress)
+    ));
+    assert!(matches!(
+        impatient.promote(11, 10).await,
+        Err(Refused::InProgress)
+    ));
+    // Not even the one in the log: it is not known to have landed.
+    assert!(matches!(
+        impatient.put(12, "127.0.0.1:3").await,
+        Err(Refused::InProgress)
+    ));
+    for &id in &followers {
+        h.start(id).await;
+    }
+    eventually("the change to commit once a quorum is back", || {
+        let leader = h.running.values().find(|r| r.node.raft.is_leader())?;
+        let view = leader.admin.members();
+        view.settled.then_some(view)
+    })
+    .await;
+    let leader = h.leader().node.id;
+    let admin = h.running[&leader].admin.clone();
+    // The one that timed out is there, and asking for it again says so.
+    let view = admin.members();
+    assert!(
+        view.members.iter().any(|m| m.id == 12),
+        "it landed: {view:?}"
+    );
+    assert!(!admin.put(12, "127.0.0.1:3").await.expect("there already"));
+    h.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_voter_stays_and_a_membership_that_is_joint_is_not_added_to() {
+    let mut h = Harness::new(
+        "last-voter",
+        &[1],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let leader = leader_of(&h, &[1]).await;
+    let admin = h.running[&leader].admin.clone();
+    // A leader that was elected a moment ago has committed nothing of its own
+    // yet: the membership it has is not settled.
+    eventually("the leader to settle", || {
+        admin.members().settled.then_some(())
+    })
+    .await;
+    let removed = admin.remove(1).await;
+    assert!(matches!(removed, Err(Refused::LastVoter)), "{removed:?}");
+    assert!(admin.put(2, "127.0.0.1:1").await.expect("made"));
+    assert!(admin.put(3, "127.0.0.1:2").await.expect("made"));
+    assert!(matches!(admin.remove(1).await, Err(Refused::LastVoter)));
+
+    // A membership that is joint (which only a tool that writes it by hand
+    // makes: a voter changes one at a time here) is reported, and nothing is
+    // added to it.
+    let raft = h.running[&leader].node.raft.clone();
+    let observed = raft.metrics().borrow_watched().membership_config.clone();
+    let nodes: BTreeMap<u64, BasicNode> = observed
+        .membership()
+        .nodes()
+        .map(|(&id, node)| (id, node.clone()))
+        .collect();
+    // The voters are the same in both, so that the one voter there is commits it.
+    let joint = Membership::new(vec![[1].into(), [1].into()], nodes).expect("a membership");
+    raft.append_membership(
+        joint,
+        EntryPayload::Blank,
+        std::iter::empty::<openraft::Precondition<crate::raft::TypeConfig>>(),
+    )
+    .await
+    .expect("a joint membership is written");
+    // Until it is committed a change is refused as in progress; once it is, as
+    // joint.
+    eventually("the joint membership to commit", || {
+        let metrics = raft.metrics().borrow_watched().clone();
+        let stored = &metrics.membership_config;
+        (stored.log_id().map(|id| id.index) > observed.log_id().map(|id| id.index)
+            && metrics.committed_membership_config.log_id() == stored.log_id())
+        .then_some(())
+    })
+    .await;
+    assert!(matches!(
+        admin.put(4, "127.0.0.1:3").await,
+        Err(Refused::Joint)
+    ));
+    assert!(matches!(admin.remove(3).await, Err(Refused::Joint)));
+    assert!(matches!(admin.promote(3, 1).await, Err(Refused::Joint)));
+    let status = raft.metrics().borrow_watched().clone();
+    assert!(crate::raft::admin::changing(&status));
+    h.stop_all().await;
+}
+
+/// What a write through a follower pays for noticing that the leader's address
+/// moved: one look at the membership openraft publishes. A measurement:
+/// `cargo test --release --lib -- --ignored --nocapture what_the_address_check`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn what_the_address_check_costs_a_write_through_a_follower() {
+    const CALLS: u32 = 20_000_000;
+    let mut h = Harness::new(
+        "address-check",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let leader = agree_on_the_leader(&h).await;
+    let follower = [1, 2, 3]
+        .into_iter()
+        .find(|&id| id != leader)
+        .expect("a follower");
+    let writes = h.running[&follower].writes.clone();
+    let at = addr(&h, leader);
+    let mut found = 0_u32;
+    let mut rounds = Vec::new();
+    for _ in 0..7 {
+        let started = std::time::Instant::now();
+        for _ in 0..CALLS {
+            found +=
+                u32::from(std::hint::black_box(&writes).is_at(leader, std::hint::black_box(&at)));
+        }
+        let checked = started.elapsed();
+        let started = std::time::Instant::now();
+        for _ in 0..CALLS {
+            found += u32::from(std::hint::black_box(&writes).leader().is_some());
+        }
+        let routed = started.elapsed();
+        rounds.push((
+            checked.as_secs_f64() * 1e9 / f64::from(CALLS),
+            routed.as_secs_f64() * 1e9 / f64::from(CALLS),
+        ));
+    }
+    assert_eq!(found, 14 * CALLS);
+    for (checked, routed) in &rounds {
+        eprintln!(
+            "is_at {checked:.1} ns a call; the leader's id (a read of the same watch) {routed:.1} ns"
+        );
     }
     h.stop_all().await;
 }

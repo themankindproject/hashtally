@@ -286,8 +286,11 @@ and every key is unknown to `GET /v1/refs/{key}`.
   group adds `group`: its id, its state (`leader`, `follower`, `candidate`,
   `learner`), the leader it knows, the term, the log positions it has
   appended, committed, applied, snapshotted and purged, the voters and
-  learners, and the address of its peer port. A node that is not in a group
-  has no `group`, and its answer is what it was.
+  learners, the log position of the entry that holds the membership in effect
+  (`membership`), whether a change of it is under way (`changing`), on the leader
+  how far each other member is behind (`replication`), and the address of its peer
+  port. A node that is not in a group has no `group`, and its answer is what it
+  was.
 - `GET /metrics`: Prometheus text: searches by outcome, request and search
   latency histograms, queued searches, reloads and their failures, sync
   failures, the searches that carried an `x-min-lsn` and found the node behind
@@ -308,7 +311,8 @@ It is written by hand and held to the server by `tests/openapi.rs`, which CI
 runs (`cargo test --test openapi`). The test starts nodes on small catalogs
 and sends every route the requests the document describes: every status code
 it lists, each parameter and header at its example, at the ends of its range
-and past them, whole rows and other lengths of body. It fails on a path,
+and past them, whole rows and other lengths of body (for a JSON body, its example,
+the example with a member added or missing, and text that is not JSON). It fails on a path,
 method, parameter, header, status code or body that the document lists and the
 server does not give, or that the server gives and the document leaves out.
 The routes it compares come from `hashtally_server::routes()`, the list the
@@ -1165,10 +1169,10 @@ no extra thread or counter, the same flags, answers and write path). Only Unix.
 |---|---|---|
 | `--node-id` | required | this node's id: a number, the same for ever, one in the group |
 | `--peer-listen` | required | the peer port's address |
-| `--peer ID=ADDR` | required | a member and the address the others reach it at; once for each member, this node included, the same list on every node |
+| `--peer ID=ADDR` | required to bootstrap | a member and the address the others reach it at; once for each member, this node included, the same list on every node. A node that joins a group that is running takes none: it is added by the leader (see *Learners and membership changes*) |
 | `--peer-ca`, `--peer-cert`, `--peer-key` | required | PEM files: the authority every node's certificate is signed by, this node's certificate chain and its key |
 | `--peer-name` | `hashtally-peer` | the DNS name every node's certificate carries and a dialing node checks it for: one name for the group, so that an address can change without a new certificate |
-| `--bootstrap` | off | with no log and no vote yet, initialize the group with the members above; harmless on every node (only one initialization takes) |
+| `--bootstrap` | off | with no log and no vote yet, initialize the group with the members above (so it needs `--peer`); harmless on every node (only one initialization takes) |
 | `--heartbeat-ms` | 250 | how often a leader tells the others it leads |
 | `--election-min-ms`, `--election-max-ms` | 1500, 3000 | the wait for a leader before a node stands for election, drawn between the two |
 | `--peer-connect-ms` | 1000 | dialing a peer, handshake included |
@@ -1288,10 +1292,13 @@ the second pass is the state machine's own and is where the install spends 80 ms
 appends sent and received and their bytes; checkpoints sent and installed, files and
 bytes sent and received, files skipped, checkpoints that failed verification),
 `hashtally_raft_*` gauges (leader, current leader, term, last log, committed, applied,
-snapshot and purged positions) and counters (leader changes this node saw, checkpoints
-the clock asked for, purges asked for), on the leader
-`hashtally_raft_replication_matched_index{node}` and `hashtally_raft_replication_lag{node}`
-(entries a follower is behind), and for writes through a follower
+snapshot and purged positions, the voters and learners, the log position of the
+membership in effect and whether a change of it is under way) and counters (leader
+changes this node saw, checkpoints the clock asked for, purges asked for, membership
+changes this node made as the leader), on the leader
+`hashtally_raft_replication_matched_index{node,role}` and
+`hashtally_raft_replication_lag{node,role}` (entries a member is behind; `role` is
+`voter` or `learner`), and for writes through a follower
 `hashtally_forwarded_writes_total` and `hashtally_forward_failures_total` (writes that did
 not reach the leader or got no answer), the `hashtally_forward_seconds` histogram (a forwarded
 write as the follower saw it: from the send to the leader's answer, so the leader's apply
@@ -1335,8 +1342,9 @@ TLS handshake and HTTP parse for each write is what the peer connection already 
 for. The connection is made when a write needs it, shared by every write in flight (each
 carries an id, the answers come back in any order, so the writes of many clients are in
 the leader's log together instead of waiting for the sync of the one before) and closed
-when the node's leader changes (checked every 500 ms and on every failure) or nothing is
-heard on it for `--peer-timeout-ms` while a write waits; every write waiting on a connection
+when the node's leader changes, or the membership puts the leader at another address than
+the one dialed (checked every 500 ms, on every failure, and for the connection each write
+is about to use), or nothing is heard on it for `--peer-timeout-ms` while a write waits; every write waiting on a connection
 that broke is answered 503 at once. After a dial that fails, writes to that leader are
 refused for 250 ms without a dial. A write's frame is `id` and the body exactly as the
 client sent it to `/v1/refs:batch` (a single `PUT` is a batch of one), held in the buffer it
@@ -1546,6 +1554,223 @@ fsync of every file), 2.96 s installed. In a bad mood of the disk the receiver's
 fsyncs dominate: 81 to 93 MB took 30 to 45 s. The copy resumed after a cut sends
 only the files that did not arrive (tested; the cost is the offer's few hundred
 bytes a file).
+
+### Learners and membership changes
+
+A node joins a group that is running as a **learner**: it receives the log and takes no
+part in an election or a quorum, so a node that is far behind, or never comes, costs the
+group nothing. It is **promoted** to a voter once it has caught up, and a node that leaves
+is **removed**. These are the changes of the membership; they are made **one at a time**
+and **only by the leader**, through the admin routes below. A node that replaces another
+starts from a checkpoint that was copied to its volume by any means (`hashtally-server
+seed`), so that the group sends it nothing but the log after that checkpoint: no snapshot
+crosses the peer port.
+
+**`hashtally-server seed`** makes the directories of a node that starts from a checkpoint:
+
+```bash
+hashtally-server seed --checkpoint DIR --store DIR --wal DIR --node-id N [--vote-term T]
+```
+
+`--checkpoint` is a checkpoint of a node of the group, copied to this node's volume: the
+newest directory of another node's `<store>/pins/` (`<index>-<n>`, the one with the
+highest index), whole. A pin is a directory of files that never change, so `cp -r`,
+`rsync`, a volume snapshot or an object store all make a copy; a node removes a pin when a
+newer one replaces it, so a copy that finds it gone is made again. The command verifies the
+checkpoint (the checksums of its files, and that its manifest records a log position and
+the membership of the group that wrote it), makes `--store` from it with **hard links**
+(nothing is copied: the checkpoint and `--store` are on one file system, and the copy may be
+removed afterwards) and `--wal` as an empty log purged up to the checkpoint's position, so
+that the first entry the node asks for is the one after it. It prints one line of JSON
+(`seeded`: `node`, `term`, `index`, `vote_term`, `files`, `bytes`, `us`) and exits 0; it
+exits 1 with the reason when it refuses and 2 for a command line it cannot read. It refuses
+a `--store` or `--wal` that exists, a checkpoint that is damaged, one that records no log
+position or no membership (a node that is in no group), and a `--node-id` that is a voter of
+the membership the checkpoint records: that node would stand for election with a log that
+stops at the checkpoint, a voter that has lost its vote. A node joins under a new id, or
+under the id of a node that was removed before the checkpoint was taken. Where it fails
+part-way, the directories it made are removed.
+
+**Joining.** Seed the node, start it with its usual group options and **no `--bootstrap`
+and no `--peer`** (`--peer` is for the members a group is initialized with: this node's
+membership is the checkpoint's, and then the leader's), and tell the leader:
+
+```bash
+rsync -a node2:/data/catalog/pins/NEWEST/ /data/incoming/
+hashtally-server seed --checkpoint /data/incoming --store /data/catalog --wal /data/wal --node-id 4
+hashtally-server --store /data/catalog --wal /data/wal --node-id 4 --peer-listen 0.0.0.0:7000 \
+    --peer-ca ca.pem --peer-cert node4.pem --peer-key node4-key.pem
+curl -X PUT   leader:8080/v1/admin/members/4 -d '{"addr":"d:7000"}'   # a learner
+curl          leader:8080/v1/admin/members                            # until its lag is small
+curl -X POST  leader:8080/v1/admin/members/4/promote                  # a voter
+curl -X DELETE leader:8080/v1/admin/members/3                         # the node it replaced
+```
+
+The node starts as a `learner` with no leader (`/status`), answers searches from the
+checkpoint's catalog, and when the leader adds it takes up from the log: the leader keeps
+its log an hour past a checkpoint (`--raft-log-keep-ms`), so a checkpoint that is newer
+than that is one the log reaches. A node whose checkpoint is older than the log is sent a
+checkpoint, as any node that fell behind is.
+
+**The admin routes** ([`openapi.json`](openapi.json) has them whole):
+
+| Route | What | Answers |
+|---|---|---|
+| `GET /v1/admin/members` | the membership as this node knows it: `node`, `leader`, `log_index`, `settled`, and for each member `id`, `addr`, `role` (`voter`, `learner`) and, on the leader, `matched` and `lag` | 200; 409 `no_group`; 503 |
+| `PUT /v1/admin/members/{id}` `{"addr": "host:port"}` | add the node as a learner at that address, or, if it is a member, set its address (the way to tell a member that moved) | 200; 400; 409; 413; 421; 503; 504 |
+| `POST /v1/admin/members/{id}/promote?max_lag=N` | a learner becomes a voter if the leader's log says it is within `N` entries (1,000 without it); a learner the leader has heard nothing from is not within any | 200; 400; 404; 409; 421; 503; 504 |
+| `DELETE /v1/admin/members/{id}` | take the node out, voter or learner | 200; 400; 409; 421; 503; 504 |
+
+A change answers when it is **committed**, with `changed` and the membership as the node then
+has it. Each is **idempotent**: what it asks for may be so already (a node at the address, a
+voter promoted again, a node that is not a member removed), and that is a 200 with
+`changed: false`, so a request that timed out is sent again as it was. The body of an error is
+the `{"error"}` of every path and a `reason` that a program can tell apart:
+
+| Status | `reason` | When |
+|---|---|---|
+| 400 | | the id is not a whole number, the body is not `{"addr": "host:port"}` and nothing else, or a parameter is not an integer from 0 |
+| 404 | `not_a_member` | promote a node that is none: add it first |
+| 409 | `no_group` | the node is not a member of a group |
+| 409 | `change_in_progress` | another change is under way (below) |
+| 409 | `joint` | the membership is a joint one, which these routes never make: a change made by other means was cut short |
+| 409 | `not_caught_up` | the learner is more than `max_lag` entries behind (`lag`, and `max_lag`; no `lag` when the leader has heard nothing of it) |
+| 409 | `last_voter` | removing it would leave no voter |
+| 409 | `address_taken` | another member is at that address |
+| 413 | | the body is over 4,096 bytes |
+| 421 | `not_leader` | this node is not the leader: `leader` names the one it knows. The node does not forward the change; the leader's client address is not something the membership holds, and any node says who leads |
+| 503 | `no_leader`, `leader_not_ready`, `leader_changed`, `stopping` | no leader is known; the leader was elected a moment ago and has committed nothing of its own; leadership moved as the change was made and whether it landed is not known (look, and send it again); the node is stopping. `Retry-After: 1`. Also 503 for a node that is not ready |
+| 504 | `not_committed` | the change is in the log and a quorum has not answered it within 30 s: it takes effect when one does, and until then no other is made |
+
+**Admin role.** These are admin routes, as `/v1/admin/digests` is: the token roles are a later
+change, and these four routes, `GET` included, are for the admin role (`/status` stays open).
+Until then they are open to whoever reaches the client port. The
+`membership_changed` event names the change, the node and the log position, never an address
+or anything a request carried.
+
+**One change at a time.** A second change is refused (409 `change_in_progress`), not queued
+behind the first, when any of these says one is under way: another request is being served
+by this node (a lock tried and never waited for), the membership entry in effect is not
+committed (the leader's own change, or one its predecessor left in the log: `settled` is
+false in `GET /v1/admin/members` and `changing` in `/status`), or openraft says so itself.
+The change is made only if the membership is still the one the request looked at
+(`Precondition::LastMembershipLogId`), so a change that slipped in cannot be overwritten. A
+leader elected a moment ago has committed nothing of its own and is not settled either (503
+`leader_not_ready`: send it again). A change a quorum does not answer waits for it and is
+answered 504; the entry is in the log, so the next change is refused until a quorum is back
+and commits it, and asked again then it is a `changed: false`.
+
+**Removing.** Each change moves one voter, so openraft writes the new membership as a single
+entry and no joint configuration is made (and every old quorum meets every new one). The
+leader may be removed: it leads until the change is committed, and the others elect another.
+A voter is removed **without asking whether the voters that remain are up**: promote its
+replacement first and remove it when the replacement votes (a group of three that replaces
+a node goes through four voters, which tolerate one failure as three do, and loses none
+while it is done); a transfer of leadership before removing the leader, and a check of the
+remaining quorum, are left to the operations change. A node is seeded under the id of one that
+was removed only from a checkpoint taken after the removal.
+
+**What a node says.** `/status` adds, in `group`, `membership` (the log position of the
+entry that holds the membership in effect), `changing`, and on the leader `replication`
+(for each other member: `node`, `role`, `matched` and `lag`). `/metrics` adds
+`hashtally_raft_voters`, `hashtally_raft_learners`, `hashtally_raft_membership_index`,
+`hashtally_raft_membership_changing`, `hashtally_raft_membership_changes_total`, and the
+replication gauges (`hashtally_raft_replication_matched_index` and `..._lag`) carry the
+member's `role`: a learner that is catching up shows as `{node="4",role="learner"}`, and one
+that never comes as a lag that does not fall (a learner the leader has heard nothing of has a
+null `matched` in `/status`, and in the metrics 0 and the whole log as its lag).
+
+**An address that moves.** A follower's connection to the leader is to an address, not to a
+node id: when `PUT /v1/admin/members/{id}` gives the leader another address, the follower
+drops the connection (the 500 ms task, and each write that is about to use it, compare the
+address it dialed with the membership's) and dials the new one, and the 250 ms in which a leader
+that could not be dialed is not tried again holds for that address only. The per-write cost is
+one read of the membership that openraft publishes (see the cost below).
+
+**A restored group.** `seed --vote-term T` is the other use of the command: every node of a
+group restored from the archive is seeded from the same checkpoint, with a vote in term `T`
+(`T` must be above every term of the log it holds, the checkpoint's own included, and the
+command refuses a lower one), and the nodes, voters of the checkpoint's membership included,
+start together and elect in a term above it. Without the vote openraft elects a leader whose
+term is below the terms of the entries behind it and panics replicating (the archive restore
+itself is the archive change's).
+
+**Tests.** `cargo test --lib config`: a node that joins takes no `--peer`, one that bootstraps
+needs them. In `raft::net::tests` (three nodes over loopback TLS and spares): a follower whose
+leader the membership moves to a proxy dials the proxy for its next write and, moved back,
+lets go of it and dials the leader again (and a connection to an address that is held is not
+dialed again); a node is added as a learner (refused by a follower, naming the leader; asked
+again it is added already), catches up from the log with no snapshot sent, is refused an
+address that is another member's, promoted only when within the lag (a learner at an address
+nothing listens at is not: `lag` none), promoted and asked again, a voter removed and the
+group takes writes, the leader removed and the others elect and are settled; two changes at
+once (one is made, the other refused), a change that cannot commit with both followers stopped
+(timed out, the next refused, the one in the log landing when they are back and asked again
+a no-op), the last voter that stays, a joint membership written by hand that no change is added
+to. The state machine's test of a learner seeded from a checkpoint (in process, no snapshot
+sent) is as it was. `cargo test --test group` starts processes with certificates made by the
+test: **a node replaced from nothing** (a node is killed and its directory deleted; the group goes
+on writing past a checkpoint; another node's newest pin is copied to the new node's volume, `seed`
+is run, the node starts as a learner with no leader, a follower refuses to add it (421 naming the
+leader), the leader adds it, it takes the log after the checkpoint, the leader's lag for it is 0,
+a write through it is forwarded and a search that names the write's position finds it there; it is
+promoted, the lost node is removed, each asked again is unchanged; the leader is killed and the
+other two elect and take writes; **`hashtally_peer_snapshots_sent_total` is 0 on every node, and
+`snapshots_installed`, `snapshot_files_received` and `snapshot_files_sent` 0**, digests equal,
+searches equal); the admin routes' answers (the four routes on every node, the 400s and the 413,
+the 404, the 409s of an address that is taken, a learner that is not caught up and a last voter,
+and a follower's 421 for each; a change that cannot commit with both followers stopped by
+SIGSTOP is in the log, a second is refused at once, the answer of the first comes when they
+continue, and `changing` is true and then false); a group restored from one checkpoint (all
+three directories deleted, seeded with a vote term, the first seed without it refused for a
+voter's id and the second for a term not above, the nodes start in the term of the vote, elect in
+one above it, hold what the group held and take writes); and the seed command's refusals (a voter's
+id, a directory that exists, a damaged file, a node's store that is in no group, the command line),
+none leaving anything behind. `cargo test --test openapi` has a node of a group of one for the
+membership routes, a probe for a JSON request body (the example is taken, with only its required
+members taken, a member the document lacks, one missing, `nope`, an array and an empty body
+refused) and drifts of the new paths; the examples of the answers it cannot provoke (421, 504,
+500) are held to the `Error` schema.
+
+**Cost.** Interleaved A/B, medians [range] of 8 rounds, tmpfs (no fsync), a catalog of 300
+references of 4,150 rows (4 to 6 MB of checkpoint), release build, the laptop idle (load average
+0.5). `cargo test --release --test group -- --ignored --nocapture learner_join_cost` runs it
+(`JOIN_REFS`, `JOIN_TAIL`, `JOIN_ROUNDS`, `JOIN_WINDOW`):
+
+| a node joins from a checkpoint copy | |
+|---|---|
+| the checkpoint copied out of band (`cp`, on one file system) | 2 to 4 ms |
+| `seed` (5 or 6 files, 4 to 6 MB, hard-linked and verified) | 11 to 23 ms |
+| start to listening | 9 to 12 ms |
+| catch-up from the log, 604 to 845 entries (20 to 28 MB) written past the checkpoint | 50 to 60 ms: 11,200 to 15,800 entries a second, 540 to 700 MB/s on the peer port |
+| snapshots sent or installed | 0 |
+
+On the disk (2,000 references, 27 to 45 MB of checkpoint, 3,000 entries (100 MB) past it, 6 rounds) the
+seed took 26 to 106 ms (a read of every file once, at 0.4 to 1.3 GB/s from the page cache; 180 ms,
+0.15 GB/s, for the first, with the files out of it), the start 31 to 107 ms, and the catch-up 0.16 to
+0.21 s in three rounds (15,000 to 19,000 entries a second) and 12, 20 and 25 s in the others (130 to
+270 a second: the learner syncs its log for every request it takes, and the disk was in its slow
+mood, which also took 8 to 129 s for the 3,000 writes of a round that had no learner in the group).
+A node that is sent the checkpoint instead pays the transfer and the install above (6.9 s for 687 MB).
+
+The group does not notice the learner. 40 writes a second of 4,150 rows and 200 searches a second
+(600 rows) to the leader, in 6 s windows, one with no learner in the group and one that begins as the
+learner is added and catches up (50 ms of the 6 s; the rest is the learner, a fourth node, being sent
+every write), the two interleaved and their order alternating:
+
+| | no learner | learner joins |
+|---|---|---|
+| writes (240 a window): p50 | 1.06 [0.90 to 1.11] ms | 1.07 [1.03 to 1.09] ms |
+| writes: p99 | 1.48 [1.39 to 1.54] ms | 1.48 [1.39 to 1.78] ms |
+| searches (about 1,200 a window): p50 | 5.05 [4.62 to 5.11] ms | 5.05 [4.91 to 5.39] ms |
+| searches: p99 | 5.67 [5.61 to 6.64] ms | 5.68 [5.63 to 6.63] ms |
+
+The medians are equal and the ranges overlap. The write path, the log and the append path of the
+leader are untouched, and a single node has none of this. What a write through a follower pays for the
+check of the leader's address (`is_at`, in `raft::net::tests`, `what_the_address_check_costs...`) is
+15 ns (7 rounds of 20 million calls: 15.1 to 18.7 ns; 13.4 ns for reading the leader's id off the same
+watch), against the 30 to 70 us of the forwarded hop: 0.03 %.
+
 
 ### Write-path metrics
 

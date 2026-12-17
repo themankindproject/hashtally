@@ -18,6 +18,8 @@ use tokio::sync::oneshot::{self, error::RecvError};
 use tokio::time::error::Elapsed;
 
 use crate::App;
+#[cfg(unix)]
+use crate::admin_api;
 use crate::config::Config;
 use crate::digests;
 use crate::metrics::Outcome;
@@ -71,6 +73,30 @@ const ROUTES: &[Route] = &[
         method: "GET",
         path: "/v1/admin/digests",
         mount: |_| get(digests),
+    },
+    #[cfg(unix)]
+    Route {
+        method: "GET",
+        path: "/v1/admin/members",
+        mount: |_| get(admin_api::members),
+    },
+    #[cfg(unix)]
+    Route {
+        method: "PUT",
+        path: "/v1/admin/members/{id}",
+        mount: |_| put(admin_api::put_member).layer(DefaultBodyLimit::max(admin_api::MAX_BODY)),
+    },
+    #[cfg(unix)]
+    Route {
+        method: "DELETE",
+        path: "/v1/admin/members/{id}",
+        mount: |_| delete(admin_api::remove_member),
+    },
+    #[cfg(unix)]
+    Route {
+        method: "POST",
+        path: "/v1/admin/members/{id}/promote",
+        mount: |_| post(admin_api::promote),
     },
     Route {
         method: "GET",

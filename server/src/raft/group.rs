@@ -27,6 +27,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
+use super::admin::{self, Admin, Refused, Replica, Roster, changing};
 use super::net::server::{MAX_FORWARDS, Server, Shared};
 use super::net::{Net, Options, client::Factory, tls::Tls};
 use super::upkeep::{self, Counters, Policy};
@@ -56,6 +57,14 @@ pub(crate) struct GroupStatus {
     pub(crate) purged: Option<u64>,
     pub(crate) voters: Vec<u64>,
     pub(crate) learners: Vec<u64>,
+    /// The log position of the entry that holds the membership in effect.
+    pub(crate) membership: Option<u64>,
+    /// A membership change is under way: the entry that holds the membership is
+    /// not committed yet, or the membership is a joint one.
+    pub(crate) changing: bool,
+    /// On the leader: how far each other member is behind its log.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) replication: Option<Vec<Replica>>,
     pub(crate) peer_addr: String,
 }
 
@@ -65,6 +74,7 @@ pub(crate) struct Group {
     machine: StateMachine,
     net: Arc<Net>,
     writes: Arc<Writes>,
+    admin: Admin,
     server: Mutex<Option<Server>>,
     /// The task that checkpoints on a clock and purges the log.
     upkeep: Mutex<Option<JoinHandle<()>>>,
@@ -195,6 +205,7 @@ impl Group {
             }
         }
         let writes = Arc::new(Writes::new(group.node_id, &raft, net.clone()));
+        let admin = Admin::new(group.node_id, &raft, config.log.clone());
         let counters = Arc::new(Counters::default());
         let upkeep = upkeep::start(
             raft.clone(),
@@ -213,6 +224,7 @@ impl Group {
             machine,
             net,
             writes,
+            admin,
             server: Mutex::new(Some(server)),
             upkeep: Mutex::new(Some(upkeep)),
             counters,
@@ -238,6 +250,26 @@ impl Group {
         self.writes.write(batch).await
     }
 
+    /// The membership of the group as this node knows it.
+    pub(crate) fn members(&self) -> Roster {
+        self.admin.members()
+    }
+
+    /// Make `id` a member at `addr`: see [`Admin::put`].
+    pub(crate) async fn put_member(&self, id: u64, addr: &str) -> Result<bool, Refused> {
+        self.admin.put(id, addr).await
+    }
+
+    /// Make the learner `id` a voter: see [`Admin::promote`].
+    pub(crate) async fn promote(&self, id: u64, max_lag: u64) -> Result<bool, Refused> {
+        self.admin.promote(id, max_lag).await
+    }
+
+    /// Take `id` out of the membership: see [`Admin::remove`].
+    pub(crate) async fn remove_member(&self, id: u64) -> Result<bool, Refused> {
+        self.admin.remove(id).await
+    }
+
     /// What this node knows of the group.
     pub(crate) fn status(&self) -> GroupStatus {
         let metrics = self.raft.metrics();
@@ -261,6 +293,9 @@ impl Group {
             purged: metrics.purged.map(|id| id.index),
             voters: membership.voter_ids().collect(),
             learners: membership.non_write_voter_ids().collect(),
+            membership: metrics.membership_config.log_id().map(|id| id.index),
+            changing: changing(&metrics),
+            replication: admin::replicas(&metrics),
             peer_addr: self.peer_addr.to_string(),
         }
     }
@@ -277,6 +312,7 @@ impl Group {
         let metrics = self.raft.metrics();
         let metrics = metrics.borrow_watched();
         let index = |id: Option<&crate::raft::LogId>| id.map_or(0.0, |id| id.index as f64);
+        let membership = metrics.membership_config.membership();
         vec![
             (
                 "hashtally_raft_leader",
@@ -318,6 +354,26 @@ impl Group {
                 "The last log position purged from this node's log.",
                 index(metrics.purged.as_ref()),
             ),
+            (
+                "hashtally_raft_voters",
+                "Nodes that vote, in the membership this node has.",
+                membership.voter_ids().count() as f64,
+            ),
+            (
+                "hashtally_raft_learners",
+                "Nodes that receive the log and do not vote, in the membership this node has.",
+                membership.non_write_voter_ids().count() as f64,
+            ),
+            (
+                "hashtally_raft_membership_index",
+                "The log position of the entry that holds the membership in effect.",
+                index(metrics.membership_config.log_id().as_ref()),
+            ),
+            (
+                "hashtally_raft_membership_changing",
+                "1 while a membership change is under way: its entry is not committed, or the membership is joint.",
+                f64::from(u8::from(changing(&metrics))),
+            ),
         ]
     }
 
@@ -348,36 +404,44 @@ impl Group {
                 value.load(Relaxed)
             );
         }
-        // On the leader: how far each peer has matched its log. A node that
-        // does not lead has no peers to report.
+        let _ = writeln!(
+            out,
+            "# HELP hashtally_raft_membership_changes_total Membership changes this node made as the leader and saw committed.\n# TYPE hashtally_raft_membership_changes_total counter\nhashtally_raft_membership_changes_total {}",
+            self.admin.changes()
+        );
+        // On the leader: how far each peer has matched its log, learners
+        // among them. A node that does not lead has no peers to report.
         let metrics = self.raft.metrics();
         let metrics = metrics.borrow_watched();
-        let Some(replication) = &metrics.replication else {
+        let Some(replicas) = admin::replicas(&metrics) else {
             return;
         };
-        let last = metrics.last_log_index;
         out.push_str(
             "# HELP hashtally_raft_replication_matched_index The last log position the peer is known to have, as the leader sees it.\n# TYPE hashtally_raft_replication_matched_index gauge\n",
         );
-        for (node, matched) in replication {
+        for Replica {
+            node,
+            role,
+            matched,
+            ..
+        } in &replicas
+        {
             let _ = writeln!(
                 out,
-                "hashtally_raft_replication_matched_index{{node=\"{node}\"}} {}",
-                matched.as_ref().map_or(0, |id| id.index)
+                "hashtally_raft_replication_matched_index{{node=\"{node}\",role=\"{role}\"}} {}",
+                matched.unwrap_or(0)
             );
         }
         out.push_str(
             "# HELP hashtally_raft_replication_lag Log entries the peer is behind the leader's last.\n# TYPE hashtally_raft_replication_lag gauge\n",
         );
-        for (node, matched) in replication {
-            let behind = match (last, matched) {
-                (Some(last), Some(id)) => last.saturating_sub(id.index),
-                (Some(last), None) => last + 1,
-                (None, _) => 0,
-            };
+        for Replica {
+            node, role, lag, ..
+        } in &replicas
+        {
             let _ = writeln!(
                 out,
-                "hashtally_raft_replication_lag{{node=\"{node}\"}} {behind}"
+                "hashtally_raft_replication_lag{{node=\"{node}\",role=\"{role}\"}} {lag}"
             );
         }
     }
