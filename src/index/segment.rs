@@ -259,8 +259,9 @@ fn probe<T: Stored>(table: &[T], mut i: usize, hash: u32) -> Option<Slot> {
 const LOOKUP_MOST: usize = 64;
 
 /// How many hashes ahead of the one being resolved [`Segment::locate_each`]
-/// asks for the slots of, where it can prefetch.
-const LOOKUP_AHEAD: usize = 32;
+/// asks for the slots of, where it can prefetch. 16 and 32 were equal on a
+/// laptop; on a Xeon 6975P-C, 16 made loose searches 3 to 8 % faster.
+const LOOKUP_AHEAD: usize = 16;
 
 /// Keys per batch when the directory is built or walked in key order. A
 /// key's slot is a cache miss of its own in a directory larger than the
@@ -1392,12 +1393,19 @@ impl<'a> Reads<'a> {
         self.times
     }
 
-    /// Ask `decoder` to bring the first `LINES` cache lines of the coded
-    /// references that start at bit `at` into the cache (see
+    /// Ask `decoder` to bring the cache lines of the coded references of a
+    /// run of `n` postings from bit `at` into the cache, as far as the
+    /// segment's density says it reaches and at most `MOST` lines (see
     /// [`RefsView::prefetch`]).
     #[inline(always)]
-    pub(crate) fn prefetch_refs<D: Decoder, const LINES: usize>(&self, decoder: D, at: u64) {
-        self.refs.prefetch::<D, LINES>(decoder, at);
+    pub(crate) fn prefetch_refs<D: Decoder, const MOST: usize>(
+        &self,
+        decoder: D,
+        at: u64,
+        n: usize,
+    ) {
+        self.refs
+            .prefetch::<D, MOST>(decoder, at, n as u64 * u64::from(self.density));
     }
 
     /// Load every cache line of the coded references of a run of `n`

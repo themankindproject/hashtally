@@ -322,16 +322,17 @@ impl<'a> RefsView<'a> {
         u32::from(acc)
     }
 
-    /// Ask `decoder` to bring the first `LINES` cache lines of the stretch
-    /// that starts at bit `at` into the nearest cache without waiting for
-    /// them; a decoder that does not prefetch does nothing.
+    /// Ask `decoder` to bring the cache lines of the `bits` bits that start
+    /// at bit `at` into the nearest cache without waiting for them, at most
+    /// `MOST` lines; a decoder that does not prefetch does nothing.
     ///
-    /// The count of lines is fixed, so that there is no loop for a run's
-    /// length to mispredict: a run of the real catalogs is about as many
-    /// lines long, and what is past them is streamed in behind the decode
-    /// by the CPU's own prefetcher.
+    /// As many lines as the stretch covers: a fixed count either fell short
+    /// of the runs of a large catalog (a run of 2 B postings is about 21
+    /// lines) or asked for lines past the short runs of a small one. The
+    /// rest of a stretch longer than `MOST` lines is streamed in behind the
+    /// decode by the CPU's own prefetcher.
     #[inline(always)]
-    pub(crate) fn prefetch<D: Decoder, const LINES: usize>(&self, decoder: D, at: u64) {
+    pub(crate) fn prefetch<D: Decoder, const MOST: usize>(&self, decoder: D, at: u64, bits: u64) {
         /// Bytes per cache line on the targets this is tuned for.
         const LINE: usize = 64;
         if !D::PREFETCH {
@@ -340,7 +341,9 @@ impl<'a> RefsView<'a> {
         let bytes = self.bits.raw();
         let last = bytes.len() - 1;
         let first = ((at >> 3) as usize).min(last);
-        for line in 0..LINES {
+        let end = (((at + bits.max(1) - 1) >> 3) as usize).min(last);
+        let lines = (end / LINE - first / LINE + 1).min(MOST);
+        for line in 0..lines {
             decoder.prefetch(&bytes[(first + line * LINE).min(last)]);
         }
     }

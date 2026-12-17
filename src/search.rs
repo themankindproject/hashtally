@@ -1820,9 +1820,23 @@ fn carry_into(high: &mut [u32], carried: &mut Vec<u32>, r: u32, add: u32) {
 /// How many runs ahead of the one a block-decoding totals pass is counting
 /// have their first lines asked for.
 const AHEAD_RUNS: usize = 6;
-/// How many lines of a run are asked for ahead; the rest of a long run
-/// arrives as the decoder streams through it.
-const AHEAD_LINES: usize = 4;
+/// The most lines of a run asked for ahead: as many as the run covers, up
+/// to this; the rest of a long run arrives as the decoder streams through
+/// it. 16 lines was slower everywhere, 8 left a sixth of the gain at 2 B
+/// postings on a Xeon 6975P-C (and, as a fixed count, cost small catalogs
+/// what it gained large ones).
+const AHEAD_LINES: usize = 12;
+
+/// Ask `decoder` for the first lines of `run`'s coded references (at most
+/// [`AHEAD_LINES`]), ahead of the pass that reads them.
+#[inline(always)]
+fn prefetch_run<D: Decoder>(segments: &[Reads<'_>], decoder: D, run: &RunLoc) {
+    segments[run.segment as usize].prefetch_refs::<D, AHEAD_LINES>(
+        decoder,
+        run.at,
+        run.hi - run.lo,
+    );
+}
 
 /// References a block-decoding totals pass decodes before it counts them:
 /// a run of up to this many is decoded whole, a longer one in pieces.
@@ -2116,11 +2130,11 @@ impl<M: Marks> Pass for CountPlain<'_, M> {
         // overlap with its work, where loading a batch of runs at a time
         // stalled it.
         for next in runs.iter().take(AHEAD_RUNS) {
-            segments[next.segment as usize].prefetch_refs::<D, AHEAD_LINES>(decoder, next.at);
+            prefetch_run(segments, decoder, next);
         }
         for (k, run) in runs.iter().enumerate() {
             if let Some(next) = runs.get(k + AHEAD_RUNS) {
-                segments[next.segment as usize].prefetch_refs::<D, AHEAD_LINES>(decoder, next.at);
+                prefetch_run(segments, decoder, next);
             }
             // A block reads a window from the byte its first gap starts in.
             count_arm!(
@@ -2252,11 +2266,11 @@ impl Pass for FindGroups<'_> {
         // is a chain of dependent loads: the first lines of the runs ahead
         // are asked for, as in the totals pass.
         for next in runs.iter().take(AHEAD_RUNS) {
-            segments[next.segment as usize].prefetch_refs::<D, AHEAD_LINES>(decoder, next.at);
+            prefetch_run(segments, decoder, next);
         }
         for (k, run) in runs.iter().enumerate() {
             if let Some(next) = runs.get(k + AHEAD_RUNS) {
-                segments[next.segment as usize].prefetch_refs::<D, AHEAD_LINES>(decoder, next.at);
+                prefetch_run(segments, decoder, next);
             }
             let (run_lo, run_hi) = (run.lo, run.hi);
             let len = run_hi - run_lo;

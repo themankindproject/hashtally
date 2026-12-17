@@ -20,15 +20,18 @@ follows [Semantic Versioning](https://semver.org/).
   burst of loads of every line of sixteen runs, the lookups ask for the
   directory slots of the hash 32 places on the same way (two slots each, for
   a slot may straddle a line), and so does the histogram pass's search for a
-  survivor in each run. Candidates are identical, on one thread and
-  on any number, packed or gap-coded; the pass without `simd`, or on a CPU
-  without AVX2, is the code it was. On the real catalog (499 million
-  postings, 120,329 references, 104 real clips; strict is `vote_floor(rows,
-  16, 0.02)` and a fanout of 64; a laptop core, the builds run alternately,
-  the median of the pairs) a strict search of the clips took 0.79 of the
-  time (129.2 to 101.8 ms summed), 0.82 on four threads, 0.88 on the same
-  catalog grown twice, 0.95 with references coded as gaps; a loose search
-  0.92, 0.96 on the grown catalog and with gaps. Memory is as it
+  survivor in each run. The runs ahead are asked for as far as each run
+  reaches, at most twelve lines, and the lookups 16 hashes ahead: a fixed
+  four lines suited the short runs of a small catalog but not the long
+  runs of a large one. Candidates are identical, on one thread and on any
+  number, packed or gap-coded; the pass without `simd`, or on a CPU
+  without AVX2, is the code it was. On an AWS `m8id.2xlarge` (Xeon
+  6975P-C), the real catalog (499 million postings, 104 real clips; strict
+  is `vote_floor(rows, 16, 0.02)` and a fanout of 64) and the same grown to
+  2 billion postings, one thread, the builds run alternately: a strict
+  search of the clips took 0.82 of the time at 0.5 B and 0.93 at 2 B, a
+  loose one 0.92 and 0.97; eight threads at 2 B searched 8 % more strict
+  clips a second and 2 % more loose ones. Memory is as it
   was: the buffer is 2 KB of a search thread's stack and nothing on the heap
   (`Scratch::heap_bytes` is unchanged). Measurements and what was tried and
   left out are in docs/PERFORMANCE.md.
