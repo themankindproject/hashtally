@@ -425,6 +425,11 @@ fn accept<'a>(
 /// the answer to give. A node that is there already answers without waiting,
 /// and a search that does not name a position never comes here.
 async fn applied_to(app: &App, min: u64, deadline: Instant) -> Result<(), (Outcome, Response)> {
+    // The mutant of the network fault tests: a search that does not wait for the
+    // position it carries. Never build a node that serves with it.
+    if cfg!(feature = "mutant-ignore-min-lsn") {
+        return Ok(());
+    }
     // The start of every log, which every node has reached: this is also
     // what a node that has no log can say.
     if min == 0 {

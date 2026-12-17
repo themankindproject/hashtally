@@ -73,6 +73,12 @@ rcgen          = { version = "0.14", default-features = false, features = ["cryp
 # nothing else: appends are answered before their sync. Never build a node
 # that serves with it.
 mutant-ack-before-sync = []
+# Two more broken nodes, for the network fault tests (tests/faults) and for
+# nothing else: a leader that answers a write that has not been committed 100 ms
+# after it was handed to the log, and a search that does not wait for the
+# position in its x-min-lsn. Never build a node that serves with either.
+mutant-ack-before-replication = []
+mutant-ignore-min-lsn = []
 
 # Its own workspace, so the library's builds, lockfile and minimum Rust
 # version never see the server's dependencies.

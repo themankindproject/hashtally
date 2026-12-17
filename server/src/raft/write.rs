@@ -79,6 +79,60 @@ pub(crate) async fn append(raft: &Raft, batch: &Batch) -> Answer {
     for (tag, payload) in batch {
         operations.push(Operation::new(tag, shared.slice_ref(payload)));
     }
+    #[cfg(feature = "mutant-ack-before-replication")]
+    {
+        let tags: Vec<u8> = batch.into_iter().map(|(tag, _)| tag).collect();
+        mutant::append(raft, operations, tags).await
+    }
+    #[cfg(not(feature = "mutant-ack-before-replication"))]
+    {
+        append_operations(raft, operations).await
+    }
+}
+
+/// A leader that does not wait for the followers: a mutant for the network
+/// fault tests (`tests/faults`) and for nothing else. A write that is not
+/// committed 100 ms after it was handed to the log is answered all the same, as
+/// if it had landed, at the position it would have: an isolated leader keeps
+/// answering the writes it is sent, which the group then loses. Never build a
+/// node that serves with it.
+#[cfg(feature = "mutant-ack-before-replication")]
+mod mutant {
+    use std::time::Duration;
+
+    use openraft::type_config::async_runtime::WatchReceiver;
+
+    use super::{Answer, Applied, Done, Operation, Raft, Refusal, append_operations};
+    use crate::ops::REMOVE;
+
+    pub(super) async fn append(raft: &Raft, operations: Vec<Operation>, tags: Vec<u8>) -> Answer {
+        let first = raft.metrics().borrow_watched().last_log_index.unwrap_or(0) + 1;
+        let task = {
+            let raft = raft.clone();
+            tokio::spawn(async move { append_operations(&raft, operations).await })
+        };
+        match tokio::time::timeout(Duration::from_millis(100), task).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(e)) => Err(Refusal::Failed(e.to_string())),
+            Err(_) => Ok(tags
+                .iter()
+                .zip(first..)
+                .map(|(tag, lsn)| Done {
+                    applied: if *tag == REMOVE {
+                        Applied::Removed
+                    } else {
+                        Applied::Added
+                    },
+                    lsn,
+                })
+                .collect()),
+        }
+    }
+}
+
+/// Append `operations` to the leader's log and wait until each is applied.
+async fn append_operations(raft: &Raft, operations: Vec<Operation>) -> Answer {
+    let batch_len = operations.len();
     if let [operation] = operations.as_slice() {
         let operation = operation.clone();
         let done = raft.client_write(operation).await.map_err(refusal)?;
@@ -91,7 +145,7 @@ pub(crate) async fn append(raft: &Raft, batch: &Batch) -> Answer {
         .client_write_many(operations, WriteOption::default())
         .await
         .map_err(|e| Refusal::Stopped(e.to_string()))?;
-    let mut done = Vec::with_capacity(batch.len());
+    let mut done = Vec::with_capacity(batch_len);
     while let Some(result) = futures_util::StreamExt::next(&mut results).await {
         let result = result.map_err(|e| Refusal::Stopped(e.to_string()))?;
         match result {
