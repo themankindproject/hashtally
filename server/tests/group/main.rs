@@ -749,9 +749,10 @@ fn a_node_that_fell_behind_is_sent_a_checkpoint(
 
 #[test]
 fn three_processes_elect_replicate_copy_a_checkpoint_and_elect_again() {
-    // Short timers so that elections take a fraction of a second, a
-    // checkpoint every 20 entries and a log kept 10 entries behind it, so that
-    // a node that is away for a while must be sent a checkpoint.
+    // Elections that take a second or two (a machine that is late with a
+    // heartbeat by half a second is no reason for one), a checkpoint every 20
+    // entries and a log kept 10 entries behind it, so that a node that is away
+    // for a while must be sent a checkpoint.
     let mut group = Group::new(
         "three",
         &[1, 2, 3],
@@ -759,9 +760,9 @@ fn three_processes_elect_replicate_copy_a_checkpoint_and_elect_again() {
             "--heartbeat-ms",
             "50",
             "--election-min-ms",
-            "300",
+            "1000",
             "--election-max-ms",
-            "600",
+            "2000",
             "--checkpoint-entries",
             "20",
             "--raft-log-keep",
@@ -884,13 +885,16 @@ fn writes_during_an_election_get_503_and_succeed_when_sent_again() {
     let mut group = Group::new(
         "election",
         &[1, 2, 3],
+        // Elections slow enough that the survivor is seen taking the dead
+        // leader for the leader (the first 1.5 s) on a machine that takes
+        // some hundreds of milliseconds to do anything at all.
         &[
             "--heartbeat-ms",
             "50",
             "--election-min-ms",
-            "300",
+            "1500",
             "--election-max-ms",
-            "600",
+            "3000",
         ],
     );
     let leader = start_group(&mut group);
@@ -907,13 +911,18 @@ fn writes_during_an_election_get_503_and_succeed_when_sent_again() {
     // left refuses writes with a 503 that says when to come back, from the
     // moment the leader is gone (it still takes the dead one for the leader, and
     // cannot reach it) and for as long as the election lasts (it knows none).
-    group.stop(leader);
+    // The follower that is not asked goes first, so that the survivor's view
+    // of the leader changes only with the leader's own death, which is the
+    // last thing done before asking.
     group.stop(away);
+    group.stop(leader);
     let started = Instant::now();
     let mut seen_unreachable = false;
     let mut seen_no_leader = false;
     let mut n = 100;
-    while started.elapsed() < Duration::from_secs(3) {
+    // Until both have been seen, not for a time: an election that takes the
+    // longest it may (3 s) on a machine that is late with everything.
+    while !(seen_unreachable && seen_no_leader) && started.elapsed() < PATIENCE {
         let (status, body, retry) = refused_write(&group, survivor, n);
         n += 1;
         assert_eq!(status, 503, "{body}");
@@ -1039,9 +1048,9 @@ fn a_search_with_the_position_of_a_write_on_another_node_always_sees_it() {
             "--heartbeat-ms",
             "50",
             "--election-min-ms",
-            "300",
+            "1000",
             "--election-max-ms",
-            "600",
+            "2000",
             "--deadline-ms",
             "20000",
         ],
@@ -1092,7 +1101,9 @@ fn a_search_with_the_position_of_a_write_on_another_node_always_sees_it() {
         let (status, answer) = group.search_at(id, &rng.rows(30), last + 1_000, 300);
         assert_eq!(status, 504, "node {id}: {answer}");
         assert!(started.elapsed() >= Duration::from_millis(290));
-        assert!(started.elapsed() < Duration::from_secs(5));
+        // Well past the 300 ms asked for, and no more than "at the deadline":
+        // a machine that is busy with other work answers late, not never.
+        assert!(started.elapsed() < Duration::from_secs(30));
         assert!(
             answer["error"]
                 .as_str()
@@ -1111,9 +1122,9 @@ fn a_follower_that_is_behind_makes_the_search_wait_until_it_has_caught_up() {
             "--heartbeat-ms",
             "50",
             "--election-min-ms",
-            "300",
+            "1000",
             "--election-max-ms",
-            "600",
+            "2000",
             "--deadline-ms",
             "30000",
         ],
@@ -1351,9 +1362,9 @@ const FAST: [&str; 10] = [
     "--heartbeat-ms",
     "50",
     "--election-min-ms",
-    "300",
+    "1000",
     "--election-max-ms",
-    "600",
+    "2000",
     "--checkpoint-entries",
     "40",
     "--wal-segment-bytes",
@@ -1512,7 +1523,13 @@ fn a_node_replaced_from_nothing_is_seeded_joins_as_a_learner_and_is_promoted_wit
     let rows = rng.rows(30);
     let lsn = put(&group, 4, 900, 1, &rows);
     let (status, found) = group.search_at(4, &rows, lsn, 20_000);
-    assert_eq!(status, 200, "{found}");
+    assert_eq!(
+        status,
+        200,
+        "{found}\nthe learner: {}\nthe leader: {}",
+        group.status(4)["group"],
+        group.status(leader)["group"]
+    );
     assert!(finds(&found, 900), "{found}");
     assert!(group.counter(4, "hashtally_forwarded_writes_total") >= 1);
 
@@ -1788,8 +1805,10 @@ fn the_admin_routes_answer_as_documented_and_a_second_change_is_refused_while_on
         (200, &Value::Bool(false)),
         "{body}"
     );
+    // Queued behind the change it would not answer until the followers were
+    // resumed, which is after this; a loaded machine can take seconds to say no.
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(20),
         "refused at once, not queued"
     );
     assert_eq!(

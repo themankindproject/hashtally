@@ -35,7 +35,7 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,12 @@ use crate::workload::{Outcome, Pace, Worker};
 
 /// How long a verification waits for an answer.
 const ANSWER_LIMIT: Duration = Duration::from_secs(60);
+
+/// How much longer than a round's delay a node may take to answer its first
+/// write: the delay runs from that answer, so that a machine that is busy
+/// with other work does not turn a round of 5 ms into a round of nothing, and
+/// this is only for a node that never answers.
+const SLOW_START: Duration = Duration::from_secs(30);
 
 /// How a run ends its nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -504,16 +510,29 @@ impl<'a> Lineage<'a> {
     fn write(&mut self, node: &mut Node, plan: &Plan, summary: &mut Summary) -> Result<(), Stop> {
         let addr = node.addr.expect("the node listens");
         let stop = AtomicBool::new(false);
+        let answered = AtomicU64::new(0);
         let mut crashed = false;
         let mut unexpected = None;
         let outcomes: Vec<Outcome> = thread::scope(|scope| {
             let writers: Vec<_> = self
                 .workers
                 .iter_mut()
-                .map(|worker| scope.spawn(|| worker.run(addr, &stop, plan.pace)))
+                .map(|worker| scope.spawn(|| worker.run(addr, &stop, plan.pace, &answered)))
                 .collect();
             let started = Instant::now();
-            while started.elapsed() < plan.delay {
+            // The delay is counted from the first answer (see `SLOW_START`).
+            let mut first: Option<Instant> = None;
+            loop {
+                if first.is_none() && answered.load(Relaxed) > 0 {
+                    first = Some(Instant::now());
+                }
+                let over = match first {
+                    Some(at) => at.elapsed() >= plan.delay,
+                    None => started.elapsed() >= plan.delay + SLOW_START,
+                };
+                if over {
+                    break;
+                }
                 if let Some(status) = node.ended() {
                     // Only the shim may end it before the timer does.
                     if plan.crash.is_some() && status.signal() == Some(9) {
