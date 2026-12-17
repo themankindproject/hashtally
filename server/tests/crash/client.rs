@@ -53,6 +53,25 @@ impl Client {
         })
     }
 
+    /// Connect to `addr`, giving up on the connection after `connect` and on
+    /// any later read or write after `timeout`: a node that does not answer at
+    /// all is found quickly, one that is slow is given its time.
+    #[allow(dead_code, reason = "the tests that use this client use it or do not")]
+    pub fn connect_within(
+        addr: SocketAddr,
+        connect: Duration,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        let stream = TcpStream::connect_timeout(&addr, connect)?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        Ok(Self {
+            stream,
+            buffered: Vec::new(),
+        })
+    }
+
     /// Send a request and read its answer.
     pub fn send(
         &mut self,
