@@ -227,6 +227,11 @@ impl Group {
         self.machine.current().clone()
     }
 
+    /// The position of the catalog this node serves, told as it moves.
+    pub(crate) fn progress(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.machine.progress()
+    }
+
     /// Write the operations of `batch` through the group, in order, and answer
     /// when each is applied: on the leader, or through the leader.
     pub(crate) async fn write(&self, batch: &Batch) -> Answer {

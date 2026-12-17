@@ -45,7 +45,7 @@ const REMOVED_AT: u64 = VERSION + 600;
 /// to a route whose entry in the document does not list it, the answer must
 /// be as without it: a header that changes the answer is one the document
 /// has to list.
-const HEADERS_READ: [&str; 2] = ["x-deadline-ms", "x-version"];
+const HEADERS_READ: [&str; 3] = ["x-deadline-ms", "x-min-lsn", "x-version"];
 
 /// Query parameters a search might plausibly take that the document need
 /// not list, besides the options of the library: each must be refused where
@@ -480,6 +480,42 @@ fn scenario(call: Call, status: u16, fields: Vec<(&'static str, Value)>) -> Scen
     }
 }
 
+/// Searches that name a log position (`x-min-lsn`).
+fn min_lsn_scenarios() -> Vec<Scenario> {
+    vec![
+        scenario(
+            search().with(Place::Header, "x-min-lsn", "soon"),
+            400,
+            vec![],
+        ),
+        scenario(search().with(Place::Header, "x-min-lsn", "-1"), 400, vec![]),
+        // A node without a log has no position to reach but 0.
+        scenario(search().with(Place::Header, "x-min-lsn", "1"), 400, vec![]),
+        scenario(
+            search().with(Place::Header, "x-min-lsn", "0"),
+            200,
+            vec![("/candidates/0/key", json!(LIVE_KEY))],
+        ),
+        // A node whose log is at its start has applied 0 and not a position
+        // past it: the search waits for its deadline.
+        scenario(
+            search()
+                .on(Which::Writer)
+                .with(Place::Header, "x-min-lsn", "0"),
+            200,
+            vec![("/candidates/0/key", json!(LIVE_KEY))],
+        ),
+        scenario(
+            search()
+                .on(Which::Writer)
+                .with(Place::Header, "x-min-lsn", "1000000")
+                .with(Place::Header, "x-deadline-ms", "60"),
+            504,
+            vec![],
+        ),
+    ]
+}
+
 /// One request for every way each operation answers.
 fn scenarios() -> Vec<Scenario> {
     let removed = uuid(&key_of(5));
@@ -560,6 +596,7 @@ fn scenarios() -> Vec<Scenario> {
         scenario(get("/metrics"), 200, vec![]),
     ]
     .into_iter()
+    .chain(min_lsn_scenarios())
     .chain(write_scenarios())
     .collect()
 }

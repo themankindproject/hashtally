@@ -136,6 +136,19 @@ a 400.
 
 An `x-deadline-ms` header can shorten the deadline, never extend it.
 
+An `x-min-lsn` header makes the search **read its writes**: it waits, up to its
+deadline, until the node has applied that log position (the `lsn` a write
+answered, on any node of a group) and then searches the catalog as it stands,
+which holds that write and every one before it. A node that has applied the
+position answers at once; a search without the header never waits and pays
+nothing for it. A node still behind when the deadline passes answers 504, and the
+same search sent when it has caught up (or to the node the write went to) answers.
+`0` is always applied. A node that has no log (it serves a directory or a snapshot,
+where `lsn` is `null`) answers 400 for any other position, at once. The waiting is
+on a watch of the position the apply path publishes, after the catalog it
+published, so a search that sees the position finds the catalog; no search thread
+is held and nothing polls.
+
 ```json
 {
   "lsn": null,
@@ -152,8 +165,8 @@ An `x-deadline-ms` header can shorten the deadline, never extend it.
 
 `key` names the reference: the UUID (lowercase, hyphenated) it was added
 with. `reference` is the catalog's own id for it, which callers need not
-use. `lsn` is the log position the node had applied; there is no log yet, so
-it is `null`. `generation` is the manifest generation searched (`null` for a
+use. `lsn` is the log position the node had applied (`null` on a node that has no
+log). `generation` is the manifest generation searched (`null` for a
 snapshot); `version` counts the loads since the server started.
 
 Asked for (`near_bins`, `second_peak`, in the query string or the preset),
@@ -166,11 +179,11 @@ Not asked for, the fields are not there and cost nothing.
 | Status | When |
 |---|---|
 | 200 | candidates, possibly none |
-| 400 | a body that is not whole pairs, an unknown parameter or preset, a value that does not parse, a bad header |
+| 400 | a body that is not whole pairs, an unknown parameter or preset, a value that does not parse, a bad header (`x-min-lsn` is a whole number), or an `x-min-lsn` above 0 sent to a node that has no log |
 | 413 | a body over `--max-body` |
 | 422 | the search refused: too many votes, or a vote total overflowed |
 | 503 | not ready (starting or draining), or the queue is full; `retry-after: 1` |
-| 504 | the deadline passed |
+| 504 | the deadline passed, in the queue, or before the node had applied the position `x-min-lsn` names |
 
 A search that panics answers 500. Tokens, and with them 401 and 403, come
 in a later release.
@@ -277,7 +290,10 @@ and every key is unknown to `GET /v1/refs/{key}`.
   has no `group`, and its answer is what it was.
 - `GET /metrics`: Prometheus text: searches by outcome, request and search
   latency histograms, queued searches, reloads and their failures, sync
-  failures, and the catalog's gauges. A node that writes adds the write
+  failures, the searches that carried an `x-min-lsn` and found the node behind
+  it (`hashtally_min_lsn_waits_total`, `hashtally_min_lsn_timeouts_total` and the
+  `hashtally_min_lsn_wait_seconds` histogram of how long they waited, which count only
+  those searches), and the catalog's gauges. A node that writes adds the write
   path's: its latencies, batches, log positions and checkpoints (see
   [Write-path metrics](#write-path-metrics)).
 
@@ -1333,6 +1349,23 @@ up to 1,024 forwarded writes at a time (a task for each, the rest wait on the co
 which is the follower's window) and never forwards: a node that is not the leader answers
 that it is not and names who it thinks is.
 
+**Reading your writes.** A write answers with its log position, and a search carrying that
+position in `x-min-lsn` on any node waits until the node has applied it, so a client that
+wrote through one node and searches through another (or the same: a follower applies
+after the leader answers) finds its write. The apply path publishes the catalog and then
+the position it reached to a watch (once per batch of entries, as it publishes the
+catalog; not at all when a merge's result changes the catalog and not the position);
+a search that finds its node behind waits on a clone of the receiver until the position
+is at least its own or its deadline (the same `x-deadline-ms` and `--deadline-ms`)
+passes, then goes to the search pool as any search does and reads the catalog it finds
+there, which is at least as new. A search that names nothing, or a position the
+node has applied, touches no more than it did: a header parse and a read of the watch.
+A node waits for what its own log has applied, so a follower that was cut off or is
+being sent a checkpoint answers 504 until it has caught up, and the client may go to
+another node. A group node's position is that of the last operation applied (a blank
+entry or a membership change does not move it: a write's position is always an
+operation's).
+
 **Batching.** One write is one log entry for each operation, because each operation has a
 log position of its own that a client holds to its search (`x-min-lsn`) and because the
 state machine applies the log entry by entry; a batch of small writes (`POST
@@ -1398,8 +1431,19 @@ start again; with two of three stopped the one left answers every write for 3 s 
 and a `retry-after` (first as the leader it cannot reach, then as a node that knows none),
 and when they are back the same write goes through and, sent again, is ignored; a node
 of one with a clock of 1.5 s and a log kept 6 s is checkpointed by the clock alone and
-purges its log to the checkpoint less the 5 entries kept, not before 3 s have passed. A
-node without a group has no `group` in its status and no peer counters.
+purges its log to the checkpoint less the 5 entries kept, not before 3 s have passed. For `x-min-lsn`, `cargo test --test write` holds a search that names a position the node has
+applied (answered at once, not counted as a wait), one whose header is not a position (400),
+one for a position the node does not reach (504 at its 200 ms deadline, saying where the node
+was), one that waits and is woken by the write that gets the node there (and finds it), sixty
+that wait together each for its own position and are each answered after its own write began
+and not before (finding it), a restart (the node is where its log left it) and a node without a
+log (0 is applied; 1 is a 400); and `cargo test --test group` writes through each of three
+processes in turn, ninety times, and at once searches through each of the other two with the
+position it was answered, finding the write every time (some of the 180 found their node behind
+and waited; none timed out), and stops a follower's process (SIGSTOP) while the others take 40
+references, puts a search for the last one in its socket, lets it go on, and has its answer after
+it has applied them all (counted as a wait, not a timeout), and 504s for a position the group does
+not reach on all three. A node without a group has no `group` in its status and no peer counters.
 
 **Cost.** Laptop, 8 threads, shared and noisy (load average 5 to 7, the disk's
 fsync swings between 1 and 60 ms from minute to minute), runs interleaved,
@@ -1469,6 +1513,28 @@ good mood, 330 writes a second at one client, 4,150 rows) the leader's p50 was 2
 before and 2.38 ms after, and a follower's 2.48 ms; the disk's other mood (16 to 25 writes a
 second, p50 35 to 55 ms) came and went from one run to the next whichever build ran, which
 says nothing about either.
+
+**`x-min-lsn`.** Same machine and manner (tmpfs, interleaved rounds, medians; the build before this
+one, this one without the header and this one with it):
+
+| | before | this build | with `x-min-lsn` |
+|---|---|---|---|
+| single node, 16 clients, 40-row writes: writes a second / CPU per write (8 rounds) | 41,560 / 82.1 us | 41,400 / 82.6 us | |
+| single node, 1 client: writes a second (5 rounds, thermal drift 21,000 to 13,000) | 14,170 | 15,650 | |
+| group leader, 16 clients: writes a second / CPU per write on the leader | 15,370 / 154 us | 16,090 / 145 us | |
+| single node, 1,000 searches a second beside 100 writes of 300 rows: p50 / p99 as the client sees them | 1.46 / 2.12 ms | 1.46 / 2.13 ms | 1.49 / 2.12 ms |
+| the same, the node's own mean time from arrival to answer (6 rounds; noise 10 us) | 93.8 us | 89.3 us | 84.5 us |
+| group, 500 searches a second on a follower beside 100 writes a second on the leader: p50 / p99 | 1.64 / 3.40 ms | 1.63 / 2.95 ms | 1.51 / 3.01 ms |
+
+The publish tells the watch once for each batch of entries, which is a lock and an atomic
+(the write path's figures above move by less than their rounds do), and a search without the
+header does not touch it. With the header on a node that has applied the position (every search
+of the single node: the answer to a write is sent after the catalog is published) the cost is a parse
+and a read: nothing the node's own mean shows. On the follower, 0 to 15 of 4,000 searches (median 4)
+found it behind the write and waited, with writes at 100 a second, and 8, 12 and 52 with 1,000
+a second: the waits were between 0.2 and 10 ms except in one round, when the follower's disk
+stalled for 100 ms (the 52, mean 32 ms, p99.9 75 ms for these searches): the search waited
+for the stall where one without the header would have answered a catalog without the write.
 
 A checkpoint (`--copy-rate 0` unless said; the sender goes on writing meanwhile):
 687 MB in 16 files at the default 256 MiB/s limit: 2.56 s to send (268 MB/s, the

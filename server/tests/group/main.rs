@@ -10,7 +10,9 @@
 //!
 //! A write may go to any node's client port: a follower forwards it to the
 //! leader and answers as the leader does; a node that knows no leader answers
-//! 503 with a `Retry-After`, and the write succeeds when it is sent again.
+//! 503 with a `Retry-After`, and the write succeeds when it is sent again. A
+//! search that carries the `lsn` of a write in `x-min-lsn` waits on whichever
+//! node it reaches until that node has applied it.
 
 #![cfg(target_os = "linux")]
 
@@ -153,6 +155,16 @@ impl Proc {
             );
             thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Stop the process in its tracks (SIGSTOP) or let it go on (SIGCONT):
+    /// its sockets stay open and fill, and it answers nothing meanwhile.
+    fn signal(&self, signal: &str) {
+        let sent = Command::new("kill")
+            .args([signal, &self.child.id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(sent.success(), "{signal} was sent");
     }
 
     fn kill(&mut self) {
@@ -364,6 +376,36 @@ impl Group {
             .collect();
         lines.sort();
         lines
+    }
+
+    /// Pause node `id` (it takes no connection and runs nothing) or let it
+    /// go on.
+    fn pause(&self, id: u64) {
+        self.procs[&id].signal("-STOP");
+    }
+
+    fn resume(&self, id: u64) {
+        self.procs[&id].signal("-CONT");
+    }
+
+    /// Search `clip` on node `id` with an `x-min-lsn` of `min` and an
+    /// `x-deadline-ms` of `deadline_ms`: the status and the answer.
+    fn search_at(&self, id: u64, clip: &[(u32, u32)], min: u64, deadline_ms: u64) -> (u16, Value) {
+        let answer = self
+            .client(id)
+            .send(
+                "POST",
+                "/v1/search",
+                &[
+                    ("x-min-lsn", min.to_string()),
+                    ("x-deadline-ms", deadline_ms.to_string()),
+                ],
+                &row_bytes(clip),
+            )
+            .unwrap_or_else(|e| panic!("node {id}'s search: {e}"));
+        let body = serde_json::from_slice(&answer.body)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&answer.body).into_owned()));
+        (answer.status, body)
     }
 
     /// Search `clip` on node `id`: the candidates it answers.
@@ -655,6 +697,23 @@ fn a_node_that_fell_behind_is_sent_a_checkpoint(
             .map(drop)
     });
     group.start(away, false);
+    // A search for the last position, sent to the node as it takes the
+    // checkpoint and the log after it, waits for it and finds what it has
+    // been written (the first big reference of the batch is 60).
+    let clip = clips.last().expect("a clip").clone();
+    let answer = group.wait(
+        "the node to answer a search for the position it is brought to",
+        |g| {
+            let (status, body) = g.search_at(away, &clip, last, 20_000);
+            match status {
+                200 => Some(body),
+                503 | 504 => None,
+                other => panic!("node {away}'s search answered {other}: {body}"),
+            }
+        },
+    );
+    assert!(answer["lsn"].as_u64() >= Some(last), "{answer}");
+    assert!(finds(&answer, 60), "{answer}");
     group.applied(last);
     group.assert_equal(clips);
     // A checkpoint is counted when its installation is over, a moment after
@@ -945,4 +1004,160 @@ fn the_clock_checkpoints_a_node_and_the_log_is_kept_for_a_time_past_the_checkpoi
         "purged up to the checkpoint, less the entries kept"
     );
     assert!(group.counter(1, "hashtally_raft_purges_total") >= 1);
+}
+
+/// Whether the answer to a search has the reference `n` among its candidates.
+fn finds(answer: &Value, n: u32) -> bool {
+    let key = uuid(&key(n));
+    answer["candidates"]
+        .as_array()
+        .is_some_and(|c| c.iter().any(|c| c["key"] == key))
+}
+
+#[test]
+fn a_search_with_the_position_of_a_write_on_another_node_always_sees_it() {
+    // A longer deadline than the default: a node that is a little behind waits
+    // for what it is behind by, and the test is of what it finds, not of how
+    // fast.
+    let mut group = Group::new(
+        "min-lsn",
+        &[1, 2, 3],
+        &[
+            "--heartbeat-ms",
+            "50",
+            "--election-min-ms",
+            "300",
+            "--election-max-ms",
+            "600",
+            "--deadline-ms",
+            "20000",
+        ],
+    );
+    start_group(&mut group);
+    let ids = [1u64, 2, 3];
+    let mut rng = Rng(23);
+
+    // A write through each node in turn, and at once a search through each of
+    // the others with the position it was answered: the write is in what it
+    // finds, whichever node is behind.
+    let mut last = 0;
+    for round in 0..90u32 {
+        let writer = ids[round as usize % 3];
+        let rows = rng.rows(30 + round as usize % 20);
+        let lsn = put(&group, writer, round, 1, &rows);
+        assert!(lsn > last);
+        last = lsn;
+        for &reader in ids.iter().filter(|&&id| id != writer) {
+            let (status, answer) = group.search_at(reader, &rows, lsn, 20_000);
+            assert_eq!(status, 200, "round {round}, node {reader}: {answer}");
+            assert!(
+                answer["lsn"].as_u64() >= Some(lsn),
+                "round {round}, node {reader} answered at {} for {lsn}",
+                answer["lsn"]
+            );
+            assert!(
+                finds(&answer, round),
+                "round {round}: node {reader} does not find what node {writer} wrote at {lsn}"
+            );
+        }
+    }
+    let waited: u64 = ids
+        .iter()
+        .map(|&id| group.counter(id, "hashtally_min_lsn_waits_total"))
+        .sum();
+    let timeouts: u64 = ids
+        .iter()
+        .map(|&id| group.counter(id, "hashtally_min_lsn_timeouts_total"))
+        .sum();
+    eprintln!("180 searches, {waited} found their node behind and waited");
+    assert_eq!(timeouts, 0);
+
+    // A position the group has not reached is 504 at the deadline on every
+    // node, the follower included, and the answer says where the node was.
+    for id in ids {
+        let started = Instant::now();
+        let (status, answer) = group.search_at(id, &rng.rows(30), last + 1_000, 300);
+        assert_eq!(status, 504, "node {id}: {answer}");
+        assert!(started.elapsed() >= Duration::from_millis(290));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            answer["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("applied")),
+            "{answer}"
+        );
+    }
+}
+
+#[test]
+fn a_follower_that_is_behind_makes_the_search_wait_until_it_has_caught_up() {
+    let mut group = Group::new(
+        "min-lsn-behind",
+        &[1, 2, 3],
+        &[
+            "--heartbeat-ms",
+            "50",
+            "--election-min-ms",
+            "300",
+            "--election-max-ms",
+            "600",
+            "--deadline-ms",
+            "30000",
+        ],
+    );
+    let leader = start_group(&mut group);
+    let mut others = [1, 2, 3].into_iter().filter(|&id| id != leader);
+    let (behind, with) = (
+        others.next().expect("a node"),
+        others.next().expect("a node"),
+    );
+    let mut rng = Rng(5);
+    let (_, first) = fill(&group, leader, &mut rng, 0, 5);
+    group.applied(first);
+
+    // One follower is stopped in its tracks: the leader and the other
+    // follower are a majority, the writes are answered, and the stopped node
+    // takes none of them.
+    group.pause(behind);
+    let (clip, last) = fill(&group, leader, &mut rng, 5, 45);
+    assert!(last > first);
+    let on_with = group.search_at(with, &clip, last, 20_000);
+    assert_eq!(on_with.0, 200, "{}", on_with.1);
+
+    // The request is in the stopped node's socket when it goes on, beside
+    // the entries it is behind by: it does not answer from what it has, it
+    // answers when it has applied `last`, and finds all that was written.
+    let mut client = group.client(behind);
+    let asking = thread::spawn(move || {
+        client
+            .send(
+                "POST",
+                "/v1/search",
+                &[
+                    ("x-min-lsn", last.to_string()),
+                    ("x-deadline-ms", "30000".to_string()),
+                ],
+                &row_bytes(&clip),
+            )
+            .expect("an answer")
+    });
+    thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    group.resume(behind);
+    let answer = asking.join().expect("the search ends");
+    let body: Value = serde_json::from_slice(&answer.body).expect("JSON");
+    assert_eq!(answer.status, 200, "{body}");
+    assert!(body["lsn"].as_u64() >= Some(last), "{body}");
+    assert!(
+        finds(&body, 5),
+        "the first of the references it was behind by: {body}"
+    );
+    assert_eq!(group.counter(behind, "hashtally_min_lsn_waits_total"), 1);
+    assert_eq!(group.counter(behind, "hashtally_min_lsn_timeouts_total"), 0);
+    eprintln!(
+        "the stopped node answered {:?} after it went on",
+        started.elapsed()
+    );
+    group.applied(last);
+    group.assert_equal(&[]);
 }

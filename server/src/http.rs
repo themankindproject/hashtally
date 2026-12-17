@@ -313,6 +313,9 @@ struct Accepted<'a> {
     preset: Preset,
     /// The name of that preset as the configuration has it.
     name: &'a str,
+    /// The log position the request waits for the node to have applied
+    /// (`x-min-lsn`), if it names one.
+    min_lsn: Option<u64>,
 }
 
 /// Check what a search request says. The error is the status and message
@@ -352,6 +355,18 @@ fn accept<'a>(
             }
         },
     };
+    let min_lsn = match headers.get("x-min-lsn") {
+        None => None,
+        Some(value) => match value.to_str().ok().and_then(|v| v.parse().ok()) {
+            Some(lsn) => Some(lsn),
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "x-min-lsn is a log position, a whole number".into(),
+                ));
+            }
+        },
+    };
     let presets = &app.config.presets;
     let (name, preset) = match params.preset.as_deref() {
         None => presets.default_preset(),
@@ -375,7 +390,60 @@ fn accept<'a>(
         budget,
         preset,
         name,
+        min_lsn,
     })
+}
+
+/// Wait, until `deadline`, for the catalog searches read to have applied log
+/// position `min` (`x-min-lsn`). `Ok` when it has; otherwise the outcome and
+/// the answer to give. A node that is there already answers without waiting,
+/// and a search that does not name a position never comes here.
+async fn applied_to(app: &App, min: u64, deadline: Instant) -> Result<(), (Outcome, Response)> {
+    // The start of every log, which every node has reached: this is also
+    // what a node that has no log can say.
+    if min == 0 {
+        return Ok(());
+    }
+    let Some(progress) = &app.progress else {
+        return Err((
+            Outcome::BadRequest,
+            error(
+                StatusCode::BAD_REQUEST,
+                "this node has no log position to wait for: x-min-lsn is for a node that writes",
+            ),
+        ));
+    };
+    if *progress.borrow() >= min {
+        return Ok(());
+    }
+    app.metrics.lsn_waits.fetch_add(1, Relaxed);
+    let mut progress = progress.clone();
+    let waited = Instant::now();
+    let reached = tokio::time::timeout_at(
+        deadline.into(),
+        progress.wait_for(|applied| *applied >= min),
+    )
+    .await
+    .map(|reached| reached.map(|_| ()));
+    app.metrics.lsn_wait.observe(waited.elapsed());
+    match reached {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err((Outcome::Rejected, unavailable("the node is stopping"))),
+        Err(_) => {
+            app.metrics.lsn_timeouts.fetch_add(1, Relaxed);
+            let applied = *progress.borrow();
+            Err((
+                Outcome::Expired,
+                error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!(
+                        "the deadline passed before the node applied log position {min} \
+                         (it had applied {applied})"
+                    ),
+                ),
+            ))
+        }
+    }
 }
 
 /// How a search that was queued ended, and the answer to give.
@@ -495,6 +563,7 @@ async fn search(
         budget,
         preset,
         name,
+        min_lsn,
     } = match accept(&app, params, &headers, body) {
         Ok(accepted) => accepted,
         Err((status, message)) => {
@@ -510,6 +579,15 @@ async fn search(
     let rows = body.len() / 8;
     let options = preset.options(rows, config.min_floor, config.max_votes);
     let deadline = arrived + budget;
+    if let Some(min) = min_lsn
+        && let Err((outcome, response)) = applied_to(&app, min, deadline).await
+    {
+        app.metrics.count(outcome);
+        if matches!(outcome, Outcome::Expired) {
+            app.metrics.request.observe(arrived.elapsed());
+        }
+        return response;
+    }
     let (reply, answer) = oneshot::channel();
     let job = Job {
         body,

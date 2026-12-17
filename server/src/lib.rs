@@ -97,6 +97,10 @@ use source::{Loaded, Reloader};
 pub(crate) struct App {
     pub(crate) config: Config,
     pub(crate) current: Arc<ArcSwap<Loaded>>,
+    /// The log position of that catalog, told as it moves; `None` for a node
+    /// that has no log (it serves a directory or an archive's snapshot). What
+    /// a search that carries `x-min-lsn` waits on.
+    pub(crate) progress: Option<watch::Receiver<u64>>,
     pub(crate) pool: Pool,
     pub(crate) metrics: Arc<Metrics>,
     /// A catalog is loaded and the server is not draining. Shared with the
@@ -147,7 +151,16 @@ impl Node {
                 let started =
                     raft::Group::start(&config, group, ready.clone(), metrics.clone()).await?;
                 let current = started.current();
-                return Self::serving(config, current, ready, metrics, None, Some(started), None);
+                let progress = Some(started.progress());
+                return Self::serving(
+                    config,
+                    (current, progress),
+                    ready,
+                    metrics,
+                    None,
+                    Some(started),
+                    None,
+                );
             }
             let (path, wal, opening) = (path.clone(), wal.clone(), config.clone());
             let counting = metrics.clone();
@@ -158,6 +171,7 @@ impl Node {
             .map_err(|e| e.to_string())??;
             recover::log_opened(&config.log, &opened);
             let current = opened.applier.current().clone();
+            let progress = Some(opened.applier.progress());
             let settings = write::Settings {
                 queue: config.write_queue,
                 schedule: checkpoint::Schedule::new(
@@ -176,7 +190,15 @@ impl Node {
                 metrics.clone(),
             )
             .map_err(|e| format!("write threads: {e}"))?;
-            return Self::serving(config, current, ready, metrics, Some(writes), None, None);
+            return Self::serving(
+                config,
+                (current, progress),
+                ready,
+                metrics,
+                Some(writes),
+                None,
+                None,
+            );
         }
         #[cfg(not(unix))]
         if matches!(config.source, Source::Store { .. }) {
@@ -191,16 +213,24 @@ impl Node {
         let current = Arc::new(ArcSwap::from_pointee(loaded));
         let reloading = Some(current.clone());
         #[cfg(unix)]
-        return Self::serving(config, current, ready, metrics, None, None, reloading);
+        return Self::serving(
+            config,
+            (current, None),
+            ready,
+            metrics,
+            None,
+            None,
+            reloading,
+        );
         #[cfg(not(unix))]
-        Self::serving(config, current, ready, metrics, reloading)
+        Self::serving(config, (current, None), ready, metrics, reloading)
     }
 
     /// Start the search threads over `current` and, for a catalog another
     /// process writes (`reload`), the task that reloads it.
     fn serving(
         config: Config,
-        current: Arc<ArcSwap<Loaded>>,
+        (current, progress): (Arc<ArcSwap<Loaded>>, Option<watch::Receiver<u64>>),
         ready: Arc<AtomicBool>,
         metrics: Arc<Metrics>,
         #[cfg(unix)] writes: Option<write::Writes>,
@@ -242,6 +272,7 @@ impl Node {
         let app = Arc::new(App {
             config,
             current,
+            progress,
             pool,
             metrics,
             ready,

@@ -34,6 +34,7 @@ use hashtally::{
     CatalogStore, Checkpoint, Leftovers, Saved, StorageError, StoreMerge, StoreMerged, Upsert,
     Written,
 };
+use tokio::sync::watch;
 
 use crate::checkpoint;
 use crate::ops::{DecodeError, Kind, Operation, ROW_LEN};
@@ -136,6 +137,10 @@ pub(crate) struct Applier {
     store: CatalogStore,
     refs: Arc<Refs>,
     current: Arc<ArcSwap<Loaded>>,
+    /// The position of the catalog last published, for the searches that wait
+    /// for one (`x-min-lsn`): told after the catalog is in `current`, so a
+    /// search that sees the position finds the catalog.
+    progress: watch::Sender<u64>,
     /// The log position the next entry must have: one past the last applied.
     next: u64,
     /// The position the first entry has, when none was applied: 1 for the log
@@ -174,6 +179,7 @@ impl Applier {
             store,
             refs,
             current: Arc::new(ArcSwap::from_pointee(first)),
+            progress: watch::channel(applied).0,
             next: applied + 1,
             first: 1,
             position,
@@ -218,6 +224,14 @@ impl Applier {
     /// The catalog searches read, which [`Applier::publish`] replaces.
     pub(crate) fn current(&self) -> &Arc<ArcSwap<Loaded>> {
         &self.current
+    }
+
+    /// The position of the catalog searches read, which changes whenever
+    /// [`Applier::publish`] has applied more. A search that waits for a
+    /// position waits on this (and takes nothing from the apply path when no
+    /// search does: a send is one lock and one atomic when nobody waits).
+    pub(crate) fn progress(&self) -> watch::Receiver<u64> {
+        self.progress.subscribe()
     }
 
     /// The log position of the last operation applied; 0 before the first.
@@ -427,14 +441,22 @@ impl Applier {
     /// its liveness table (a byte an id), and an allocation.
     pub(crate) fn publish(&mut self) {
         self.version += 1;
+        let applied = self.applied();
         let loaded = Loaded::published(
             self.store.catalog().clone(),
             self.refs.clone(),
             self.store.generation(),
             self.version,
-            self.applied(),
+            applied,
         );
         self.current.store(Arc::new(loaded));
+        // After the catalog is in place. Not at all when the position stayed
+        // (a merge's result is published too).
+        self.progress.send_if_modified(|seen| {
+            let moved = *seen != applied;
+            *seen = applied;
+            moved
+        });
     }
 }
 

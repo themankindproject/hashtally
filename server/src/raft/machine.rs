@@ -142,7 +142,7 @@ use openraft::OptionalSend;
 use openraft::impls::EntryPayload;
 use openraft::storage::{ApplyResponder, EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::type_config::alias::SnapshotOf;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use super::log::{from_wal, to_wal};
 use super::pins::{self, Pins, SnapshotMeta, StoredMembership, storage_error};
@@ -199,6 +199,8 @@ struct Shared {
     inner: Arc<Inner>,
     /// The catalog searches read, which the apply thread replaces.
     current: Arc<ArcSwap<Loaded>>,
+    /// The position of that catalog, for searches that wait for one.
+    progress: watch::Receiver<u64>,
     /// The apply thread's queue; `None` once it was told to stop.
     steps: Mutex<Option<Sender<Step>>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -342,6 +344,7 @@ impl StateMachine {
             ready,
         });
         let current = applier.current().clone();
+        let progress = applier.progress();
         let (steps, receiver) = mpsc::channel();
         let threads = start(
             &inner,
@@ -356,6 +359,7 @@ impl StateMachine {
             shared: Arc::new(Shared {
                 inner,
                 current,
+                progress,
                 steps: Mutex::new(Some(steps)),
                 threads: Mutex::new(threads),
             }),
@@ -441,6 +445,12 @@ impl StateMachine {
     /// applied. The node that runs a group serves its searches from it.
     pub(crate) fn current(&self) -> &Arc<ArcSwap<Loaded>> {
         &self.shared.current
+    }
+
+    /// The position of the catalog searches read, told as it moves: what a
+    /// search that carries `x-min-lsn` waits on.
+    pub(crate) fn progress(&self) -> watch::Receiver<u64> {
+        self.shared.progress.clone()
     }
 
     /// How long ago the snapshot the node holds was made, by the time of its

@@ -118,6 +118,16 @@
               "$ref": "#/components/schemas/U64"
             },
             "example": 500
+          },
+          {
+            "name": "x-min-lsn",
+            "in": "header",
+            "required": false,
+            "description": "Read your writes: the search waits, up to its deadline, until the node has applied this log position (the `lsn` a write answered) and then searches the catalog as it stands, which holds that write and every one before it. A node that has applied it answers at once, and a search without the header never waits. A node that is behind answers 504 when the deadline passes first. 0 is always applied. A node that has no log (it serves a directory or a snapshot, and its answers have `lsn` null) answers 400 for any other position.",
+            "schema": {
+              "$ref": "#/components/schemas/LogPosition"
+            },
+            "example": 0
           }
         ],
         "requestBody": {
@@ -165,7 +175,7 @@
             }
           },
           "400": {
-            "description": "The body is not whole rows, a parameter is unknown, does not parse or is out of its range, the preset is not defined, or `x-deadline-ms` is not a count of milliseconds.",
+            "description": "The body is not whole rows, a parameter is unknown, does not parse or is out of its range, the preset is not defined, `x-deadline-ms` is not a count of milliseconds or `x-min-lsn` is not a log position, or `x-min-lsn` names a position and the node has no log to reach it in.",
             "content": {
               "application/json": {
                 "schema": {
@@ -201,7 +211,7 @@
             "$ref": "#/components/responses/Unavailable"
           },
           "504": {
-            "description": "The deadline passed before the search was answered.",
+            "description": "The deadline passed before the search was answered, or before the node had applied the position `x-min-lsn` names. The second is the node being behind, not slow: the same search sent when it has caught up answers (here or on the node the write went to).",
             "content": {
               "application/json": {
                 "schema": {
@@ -726,6 +736,11 @@
         "minimum": 0,
         "maximum": 18446744073709551615,
         "description": "An unsigned 64-bit integer."
+      },
+      "LogPosition": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "A position in a node's log, as the `lsn` of an answer gives it: a whole number that fits 64 bits."
       },
       "Count": {
         "type": "integer",
