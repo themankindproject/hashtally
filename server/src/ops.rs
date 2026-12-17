@@ -318,6 +318,14 @@ impl Batch {
         &self.body
     }
 
+    /// The body, shared: a handle on the buffer the operations are slices
+    /// of, so that each can be handed on as shared bytes (`Bytes::slice_ref`)
+    /// without a copy.
+    #[must_use]
+    pub fn shared_body(&self) -> Bytes {
+        self.body.clone()
+    }
+
     /// The operations in order, each as its tag and its payload.
     #[must_use]
     pub fn iter(&self) -> Operations<'_> {

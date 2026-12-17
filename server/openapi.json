@@ -996,6 +996,119 @@
           },
           "queued": {
             "$ref": "#/components/schemas/Count"
+          },
+          "group": {
+            "$ref": "#/components/schemas/GroupStatus"
+          }
+        }
+      },
+      "GroupStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "What a node of a replicated group knows of the group. Only a node started with --node-id and the rest of the group's options has it.",
+        "required": [
+          "node",
+          "state",
+          "leader",
+          "term",
+          "last_log",
+          "applied",
+          "committed",
+          "snapshot",
+          "purged",
+          "voters",
+          "learners",
+          "peer_addr"
+        ],
+        "properties": {
+          "node": {
+            "$ref": "#/components/schemas/U64"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "leader",
+              "follower",
+              "candidate",
+              "learner",
+              "shutdown"
+            ],
+            "description": "What the node is in the group now."
+          },
+          "leader": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The node this node takes to lead, null while it knows none."
+          },
+          "term": {
+            "$ref": "#/components/schemas/U64"
+          },
+          "last_log": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The last log position appended on this node, null for an empty log."
+          },
+          "applied": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The last log position applied to the catalog searches read, null for none."
+          },
+          "committed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The last log position this node knows is committed."
+          },
+          "snapshot": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The log position of the checkpoint that is the node's snapshot."
+          },
+          "purged": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The last log position purged from the node's log."
+          },
+          "voters": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/U64"
+            },
+            "description": "The ids of the nodes that vote."
+          },
+          "learners": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/U64"
+            },
+            "description": "The ids of the nodes that follow and do not vote."
+          },
+          "peer_addr": {
+            "type": "string",
+            "description": "The address the node's peer port listens at."
           }
         }
       }

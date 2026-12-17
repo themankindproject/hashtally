@@ -7,8 +7,9 @@
 //! which implements openraft's `RaftLogStorage` (and, in [`LogReader`], its
 //! `RaftLogReader`) on a [`Wal`](crate::wal::Wal); and [`StateMachine`], its
 //! `RaftStateMachine` over the catalog store, whose snapshots are the store's
-//! checkpoints (see the `machine` module's documentation, below). The peer
-//! transport and the node that runs them are not here.
+//! checkpoints (see the `machine` module's documentation, below). The [peer
+//! transport](net) (openraft's network over mutual TLS, and the copy of a
+//! checkpoint) and the [`Group`] that runs a node with them are here too.
 //!
 //! # What is kept where
 //!
@@ -117,19 +118,25 @@
 
 #[cfg(test)]
 mod cluster;
+mod group;
 mod log;
 mod machine;
 #[cfg(test)]
 mod machine_tests;
+pub(crate) mod net;
 mod pins;
 #[cfg(test)]
 mod tests;
 mod types;
 mod vote;
 
+pub(crate) use group::{Group, GroupStatus, Refusal};
 pub use log::{LogReader, LogStore};
 pub use machine::{Seeded, Snapshot, SnapshotBuilder, StateMachine};
 pub use pins::{Pinned, SnapshotMeta, StoredMembership};
+
+/// openraft over the service's types: what a node of a group runs.
+pub type Raft = openraft::Raft<TypeConfig, StateMachine>;
 pub use types::{
     Applied, BLANK, Entry, LogId, MEMBERSHIP, Membership, Operation, TypeConfig, Vote,
     is_operation_tag,

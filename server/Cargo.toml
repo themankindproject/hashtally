@@ -33,6 +33,16 @@ serde_json = "1"
 # The configuration file. Only the parser and serde: no writer, no
 # preserve-order maps.
 toml       = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# The peer transport (src/raft/net): mutual TLS on rustls with ring, the
+# provider the S3 client below already builds (no OpenSSL, no aws-lc), its tokio
+# adapter, and the types its certificates and keys are read into
+# (rustls-pki-types parses the PEM files itself, so no rustls-pemfile).
+rustls           = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls     = { version = "0.26", default-features = false, features = ["ring"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+# StreamExt and the combinators openraft's streams are driven with (it depends
+# on this crate already).
+futures-util     = { version = "0.3", default-features = false, features = ["std"] }
 # The S3 archive backend, over the hyper that axum already builds: a client
 # with rustls on ring and the bundled root certificates (no OpenSSL, no
 # aws-lc, no system store), and ring's HMAC and SHA-256 for the request
@@ -46,13 +56,17 @@ ring           = "0.17"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The nice value of a thread (setpriority on its id), so that the threads
-# that write run below the searches; libc would need unsafe code.
-rustix = { version = "1", default-features = false, features = ["std", "process", "thread"] }
+# that write run below the searches, and the keep-alive timers of the peer
+# connections (a peer that vanished without a FIN is found in seconds, not
+# after two hours); libc would need unsafe code for both.
+rustix = { version = "1", default-features = false, features = ["std", "process", "thread", "net"] }
 
 [dev-dependencies]
 tower          = { version = "0.5", features = ["util"] }
-# The streams openraft hands a state machine; already in the tree through it.
-futures-util   = "0.3"
+# The certificate authority and the node certificates of the peer transport's
+# tests, made at run time (ring, as the transport itself uses; nothing of it is
+# in a release build).
+rcgen          = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [features]
 # A broken log, for the crash loops' mutation check (tests/crash) and for

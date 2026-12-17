@@ -27,7 +27,7 @@ use crate::wal;
 
 /// A seed from the clock, printed so that a failure can be run again with
 /// `HASHTALLY_SEED`.
-fn seed() -> u64 {
+pub(super) fn seed() -> u64 {
     let seed = std::env::var("HASHTALLY_SEED")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -44,7 +44,7 @@ fn seed() -> u64 {
 /// Write `op` through whichever node leads, trying again while there is none.
 /// The operations are idempotent by version, so a write that is tried twice
 /// does no harm; what the answer says is that of the try that was answered.
-async fn write(nodes: &[Node], op: &Operation) -> (u64, Applied) {
+pub(super) async fn write(nodes: &[Node], op: &Operation) -> (u64, Applied) {
     for _ in 0..2000 {
         for node in nodes {
             if let Ok(response) = node.raft.client_write(op.clone()).await {
@@ -58,7 +58,7 @@ async fn write(nodes: &[Node], op: &Operation) -> (u64, Applied) {
 
 /// Write the operations through `clients` tasks at once, in the order they
 /// come; the answers, by log position.
-async fn write_all(
+pub(super) async fn write_all(
     nodes: &Arc<Vec<Node>>,
     ops: Vec<Operation>,
     clients: usize,
@@ -94,7 +94,7 @@ async fn write_all(
 
 /// Wait for a directory to be removed: the checkpoint thread removes the store
 /// a snapshot replaced, in its own time.
-async fn gone(dir: &Path) {
+pub(super) async fn gone(dir: &Path) {
     for _ in 0..500 {
         if !dir.exists() {
             return;
@@ -105,7 +105,7 @@ async fn gone(dir: &Path) {
 }
 
 /// Wait until every node has applied `lsn`.
-async fn applied_everywhere(nodes: &[Node], lsn: u64) {
+pub(super) async fn applied_everywhere(nodes: &[Node], lsn: u64) {
     for node in nodes {
         node.raft
             .wait(Some(Duration::from_secs(60)))
@@ -117,7 +117,7 @@ async fn applied_everywhere(nodes: &[Node], lsn: u64) {
 
 /// Clips to search with: the rows of some of the writes, a little before
 /// where they were, with noise.
-fn clips(rng: &mut Rng, rows: &[Vec<(u32, u32)>]) -> Vec<Vec<(u32, u32)>> {
+pub(super) fn clips(rng: &mut Rng, rows: &[Vec<(u32, u32)>]) -> Vec<Vec<(u32, u32)>> {
     let written: Vec<_> = rows.iter().filter(|r| r.len() > 8).collect();
     (0..24)
         .map(|_| {
@@ -735,7 +735,7 @@ async fn merges_run_off_the_apply_thread_and_leave_what_one_node_applying_the_lo
 // Groups with faults.
 
 /// `n` random operations over `keys` keys, and their rows.
-fn random_ops(
+pub(super) fn random_ops(
     rng: &mut Rng,
     n: usize,
     keys: u64,
@@ -747,7 +747,7 @@ fn random_ops(
 }
 
 /// Every node of `nodes` holds what the first does, searched with `clips`.
-async fn assert_equal(nodes: &[Node], clips: &[Vec<(u32, u32)>]) -> Held {
+pub(super) async fn assert_equal(nodes: &[Node], clips: &[Vec<(u32, u32)>]) -> Held {
     let mut all = Vec::new();
     for node in nodes {
         all.push((node.id, held(&node.copy().await, clips)));

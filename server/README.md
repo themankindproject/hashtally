@@ -27,6 +27,10 @@ target/release/hashtally-server --dir /local/catalog --sync-from /mnt/writer/cat
 target/release/hashtally-server --snapshot /data/catalog.afc
 # A node that owns its catalog and takes writes (Unix only):
 target/release/hashtally-server --store /data/catalog --wal /data/wal
+# A node of a replicated group (Unix only; see "The peer port"):
+target/release/hashtally-server --store /data/catalog --wal /data/wal \
+    --node-id 1 --peer-listen 0.0.0.0:7000 --peer 1=a:7000 --peer 2=b:7000 --peer 3=c:7000 \
+    --peer-ca ca.pem --peer-cert node1.pem --peer-key node1-key.pem
 ```
 
 `--help` lists every option. The ones that matter in production:
@@ -265,7 +269,12 @@ and every key is unknown to `GET /v1/refs/{key}`.
 - `GET /readyz`: 200 once a catalog is loaded, 503 while draining
   (readiness).
 - `GET /status`: the catalog served as JSON (generation, version,
-  postings, references, segments, heap bytes, queued searches).
+  postings, references, segments, heap bytes, queued searches). A node of a
+  group adds `group`: its id, its state (`leader`, `follower`, `candidate`,
+  `learner`), the leader it knows, the term, the log positions it has
+  appended, committed, applied, snapshotted and purged, the voters and
+  learners, and the address of its peer port. A node that is not in a group
+  has no `group`, and its answer is what it was.
 - `GET /metrics`: Prometheus text: searches by outcome, request and search
   latency histograms, queued searches, reloads and their failures, sync
   failures, and the catalog's gauges. A node that writes adds the write
@@ -913,10 +922,10 @@ Costs worth knowing:
 `RaftLogReader`) on that log, and the type configuration every openraft type is
 instantiated with. openraft is pinned exactly, `=0.10.2`, without its default
 features (those add `clap`); it adds 38 packages to the lock file. The state
-machine is [below](#the-raft-state-machine); the peer transport and the node that
-runs them are not built yet, and the running server does not use the store or
-the state machine: a node that takes writes still logs every operation as term 1
-of node 1, as before.
+machine is [below](#the-raft-state-machine), the peer transport and the node that
+runs them [after it](#the-peer-port). A node started without the group's
+options does not use the store or the state machine: it still logs every
+operation as term 1 of node 1, as before.
 
 The store keeps everything in the log's directory:
 
@@ -1127,6 +1136,214 @@ and pinned, 140 to 180 ms; the next, after one more entry, 0.4 to 4 ms (only wha
 changed is written, the rest is linked); the out-of-band copy 120 to 150 ms; the
 install 230 to 290 ms: 80 ms to verify, 0.1 ms to link, about 100 ms to open and
 106 ms to count the rows, on one thread (about 12 ns a posting here, 8.3 million).
+
+### The peer port
+
+A node started with the group's options is a member of a replicated group: it
+runs openraft over the log store and the state machine above, listens on a
+**peer port** for the other members, and dials them at the addresses of the
+membership. A node without them is a single node exactly as before (no peer port,
+no extra thread or counter, the same flags, answers and write path). Only Unix.
+
+| Option | Default | |
+|---|---|---|
+| `--node-id` | required | this node's id: a number, the same for ever, one in the group |
+| `--peer-listen` | required | the peer port's address |
+| `--peer ID=ADDR` | required | a member and the address the others reach it at; once for each member, this node included, the same list on every node |
+| `--peer-ca`, `--peer-cert`, `--peer-key` | required | PEM files: the authority every node's certificate is signed by, this node's certificate chain and its key |
+| `--peer-name` | `hashtally-peer` | the DNS name every node's certificate carries and a dialing node checks it for: one name for the group, so that an address can change without a new certificate |
+| `--bootstrap` | off | with no log and no vote yet, initialize the group with the members above; harmless on every node (only one initialization takes) |
+| `--heartbeat-ms` | 250 | how often a leader tells the others it leads |
+| `--election-min-ms`, `--election-max-ms` | 1500, 3000 | the wait for a leader before a node stands for election, drawn between the two |
+| `--peer-connect-ms` | 1000 | dialing a peer, handshake included |
+| `--peer-timeout-ms` | 3000 | a peer silent this long while a request waits is given up on |
+| `--peer-window`, `--peer-window-bytes` | 16, 16 MiB | append requests in flight to a peer, and their bytes (one request over) |
+| `--copy-rate` | 268435456 | bytes a second a checkpoint is sent at; 0 for no limit |
+| `--raft-log-keep` | 1000 | log entries kept behind a checkpoint for peers that are a little behind |
+
+The options are in the configuration file as `node_id`, `peer_listen`, `peers` (a
+list of `"ID=ADDR"`), `peer_ca`, `peer_cert`, `peer_key`, `peer_name`, `bootstrap`,
+`heartbeat_ms`, `election_min_ms`, `election_max_ms`, `peer_connect_ms`,
+`peer_timeout_ms`, `peer_window`, `peer_window_bytes`, `copy_rate` and
+`raft_log_keep`. They need `--store` and `--wal`; naming part of a group, or tuning
+one that is not named, stops the node at start with the list of what is missing.
+`--checkpoint-entries` is the snapshot policy (openraft's `LogsSinceLast`).
+
+A group of three, certificates from one authority (the name is what `--peer-name`
+checks, so it is in each certificate's subject alternative names, and a node both
+serves and dials, so each certificate says so):
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
+  -subj /CN=authority -keyout ca-key.pem -out ca.pem \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign
+printf 'subjectAltName=DNS:hashtally-peer\nextendedKeyUsage=serverAuth,clientAuth\n' > ext.cnf
+for n in 1 2 3; do
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=node$n \
+    -keyout node$n-key.pem -out node$n.csr
+  openssl x509 -req -in node$n.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial \
+    -days 365 -extfile ext.cnf -out node$n.pem
+done
+```
+
+**Mutual TLS.** TLS 1.3 only, on rustls with ring (no OpenSSL, no aws-lc); AES-128-GCM
+first and ChaCha20-Poly1305 after. Both ends present a certificate and both check
+the other's against `--peer-ca`, whether they dial or accept, and a dialing node
+checks the name above: a peer without a certificate of the group's authority, with
+one of another's, or one for another name never gets to say a byte of the
+protocol; a plain TCP or HTTP client is closed (a handshake that does not finish
+in 5 s is closed too). The certificate files are read at start. Being signed by the authority is
+what makes a peer a member as far as the transport goes; who the members are is
+the membership's business.
+
+**Frames.** Everything that passes is a frame: a kind (1 byte), 3 reserved bytes that
+must be 0, and a length (4 bytes, little-endian), at most 64 MiB, then the body. A
+reply's kind is the request's with 0x80 set; kind 0xFF is an error with a message,
+after which the connection is closed. A frame's body is read into one buffer of the
+size its header says, so a header past the limit costs no memory. The first frame
+of a connection is a hello (protocol version, node id, what the connection is for);
+a node refuses a peer whose protocol is more than one from its own (the nodes of
+two releases are in a group while it is upgraded). Append requests and answers are
+binary (the entries' payloads are written from the buffers they were read into and
+read as slices of the frame's buffer, with no copy); votes, a leadership transfer
+and a checkpoint's meta are JSON.
+
+**Connections.** A connection is for one purpose, which the hello says, and is
+used by one thing at a time, so a reply is the next frame back and nothing needs an
+id: a **replication** connection per peer (appends, pipelined, and the votes of an
+election between them), a **heartbeat** connection of its own, so that a heartbeat is
+never held behind a request of megabytes, and a **snapshot** connection for a
+checkpoint. Connections persist: one that is whole and idle goes to the peer's pool
+(up to 4) for the next link that needs one; one with a request unanswered or half
+written, or one that failed, is closed, never reused; one that nobody used for a
+minute is not trusted and is dialed anew (the accepting end closes after 5 minutes
+of silence). TCP keep-alive (Linux: 10 s idle, 5 s apart, 3 probes) finds a peer that
+vanished in about 25 s. Each end reads and writes a connection in separate tasks, so
+a request being written never stops its answers from being read. A node takes 64
+connections at once.
+
+**Appends.** openraft hands the network a stream of requests and wants the
+answers in order. The transport writes a request as soon as openraft has made it
+and reads the next from openraft only while fewer than `--peer-window` requests and
+`--peer-window-bytes` are unanswered, so what a slow follower costs the leader is that
+bound, not how far behind it is (openraft reads the log for a request when the
+stream is asked for one). A follower hands the requests to openraft's own
+pipeline, which answers each in order once it is on disk; on a conflict or a
+higher vote it ends the stream and closes the connection, since the requests
+behind are no longer to be answered. A peer silent for `--peer-timeout-ms` (or for
+openraft's own deadline for the request, if that is longer) with requests in
+flight is given up on, as an unreachable one, with openraft's backoff.
+
+**Checkpoints.** A snapshot is a pinned directory (see the state machine above),
+copied file by file over a snapshot connection, verified, and then handed to the
+follower's openraft to install. One is received at a time. The sender sends an offer
+(the meta, the manifest, and for each file its name, length and last 64 bytes); the
+receiver answers with a plan, a byte for each file: have it or need it. A file is
+had when a file of that name, length and tail is there in the receiver's directory
+for this checkpoint, which only a file that arrived whole is (a file is written as
+`<name>.part`, synced, then renamed). Then the sender sends the needed files in
+pieces of 1 MiB, read ahead on the blocking pool and paced at `--copy-rate`, so a
+copy does not take the disk or the CPU from searches and writes at its peak, and the
+commit. The receiver writes the manifest last (temporary, synced, renamed), runs
+`verify::dir` over the whole directory, and on any fault removes the faulty files and
+the manifest and fails the copy (the sender's openraft tries again, and the plan
+then asks only for what was removed); clean, it installs. The directory is
+`pins/recv-<index>-<crc of the manifest>`: the same for a retry, so that a copy cut
+short is found again; one whose name another whole copy has gets a number, and
+other partial copies are removed when an offer comes. A start keeps the newest
+partial copy and removes the others. File names are checked against the names a
+catalog has (`seg-<8 hex>.afs`, `keys-<8 hex>.afk`), so a peer cannot name a path.
+Resume is by files, not bytes: a file cut in the middle is sent again from its start.
+The checkpoint's files are verified twice (by the receiver's copy and by the install);
+the second pass is the state machine's own and is where the install spends 80 ms of a
+54 MiB checkpoint (see its cost).
+
+**Seen from outside.** Events: `peer_listening` (`addr`, `node`), `group_initialized`,
+`peer_connection_failed` and `peer_connection_refused` as warnings,
+`snapshot_sent` (`lsn`, `files`, `skipped`, `bytes`, `transfer_ms`, `ms`) on the sender and
+`snapshot_received` (`lsn`, `skipped`, `copy_ms`, `ms`) on the receiver. `/metrics` adds
+`hashtally_peer_*_total` counters (connections dialed, dial failures, accepted;
+appends sent and received and their bytes; checkpoints sent and installed, files and
+bytes sent and received, files skipped, checkpoints that failed verification) and
+`hashtally_raft_*` gauges (leader, current leader, term, last log, committed,
+snapshot and purged positions), and `/v1/admin/digests` reads the state machine's
+catalog between two entries. A node not in a group has none of these.
+
+**What a write does in a group.** `PUT`, `DELETE` and `POST /v1/refs:batch` go to openraft's
+`client_write` (one operation) or `client_write_many` (a batch, which is one log
+entry for each operation, in order) on the leader and are answered when applied,
+with the log position of each. A follower answers 503 with the leader's id in the
+message and `retry-after`; forwarding the write and the answers during an election
+are the next step. Searches are served by every node from the catalog its
+apply path publishes.
+
+**Tests.** The wire (append requests and answers round-trip, cut or lying frames
+are refused at every length, a frame past the limit is refused unread, the window
+holds its numbers), the TLS (a member connects; a certificate of another authority,
+a node that trusts another authority, another name, no certificate, plain TCP and a
+hello two protocols away are all refused and leave the port as it was; each unusable
+file is named), the options (`cargo test --lib config`) and, in `raft::net::tests`,
+groups of three nodes in one process over loopback TLS: they elect, replicate 150
+random operations from four clients and three of 4,150 rows and end equal; a leader
+transfers leadership; a node that was stopped is sent a checkpoint and installs it;
+a copy cut by a proxy after the first files is resumed with the files that
+arrived (skipped on the sender's counter), with one of them damaged in its middle
+(found by the checksums, sent again) and ends equal. `cargo test --test group` starts
+three `hashtally-server` processes with certificates made by the test: they elect,
+the followers refuse writes and name the leader, 60 references (every fifth of 4,150
+rows) are written to the leader and every node holds the same digests and answers
+the same searches, a node that was killed while the leader wrote past its log is
+sent a checkpoint and installs it (one installed, counted on the leader and the
+node), the leader is killed and the other two elect and take writes while the old
+leader comes back and catches up, and all three stop on SIGTERM (exit 0) and start
+again. A node without a group has no `group` in its status and no peer counters.
+
+**Cost.** Laptop, 8 threads, shared and noisy (load average 5 to 7, the disk's
+fsync swings between 1 and 60 ms from minute to minute), runs interleaved,
+medians, [range] of 5 to 8 rounds:
+
+| a node's own write path, tmpfs (no fsync), 8 clients | this build | before the peer port |
+|---|---|---|
+| CPU per 4,150-row write (user + system) | 2.18 ms [1.95 to 3.12] | 2.38 ms [1.81 to 3.17] |
+| CPU per 40-row write | 161 us [145 to 211] | 170 us [129 to 200] |
+| writes a second, 4,150 rows / 40 rows | 1128 / 21757 | 1064 / 19783 |
+| search p50 / p99 (1,500 a second, 16 writes alongside) | 1.42 / 3.09 ms | 1.50 / 2.69 ms |
+
+The differences are inside the noise in both directions; the log and the write path
+are not touched (`wal_bench` and `raft_log_bench` ran the same).
+
+| writes through the leader, tmpfs, one client at a time (60 a second of 4,150 rows; 300 a second of 40 rows) | single node | group of three |
+|---|---|---|
+| 4,150 rows: p50 / p90 / p99 | 1.94 / 2.61 / 74 ms | 2.38 / 3.58 / 94 ms |
+| 40 rows: p50 / p90 / p99 | 1.43 / 2.04 / 2.98 ms | 1.63 / 2.38 / 3.56 ms |
+
+Replication costs 0.2 to 0.45 ms at the median over loopback and TLS (a hop to
+each follower and its answer) on top of an apply that is done three times. With the
+disk: when its fsync was 1 ms, a single node's write of 4,150 rows had a p50 of
+3.1 ms and the group's 4.2 ms (a follower's sync after the leader's own); at the
+disk's other moods both swung between 3 and 65 ms from one run to the next, which
+says nothing about either.
+
+Saturated (8 clients as fast as the node answers, tmpfs), one machine runs the
+load generator and all three nodes: 578 writes of 4,150 rows a second against 1546
+for one node, 4,988 of 40 rows against 20,433. That is the three applies on the
+same eight cores, not the transport: in the clean round each node spent 1.9 ms of
+CPU on a write of 4,150 rows (the leader 5 % more), against 2.2 ms for a single
+node, and 245 us (leader) and 170 us (followers) on one of 40 rows. A group on
+three machines applies in parallel. The leader sends 37.7 MB/s of rows to each
+follower at 1,135 writes a second of 4,150 rows. One write is one log entry,
+so small writes pay a round trip each; batches (`POST /v1/refs:batch`) pay it once.
+
+A checkpoint (`--copy-rate 0` unless said; the sender goes on writing meanwhile):
+687 MB in 16 files at the default 256 MiB/s limit: 2.56 s to send (268 MB/s, the
+limit), 3.2 s until the receiver had verified it, 6.9 s until installed (621 ms
+to verify again, 1.6 s to count rows, in the state machine's own install). 277 MB in
+7 files unlimited, disk in a good mood: 0.47 s to send (590 MB/s, into the page
+cache and the socket), 0.81 s until verified on the receiver (340 MB/s, with the
+fsync of every file), 2.96 s installed. In a bad mood of the disk the receiver's
+fsyncs dominate: 81 to 93 MB took 30 to 45 s. The copy resumed after a cut sends
+only the files that did not arrive (tested; the cost is the offer's few hundred
+bytes a file).
 
 ### Write-path metrics
 

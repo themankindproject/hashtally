@@ -11,6 +11,7 @@
 //!
 //! ```text
 //! <dir>/pins/<index>-<n>/   a pin: the files of one checkpoint, the manifest last
+//! <dir>/pins/recv-<key>/    a checkpoint a peer sent, whole once it holds a manifest
 //! ```
 //!
 //! The newest pin is the snapshot of the node. An older one stays on disk
@@ -97,6 +98,9 @@ impl Drop for Pinned {
     }
 }
 
+/// What the name of a directory a peer's checkpoint is copied into starts with.
+pub(crate) const RECEIVING: &str = "recv-";
+
 /// The pins of a node: where they are made, and which is the newest.
 #[derive(Debug)]
 pub(crate) struct Pins {
@@ -116,6 +120,7 @@ impl Pins {
         let mut next = 0;
         let mut whole: Vec<(Option<u64>, SnapshotMeta, PathBuf)> = Vec::new();
         let mut others = Vec::new();
+        let mut partial_copies = Vec::new();
         for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
             let name = path.file_name().and_then(|n| n.to_str());
@@ -126,9 +131,18 @@ impl Pins {
             }
             match read_meta(&path) {
                 Ok(meta) => whole.push((index_of(&meta), meta, path)),
+                // A checkpoint a peer was copying here when the node stopped:
+                // the newest is kept, for the sender to go on from (see
+                // [`resume_dir`](super::StateMachine::resume_dir)), the others go.
+                Err(_) if name.is_some_and(|n| n.starts_with(RECEIVING)) => {
+                    partial_copies.push(path);
+                }
                 Err(_) => others.push(path),
             }
         }
+        partial_copies.sort_by_key(|path| fs::metadata(path).and_then(|m| m.modified()).ok());
+        partial_copies.pop();
+        others.extend(partial_copies);
         whole.sort_by_key(|&(index, ..)| index);
         let best = whole.pop();
         others.extend(whole.into_iter().map(|(.., path)| path));

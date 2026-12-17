@@ -72,6 +72,12 @@ impl Operation {
     pub fn into_payload(self) -> Bytes {
         self.payload
     }
+
+    /// The payload as the shared bytes it is held in: a handle to write or
+    /// slice without a copy.
+    pub fn shared_payload(&self) -> &Bytes {
+        &self.payload
+    }
 }
 
 /// Only the tag and the length: an operation is often 33 KiB of rows, and
@@ -127,6 +133,18 @@ impl Applied {
             Self::Replaced => Some("replaced"),
             Self::Removed => Some("removed"),
             Self::Ignored => Some("ignored"),
+        }
+    }
+
+    /// The status of the write this answers, for an operation; `None` for an
+    /// entry that is no operation.
+    pub(crate) fn status(self) -> Option<Status> {
+        match self {
+            Self::NoOperation => None,
+            Self::Added => Some(Status::Added),
+            Self::Replaced => Some(Status::Replaced),
+            Self::Removed => Some(Status::Removed),
+            Self::Ignored => Some(Status::Ignored),
         }
     }
 

@@ -1,0 +1,291 @@
+//! The peer transport: openraft's network over mutual TLS.
+//!
+//! Every node listens on a **peer port** (`--peer-listen`) and dials the others
+//! at the addresses in the membership. Everything that passes is a [frame](wire)
+//! in a TLS 1.3 connection that both ends have authenticated against the
+//! group's authority ([`tls`]). What passes is what openraft sends: append
+//! entries and heartbeats, votes (and pre-votes), a leadership transfer, and
+//! a checkpoint as a snapshot.
+//!
+//! # Connections
+//!
+//! A connection is made for one purpose, which its hello says, and is used by
+//! one thing at a time, so that a request is answered by the next frame
+//! back and nothing needs an id:
+//!
+//! - a **replication** connection per peer and leader, which carries the
+//!   append requests of log replication, pipelined, and the votes of an
+//!   election between them;
+//! - a **heartbeat** connection of its own, so that a heartbeat is never held
+//!   behind a request of a megabyte, as openraft asks for;
+//! - a **snapshot** connection for the copy of a checkpoint, so that gigabytes
+//!   of files never stand in front of either.
+//!
+//! A connection stays open between uses and is handed on: a link that is done
+//! with one that is whole gives it to the peer's small pool, and a link that
+//! needs one (a vote, a replication stream of the next leader) takes it before
+//! it dials. One that was left with a request unanswered, a request half
+//! written or a failure is closed, never reused. TCP keep-alive (Linux)
+//! finds a peer that vanished without a close in about 25 s; a connection no
+//! one used for a minute is closed rather than trusted.
+//!
+//! Each end splits a connection into a reading and a writing task, so that a
+//! request that is being written never stops its answers from being read
+//! (and the other way round: neither end can wait for the other to read
+//! before it reads).
+//!
+//! # Append requests
+//!
+//! openraft hands its network a stream of append requests and expects a
+//! stream of answers, in the order of the requests. This transport
+//! pipelines: a request is written as soon as openraft has made it, without
+//! waiting for the answer to the one before, as long as the requests in flight
+//! stay within a window of a number of requests and of bytes
+//! (`--peer-window`, `--peer-window-bytes`). openraft reads the log for a
+//! request when the stream is asked for one, so the window is what bounds the
+//! memory a slow follower costs the leader: it is not asked for the next while
+//! the window is full. The follower feeds the requests to openraft's own
+//! pipeline, which answers in order after each one is on disk.
+//!
+//! When the follower answers a request with a conflict or a higher vote it
+//! ends the stream and closes the connection, since the requests behind it
+//! are no longer to be answered; the leader opens another for the next
+//! attempt.
+//!
+//! # Checkpoints
+//!
+//! openraft's snapshot is a pinned directory, not bytes (see
+//! [`StateMachine`](super::StateMachine)); the [`copy`] module sends it file by
+//! file, verifies it and resumes it after a cut, and then asks the follower's
+//! openraft to install it.
+//!
+//! # What a peer may do
+//!
+//! A peer that has a certificate of the group's authority is a member as far as
+//! this module goes: it may append, vote, and send a checkpoint. Which
+//! members the group has is the membership's business, not the transport's.
+
+pub(crate) mod append;
+pub(crate) mod client;
+pub(crate) mod copy;
+pub(crate) mod server;
+pub(crate) mod tls;
+pub(crate) mod wire;
+
+#[cfg(test)]
+mod tests;
+
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
+
+use tokio::task::AbortHandle;
+
+use crate::config::GroupConfig;
+use crate::log::Log;
+use tls::Tls;
+
+/// How long a connection that no one used is trusted: past it a link dials
+/// anew rather than send a request into a connection the other end may have
+/// closed.
+pub(crate) const IDLE: Duration = Duration::from_secs(60);
+
+/// How long an end waits for the next frame of a connection nothing is
+/// expected of before it closes it: five times the time a link trusts one.
+pub(crate) const SERVER_IDLE: Duration = Duration::from_secs(300);
+
+/// How long the handshake of a connection may take, hello included.
+pub(crate) const HANDSHAKE: Duration = Duration::from_secs(5);
+
+/// The tunables of the transport.
+#[derive(Clone, Debug)]
+pub(crate) struct Options {
+    /// Dialing a peer, handshake included.
+    pub(crate) connect_timeout: Duration,
+    /// A peer silent for this long while a request waits is given up on.
+    pub(crate) timeout: Duration,
+    /// Append requests in flight to a peer.
+    pub(crate) window: usize,
+    /// Bytes of append requests in flight to a peer, one request over.
+    pub(crate) window_bytes: usize,
+    /// Bytes a second a checkpoint is sent at; 0 for no limit.
+    pub(crate) copy_rate: u64,
+}
+
+impl Options {
+    pub(crate) fn of(group: &GroupConfig) -> Self {
+        Self {
+            connect_timeout: group.connect_timeout,
+            timeout: group.timeout,
+            window: group.window,
+            window_bytes: group.window_bytes,
+            copy_rate: group.copy_rate,
+        }
+    }
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self::of(&GroupConfig::new(
+            0,
+            ([127, 0, 0, 1], 0).into(),
+            std::collections::BTreeMap::new(),
+            std::path::PathBuf::default(),
+            std::path::PathBuf::default(),
+            std::path::PathBuf::default(),
+        ))
+    }
+}
+
+/// What the dialing and the accepting side of a node share.
+#[derive(Debug)]
+pub(crate) struct Net {
+    /// This node's id, which its hellos carry.
+    pub(crate) node: u64,
+    pub(crate) tls: Tls,
+    pub(crate) options: Options,
+    pub(crate) stats: Stats,
+    pub(crate) log: Log,
+}
+
+/// Counters of what the transport did, for `/metrics`.
+#[derive(Debug, Default)]
+pub(crate) struct Stats {
+    pub(crate) dialed: AtomicU64,
+    pub(crate) dial_failures: AtomicU64,
+    pub(crate) accepted: AtomicU64,
+    pub(crate) appends_sent: AtomicU64,
+    pub(crate) append_bytes_sent: AtomicU64,
+    pub(crate) appends_received: AtomicU64,
+    pub(crate) append_bytes_received: AtomicU64,
+    pub(crate) snapshots_sent: AtomicU64,
+    pub(crate) snapshot_files_sent: AtomicU64,
+    pub(crate) snapshot_files_skipped: AtomicU64,
+    pub(crate) snapshot_bytes_sent: AtomicU64,
+    pub(crate) snapshots_installed: AtomicU64,
+    pub(crate) snapshot_files_received: AtomicU64,
+    pub(crate) snapshot_bytes_received: AtomicU64,
+    pub(crate) snapshot_faults: AtomicU64,
+}
+
+impl Stats {
+    /// The counters in the Prometheus text format.
+    pub(crate) fn render(&self, out: &mut String) {
+        let counters: [(&str, &str, &AtomicU64); 15] = [
+            (
+                "hashtally_peer_connections_dialed_total",
+                "Connections made to peers.",
+                &self.dialed,
+            ),
+            (
+                "hashtally_peer_dial_failures_total",
+                "Connections to peers that failed to open.",
+                &self.dial_failures,
+            ),
+            (
+                "hashtally_peer_connections_accepted_total",
+                "Connections peers made to this node.",
+                &self.accepted,
+            ),
+            (
+                "hashtally_peer_appends_sent_total",
+                "Append requests sent to peers.",
+                &self.appends_sent,
+            ),
+            (
+                "hashtally_peer_append_bytes_sent_total",
+                "Bytes of append requests sent to peers.",
+                &self.append_bytes_sent,
+            ),
+            (
+                "hashtally_peer_appends_received_total",
+                "Append requests received from peers.",
+                &self.appends_received,
+            ),
+            (
+                "hashtally_peer_append_bytes_received_total",
+                "Bytes of append requests received from peers.",
+                &self.append_bytes_received,
+            ),
+            (
+                "hashtally_peer_snapshots_sent_total",
+                "Checkpoints sent to peers and installed by them.",
+                &self.snapshots_sent,
+            ),
+            (
+                "hashtally_peer_snapshot_files_sent_total",
+                "Checkpoint files sent to peers.",
+                &self.snapshot_files_sent,
+            ),
+            (
+                "hashtally_peer_snapshot_files_skipped_total",
+                "Checkpoint files a peer held whole already.",
+                &self.snapshot_files_skipped,
+            ),
+            (
+                "hashtally_peer_snapshot_bytes_sent_total",
+                "Bytes of checkpoint files sent to peers.",
+                &self.snapshot_bytes_sent,
+            ),
+            (
+                "hashtally_peer_snapshots_installed_total",
+                "Checkpoints received from peers and installed.",
+                &self.snapshots_installed,
+            ),
+            (
+                "hashtally_peer_snapshot_files_received_total",
+                "Checkpoint files received from peers.",
+                &self.snapshot_files_received,
+            ),
+            (
+                "hashtally_peer_snapshot_bytes_received_total",
+                "Bytes of checkpoint files received from peers.",
+                &self.snapshot_bytes_received,
+            ),
+            (
+                "hashtally_peer_snapshot_faults_total",
+                "Checkpoints received that failed verification.",
+                &self.snapshot_faults,
+            ),
+        ];
+        for (name, help, counter) in counters {
+            let _ = writeln!(
+                out,
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}",
+                counter.load(Relaxed)
+            );
+        }
+    }
+}
+
+/// Aborts the tasks it holds when it is dropped.
+#[derive(Debug, Default)]
+pub(crate) struct Tasks(Vec<AbortHandle>);
+
+impl Tasks {
+    pub(crate) fn add(&mut self, handle: AbortHandle) {
+        self.0.push(handle);
+    }
+}
+
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+/// Ask the kernel to probe a connection that has been quiet and close it when
+/// the peer does not answer: a peer that lost power sends no FIN.
+#[cfg(target_os = "linux")]
+pub(crate) fn keep_alive(stream: &tokio::net::TcpStream) {
+    use rustix::net::sockopt;
+    let _ = sockopt::set_socket_keepalive(stream, true);
+    let _ = sockopt::set_tcp_keepidle(stream, Duration::from_secs(10));
+    let _ = sockopt::set_tcp_keepintvl(stream, Duration::from_secs(5));
+    let _ = sockopt::set_tcp_keepcnt(stream, 3);
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn keep_alive(_stream: &tokio::net::TcpStream) {}

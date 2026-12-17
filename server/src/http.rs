@@ -280,6 +280,16 @@ pub(crate) fn unavailable(message: &'static str) -> Response {
     response
 }
 
+/// [`unavailable`] with a message made at run time.
+#[cfg(unix)]
+pub(crate) fn unavailable_with(message: String) -> Response {
+    let mut response = error(StatusCode::SERVICE_UNAVAILABLE, message);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    response
+}
+
 /// Any path that is not a route, the unversioned ones of earlier releases
 /// among them.
 async fn no_such_path() -> Response {
@@ -629,9 +639,10 @@ async fn digests(
         // A node that writes: the store's catalog and keys, between batches.
         KeyTable::Live(_) => {
             #[cfg(unix)]
-            let snapshot = match &app.writes {
-                Some(writes) => writes.snapshot().await,
-                None => None,
+            let snapshot = match (&app.writes, &app.group) {
+                (Some(writes), _) => writes.snapshot().await,
+                (None, Some(group)) => group.snapshot().await,
+                (None, None) => None,
             };
             #[cfg(not(unix))]
             let snapshot = None;
@@ -681,6 +692,26 @@ struct Status {
     heap_bytes: usize,
     search_threads: usize,
     queued: usize,
+    /// What the node knows of its group, on a node of one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<GroupStatus>,
+}
+
+#[cfg(unix)]
+use crate::raft::GroupStatus;
+/// Without a group to ask: nothing that is serialized.
+#[cfg(not(unix))]
+#[derive(Serialize)]
+struct GroupStatus {}
+
+#[cfg(unix)]
+fn group_status(app: &App) -> Option<GroupStatus> {
+    app.group.as_ref().map(crate::raft::Group::status)
+}
+
+#[cfg(not(unix))]
+fn group_status(_app: &App) -> Option<GroupStatus> {
+    None
 }
 
 /// `GET /status`: the catalog served, as JSON.
@@ -702,6 +733,7 @@ async fn status(State(app): State<Arc<App>>) -> Json<Status> {
         heap_bytes: catalog.heap_bytes(),
         search_threads: app.config.search_threads,
         queued: app.metrics.queued.load(Relaxed),
+        group: group_status(&app),
     })
 }
 
@@ -744,6 +776,16 @@ fn write_gauges(app: &App, applied: Option<u64>) -> Vec<Gauge> {
                 extent.bytes() as f64,
             ),
         ];
+    }
+    #[cfg(unix)]
+    if let (Some(group), Some(applied)) = (&app.group, applied) {
+        let mut gauges = group.gauges();
+        gauges.push((
+            "hashtally_applied_lsn",
+            "The log position of the last operation applied and served.",
+            applied as f64,
+        ));
+        return gauges;
     }
     #[cfg(not(unix))]
     let _ = (app, applied);
@@ -806,6 +848,11 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
         ),
     ];
     gauges.extend(write_gauges(&app, loaded.lsn));
-    let text = app.metrics.render(&gauges);
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut text = app.metrics.render(&gauges);
+    #[cfg(unix)]
+    if let Some(group) = &app.group {
+        group.render_metrics(&mut text);
+    }
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text).into_response()
 }

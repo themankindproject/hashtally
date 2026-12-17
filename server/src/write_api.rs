@@ -25,6 +25,8 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::App;
+#[cfg(unix)]
+use crate::http::unavailable_with;
 use crate::http::{error, unavailable};
 use crate::ops::{Batch, ROW_LEN};
 use crate::uuid::Uuid;
@@ -260,6 +262,9 @@ async fn submit(app: &Arc<App>, batch: Batch, shape: Shape, arrived: Instant) ->
     {
         use crate::write::{Failure, Refused};
 
+        if let Some(group) = app.group.as_ref() {
+            return submit_to_group(app, group, &batch, shape, arrived).await;
+        }
         let Some(writes) = app.writes.as_ref() else {
             return error(
                 StatusCode::CONFLICT,
@@ -278,20 +283,7 @@ async fn submit(app: &Arc<App>, batch: Batch, shape: Shape, arrived: Instant) ->
         let answered = tokio::time::timeout(ANSWER_WAIT, answer).await;
         app.metrics.writes.request.observe(arrived.elapsed());
         match answered {
-            Ok(Ok(Ok(outcomes))) => match shape {
-                Shape::One => {
-                    let outcome = outcomes[0];
-                    Json(Done {
-                        status: outcome.status.word(),
-                        lsn: outcome.lsn,
-                    })
-                    .into_response()
-                }
-                Shape::Many => Json(BatchDone {
-                    results: Results(outcomes),
-                })
-                .into_response(),
-            },
+            Ok(Ok(Ok(outcomes))) => answer_of(outcomes, shape),
             Ok(Ok(Err(Failure::Expired))) => error(
                 StatusCode::GATEWAY_TIMEOUT,
                 "the write waited too long to reach the log, and nothing of it was applied",
@@ -307,6 +299,80 @@ async fn submit(app: &Arc<App>, batch: Batch, shape: Shape, arrived: Instant) ->
                  its version decides",
             ),
         }
+    }
+}
+
+/// The answer to a write that was made: one operation's, or each of a
+/// batch's.
+#[cfg(unix)]
+fn answer_of(outcomes: Vec<crate::write::Outcome>, shape: Shape) -> Response {
+    match shape {
+        Shape::One => {
+            let outcome = outcomes[0];
+            Json(Done {
+                status: outcome.status.word(),
+                lsn: outcome.lsn,
+            })
+            .into_response()
+        }
+        Shape::Many => Json(BatchDone {
+            results: Results(outcomes),
+        })
+        .into_response(),
+    }
+}
+
+/// Write `batch` through the group the node is a member of: on the leader it
+/// is appended to the log, replicated, committed and applied before the answer;
+/// anywhere else it is refused with a 503 that names the leader if the node
+/// knows it, for the caller to try again there (forwarding is not here).
+#[cfg(unix)]
+async fn submit_to_group(
+    app: &Arc<App>,
+    group: &crate::raft::Group,
+    batch: &Batch,
+    shape: Shape,
+    arrived: Instant,
+) -> Response {
+    use crate::raft::Refusal;
+    use crate::write::Outcome;
+
+    if !app.ready.load(Relaxed) {
+        return unavailable("not ready");
+    }
+    let answered = tokio::time::timeout(ANSWER_WAIT, group.write(batch)).await;
+    app.metrics.writes.request.observe(arrived.elapsed());
+    match answered {
+        Ok(Ok(done)) => {
+            let outcomes: Option<Vec<Outcome>> = done
+                .iter()
+                .map(|d| {
+                    d.applied
+                        .status()
+                        .map(|status| Outcome { status, lsn: d.lsn })
+                })
+                .collect();
+            match outcomes {
+                Some(outcomes) => answer_of(outcomes, shape),
+                None => error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "an operation was answered as no operation",
+                ),
+            }
+        }
+        Ok(Err(Refusal::NotLeader(Some(leader)))) => unavailable_with(format!(
+            "this node is not the leader: node {leader} is, send the write there"
+        )),
+        Ok(Err(Refusal::NotLeader(None))) => unavailable("no leader is known"),
+        Ok(Err(Refusal::Stopped(why))) => unavailable_with(format!("the node is stopping: {why}")),
+        Ok(Err(Refusal::Failed(why))) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the write failed: {why}"),
+        ),
+        Err(_) => error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "the write is not yet applied: sending it again is safe, its version decides",
+        ),
     }
 }
 

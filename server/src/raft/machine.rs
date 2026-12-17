@@ -418,10 +418,27 @@ impl StateMachine {
         self.shared.inner.pins.fresh(0)
     }
 
+    /// The path for the copy of the checkpoint that `key` names, which is
+    /// the same whenever it is asked for, so that a copy that was cut short
+    /// is found again and finished: the directory is a pin as soon as it
+    /// holds a manifest, and a start keeps the newest copy that does not.
+    #[must_use]
+    pub fn resume_dir(&self, key: &str) -> PathBuf {
+        self.shared
+            .inner
+            .pins
+            .dir()
+            .join(format!("{}{key}", pins::RECEIVING))
+    }
+
+    /// The directory of the pins, which holds the copies being received.
+    #[must_use]
+    pub fn pins_dir(&self) -> &Path {
+        self.shared.inner.pins.dir()
+    }
+
     /// The catalog searches read: replaced, never changed, as entries are
-    /// applied. (The node that runs a group serves its searches from it; until
-    /// there is one, the tests do.)
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// applied. The node that runs a group serves its searches from it.
     pub(crate) fn current(&self) -> &Arc<ArcSwap<Loaded>> {
         &self.shared.current
     }
@@ -430,7 +447,6 @@ impl StateMachine {
     /// returns; `None` once the state machine has stopped. It holds up the
     /// entries behind it, so it must not be slow: copy what is needed out (as
     /// [`Applier::snapshot`] does) and work on the copy.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn inspect<T: Send + 'static>(
         &self,
         read: impl FnOnce(&Applier) -> T + Send + 'static,

@@ -35,8 +35,6 @@ use crate::ops::Batch;
 use crate::source::Loaded;
 use crate::wal;
 
-pub(super) type Raft = openraft::Raft<TypeConfig, StateMachine>;
-
 /// The router: who is up, and who is cut off.
 #[derive(Default)]
 pub(super) struct Net {
@@ -176,6 +174,7 @@ impl RaftNetworkV2<TypeConfig> for Link {
 }
 
 /// One node of a group in the process.
+#[derive(Clone)]
 pub(super) struct Node {
     pub(super) id: u64,
     pub(super) raft: Raft,
