@@ -32,6 +32,11 @@ use hashtally_server::{ArchiveBackend, ArchiveConfig, Config, Log, Node, Source}
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
 use tokio::net::TcpListener;
 
+#[path = "group/certs.rs"]
+mod certs;
+#[path = "group/credentials.rs"]
+mod credentials;
+
 const BINARY: &str = env!("CARGO_BIN_EXE_hashtally-server");
 
 /// A scratch directory removed at the end.
@@ -676,7 +681,34 @@ async fn s3s_refusal_for_the_clock_is_a_named_error_and_is_not_retried() {
 
 // --------------------------------------------------------------- node tests
 
-/// A GET or PUT to a node, over a plain connection.
+/// A TLS 1.3 client configuration that trusts the test process's authority.
+#[allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider; it is the one the server is built on"
+)]
+fn tls() -> Arc<rustls::ClientConfig> {
+    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            use rustls::pki_types::{CertificateDer, pem::PemObject};
+            let mut roots = rustls::RootCertStore::empty();
+            for ca in CertificateDer::pem_slice_iter(credentials::credentials().ca_pem().as_bytes())
+            {
+                roots.add(ca.expect("a certificate")).expect("a root");
+            }
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            Arc::new(
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .expect("TLS 1.3")
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            )
+        })
+        .clone()
+}
+
+/// A GET or PUT to a node over TLS, with the token its route takes.
 fn http(
     addr: SocketAddr,
     method: &str,
@@ -684,14 +716,18 @@ fn http(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> (u16, Vec<u8>) {
-    let mut stream = TcpStream::connect(addr).expect("a connection");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
+    let tcp = TcpStream::connect(addr).expect("a connection");
+    tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let name = rustls::pki_types::ServerName::try_from(credentials::CLIENT_NAME).expect("a name");
+    let connection = rustls::ClientConnection::new(tls(), name).expect("a TLS client");
+    let mut stream = rustls::StreamOwned::new(connection, tcp);
     let mut request = format!(
         "{method} {path} HTTP/1.1\r\nhost: node\r\nconnection: close\r\ncontent-length: {}\r\n",
         body.len()
     );
+    if let Some(bearer) = credentials::bearer_for(method, path) {
+        let _ = write!(request, "authorization: {bearer}\r\n");
+    }
     for (k, v) in headers {
         let _ = write!(request, "{k}: {v}\r\n");
     }
@@ -778,12 +814,16 @@ async fn put_to(router: &Router, n: u32) {
         .header("x-version", "1")
         .body(Body::from(body))
         .unwrap();
-    let response = router.clone().oneshot(request).await.expect("an answer");
+    let response = router
+        .clone()
+        .oneshot(credentials::authorized(request))
+        .await
+        .expect("an answer");
     assert_eq!(response.status(), StatusCode::OK);
 }
 
 async fn metric_of(router: &Router, name: &str) -> u64 {
-    let request = Request::get("/metrics").body(Body::empty()).unwrap();
+    let request = credentials::authorized(Request::get("/metrics").body(Body::empty()).unwrap());
     let response = router.clone().oneshot(request).await.unwrap();
     let body = response.into_body().collect().await.unwrap().to_bytes();
     sample(std::str::from_utf8(&body).unwrap(), name).unwrap_or_else(|| panic!("no metric {name}"))
@@ -817,6 +857,7 @@ async fn a_node_with_one_store_archives_its_checkpoints_and_they_restore() {
         checkpoint_every: Duration::from_millis(400),
         checkpoint_rate: 0,
     });
+    config.tokens = Some(credentials::credentials().token_source());
     let node = Node::start(config).await.expect("a node");
     let router = node.router();
 
@@ -965,7 +1006,9 @@ fn server_args(dir: &Dir, fake: &Fake) -> Vec<String> {
         "300",
     ]
     .map(str::to_owned)
-    .to_vec()
+    .into_iter()
+    .chain(credentials::credentials().flags(&dir.0.join("credentials")))
+    .collect()
 }
 
 const KEYS: [(&str, &str); 2] = [

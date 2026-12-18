@@ -25,6 +25,11 @@ use hashtally_server::{ArchiveBackend, ArchiveConfig, Config, Log, Node, Source}
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+#[path = "group/certs.rs"]
+mod certs;
+#[path = "group/credentials.rs"]
+mod credentials;
+
 fn knob(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
@@ -77,11 +82,16 @@ fn config(dir: &Path) -> Config {
     config.search_threads = 2;
     config.log = Log::off();
     config.deadline = Duration::from_secs(30);
+    config.tokens = Some(credentials::credentials().token_source());
     config
 }
 
 async fn status(router: &Router, request: Request<Body>) -> (StatusCode, Vec<u8>) {
-    let response = router.clone().oneshot(request).await.expect("an answer");
+    let response = router
+        .clone()
+        .oneshot(credentials::authorized(request))
+        .await
+        .expect("an answer");
     let status = response.status();
     let bytes = response
         .into_body()

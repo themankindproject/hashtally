@@ -413,25 +413,57 @@ impl Config {
         };
         config.source = sources.into_source()?;
         config.group = group_file.over(group_flags).finish()?;
-        if config.group.is_some() && !matches!(config.source, Source::Store { .. }) {
+        config.archive = archive_file.over(archive_flags).finish()?;
+        config.check()?;
+        Ok(Some(config))
+    }
+
+    /// The options that contradict each other or cannot work, once the file
+    /// and the flags are both in.
+    fn check(&self) -> Result<(), String> {
+        let store = matches!(self.source, Source::Store { .. });
+        if self.group.is_some() && !store {
             return Err("a group (--node-id, --peer, ...) needs --store and --wal".into());
         }
-        config.archive = archive_file.over(archive_flags).finish()?;
-        if config.archive.is_some() && !matches!(config.source, Source::Store { .. }) {
+        if self.archive.is_some() && !store {
             return Err(
                 "an archive (--archive-dir, --archive-s3-bucket) needs --store and --wal".into(),
             );
         }
-        if config.tls_cert.is_some() != config.tls_key.is_some() {
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
             return Err("--tls-cert and --tls-key go together".into());
         }
-        if config.search_threads == 0 || config.io_threads == 0 {
+        if self.search_threads == 0 || self.io_threads == 0 {
             return Err("thread counts must be at least 1".into());
         }
-        if config.max_rows == 0 || config.max_write_body == 0 {
+        if self.max_rows == 0 || self.max_write_body == 0 {
             return Err("--max-rows and --max-write-body must be at least 1".into());
         }
-        Ok(Some(config))
+        Ok(())
+    }
+
+    /// Take the client port's certificate, key and tokens files, and how
+    /// often they are looked at, where the configuration file names them.
+    fn apply_credentials(
+        &mut self,
+        tls_cert: Option<PathBuf>,
+        tls_key: Option<PathBuf>,
+        tokens: Option<PathBuf>,
+        poll_ms: Option<u64>,
+    ) {
+        if tls_cert.is_some() {
+            self.tls_cert = tls_cert;
+        }
+        if tls_key.is_some() {
+            self.tls_key = tls_key;
+        }
+        if let Some(path) = tokens {
+            self.tokens = Some(TokenSource::File(path));
+        }
+        set(
+            &mut self.credentials_poll,
+            poll_ms.map(Duration::from_millis),
+        );
     }
 
     /// Set what the configuration file `text` names, and return the source
@@ -476,18 +508,11 @@ impl Config {
             &mut self.slow_search,
             file.slow_search_ms.map(Duration::from_millis),
         );
-        if file.tls_cert.is_some() {
-            self.tls_cert = file.tls_cert;
-        }
-        if file.tls_key.is_some() {
-            self.tls_key = file.tls_key;
-        }
-        if let Some(path) = file.tokens {
-            self.tokens = Some(TokenSource::File(path));
-        }
-        set(
-            &mut self.credentials_poll,
-            file.credentials_poll_ms.map(Duration::from_millis),
+        self.apply_credentials(
+            file.tls_cert,
+            file.tls_key,
+            file.tokens,
+            file.credentials_poll_ms,
         );
         let mut errors = Vec::new();
         match Presets::from_settings(&file.presets) {
