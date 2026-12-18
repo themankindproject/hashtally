@@ -14,8 +14,9 @@
 //! The checker is held to account as well: the second test makes each kind
 //! of drift in a copy of the document and expects it to be caught.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -23,10 +24,13 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request};
 use hashtally::{CatalogStore, Key, SearchOptions};
-use hashtally_server::{Config, Log, Node, Source, routes};
+use hashtally_server::{Config, GroupConfig, Log, Node, Source, routes};
 use http_body_util::BodyExt;
 use serde_json::{Number, Value, json};
 use tower::ServiceExt;
+
+#[path = "group/certs.rs"]
+mod certs;
 
 /// The committed document.
 const DOCUMENT: &str = include_str!("../openapi.json");
@@ -45,7 +49,7 @@ const REMOVED_AT: u64 = VERSION + 600;
 /// to a route whose entry in the document does not list it, the answer must
 /// be as without it: a header that changes the answer is one the document
 /// has to list.
-const HEADERS_READ: [&str; 2] = ["x-deadline-ms", "x-version"];
+const HEADERS_READ: [&str; 3] = ["x-deadline-ms", "x-min-lsn", "x-version"];
 
 /// Query parameters a search might plausibly take that the document need
 /// not list, besides the options of the library: each must be refused where
@@ -64,9 +68,21 @@ const FRAMING: [&str; 2] = ["content-length", "date"];
 
 /// What no request can make the server answer: a search that panics, a
 /// count of rows that fails, a write the log or the store fails, and one
-/// that waits past its deadline. Each answers with the shared `Error`
-/// body, which the lint below demands of every error.
-const NOT_PROVOKED: [(&str, &str, u16); 8] = [
+/// that waits past its deadline; on the membership routes the answer of a
+/// node that is not the leader (the group here is one node, which is), a
+/// change that a quorum does not answer, and one that fails inside the node.
+/// Each answers with the shared `Error` body, which the lint below demands of
+/// every error, and the document's example of the answer is held to it.
+const NOT_PROVOKED: [(&str, &str, u16); 17] = [
+    ("put", "/v1/admin/members/{id}", 421),
+    ("put", "/v1/admin/members/{id}", 500),
+    ("put", "/v1/admin/members/{id}", 504),
+    ("delete", "/v1/admin/members/{id}", 421),
+    ("delete", "/v1/admin/members/{id}", 500),
+    ("delete", "/v1/admin/members/{id}", 504),
+    ("post", "/v1/admin/members/{id}/promote", 421),
+    ("post", "/v1/admin/members/{id}/promote", 500),
+    ("post", "/v1/admin/members/{id}/promote", 504),
     ("post", "/v1/search", 500),
     ("get", "/v1/refs/{key}", 500),
     ("put", "/v1/refs/{key}", 500),
@@ -212,11 +228,25 @@ enum Which {
     /// The 30 references in a store the node writes, with a write body
     /// limit of 4,000 bytes and a row limit of 400.
     Writer,
+    /// The only voter of a group of its own, node 1, with an empty store.
+    Group,
+}
+
+/// The id of the node of `Which::Group`.
+const GROUP_NODE: u64 = 1;
+
+/// A free port on loopback.
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .expect("a port")
+        .local_addr()
+        .expect("an address")
+        .port()
 }
 
 struct Rig {
     _scratch: TempDir,
-    nodes: [Node; 4],
+    nodes: [Node; 5],
 }
 
 impl Rig {
@@ -260,10 +290,47 @@ impl Rig {
         writer.max_write_body = 4_000;
         writer.max_rows = 400;
         let writer = Node::start(writer).await.expect("a node");
-        Self {
+
+        // A group of one voter, bootstrapped: the membership routes answer
+        // for what they are, and the node leads.
+        let files = certs::Authority::new("hashtally openapi authority").write(
+            &scratch.0.join("certs"),
+            "node",
+            &["hashtally-peer"],
+        );
+        let peer = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let (store, wal) = (scratch.0.join("group-store"), scratch.0.join("group-wal"));
+        let mut grouped = config(&store);
+        grouped.source = Source::Store { path: store, wal };
+        let mut group = GroupConfig::new(
+            GROUP_NODE,
+            peer,
+            BTreeMap::from([(GROUP_NODE, peer.to_string())]),
+            files.ca,
+            files.cert,
+            files.key,
+        );
+        group.bootstrap = true;
+        group.heartbeat = Duration::from_millis(50);
+        group.election_min = Duration::from_millis(200);
+        group.election_max = Duration::from_millis(400);
+        grouped.group = Some(group);
+        let grouped = Node::start(grouped).await.expect("a node");
+        let rig = Self {
             _scratch: scratch,
-            nodes: [normal, tight, keyless, writer],
+            nodes: [normal, tight, keyless, writer, grouped],
+        };
+        // It is the leader, and its membership settled, before a request is
+        // sent: a leader elected a moment ago refuses changes.
+        for _ in 0..600 {
+            let seen = rig.send(&members()).await;
+            let body: Value = serde_json::from_slice(&seen.body).unwrap_or(Value::Null);
+            if seen.status == 200 && body["settled"] == true && body["leader"] == GROUP_NODE {
+                return rig;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        panic!("the group's node did not become its leader");
     }
 
     async fn stop(self) {
@@ -464,6 +531,159 @@ fn batch() -> Call {
         .body(body)
 }
 
+/// The membership of the group.
+fn members() -> Call {
+    Call::new("GET", "/v1/admin/members").on(Which::Group)
+}
+
+/// The group's node is the only voter, node 1; node 7 is another that is
+/// added to it at an address nothing listens at, so that it stays a learner
+/// that never catches up.
+const MEMBER: &str = "7";
+
+/// Where node 7 is, and the body that says so.
+const MEMBER_BODY: &[u8] = br#"{"addr":"127.0.0.1:9"}"#;
+
+/// Add node 7 as a learner (or leave it as it is).
+fn put_member() -> Call {
+    Call::new("PUT", "/v1/admin/members/{id}")
+        .on(Which::Group)
+        .with(Place::Path, "id", MEMBER)
+        .with(Place::Header, "content-type", "application/json")
+        .body(MEMBER_BODY.to_vec())
+}
+
+/// Promote node 1, which votes: nothing changes, however often it is sent.
+fn promote_member() -> Call {
+    Call::new("POST", "/v1/admin/members/{id}/promote")
+        .on(Which::Group)
+        .with(Place::Path, "id", "1")
+}
+
+/// Remove node 7, which is a member or is not: either way it is not one after.
+fn remove_member() -> Call {
+    Call::new("DELETE", "/v1/admin/members/{id}")
+        .on(Which::Group)
+        .with(Place::Path, "id", MEMBER)
+}
+
+/// The membership routes, on the node of a group and on one that has none.
+/// Each scenario leaves the group as the next one expects it: node 1 the only
+/// voter, node 7 a learner at an address nothing listens at.
+#[allow(
+    clippy::too_many_lines,
+    reason = "a table of requests, one to a way a route answers"
+)]
+fn member_scenarios() -> Vec<Scenario> {
+    let promote = |id: &str| promote_member().with(Place::Path, "id", id);
+    let remove = |id: &str| remove_member().with(Place::Path, "id", id);
+    let put_at =
+        |id: &str, body: &[u8]| put_member().with(Place::Path, "id", id).body(body.to_vec());
+    vec![
+        scenario(
+            members(),
+            200,
+            vec![
+                ("/node", json!(1)),
+                ("/leader", json!(1)),
+                ("/settled", json!(true)),
+                ("/members/0/id", json!(1)),
+                ("/members/0/role", json!("voter")),
+                ("/members/0/lag", json!(0)),
+            ],
+        ),
+        scenario(members().draining(), 503, vec![]),
+        scenario(
+            Call::new("GET", "/v1/admin/members"),
+            409,
+            vec![("/reason", json!("no_group"))],
+        ),
+        // Added as a learner (the first time; after it, it is there).
+        scenario(
+            put_member(),
+            200,
+            vec![
+                ("/members/1/id", json!(7)),
+                ("/members/1/role", json!("learner")),
+                ("/members/1/addr", json!("127.0.0.1:9")),
+            ],
+        ),
+        scenario(put_member(), 200, vec![("/changed", json!(false))]),
+        scenario(
+            put_at("8", MEMBER_BODY),
+            409,
+            vec![("/reason", json!("address_taken"))],
+        ),
+        scenario(
+            put_member().on(Which::Normal),
+            409,
+            vec![("/reason", json!("no_group"))],
+        ),
+        scenario(put_member().with(Place::Path, "id", "nope"), 400, vec![]),
+        scenario(put_member().with(Place::Path, "id", "-1"), 400, vec![]),
+        scenario(put_at(MEMBER, b"nope"), 400, vec![]),
+        scenario(put_at(MEMBER, b""), 400, vec![]),
+        scenario(put_at(MEMBER, b"{}"), 400, vec![]),
+        scenario(put_at(MEMBER, br#"{"addr":"nowhere"}"#), 400, vec![]),
+        scenario(put_at(MEMBER, br#"{"addr":"a b:7"}"#), 400, vec![]),
+        scenario(put_at(MEMBER, br#"{"addr":"host:0"}"#), 400, vec![]),
+        scenario(put_at(MEMBER, br#"{"addr":"host:70000"}"#), 400, vec![]),
+        scenario(
+            put_at(MEMBER, br#"{"addr":"127.0.0.1:9","role":"voter"}"#),
+            400,
+            vec![],
+        ),
+        scenario(put_member().body(vec![b' '; 4_097]), 413, vec![]),
+        scenario(put_member().draining(), 503, vec![]),
+        // Promoted: a voter already is left as it is; a learner that is not
+        // there is not promoted; a node that is none is not found.
+        scenario(promote("1"), 200, vec![("/changed", json!(false))]),
+        scenario(
+            promote(MEMBER),
+            409,
+            vec![
+                ("/reason", json!("not_caught_up")),
+                ("/max_lag", json!(1_000)),
+            ],
+        ),
+        scenario(
+            promote(MEMBER).with(Place::Query, "max_lag", "5"),
+            409,
+            vec![("/max_lag", json!(5))],
+        ),
+        scenario(promote("8"), 404, vec![("/reason", json!("not_a_member"))]),
+        scenario(promote("nope"), 400, vec![]),
+        scenario(promote("1").with(Place::Query, "max_lag", "x"), 400, vec![]),
+        scenario(promote("1").with(Place::Query, "nope", "1"), 400, vec![]),
+        scenario(
+            promote("1").on(Which::Normal),
+            409,
+            vec![("/reason", json!("no_group"))],
+        ),
+        scenario(promote_member().draining(), 503, vec![]),
+        // Removed: a node that is none is removed already; the last voter
+        // stays.
+        scenario(remove("8"), 200, vec![("/changed", json!(false))]),
+        scenario(remove("1"), 409, vec![("/reason", json!("last_voter"))]),
+        scenario(remove("nope"), 400, vec![]),
+        scenario(
+            remove("1").on(Which::Normal),
+            409,
+            vec![("/reason", json!("no_group"))],
+        ),
+        scenario(remove_member().draining(), 503, vec![]),
+        // The group's own status says what it is.
+        scenario(
+            Call::new("GET", "/status").on(Which::Group),
+            200,
+            vec![
+                ("/group/state", json!("leader")),
+                ("/group/changing", json!(false)),
+            ],
+        ),
+    ]
+}
+
 /// A request and the status and body fields it must answer with.
 struct Scenario {
     call: Call,
@@ -478,6 +698,42 @@ fn scenario(call: Call, status: u16, fields: Vec<(&'static str, Value)>) -> Scen
         status,
         fields,
     }
+}
+
+/// Searches that name a log position (`x-min-lsn`).
+fn min_lsn_scenarios() -> Vec<Scenario> {
+    vec![
+        scenario(
+            search().with(Place::Header, "x-min-lsn", "soon"),
+            400,
+            vec![],
+        ),
+        scenario(search().with(Place::Header, "x-min-lsn", "-1"), 400, vec![]),
+        // A node without a log has no position to reach but 0.
+        scenario(search().with(Place::Header, "x-min-lsn", "1"), 400, vec![]),
+        scenario(
+            search().with(Place::Header, "x-min-lsn", "0"),
+            200,
+            vec![("/candidates/0/key", json!(LIVE_KEY))],
+        ),
+        // A node whose log is at its start has applied 0 and not a position
+        // past it: the search waits for its deadline.
+        scenario(
+            search()
+                .on(Which::Writer)
+                .with(Place::Header, "x-min-lsn", "0"),
+            200,
+            vec![("/candidates/0/key", json!(LIVE_KEY))],
+        ),
+        scenario(
+            search()
+                .on(Which::Writer)
+                .with(Place::Header, "x-min-lsn", "1000000")
+                .with(Place::Header, "x-deadline-ms", "60"),
+            504,
+            vec![],
+        ),
+    ]
 }
 
 /// One request for every way each operation answers.
@@ -560,7 +816,9 @@ fn scenarios() -> Vec<Scenario> {
         scenario(get("/metrics"), 200, vec![]),
     ]
     .into_iter()
+    .chain(min_lsn_scenarios())
     .chain(write_scenarios())
+    .chain(member_scenarios())
     .collect()
 }
 
@@ -613,6 +871,10 @@ fn base(method: &str, template: &str) -> (Call, u16) {
         ("put", "/v1/refs/{key}") => (put(), 200),
         ("delete", "/v1/refs/{key}") => (remove_ref(), 200),
         ("post", "/v1/refs:batch") => (batch(), 200),
+        ("get", "/v1/admin/members") => (members(), 200),
+        ("put", "/v1/admin/members/{id}") => (put_member(), 200),
+        ("delete", "/v1/admin/members/{id}") => (remove_member(), 200),
+        ("post", "/v1/admin/members/{id}/promote") => (promote_member(), 200),
         _ => (Call::new(method, template), 200),
     }
 }
@@ -1447,6 +1709,9 @@ impl Check<'_> {
         let Ok(body) = resolve(self.doc, &operation["requestBody"]) else {
             return self.fail(format!("{who}: the request body does not resolve"));
         };
+        if body["content"]["application/json"].is_object() {
+            return self.probe_json_body(rig, who, call, body).await;
+        }
         let media = &body["content"]["application/octet-stream"];
         if !media["schema"]["x-head-bytes"].is_null() {
             return self
@@ -1484,6 +1749,71 @@ impl Check<'_> {
                     "{who}: a body of {len} bytes is not whole rows of {row} bytes, and answers {}",
                     seen.status
                 ));
+            }
+        }
+    }
+
+    /// A JSON body: the document's example is taken, and so is the example
+    /// with only the members the schema requires; the example with a member
+    /// the schema does not list, with any required member missing, a body
+    /// that is not JSON, one that is not an object and, where the body is
+    /// required, an empty one are refused.
+    async fn probe_json_body(&mut self, rig: &Rig, who: &str, call: &Call, body: &Value) {
+        let media = &body["content"]["application/json"];
+        let schema = match resolve(self.doc, &media["schema"]) {
+            Ok(schema) => schema.clone(),
+            Err(e) => return self.fail(format!("{who}: {e}")),
+        };
+        let Some(example) = media["example"].as_object() else {
+            return self.fail(format!("{who}: a JSON request body has an example object"));
+        };
+        let json = |members: &serde_json::Map<String, Value>| {
+            serde_json::to_vec(members).expect("an object is JSON")
+        };
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let mut taken = vec![(json(example), "the example".to_owned())];
+        let mut only = example.clone();
+        only.retain(|name, _| required.contains(&name.as_str()));
+        taken.push((
+            json(&only),
+            "the example with only its required members".to_owned(),
+        ));
+        for (bytes, what) in taken {
+            let seen = self.send(rig, &call.clone().body(bytes)).await;
+            if seen.status == 400 {
+                self.fail(format!("{who}: {what} is refused"));
+            }
+        }
+        let mut refused = vec![
+            (b"nope".to_vec(), "a body that is not JSON".to_owned()),
+            (b"[]".to_vec(), "an array".to_owned()),
+        ];
+        if body["required"].as_bool().unwrap_or(false) {
+            refused.push((Vec::new(), "an empty body".to_owned()));
+        }
+        if schema["additionalProperties"] == Value::Bool(false) {
+            let mut more = example.clone();
+            more.insert("unlisted".to_owned(), json!(1));
+            refused.push((
+                json(&more),
+                "a member the document does not list".to_owned(),
+            ));
+        }
+        for name in required {
+            let mut less = example.clone();
+            less.remove(name);
+            refused.push((json(&less), format!("the example without {name}")));
+        }
+        for (bytes, what) in refused {
+            let seen = self.send(rig, &call.clone().body(bytes)).await;
+            if seen.status != 400 {
+                let answer = seen.status;
+                self.fail(format!("{who}: {what} answers {answer}, not 400"));
             }
         }
     }
@@ -1906,6 +2236,52 @@ fn drifts() -> Vec<Drift> {
                     .unwrap()
                     .remove("application/x-ndjson");
                 content["application/json"] = media.unwrap();
+            },
+        ),
+        drift(
+            "a reason the server gives that the document does not",
+            "is not one of",
+            |d| {
+                let reasons = at(d, "/components/schemas/Error/properties/reason/enum");
+                reasons
+                    .as_array_mut()
+                    .expect("a list")
+                    .retain(|reason| reason != "last_voter");
+            },
+        ),
+        drift(
+            "a status the membership route never answers",
+            "the document lists 404",
+            |d| {
+                let put = at(d, "/paths/~1v1~1admin~1members~1{id}/put/responses");
+                put["404"] = json!({"$ref": "#/components/responses/NotLeader"});
+            },
+        ),
+        drift(
+            "a member of the address body that is optional and is not",
+            "the example with only its required members is refused",
+            |d| {
+                *at(d, "/components/schemas/MemberAddress/required") = json!([]);
+            },
+        ),
+        drift(
+            "a body the server takes that the document requires a member of",
+            "the example without",
+            |d| {
+                let schema = at(d, "/components/schemas/MemberAddress");
+                schema["properties"]["more"] = json!({"type": "string"});
+                schema["required"] = json!(["addr", "more"]);
+            },
+        ),
+        drift(
+            "an id that is not a whole number taken",
+            "is out of its range",
+            |d| {
+                let id = at(
+                    d,
+                    "/paths/~1v1~1admin~1members~1{id}/delete/parameters/0/schema",
+                );
+                *id = json!({"type": "integer", "maximum": 5});
             },
         ),
         drift("a body that is not the one served", "is not \"OK\"", |d| {

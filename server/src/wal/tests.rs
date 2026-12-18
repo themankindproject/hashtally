@@ -599,18 +599,10 @@ fn a_purge_drops_records_keeps_the_purged_id_and_leaves_a_first_index() {
         recover::list(dir.path()).unwrap().len() < files_before.len(),
         "files wholly purged are removed"
     );
-    // A purge below the purge point does nothing; one past the end is refused.
+    // A purge below the purge point does nothing.
     wal.purge(id_of(&wal, 12)).unwrap();
     wal.purge(LogId { index: 5, ..cut }).unwrap();
     assert_eq!(wal.purged().unwrap().index, 12);
-    assert!(matches!(
-        wal.purge(LogId {
-            term: 9,
-            node: 9,
-            index: 21
-        }),
-        Err(Error::Invalid(_))
-    ));
 
     drop(wal);
     let wal = open_small(dir.path(), 300);
@@ -653,6 +645,84 @@ fn purging_every_record_leaves_an_empty_log_that_takes_the_next_index() {
     let wal = open(dir.path());
     assert_eq!(wal.purged(), Some(last));
     assert_holds(&wal, 5, &next);
+}
+
+#[test]
+fn a_purge_past_the_last_record_empties_the_log_and_moves_its_end() {
+    let dir = TempDir::new("purge-past");
+    let wal = open_small(dir.path(), 300);
+    let specs: Vec<Spec> = (0..8).map(|i| Spec::new(i, 40)).collect();
+    wal.append(&records(&specs)).unwrap().wait().unwrap();
+    let ahead = LogId {
+        term: 9,
+        node: 4,
+        index: 20,
+    };
+    wal.purge(ahead).unwrap();
+    assert_eq!(wal.purged(), Some(ahead));
+    assert_eq!(wal.first_index(), None);
+    assert_eq!(wal.last_id(), None);
+    assert_eq!(wal.next_index(), 21);
+    assert_empty(recover::list(dir.path()).unwrap());
+    assert_empty(all(&wal));
+    // The gauges follow: the log ends at the purge point, which is durable.
+    let extent = wal.extent();
+    assert_eq!(
+        (
+            extent.first(),
+            extent.last(),
+            extent.durable(),
+            extent.bytes()
+        ),
+        (21, 20, 20, 0)
+    );
+    // The next record is the one after the purge point, and nothing else.
+    assert!(matches!(
+        wal.append_at(9, &[Spec::new(0, 1).record()]),
+        Err(Error::Gap {
+            expected: 21,
+            got: 9
+        })
+    ));
+    let next = [Spec::new(8, 9), Spec::new(9, 9)];
+    assert_eq!(
+        wal.append_at(21, &records(&next)).unwrap().wait().unwrap(),
+        21..23
+    );
+    drop(wal);
+    let wal = open_small(dir.path(), 300);
+    assert_eq!(wal.purged(), Some(ahead));
+    assert_holds(&wal, 21, &next);
+
+    // On a log that holds nothing at all, too.
+    let dir = TempDir::new("purge-past-empty");
+    let wal = open(dir.path());
+    wal.purge(ahead).unwrap();
+    assert_eq!(wal.purged(), Some(ahead));
+    assert_eq!(wal.next_index(), 21);
+    drop(wal);
+    assert_eq!(open(dir.path()).purged(), Some(ahead));
+}
+
+#[test]
+fn a_crash_after_a_purge_record_past_the_end_is_finished_on_open() {
+    let dir = TempDir::new("purge-past-crash");
+    let wal = open_small(dir.path(), 300);
+    let specs: Vec<Spec> = (0..8).map(|i| Spec::new(i, 40)).collect();
+    wal.append(&records(&specs)).unwrap().wait().unwrap();
+    drop(wal);
+    // The purge record written, no file unlinked.
+    let ahead = LogId {
+        term: 9,
+        node: 4,
+        index: 20,
+    };
+    purged::write(dir.path(), ahead).unwrap();
+    let wal = open_small(dir.path(), 300);
+    assert_eq!(wal.purged(), Some(ahead));
+    assert_eq!(wal.first_index(), None);
+    assert_eq!(wal.next_index(), 21);
+    assert_empty(recover::list(dir.path()).unwrap());
 }
 
 #[test]
@@ -1105,6 +1175,181 @@ fn appends_that_arrive_during_a_sync_share_the_next_one() {
         [1, 8]
     );
     assert_eq!(reports[1].bytes, 8 * (HEAD_LEN as u64 + 100));
+}
+
+/// The name of the thread a call was made on, sent with what it was told.
+type Told = (Option<String>, Result<(), Error>);
+
+fn told_to(sender: mpsc::Sender<Told>) -> impl FnOnce(Result<(), Error>) + Send + 'static {
+    move |result| {
+        let name = thread::current().name().map(str::to_owned);
+        sender.send((name, result)).unwrap();
+    }
+}
+
+#[test]
+fn a_callback_is_made_on_the_sync_thread_only_after_a_sync_covers_the_records() {
+    let dir = TempDir::new("then");
+    let gate = Gate::new(false);
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let wal = Wal::open(dir.path(), gate.options(&reports)).unwrap();
+    let _open_on_drop = gate.guard();
+    let spec = Spec::new(0, 5_000);
+    let (told, answer) = mpsc::channel();
+    // The indexes come at once, the record is written, the call waits.
+    let indexes = wal
+        .append_at_then(1, &[spec.record()], told_to(told))
+        .unwrap();
+    assert_eq!(indexes, 1..2);
+    wait_until("the sync to start", || gate.syncs.load(SeqCst) == 1);
+    assert_eq!((wal.extent().last(), wal.extent().durable()), (1, 0));
+    assert_holds(&wal, 1, std::slice::from_ref(&spec));
+    assert!(
+        answer.recv_timeout(Duration::from_millis(150)).is_err(),
+        "called before its sync"
+    );
+    gate.release();
+    let (thread, result) = answer.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(result.is_ok());
+    assert_eq!(thread.as_deref(), Some("wal-flusher"));
+    assert_eq!(wal.extent().durable(), 1);
+    assert!(gate.synced_len.load(SeqCst) >= HEADER_LEN + (HEAD_LEN + 5_000) as u64);
+    // Once, and a later append is called back for itself.
+    let (told, answer) = mpsc::channel();
+    wal.append_at_then(2, &[Spec::new(1, 7).record()], told_to(told))
+        .unwrap();
+    assert!(
+        answer
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .1
+            .is_ok()
+    );
+    assert!(answer.recv_timeout(Duration::from_millis(100)).is_err());
+}
+
+#[test]
+fn a_callback_shares_the_sync_with_the_waiters_that_arrive_with_it() {
+    let dir = TempDir::new("then-group");
+    let gate = Gate::new(false);
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let wal = Wal::open(dir.path(), gate.options(&reports)).unwrap();
+    let _open_on_drop = gate.guard();
+    let first = {
+        let wal = wal.clone();
+        thread::spawn(move || wal.append(&[Spec::new(0, 100).record()]).unwrap().wait())
+    };
+    wait_until("the first sync to start", || gate.syncs.load(SeqCst) == 1);
+    let (told, answer) = mpsc::channel();
+    wal.append_at_then(2, &[Spec::new(1, 100).record()], told_to(told))
+        .unwrap();
+    let waiter = {
+        let wal = wal.clone();
+        thread::spawn(move || wal.append(&[Spec::new(2, 100).record()]).unwrap().wait())
+    };
+    wait_until("both to be written", || wal.last_index() == Some(3));
+    gate.release();
+    assert_eq!(first.join().unwrap().unwrap(), 1..2);
+    assert_eq!(waiter.join().unwrap().unwrap(), 3..4);
+    assert!(
+        answer
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .1
+            .is_ok()
+    );
+    // Two syncs: the first alone, one for the callback's and the waiter's.
+    assert_eq!(gate.syncs.load(SeqCst), 2);
+    assert_eq!(
+        reports
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.batches)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+}
+
+#[test]
+fn a_long_call_with_a_callback_is_called_back_once_after_its_last_batch() {
+    let dir = TempDir::new("then-long");
+    let options = Options {
+        max_batch_bytes: 100,
+        ..Options::default()
+    };
+    let wal = Wal::open(dir.path(), options).unwrap();
+    let specs: Vec<Spec> = (0..10).map(|i| Spec::new(i, 30)).collect();
+    let (told, answer) = mpsc::channel();
+    let indexes = wal
+        .append_at_then(5, &records(&specs), told_to(told))
+        .unwrap();
+    assert_eq!(indexes, 5..15);
+    assert!(
+        answer
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .1
+            .is_ok()
+    );
+    // Everything is durable by then.
+    assert_eq!(wal.extent().durable(), 14);
+    assert!(answer.recv_timeout(Duration::from_millis(100)).is_err());
+    assert_holds(&wal, 5, &specs);
+}
+
+#[test]
+fn a_callback_is_told_of_a_failed_sync_and_never_of_a_refused_append() {
+    let dir = TempDir::new("then-failed");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let options = {
+        let calls = calls.clone();
+        Options {
+            sync_hook: Some(Arc::new(move |handle| {
+                if calls.fetch_add(1, SeqCst) == 0 {
+                    return Err(io::Error::other("the disk went away"));
+                }
+                handle.file.sync_data()
+            })),
+            ..Options::default()
+        }
+    };
+    let wal = Wal::open(dir.path(), options).unwrap();
+    let (told, answer) = mpsc::channel();
+    wal.append_at_then(1, &[Spec::new(0, 30).record()], told_to(told))
+        .unwrap();
+    let (_, result) = answer.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(result, Err(Error::Failed { .. })), "{result:?}");
+    // The log has stopped: an append is refused, and its callback is dropped
+    // without being called.
+    let (told, answer) = mpsc::channel();
+    let refused = wal.append_at_then(2, &[Spec::new(1, 30).record()], told_to(told));
+    assert!(matches!(refused, Err(Error::Failed { .. })));
+    assert!(answer.recv_timeout(Duration::from_millis(100)).is_err());
+
+    // A gap is refused the same way.
+    let dir = TempDir::new("then-gap");
+    let wal = open(dir.path());
+    wal.append(&[Spec::new(0, 30).record()])
+        .unwrap()
+        .wait()
+        .unwrap();
+    let (told, answer) = mpsc::channel();
+    let refused = wal.append_at_then(5, &[Spec::new(1, 30).record()], told_to(told));
+    assert!(matches!(refused, Err(Error::Gap { .. })));
+    assert!(answer.recv_timeout(Duration::from_millis(100)).is_err());
+}
+
+#[test]
+fn an_empty_call_with_a_callback_is_called_back_at_once() {
+    let dir = TempDir::new("then-empty");
+    let wal = open(dir.path());
+    let (told, answer) = mpsc::channel();
+    assert_eq!(wal.append_at_then(7, &[], told_to(told)).unwrap(), 7..7);
+    // On the calling thread, not the sync thread's.
+    let (thread, result) = answer.try_recv().unwrap();
+    assert!(result.is_ok());
+    assert_ne!(thread.as_deref(), Some("wal-flusher"));
 }
 
 #[test]

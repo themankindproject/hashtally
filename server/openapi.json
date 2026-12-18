@@ -4,7 +4,7 @@
     "title": "hashtally search node",
     "version": "0.1.0",
     "summary": "Search a hashtally catalog by the rows of a clip, and write it by key.",
-    "description": "A node serves one catalog and answers searches: the body is the `(hash, time)` rows of a clip, the answer the references it matches, named by key. A node started with `--store` also takes writes: references added, replaced and removed by key and version, each durable in its log before it is answered.\n\nThis document describes what a node serves today: searches, writes, key lookups, the reference digests, health and metrics. It is written by hand and held to the server by `tests/openapi.rs`, which sends every route a request for every status code, parameter and header it lists and compares what comes back with what is written here. A path, method, parameter, header, status code or body that the server and this file disagree about fails that test, and so CI. `info.version` is the version of the server it was checked against.\n\nEverything is under `/v1`, and changes inside it are additive: a new path, a new optional parameter or a new field in an answer. A breaking change gets `/v2`, served beside `/v1` for one release. Paths the service will add (administration) are listed here when a node serves them.\n\nEvery error, from any path, has the body `{\"error\": \"...\"}`. A path that is not listed answers 404 and a listed path with a method it does not take answers 405, both with that body. Tokens, and with them 401 and 403, come in a later release.\n\nOn a 503 or a connection error, retry, here or on another node: a read changes nothing, and a write carries its version, so any retry is safe. Do not retry the 504 of a search: it was too slow for its deadline. The 504 of a write may be retried.",
+    "description": "A node serves one catalog and answers searches: the body is the `(hash, time)` rows of a clip, the answer the references it matches, named by key. A node started with `--store` also takes writes: references added, replaced and removed by key and version, each durable in its log before it is answered.\n\nThis document describes what a node serves today: searches, writes, key lookups, the reference digests, the membership of a replicated group, health and metrics. It is written by hand and held to the server by `tests/openapi.rs`, which sends every route a request for every status code, parameter and header it lists and compares what comes back with what is written here. A path, method, parameter, header, status code or body that the server and this file disagree about fails that test, and so CI. `info.version` is the version of the server it was checked against.\n\nEverything is under `/v1`, and changes inside it are additive: a new path, a new optional parameter or a new field in an answer. A breaking change gets `/v2`, served beside `/v1` for one release. Paths the service will add (administration) are listed here when a node serves them.\n\nEvery error, from any path, has the body `{\"error\": \"...\"}`; the membership routes add a `reason` to it that a program can tell apart. A path that is not listed answers 404 and a listed path with a method it does not take answers 405, both with that body. Tokens, and with them 401 and 403, come in a later release.\n\nOn a 503 or a connection error, retry, here or on another node: a read changes nothing, and a write carries its version, so any retry is safe. Do not retry the 504 of a search: it was too slow for its deadline. The 504 of a write may be retried.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -118,6 +118,16 @@
               "$ref": "#/components/schemas/U64"
             },
             "example": 500
+          },
+          {
+            "name": "x-min-lsn",
+            "in": "header",
+            "required": false,
+            "description": "Read your writes: the search waits, up to its deadline, until the node has applied this log position (the `lsn` a write answered) and then searches the catalog as it stands, which holds that write and every one before it. A node that has applied it answers at once, and a search without the header never waits. A node that is behind answers 504 when the deadline passes first. 0 is always applied. A node that has no log (it serves a directory or a snapshot, and its answers have `lsn` null) answers 400 for any other position.",
+            "schema": {
+              "$ref": "#/components/schemas/LogPosition"
+            },
+            "example": 0
           }
         ],
         "requestBody": {
@@ -165,7 +175,7 @@
             }
           },
           "400": {
-            "description": "The body is not whole rows, a parameter is unknown, does not parse or is out of its range, the preset is not defined, or `x-deadline-ms` is not a count of milliseconds.",
+            "description": "The body is not whole rows, a parameter is unknown, does not parse or is out of its range, the preset is not defined, `x-deadline-ms` is not a count of milliseconds or `x-min-lsn` is not a log position, or `x-min-lsn` names a position and the node has no log to reach it in.",
             "content": {
               "application/json": {
                 "schema": {
@@ -201,7 +211,7 @@
             "$ref": "#/components/responses/Unavailable"
           },
           "504": {
-            "description": "The deadline passed before the search was answered.",
+            "description": "The deadline passed before the search was answered, or before the node had applied the position `x-min-lsn` names. The second is the node being behind, not slow: the same search sent when it has caught up answers (here or on the node the write went to).",
             "content": {
               "application/json": {
                 "schema": {
@@ -565,6 +575,276 @@
         }
       }
     },
+    "/v1/admin/members": {
+      "get": {
+        "operationId": "getMembers",
+        "summary": "The membership of the group",
+        "description": "Who is in the group, as this node knows it: every member's id and peer address, whether it votes, and on the leader how far each is behind the log. Any node answers; only the leader knows the lag. `settled` says whether the next change may be made.\n\nAn admin route: the token roles come with their own change, and until then it is open to whoever reaches the client port, as `/v1/admin/digests` is.",
+        "responses": {
+          "200": {
+            "description": "The membership.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Members"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The node is not a member of a group (`reason`: `no_group`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/admin/members/{id}": {
+      "put": {
+        "operationId": "putMember",
+        "summary": "Add a node to the group as a learner, or change its address",
+        "description": "Makes the node a member at the address in the body: a learner if it is none, which the leader then sends its log to (a node started from a checkpoint copy, with `hashtally-server seed`, takes up from the log after it); at that address if it is a member already, voter or learner. A member that is at that address already is left as it is (`changed` false). A learner receives the log and does not vote: promote it with `POST /v1/admin/members/{id}/promote` once it has caught up.\n\nThe answer is given once the change is committed. An admin route: the token roles come with their own change, and until then it is open to whoever reaches the client port, as `/v1/admin/digests` is. Only the group's leader makes changes, and one at a time.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The node's id: the whole number it was started with (`--node-id`), 0 or more.",
+            "schema": {
+              "type": "integer"
+            },
+            "example": 7
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "The address of the node's peer port.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemberAddress"
+              },
+              "example": {
+                "addr": "10.0.0.4:7000"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The node is a member at that address, and the membership after the change.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MembersChanged"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The id is not a whole number, or the body is not `{\"addr\": \"host:port\"}` with nothing else.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not made: the node is not a member of a group (`no_group`), a change is under way (`change_in_progress`), the membership is a joint one (`joint`), or the address is another member's (`address_taken`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The body is over 4096 bytes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "421": {
+            "$ref": "#/components/responses/NotLeader"
+          },
+          "500": {
+            "$ref": "#/components/responses/ChangeFailed"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/NotCommitted"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteMember",
+        "summary": "Take a node out of the group",
+        "description": "Removes the node from the membership, voter or learner. A node that is not a member is left as it is (`changed` false). The last voter is not removed. The leader itself may be: it leads until the change is committed, and the others elect another leader.\n\nA removed node is told nothing and stops being sent the log; stop it. A voter is removed without asking whether the voters that remain are up: promote its replacement first, and remove it once the replacement is a voter. An admin route: the token roles come with their own change, and until then it is open to whoever reaches the client port, as `/v1/admin/digests` is. Only the group's leader makes changes, and one at a time.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The node's id: the whole number it was started with (`--node-id`), 0 or more.",
+            "schema": {
+              "type": "integer"
+            },
+            "example": 7
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The node is not a member, and the membership after the change.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MembersChanged"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The id is not a whole number.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not made: the node is not a member of a group (`no_group`), a change is under way (`change_in_progress`), the membership is a joint one (`joint`), or the node is the last voter (`last_voter`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "421": {
+            "$ref": "#/components/responses/NotLeader"
+          },
+          "500": {
+            "$ref": "#/components/responses/ChangeFailed"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/NotCommitted"
+          }
+        }
+      }
+    },
+    "/v1/admin/members/{id}/promote": {
+      "post": {
+        "operationId": "promoteMember",
+        "summary": "Make a learner a voter",
+        "description": "Makes the learner a voter once it is within `max_lag` entries of the leader's last log position. A learner the leader has heard nothing from is not within it. A member that votes already is left as it is (`changed` false). An admin route: the token roles come with their own change, and until then it is open to whoever reaches the client port, as `/v1/admin/digests` is. Only the group's leader makes changes, and one at a time.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The node's id: the whole number it was started with (`--node-id`), 0 or more.",
+            "schema": {
+              "type": "integer"
+            },
+            "example": 1
+          },
+          {
+            "name": "max_lag",
+            "in": "query",
+            "required": false,
+            "description": "The most entries the learner may be behind the leader's last log position and be promoted: 1000 without it.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 1000
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The node is a voter, and the membership after the change.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MembersChanged"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The id is not a whole number, or a parameter is not an integer from 0 or is not listed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The node is not a member: add it with `PUT /v1/admin/members/{id}` (`reason`: `not_a_member`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not made: the node is not a member of a group (`no_group`), a change is under way (`change_in_progress`), the membership is a joint one (`joint`), or the learner is not within `max_lag` entries of the leader (`not_caught_up`, with its `lag` and the `max_lag`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "node 4 is 4210 entries behind the leader's log, more than the 1000 allowed: wait for it to catch up",
+                  "reason": "not_caught_up",
+                  "lag": 4210,
+                  "max_lag": 1000
+                }
+              }
+            }
+          },
+          "421": {
+            "$ref": "#/components/responses/NotLeader"
+          },
+          "500": {
+            "$ref": "#/components/responses/ChangeFailed"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/NotCommitted"
+          }
+        }
+      }
+    },
     "/healthz": {
       "get": {
         "operationId": "getHealth",
@@ -703,12 +983,50 @@
         "required": [
           "error"
         ],
-        "description": "What every error answers, from any path.",
+        "description": "What every error answers, from any path. The membership routes add a `reason` a program can tell apart, and the fields that go with some of the reasons.",
         "properties": {
           "error": {
             "type": "string",
             "minLength": 1,
             "description": "What is wrong, in a sentence."
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "no_group",
+              "not_leader",
+              "no_leader",
+              "change_in_progress",
+              "joint",
+              "leader_not_ready",
+              "not_a_member",
+              "not_caught_up",
+              "last_voter",
+              "address_taken",
+              "leader_changed",
+              "not_committed",
+              "stopping",
+              "failed"
+            ],
+            "description": "Only on the membership routes: why the change was not made. `no_group`: the node is not a member of a group. `not_leader`: send the change to the node in `leader`. `no_leader`: none is known, try again. `change_in_progress`: a change is under way, wait for `settled` and send it again. `joint`: the membership is a joint one, which these routes never make. `leader_not_ready`: the leader was elected a moment ago, try again. `not_a_member`: the node is not a member. `not_caught_up`: the learner is more than `max_lag` entries behind (`lag`). `last_voter`: it would leave the group no voter. `address_taken`: another member has that address. `leader_changed`: leadership moved as the change was made, and whether it landed is not known. `not_committed`: the change is in the log and no quorum has answered it yet. `stopping`: the node is stopping. `failed`: the change could not be made."
+          },
+          "leader": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "With `not_leader`: the node that leads."
+          },
+          "lag": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "With `not_caught_up`: how many entries the learner is behind the leader's last; absent when the leader has not heard of it."
+          },
+          "max_lag": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "With `not_caught_up`: how many entries behind it may be."
           }
         },
         "example": {
@@ -726,6 +1044,11 @@
         "minimum": 0,
         "maximum": 18446744073709551615,
         "description": "An unsigned 64-bit integer."
+      },
+      "LogPosition": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "A position in a node's log, as the `lsn` of an answer gives it: a whole number that fits 64 bits."
       },
       "Count": {
         "type": "integer",
@@ -996,7 +1319,342 @@
           },
           "queued": {
             "$ref": "#/components/schemas/Count"
+          },
+          "group": {
+            "$ref": "#/components/schemas/GroupStatus"
           }
+        }
+      },
+      "GroupStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "What a node of a replicated group knows of the group. Only a node started with --node-id and the rest of the group's options has it.",
+        "required": [
+          "node",
+          "state",
+          "leader",
+          "term",
+          "last_log",
+          "applied",
+          "committed",
+          "snapshot",
+          "purged",
+          "voters",
+          "learners",
+          "membership",
+          "changing",
+          "peer_addr"
+        ],
+        "properties": {
+          "node": {
+            "$ref": "#/components/schemas/U64"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "leader",
+              "follower",
+              "candidate",
+              "learner",
+              "shutdown"
+            ],
+            "description": "What the node is in the group now."
+          },
+          "leader": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The node this node takes to lead, null while it knows none."
+          },
+          "term": {
+            "$ref": "#/components/schemas/U64"
+          },
+          "last_log": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The last log position appended on this node, null for an empty log."
+          },
+          "applied": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The last log position applied to the catalog searches read, null for none."
+          },
+          "committed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The last log position this node knows is committed."
+          },
+          "snapshot": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The log position of the checkpoint that is the node's snapshot."
+          },
+          "purged": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The last log position purged from the node's log."
+          },
+          "voters": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/U64"
+            },
+            "description": "The ids of the nodes that vote."
+          },
+          "learners": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/U64"
+            },
+            "description": "The ids of the nodes that follow and do not vote."
+          },
+          "membership": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The log position of the entry that holds the membership in effect."
+          },
+          "changing": {
+            "type": "boolean",
+            "description": "A membership change is under way: the entry that holds the membership is not committed yet, or the membership is a joint one."
+          },
+          "replication": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Replica"
+            },
+            "description": "Only on the leader: how far each other member is behind its log."
+          },
+          "peer_addr": {
+            "type": "string",
+            "description": "The address the node's peer port listens at."
+          }
+        }
+      },
+      "Replica": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "node",
+          "role",
+          "matched",
+          "lag"
+        ],
+        "description": "How far one other member of the group is behind, as the leader sees it.",
+        "properties": {
+          "node": {
+            "$ref": "#/components/schemas/U64"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "voter",
+              "learner"
+            ],
+            "description": "`voter` takes part in elections and in committing; `learner` receives the log and does not."
+          },
+          "matched": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The last log position the leader knows the member has; null while it has none of the log."
+          },
+          "lag": {
+            "$ref": "#/components/schemas/U64"
+          }
+        }
+      },
+      "Member": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "addr",
+          "role",
+          "matched",
+          "lag"
+        ],
+        "description": "A member of the group, as the node answering knows it.",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/U64"
+          },
+          "addr": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The peer address (`host:port`) the other members reach the node at."
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "voter",
+              "learner"
+            ],
+            "description": "`voter` takes part in elections and in committing; `learner` receives the log and does not."
+          },
+          "matched": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "On the leader: the last log position the member is known to have, null while it has none of the log. Null on any other node, which does not know."
+          },
+          "lag": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "On the leader: how many entries the member is behind the leader's last log position, null where `matched` is. Null on any other node."
+          }
+        }
+      },
+      "Members": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "node",
+          "leader",
+          "log_index",
+          "settled",
+          "members"
+        ],
+        "description": "The group's membership as the node answering knows it.",
+        "properties": {
+          "node": {
+            "$ref": "#/components/schemas/U64"
+          },
+          "leader": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The node this node takes to lead, null while it knows none."
+          },
+          "log_index": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The log position of the entry that holds the membership in effect."
+          },
+          "settled": {
+            "type": "boolean",
+            "description": "The membership in effect is committed and is not a joint one: no change is under way and the next may be made. A leader that was elected a moment ago is not settled until it has committed an entry of its own."
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Member"
+            },
+            "description": "Every member, voters and learners, by id."
+          }
+        }
+      },
+      "MembersChanged": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "changed",
+          "node",
+          "leader",
+          "log_index",
+          "settled",
+          "members"
+        ],
+        "description": "The answer to a change: whether it changed anything, and the membership as the node then has it.",
+        "properties": {
+          "changed": {
+            "type": "boolean",
+            "description": "False when the membership was as asked already, so that a request that timed out is sent again as it was."
+          },
+          "node": {
+            "$ref": "#/components/schemas/U64"
+          },
+          "leader": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The node this node takes to lead, null while it knows none."
+          },
+          "log_index": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The log position of the entry that holds the membership in effect."
+          },
+          "settled": {
+            "type": "boolean",
+            "description": "The membership in effect is committed and is not a joint one: no change is under way and the next may be made. A leader that was elected a moment ago is not settled until it has committed an entry of its own."
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Member"
+            },
+            "description": "Every member, voters and learners, by id."
+          }
+        }
+      },
+      "MemberAddress": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "addr"
+        ],
+        "description": "Where a member's peer port is.",
+        "properties": {
+          "addr": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "The peer address, `host:port`: a host with no spaces and a port from 1 to 65535. It is not looked up; a name that does not resolve yet shows as a learner that never catches up."
+          }
+        },
+        "example": {
+          "addr": "10.0.0.4:7000"
         }
       }
     },
@@ -1062,7 +1720,7 @@
         }
       },
       "Unavailable": {
-        "description": "The node is not ready (starting or draining, or its write path has failed) or, for a search, every search thread is busy and the queue is full or, for the digests, a pass is already running or, for a write, the writes waiting fill the write queue or the node is stopping. Try again, here or on another node.",
+        "description": "The node is not ready (starting or draining, or its write path has failed) or, for a search, every search thread is busy and the queue is full or, for the digests, a pass is already running or, for a write, the writes waiting fill the write queue or the node is stopping, or, on a node of a replicated group, no leader is known (an election is under way) or the leader cannot be reached or cannot take the write now. Try again, here or on another node: the write goes through when a leader is known, and is answered `ignored` if the first try had landed. The membership routes also answer 503 while no leader is known (`no_leader`), for a leader elected a moment ago (`leader_not_ready`), when leadership moved as the change was made and whether it landed is not known (`leader_changed`), and when the node is stopping (`stopping`).",
         "headers": {
           "Retry-After": {
             "$ref": "#/components/headers/RetryAfter"
@@ -1072,6 +1730,49 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotLeader": {
+        "description": "This node is not the leader of the group: `leader` names the node that is, and the change is sent there. The node does not forward it.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": "this node is not the leader: node 2 is; send the change there",
+              "reason": "not_leader",
+              "leader": 2
+            }
+          }
+        }
+      },
+      "NotCommitted": {
+        "description": "The change is in the log and a quorum has not answered it within the node's wait (30 seconds). It takes effect when one does (`settled` in `GET /v1/admin/members` says when), and until then no other change is made; sending it again is safe.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": "the change is in the log and a quorum has not answered it yet: it takes effect when one does",
+              "reason": "not_committed"
+            }
+          }
+        }
+      },
+      "ChangeFailed": {
+        "description": "The change could not be made, for a reason inside the node.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": "the change could not be made: the raft core stopped",
+              "reason": "failed"
             }
           }
         }

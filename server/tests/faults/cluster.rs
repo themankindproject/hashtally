@@ -1,0 +1,798 @@
+//! Three nodes in containers, and what is done to their network.
+//!
+//! The driver runs on the host and talks to the nodes' client ports over a
+//! user-defined bridge; the nodes talk to each other on their peer ports
+//! (mutual TLS, certificates made here). Faults are made inside each node's
+//! network namespace with `docker exec`, on the peer port's traffic only, so
+//! that the driver reaches every node whatever is done to the group:
+//!
+//! - **netem** (`tc`): a `prio` qdisc on `eth0` whose third band is a netem
+//!   qdisc, with filters that send to it the packets whose source or destination
+//!   port is the peer port. Delay, jitter, loss, duplication and reordering of
+//!   the traffic between nodes, in each direction as its sender emits it.
+//! - **partitions** (`iptables`): a chain `HT` on the OUTPUT of each node, in
+//!   which `-d IP -j DROP` cuts what the node sends to a peer. A cut of one
+//!   direction is one rule; a node isolated, or a pair cut, is several. Dropped,
+//!   not rejected: the sender finds out by timeout, as it does in a real partition.
+//! - **kill -9, pause** (`docker kill -s KILL`, `docker pause`) and `docker start`,
+//!   which gives the node its volume back and a new network namespace: the
+//!   faults of the old one are made again.
+//!
+//! Everything this makes carries the run's name and is removed at the end (and
+//! when the driver panics): containers, volumes, the network, the image.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::certs;
+use crate::client::Client;
+
+/// The peer port and the client port inside the containers.
+pub const PEER_PORT: u16 = 7000;
+pub const CLIENT_PORT: u16 = 8080;
+
+/// Run `docker` with a limit on how long it may take (a daemon that is busy
+/// with someone else's build can be slow, not infinitely).
+pub fn docker(args: &[&str]) -> Result<String, String> {
+    docker_for(args, Duration::from_secs(180))
+}
+
+pub fn docker_for(args: &[&str], limit: Duration) -> Result<String, String> {
+    let output = Command::new("timeout")
+        .arg("--kill-after=5")
+        .arg(limit.as_secs().to_string())
+        .arg("docker")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("running docker: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if output.status.success() {
+        Ok(stdout)
+    } else {
+        Err(format!(
+            "docker {}: {} {}",
+            args.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+/// What netem does to a node's peer traffic.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Netem {
+    pub delay_ms: u32,
+    pub jitter_ms: u32,
+    pub loss_pct: f32,
+    pub duplicate_pct: f32,
+    pub reorder_pct: f32,
+}
+
+impl Netem {
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The arguments of `tc qdisc ... netem`.
+    pub fn args(&self) -> String {
+        use std::fmt::Write as _;
+        let mut s = String::from("limit 10000");
+        // Reordering needs a delay to reorder within.
+        let delay = if self.reorder_pct > 0.0 {
+            self.delay_ms.max(2)
+        } else {
+            self.delay_ms
+        };
+        if delay > 0 {
+            let _ = write!(s, " delay {delay}ms {}ms", self.jitter_ms);
+        }
+        if self.loss_pct > 0.0 {
+            let _ = write!(s, " loss {}% 25%", self.loss_pct);
+        }
+        if self.duplicate_pct > 0.0 {
+            let _ = write!(s, " duplicate {}%", self.duplicate_pct);
+        }
+        if self.reorder_pct > 0.0 {
+            let _ = write!(s, " reorder {}% 50%", self.reorder_pct);
+        }
+        s
+    }
+
+    pub fn describe(&self) -> String {
+        if self.is_none() {
+            return "none".into();
+        }
+        format!(
+            "delay {}+-{} ms, loss {}%, duplicate {}%, reorder {}%",
+            self.delay_ms, self.jitter_ms, self.loss_pct, self.duplicate_pct, self.reorder_pct
+        )
+    }
+}
+
+/// What the cluster is made of.
+#[derive(Debug)]
+pub struct Plan {
+    /// The server binary.
+    pub binary: PathBuf,
+    /// The run's directory.
+    pub dir: PathBuf,
+    /// A name for what this run makes, unique on the machine.
+    pub run: String,
+    /// More flags for every node.
+    pub flags: Vec<String>,
+    /// Memory limit of a container, as docker spells it.
+    pub memory: String,
+}
+
+#[derive(Debug)]
+struct NodeState {
+    name: String,
+    volume: String,
+    started: bool,
+    paused: bool,
+}
+
+/// The cluster's containers and what is done to them.
+#[derive(Debug)]
+pub struct Cluster {
+    pub plan: Plan,
+    image: String,
+    network: String,
+    base: [u8; 3],
+    members: Vec<u64>,
+    nodes: Mutex<BTreeMap<u64, NodeState>>,
+    cuts: Mutex<BTreeSet<(u64, u64)>>,
+    netem: Mutex<BTreeMap<u64, Netem>>,
+    cleaned: Mutex<bool>,
+}
+
+/// The certificates the nodes get: ids 1 to 8, in `dir/certs`.
+const MAX_ID: u64 = 8;
+
+impl Cluster {
+    /// Build the image, make the network and the certificates. No node runs yet.
+    pub fn create(plan: Plan, members: &[u64]) -> Result<Self, String> {
+        let dir = &plan.dir;
+        // The certificates, one authority for all.
+        let authority = certs::Authority::new("hashtally faults authority");
+        for id in 1..=MAX_ID {
+            authority.write(
+                &dir.join("certs"),
+                &format!("node{id}"),
+                &["hashtally-peer"],
+            );
+        }
+        // Every search of the tests: a preset that finds one vote.
+        std::fs::create_dir_all(dir.join("conf")).map_err(|e| e.to_string())?;
+        std::fs::write(
+            dir.join("conf/faults.toml"),
+            "min_floor = 1\ndefault_preset = \"probe\"\n\n[presets.probe]\nmin_total_votes = 1\nfanout = 0\n",
+        )
+        .map_err(|e| e.to_string())?;
+        // The image: the binary and what a fault needs.
+        let context = dir.join("image");
+        std::fs::create_dir_all(&context).map_err(|e| e.to_string())?;
+        std::fs::copy(&plan.binary, context.join("hashtally-server"))
+            .map_err(|e| format!("copying {}: {e}", plan.binary.display()))?;
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/faults/Dockerfile"),
+            context.join("Dockerfile"),
+        )
+        .map_err(|e| e.to_string())?;
+        let image = format!("hashtally-faults:{}", plan.run);
+        docker_for(
+            &[
+                "build",
+                "-q",
+                "--label",
+                &format!("hashtally.faults={}", plan.run),
+                "-t",
+                &image,
+                &context.display().to_string(),
+            ],
+            Duration::from_secs(600),
+        )?;
+        // The network: a subnet nobody else has.
+        let mut network = None;
+        for attempt in 0..40u32 {
+            let seed = std::process::id() % 200 + attempt * 7;
+            let (b, c) = (16 + (seed % 16) as u8, 1 + (seed * 13 % 250) as u8);
+            let name = format!("hf-{}", plan.run);
+            let subnet = format!("172.{b}.{c}.0/24");
+            if docker(&[
+                "network",
+                "create",
+                "--subnet",
+                &subnet,
+                "--label",
+                &format!("hashtally.faults={}", plan.run),
+                &name,
+            ])
+            .is_ok()
+            {
+                network = Some((name, [172, b, c]));
+                break;
+            }
+        }
+        let (network, base) = network.ok_or("no subnet for the network was free")?;
+        Ok(Self {
+            plan,
+            image,
+            network,
+            base,
+            members: members.to_vec(),
+            nodes: Mutex::new(BTreeMap::new()),
+            cuts: Mutex::new(BTreeSet::new()),
+            netem: Mutex::new(BTreeMap::new()),
+            cleaned: Mutex::new(false),
+        })
+    }
+
+    fn state<T>(&self, f: impl FnOnce(&mut BTreeMap<u64, NodeState>) -> T) -> T {
+        f(&mut self.nodes.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub fn ip(&self, id: u64) -> Ipv4Addr {
+        Ipv4Addr::new(
+            self.base[0],
+            self.base[1],
+            self.base[2],
+            10 + u8::try_from(id).expect("small ids"),
+        )
+    }
+
+    /// The node's client port, as the driver reaches it.
+    pub fn client_addr(&self, id: u64) -> SocketAddr {
+        SocketAddr::from((self.ip(id), CLIENT_PORT))
+    }
+
+    /// The node's peer address, as the others dial it.
+    pub fn peer_addr(&self, id: u64) -> String {
+        format!("{}:{PEER_PORT}", self.ip(id))
+    }
+
+    fn name(&self, id: u64) -> String {
+        format!("hf-{}-n{id}", self.plan.run)
+    }
+
+    /// The server's arguments. A node of the group's first members is given
+    /// them all; a node that joins takes none (the leader tells it), and one
+    /// that starts from a seed has its store already.
+    fn server_args(&self, id: u64, bootstrap: bool, joining: bool) -> Vec<String> {
+        let mut args: Vec<String> = [
+            "--store",
+            "/data/store",
+            "--wal",
+            "/data/wal",
+            "--listen",
+            "0.0.0.0:8080",
+            "--node-id",
+            &id.to_string(),
+            "--peer-listen",
+            "0.0.0.0:7000",
+            "--peer-ca",
+            &format!("/certs/node{id}-ca.pem"),
+            "--peer-cert",
+            &format!("/certs/node{id}.pem"),
+            "--peer-key",
+            &format!("/certs/node{id}-key.pem"),
+            "--config",
+            "/conf/faults.toml",
+            "--search-threads",
+            "2",
+            // The log and the checkpoints turn over within a minute of writes,
+            // so that a node that was away is sent a checkpoint, and not the log.
+            "--checkpoint-entries",
+            "400",
+            "--raft-log-keep",
+            "50",
+            "--raft-log-keep-ms",
+            "0",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        if !joining {
+            for &peer in &self.members {
+                args.push("--peer".into());
+                args.push(format!("{peer}={}", self.peer_addr(peer)));
+            }
+        }
+        if bootstrap {
+            args.push("--bootstrap".into());
+        }
+        args.extend(self.plan.flags.iter().cloned());
+        args
+    }
+
+    /// Make the node's volume and container and start it.
+    pub fn add_node(&self, id: u64, bootstrap: bool, joining: bool) -> Result<(), String> {
+        let name = self.name(id);
+        let volume = format!("{name}-data");
+        docker(&[
+            "volume",
+            "create",
+            "--label",
+            &format!("hashtally.faults={}", self.plan.run),
+            &volume,
+        ])?;
+        self.state(|nodes| {
+            nodes.insert(
+                id,
+                NodeState {
+                    name,
+                    volume,
+                    started: false,
+                    paused: false,
+                },
+            );
+        });
+        self.run_container(id, bootstrap, joining)
+    }
+
+    /// Start a container over a volume that is there (and may hold a seed).
+    pub fn run_container(&self, id: u64, bootstrap: bool, joining: bool) -> Result<(), String> {
+        let (name, volume) = self.state(|n| (n[&id].name.clone(), n[&id].volume.clone()));
+        let label = format!("hashtally.faults={}", self.plan.run);
+        let ip = self.ip(id).to_string();
+        let certs = format!("{}:/certs:ro", self.plan.dir.join("certs").display());
+        let conf = format!("{}:/conf:ro", self.plan.dir.join("conf").display());
+        let data = format!("{volume}:/data");
+        let mut args: Vec<String> = [
+            "run",
+            "-d",
+            "--name",
+            &name,
+            "--hostname",
+            &format!("n{id}"),
+            "--network",
+            &self.network,
+            "--ip",
+            &ip,
+            "--memory",
+            &self.plan.memory,
+            "--memory-swap",
+            &self.plan.memory,
+            "--cpus",
+            "2",
+            "--pids-limit",
+            "1024",
+            "--cap-add",
+            "NET_ADMIN",
+            "--label",
+            &label,
+            "-v",
+            &data,
+            "-v",
+            &certs,
+            "-v",
+            &conf,
+            &self.image,
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        args.extend(self.server_args(id, bootstrap, joining));
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        docker(&refs)?;
+        self.state(|n| n.get_mut(&id).expect("a node").started = true);
+        self.prepare_net(id)
+    }
+
+    /// Make the node's network what a fault needs it to be: the qdiscs, the
+    /// chain, and whatever faults are in force for it.
+    fn prepare_net(&self, id: u64) -> Result<(), String> {
+        const SETUP: &str = "tc qdisc del dev eth0 root 2>/dev/null; \
+            tc qdisc add dev eth0 root handle 1: prio bands 3 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 && \
+            tc qdisc add dev eth0 parent 1:3 handle 30: netem limit 10000 && \
+            tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip dport 7000 0xffff flowid 1:3 && \
+            tc filter add dev eth0 protocol ip parent 1:0 prio 2 u32 match ip sport 7000 0xffff flowid 1:3 && \
+            { iptables -N HT 2>/dev/null || iptables -F HT; } && \
+            { iptables -C OUTPUT -j HT 2>/dev/null || iptables -I OUTPUT 1 -j HT; }";
+        self.exec(id, SETUP)?;
+        let netem = self
+            .netem
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .copied();
+        if let Some(netem) = netem.filter(|n| !n.is_none()) {
+            self.set_netem(id, netem)?;
+        }
+        let mine: Vec<(u64, u64)> = self
+            .cuts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .copied()
+            .filter(|(from, _)| *from == id)
+            .collect();
+        for (from, to) in mine {
+            self.exec(from, &format!("iptables -A HT -d {} -j DROP", self.ip(to)))?;
+        }
+        Ok(())
+    }
+
+    /// Run a shell command in the node's container.
+    pub fn exec(&self, id: u64, script: &str) -> Result<String, String> {
+        let name = self.state(|n| n[&id].name.clone());
+        docker_for(
+            &["exec", &name, "sh", "-c", script],
+            Duration::from_secs(60),
+        )
+    }
+
+    pub fn set_netem(&self, id: u64, netem: Netem) -> Result<(), String> {
+        self.netem
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, netem);
+        self.exec(
+            id,
+            &format!(
+                "tc qdisc change dev eth0 parent 1:3 handle 30: netem {}",
+                netem.args()
+            ),
+        )
+        .map(|_| ())
+    }
+
+    /// Drop what `from` sends to `to` on the peer network.
+    pub fn cut(&self, from: u64, to: u64) -> Result<(), String> {
+        self.cuts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((from, to));
+        self.exec(from, &format!("iptables -A HT -d {} -j DROP", self.ip(to)))
+            .map(|_| ())
+    }
+
+    /// Cut both directions between two nodes.
+    pub fn cut_both(&self, a: u64, b: u64) -> Result<(), String> {
+        let (x, y) = (self.cut(a, b), self.cut(b, a));
+        x.and(y)
+    }
+
+    /// Cut `id` off from every other member of `others`, both ways.
+    pub fn isolate(&self, id: u64, others: &[u64]) -> Result<(), String> {
+        let mut result = Ok(());
+        for &other in others.iter().filter(|&&o| o != id) {
+            result = result.and(self.cut_both(id, other));
+        }
+        result
+    }
+
+    /// Lift every cut.
+    pub fn heal(&self) -> Result<(), String> {
+        self.cuts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let running: Vec<u64> = self.state(|n| {
+            n.iter()
+                .filter(|(_, s)| s.started && !s.paused)
+                .map(|(&id, _)| id)
+                .collect()
+        });
+        let mut result = Ok(());
+        for id in running {
+            // A node that was killed between the listing and now has no cuts left.
+            if let Err(e) = self.exec(id, "iptables -F HT")
+                && self.is_running(id)
+            {
+                result = result.and(Err(e));
+            }
+        }
+        result
+    }
+
+    /// Stop every netem.
+    pub fn clear_netem(&self) -> Result<(), String> {
+        let ids: Vec<u64> = self
+            .netem
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect();
+        let mut result = Ok(());
+        for id in ids {
+            let r = self.set_netem(id, Netem::none());
+            if r.is_err() && self.is_running(id) {
+                result = result.and(r);
+            }
+        }
+        result
+    }
+
+    pub fn is_running(&self, id: u64) -> bool {
+        let name = self.state(|n| n.get(&id).map(|s| s.name.clone()));
+        name.is_some_and(|name| {
+            docker(&["inspect", "-f", "{{.State.Running}}", &name]).is_ok_and(|s| s == "true")
+        })
+    }
+
+    /// SIGKILL: the process ends where it is.
+    pub fn kill(&self, id: u64) -> Result<(), String> {
+        let name = self.state(|n| n[&id].name.clone());
+        docker(&["kill", "-s", "KILL", &name])?;
+        self.state(|n| {
+            let s = n.get_mut(&id).expect("a node");
+            s.started = false;
+            s.paused = false;
+        });
+        Ok(())
+    }
+
+    /// Start a node that was killed: same volume, same address, a new network
+    /// namespace that gets the faults made again.
+    pub fn restart(&self, id: u64) -> Result<(), String> {
+        let name = self.state(|n| n[&id].name.clone());
+        docker(&["start", &name])?;
+        self.state(|n| n.get_mut(&id).expect("a node").started = true);
+        self.prepare_net(id)
+    }
+
+    pub fn pause(&self, id: u64) -> Result<(), String> {
+        let name = self.state(|n| n[&id].name.clone());
+        docker(&["pause", &name])?;
+        self.state(|n| n.get_mut(&id).expect("a node").paused = true);
+        Ok(())
+    }
+
+    pub fn unpause(&self, id: u64) -> Result<(), String> {
+        let name = self.state(|n| n[&id].name.clone());
+        docker(&["unpause", &name])?;
+        self.state(|n| n.get_mut(&id).expect("a node").paused = false);
+        Ok(())
+    }
+
+    /// Whether the node is up (started, not paused).
+    pub fn up(&self, id: u64) -> bool {
+        self.state(|n| n.get(&id).is_some_and(|s| s.started && !s.paused))
+    }
+
+    /// The nodes that are known: started or not.
+    pub fn ids(&self) -> Vec<u64> {
+        self.state(|n| n.keys().copied().collect())
+    }
+
+    /// Take a node out of the cluster for good: its container and its volume.
+    pub fn remove(&self, id: u64) {
+        if let Some(s) = self.state(|n| n.remove(&id)) {
+            let _ = docker(&["rm", "-f", &s.name]);
+            let _ = docker(&["volume", "rm", "-f", &s.volume]);
+        }
+        self.netem
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        self.cuts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(a, b)| *a != id && *b != id);
+    }
+
+    /// Make a node's volume and run a command over it, for a seed: the volume
+    /// is the node's to start from.
+    pub fn volume_job(&self, id: u64, args: &[&str]) -> Result<String, String> {
+        let name = self.name(id);
+        let volume = format!("{name}-data");
+        docker(&[
+            "volume",
+            "create",
+            "--label",
+            &format!("hashtally.faults={}", self.plan.run),
+            &volume,
+        ])?;
+        self.state(|nodes| {
+            nodes.insert(
+                id,
+                NodeState {
+                    name: name.clone(),
+                    volume: volume.clone(),
+                    started: false,
+                    paused: false,
+                },
+            );
+        });
+        let mut full: Vec<String> = [
+            "run",
+            "--rm",
+            "--memory",
+            "256m",
+            "-v",
+            &format!("{volume}:/data"),
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        full.extend(args.iter().map(ToString::to_string));
+        let refs: Vec<&str> = full.iter().map(String::as_str).collect();
+        docker_for(&refs, Duration::from_secs(120))
+    }
+
+    /// The image the job runs from.
+    pub fn image(&self) -> &str {
+        &self.image
+    }
+
+    /// Copy a directory out of a node's container.
+    pub fn copy_out(&self, id: u64, path: &str, to: &Path) -> Result<(), String> {
+        let name = self.state(|n| n[&id].name.clone());
+        docker(&["cp", &format!("{name}:{path}"), &to.display().to_string()]).map(|_| ())
+    }
+
+    /// What the node logged.
+    pub fn logs(&self, id: u64) -> String {
+        let Some(name) = self.state(|n| n.get(&id).map(|s| s.name.clone())) else {
+            return String::new();
+        };
+        docker_for(&["logs", &name], Duration::from_secs(60)).unwrap_or_default()
+    }
+
+    /// `GET path` on a node, or `None` if it does not answer in time.
+    pub fn get(&self, id: u64, path: &str) -> Option<crate::client::Response> {
+        let mut client = Client::connect_within(
+            self.client_addr(id),
+            Duration::from_millis(1500),
+            Duration::from_millis(3000),
+        )
+        .ok()?;
+        client.get(path).ok()
+    }
+
+    /// A request to a node's client port; `None` if it does not answer in time.
+    pub fn request(
+        &self,
+        id: u64,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        limit: Duration,
+    ) -> Option<crate::client::Response> {
+        let mut client =
+            Client::connect_within(self.client_addr(id), Duration::from_millis(1500), limit)
+                .ok()?;
+        client.send(method, path, &[], body).ok()
+    }
+
+    /// A node's `/status`.
+    pub fn status(&self, id: u64) -> Option<Value> {
+        let answer = self.get(id, "/status")?;
+        if answer.status != 200 {
+            return None;
+        }
+        serde_json::from_slice(&answer.body).ok()
+    }
+
+    /// Wait until `condition` holds, or `limit` passes.
+    pub fn wait<T>(
+        &self,
+        limit: Duration,
+        mut condition: impl FnMut(&Self) -> Option<T>,
+    ) -> Option<T> {
+        let started = Instant::now();
+        loop {
+            if let Some(found) = condition(self) {
+                return Some(found);
+            }
+            if started.elapsed() > limit {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// What each of the nodes that are up says of itself.
+    pub fn views(&self, ids: &[u64]) -> Vec<NodeView> {
+        thread::scope(|scope| {
+            let tasks: Vec<_> = ids
+                .iter()
+                .map(|&id| scope.spawn(move || (id, self.status(id))))
+                .collect();
+            tasks
+                .into_iter()
+                .filter_map(|t| {
+                    let (id, status) = t.join().ok()?;
+                    let group = status?.get("group")?.clone();
+                    Some(NodeView {
+                        id,
+                        state: group["state"].as_str().unwrap_or("").to_owned(),
+                        leader: group["leader"].as_u64(),
+                        term: group["term"].as_u64().unwrap_or(0),
+                        applied: group["applied"].as_u64().unwrap_or(0),
+                        committed: group["committed"].as_u64().unwrap_or(0),
+                        voters: group["voters"].as_array().map_or_else(Vec::new, |v| {
+                            v.iter().filter_map(Value::as_u64).collect()
+                        }),
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// Stop and remove everything this made. Safe to call twice.
+    pub fn cleanup(&self, keep_image: bool) {
+        let mut cleaned = self.cleaned.lock().unwrap_or_else(PoisonError::into_inner);
+        if *cleaned {
+            return;
+        }
+        *cleaned = true;
+        let label = format!("label=hashtally.faults={}", self.plan.run);
+        let list = |kind: &[&str]| -> Vec<String> {
+            let mut args = kind.to_vec();
+            args.extend(["--filter", &label, "-q"]);
+            docker(&args)
+                .map(|s| s.lines().map(str::to_owned).collect())
+                .unwrap_or_default()
+        };
+        for id in list(&["ps", "-a"]) {
+            let _ = docker(&["rm", "-f", &id]);
+        }
+        for v in list(&["volume", "ls"]) {
+            let _ = docker(&["volume", "rm", "-f", &v]);
+        }
+        let _ = docker(&["network", "rm", &self.network]);
+        if !keep_image {
+            let _ = docker(&["rmi", "-f", &self.image]);
+        }
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        self.cleanup(false);
+    }
+}
+
+/// What a node says of itself in `/status`.
+#[derive(Clone, Debug)]
+pub struct NodeView {
+    pub id: u64,
+    pub state: String,
+    pub leader: Option<u64>,
+    pub term: u64,
+    pub applied: u64,
+    pub committed: u64,
+    pub voters: Vec<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn netem_arguments() {
+        assert_eq!(Netem::none().args(), "limit 10000");
+        let n = Netem {
+            delay_ms: 40,
+            jitter_ms: 20,
+            loss_pct: 2.0,
+            duplicate_pct: 1.0,
+            reorder_pct: 10.0,
+        };
+        assert_eq!(
+            n.args(),
+            "limit 10000 delay 40ms 20ms loss 2% 25% duplicate 1% reorder 10% 50%"
+        );
+        // Reordering without a delay gets one.
+        let n = Netem {
+            reorder_pct: 5.0,
+            ..Netem::none()
+        };
+        assert!(n.args().contains("delay 2ms"));
+    }
+}

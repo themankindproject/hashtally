@@ -37,10 +37,15 @@ use crate::wal::LogId;
 /// The start of a checkpoint's metadata.
 const MAGIC: [u8; 4] = *b"HTCP";
 
-/// The format of the metadata that follows the magic.
+/// The format of the metadata that follows the magic, for a node that leads
+/// its own log: the position and nothing else.
 const FORMAT: u16 = 1;
 
-/// The metadata's length: magic, format, two bytes of zeros, and the term,
+/// The format of a replicated node's: the position, then the group's
+/// membership as of it (see [`encode_group`]).
+const GROUP_FORMAT: u16 = 2;
+
+/// The length of a position: magic, format, two bytes of zeros, and the term,
 /// node and index of the log id.
 const LEN: usize = 4 + 2 + 2 + 3 * 8;
 
@@ -71,36 +76,87 @@ pub(crate) fn encode(position: LogId) -> Vec<u8> {
     bytes
 }
 
-/// The position `encode` recorded, or `None` for a store no checkpoint
-/// wrote (an empty directory, or one the import made), which stands at the
-/// start of the log.
-pub(crate) fn decode(metadata: &[u8]) -> Result<Option<LogId>, String> {
+/// The metadata of a checkpoint of a replicated node at `position`: the
+/// position as [`encode`] writes it, in format 2, then `membership`, the
+/// group's membership as of the position (the JSON of openraft's stored
+/// membership: rare, and a text format keeps a checkpoint written by one
+/// release readable by the next, as for the membership entries of the log).
+/// The group needs it to start from the checkpoint: the log it keeps may not
+/// hold the membership entry any more.
+pub(crate) fn encode_group(position: LogId, membership: &[u8]) -> Vec<u8> {
+    let mut bytes = encode(position);
+    bytes[4..6].copy_from_slice(&GROUP_FORMAT.to_le_bytes());
+    bytes.extend_from_slice(membership);
+    bytes
+}
+
+/// What a checkpoint's metadata holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Recorded<'a> {
+    /// The log id of the last operation applied to the store.
+    pub(crate) position: LogId,
+    /// The group's membership as of the position, as [`encode_group`] took
+    /// it: `None` for a node that leads its own log.
+    pub(crate) membership: Option<&'a [u8]>,
+}
+
+/// What `metadata` records, of either format, or `None` for a store no
+/// checkpoint wrote (an empty directory, or one the import made), which
+/// stands at the start of the log.
+pub(crate) fn read(metadata: &[u8]) -> Result<Option<Recorded<'_>>, String> {
     if metadata.is_empty() {
         return Ok(None);
     }
-    let bytes: &[u8; LEN] = metadata.try_into().map_err(|_| {
-        format!(
-            "the store's metadata is {} bytes, not the {LEN} of a checkpoint's position",
+    let Some((bytes, rest)) = metadata.split_first_chunk::<LEN>() else {
+        return Err(format!(
+            "the store's metadata is {} bytes, shorter than the {LEN} of a checkpoint's position",
             metadata.len()
-        )
-    })?;
+        ));
+    };
     let (head, words) = bytes.split_at(8);
     if head[..4] != MAGIC {
         return Err("the store's metadata is not a checkpoint's position".into());
     }
     let format = u16::from_le_bytes([head[4], head[5]]);
-    if format != FORMAT {
-        return Err(format!(
-            "the store's checkpoint position is of format {format}, which this build does not read"
-        ));
-    }
+    let membership = match format {
+        FORMAT if rest.is_empty() => None,
+        FORMAT => {
+            return Err(format!(
+                "the store's metadata is {} bytes, not the {LEN} of a checkpoint's position",
+                metadata.len()
+            ));
+        }
+        GROUP_FORMAT => Some(rest),
+        _ => {
+            return Err(format!(
+                "the store's checkpoint position is of format {format}, which this build does not read"
+            ));
+        }
+    };
     let word =
         |at: usize| u64::from_le_bytes(words[at * 8..at * 8 + 8].try_into().expect("eight bytes"));
-    Ok(Some(LogId {
-        term: word(0),
-        node: word(1),
-        index: word(2),
+    Ok(Some(Recorded {
+        position: LogId {
+            term: word(0),
+            node: word(1),
+            index: word(2),
+        },
+        membership,
     }))
+}
+
+/// The position a node that leads its own log recorded, or `None` for a
+/// store no checkpoint wrote. A store a replicated node wrote is refused:
+/// its log is a group's, and the node would apply it as its own.
+pub(crate) fn decode(metadata: &[u8]) -> Result<Option<LogId>, String> {
+    match read(metadata)? {
+        None => Ok(None),
+        Some(Recorded {
+            position,
+            membership: None,
+        }) => Ok(Some(position)),
+        Some(_) => Err("the store's checkpoint was written by a node of a group".into()),
+    }
 }
 
 /// When the next checkpoint is due: the triggers, and where the last one
@@ -203,9 +259,41 @@ mod tests {
         let mut magic = good.clone();
         magic[0] ^= 1;
         assert!(decode(&magic).is_err());
-        let mut format = good;
-        format[4] = 2;
-        assert!(decode(&format).unwrap_err().contains("format 2"));
+        let mut format = good.clone();
+        format[4] = 3;
+        assert!(decode(&format).unwrap_err().contains("format 3"));
+        let mut longer = good;
+        longer.push(0);
+        assert!(decode(&longer).is_err(), "a position has nothing after it");
+    }
+
+    #[test]
+    fn a_groups_checkpoint_records_the_membership_beside_the_position() {
+        let position = LogId {
+            term: 4,
+            node: 2,
+            index: 1234,
+        };
+        let bytes = encode_group(position, br#"{"log_id":null}"#);
+        assert_eq!(
+            read(&bytes),
+            Ok(Some(Recorded {
+                position,
+                membership: Some(br#"{"log_id":null}"#),
+            }))
+        );
+        assert_eq!(
+            read(&encode(position)),
+            Ok(Some(Recorded {
+                position,
+                membership: None,
+            })),
+            "a node that leads its own log records none"
+        );
+        // Its store is a group's: a node of its own log does not take it up.
+        assert!(decode(&bytes).unwrap_err().contains("group"));
+        let empty = encode_group(position, b"");
+        assert_eq!(read(&empty).unwrap().unwrap().membership, Some(&b""[..]));
     }
 
     #[test]

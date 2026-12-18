@@ -19,14 +19,30 @@ arc-swap   = "1"
 # and the shared buffers its reads hand out (already in the tree through
 # hyper).
 crc32c     = "0.6"
-bytes      = "1"
+bytes      = { version = "1", features = ["serde"] }
 # The Stream trait, for the body of a streamed answer; axum already uses it.
 futures-core = "0.3"
+# Raft, pinned exactly: a new version is a release of its own (the spec's
+# upgrade rules). Without its default features: those add clap (command-line
+# flags for a Config nobody builds that way). tokio-rt is the runtime it runs
+# on; serde is the byte format of its messages and of a membership entry in
+# the log.
+openraft   = { version = "=0.10.2", default-features = false, features = ["tokio-rt", "serde"] }
 serde      = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The configuration file. Only the parser and serde: no writer, no
 # preserve-order maps.
 toml       = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# The peer transport (src/raft/net): mutual TLS on rustls with ring, the
+# provider the S3 client below already builds (no OpenSSL, no aws-lc), its tokio
+# adapter, and the types its certificates and keys are read into
+# (rustls-pki-types parses the PEM files itself, so no rustls-pemfile).
+rustls           = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls     = { version = "0.26", default-features = false, features = ["ring"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+# StreamExt and the combinators openraft's streams are driven with (it depends
+# on this crate already).
+futures-util     = { version = "0.3", default-features = false, features = ["std"] }
 # The S3 archive backend, over the hyper that axum already builds: a client
 # with rustls on ring and the bundled root certificates (no OpenSSL, no
 # aws-lc, no system store), and ring's HMAC and SHA-256 for the request
@@ -40,17 +56,29 @@ ring           = "0.17"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The nice value of a thread (setpriority on its id), so that the threads
-# that write run below the searches; libc would need unsafe code.
-rustix = { version = "1", default-features = false, features = ["std", "process", "thread"] }
+# that write run below the searches, and the keep-alive timers of the peer
+# connections (a peer that vanished without a FIN is found in seconds, not
+# after two hours); libc would need unsafe code for both.
+rustix = { version = "1", default-features = false, features = ["std", "process", "thread", "net"] }
 
 [dev-dependencies]
 tower          = { version = "0.5", features = ["util"] }
+# The certificate authority and the node certificates of the peer transport's
+# tests, made at run time (ring, as the transport itself uses; nothing of it is
+# in a release build).
+rcgen          = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [features]
 # A broken log, for the crash loops' mutation check (tests/crash) and for
 # nothing else: appends are answered before their sync. Never build a node
 # that serves with it.
 mutant-ack-before-sync = []
+# Two more broken nodes, for the network fault tests (tests/faults) and for
+# nothing else: a leader that answers a write that has not been committed 100 ms
+# after it was handed to the log, and a search that does not wait for the
+# position in its x-min-lsn. Never build a node that serves with either.
+mutant-ack-before-replication = []
+mutant-ignore-min-lsn = []
 
 # Its own workspace, so the library's builds, lockfile and minimum Rust
 # version never see the server's dependencies.

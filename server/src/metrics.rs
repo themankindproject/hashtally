@@ -32,7 +32,7 @@ impl Histogram {
             .fetch_add(u64::try_from(took.as_micros()).unwrap_or(u64::MAX), Relaxed);
     }
 
-    fn render(&self, out: &mut String, name: &str, help: &str) {
+    pub(crate) fn render(&self, out: &mut String, name: &str, help: &str) {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
         let mut seen = 0;
         for (i, bound) in BOUNDS.iter().enumerate() {
@@ -135,6 +135,14 @@ pub(crate) struct Metrics {
     pub(crate) request: Histogram,
     /// The search alone, on its thread.
     pub(crate) search: Histogram,
+    /// Searches that carried `x-min-lsn` and found the node behind it, which
+    /// waited for it.
+    pub(crate) lsn_waits: AtomicU64,
+    /// Of those, the ones whose deadline passed first.
+    pub(crate) lsn_timeouts: AtomicU64,
+    /// How long a search waited for the position it named, of the ones that
+    /// had to (not of those that carried it and found it there).
+    pub(crate) lsn_wait: Histogram,
     /// Searches queued and not yet taken by a thread.
     pub(crate) queued: AtomicUsize,
     pub(crate) reloads: AtomicU64,
@@ -411,7 +419,22 @@ impl Metrics {
             "hashtally_search_seconds",
             "Searches on their thread, without the wait in the queue.",
         );
+        self.lsn_wait.render(
+            &mut out,
+            "hashtally_min_lsn_wait_seconds",
+            "Searches with x-min-lsn that found the node behind it: how long they waited for it, or for their deadline.",
+        );
         let counters = [
+            (
+                "hashtally_min_lsn_waits_total",
+                "Searches with x-min-lsn that found the node behind it and waited.",
+                &self.lsn_waits,
+            ),
+            (
+                "hashtally_min_lsn_timeouts_total",
+                "Of those, searches whose deadline passed before the node reached the position.",
+                &self.lsn_timeouts,
+            ),
             (
                 "hashtally_reloads_total",
                 "Catalogs loaded and swapped in.",

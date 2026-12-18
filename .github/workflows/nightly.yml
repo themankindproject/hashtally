@@ -9,6 +9,10 @@ name: Nightly
 #
 # `crash-loops`: the server's standing crash tests (specification, "Phases
 # and gates"), which take too long for every push.
+#
+# `network-faults`: the replicated group's standing network test: three
+# server containers, netem and iptables faults, histories of writes and
+# `x-min-lsn` searches checked with Porcupine (server/tests/faults).
 on:
   schedule:
     - cron: "30 2 * * *"
@@ -23,6 +27,9 @@ on:
       power_rounds:
         description: "Rounds ended by a simulated power cut"
         default: "200"
+      fault_seconds:
+        description: "Seconds of network faults (the full run)"
+        default: "1200"
 
 permissions:
   contents: read
@@ -111,4 +118,103 @@ jobs:
           path: |
             ${{ runner.temp }}/crash
             /dev/shm/crash
+          retention-days: 14
+
+  # Three server containers on a network of their own, a driver on the runner
+  # that writes and searches through all of them while the network between them
+  # is made to misbehave (netem; iptables cuts that isolate the leader, a
+  # follower, a pair, one direction; kill -9; pauses; a node replaced by a seeded
+  # learner), and a checker (Go, Porcupine) that holds the history to what a
+  # correct service does: zero anomalies (server/README.md, "Network faults").
+  # The smoke run (every fault once) goes first, so that a broken harness shows
+  # in two minutes and not in twenty. Then the two mutation checks: a leader that
+  # answers a write that was not committed and a node that does not wait for
+  # `x-min-lsn` must each be found out.
+  network-faults:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: server
+    env:
+      FAULTS_SEED: ${{ inputs.seed || github.run_id }}
+      FAULTS_SECONDS: ${{ inputs.fault_seconds || '1200' }}
+      # A runner has fewer cores than a laptop, and the nodes, the clients
+      # and the checker share them: fewer clients, slower.
+      FAULTS_WRITERS: "4"
+      FAULTS_READERS: "4"
+      FAULTS_WRITE_PACE_MIN_MS: "30"
+      FAULTS_WRITE_PACE_MAX_MS: "100"
+      FAULTS_READ_PACE_MIN_MS: "20"
+      FAULTS_READ_PACE_MAX_MS: "60"
+      FAULTS_TAKEOVER_S: "40"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/tests/faults/checker/go.mod
+          cache-dependency-path: server/tests/faults/checker/go.sum
+      # netem is a kernel module that the runner's kernel package may keep in
+      # its extra modules; the containers use the host's kernel.
+      - name: Load the kernel modules the faults use
+        working-directory: .
+        run: |
+          sudo modprobe sch_netem || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          }
+          sudo modprobe sch_prio cls_u32 xt_multiport nf_tables || true
+          lsmod | grep -E 'sch_netem|sch_prio|cls_u32'
+      - name: The checker's own tests
+        working-directory: server/tests/faults/checker
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test ./...
+      # The release profile as it is deployed (fat LTO). Each mutant is the
+      # same crate with a feature, built one after the other into one target
+      # directory (the dependencies are shared); every step names its binary,
+      # so that none runs the one the last build left in target/release.
+      - name: Build the server and the two mutants
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cargo build --release --locked --bin hashtally-server
+          cp target/release/hashtally-server "$RUNNER_TEMP/bin/server"
+          for f in mutant-ack-before-replication mutant-ignore-min-lsn; do
+            cargo build --release --locked --bin hashtally-server --features "$f"
+            cp target/release/hashtally-server "$RUNNER_TEMP/bin/$f"
+          done
+      - name: Faults, smoke
+        env:
+          FAULTS_SERVER: ${{ runner.temp }}/bin/server
+          FAULTS_DIR: ${{ runner.temp }}/faults
+        run: cargo test --release --locked --test faults -- --ignored --nocapture smoke
+      - name: Faults, full
+        env:
+          FAULTS_SERVER: ${{ runner.temp }}/bin/server
+          FAULTS_DIR: ${{ runner.temp }}/faults
+        run: cargo test --release --locked --test faults -- --ignored --nocapture full
+      - name: The mutants must be caught
+        env:
+          FAULTS_SERVER: ${{ runner.temp }}/bin/server
+          FAULTS_DIR: ${{ runner.temp }}/faults
+          FAULTS_MUTANT_ACK_SERVER: ${{ runner.temp }}/bin/mutant-ack-before-replication
+          FAULTS_MUTANT_MINLSN_SERVER: ${{ runner.temp }}/bin/mutant-ignore-min-lsn
+        run: cargo test --release --locked --test faults -- --ignored --nocapture mutant
+      # A failed run keeps its history, what the checker drew of the keys
+      # that are not linearizable, and what the nodes logged.
+      - name: Keep the history
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: network-faults-history
+          path: |
+            ${{ runner.temp }}/faults/*/history.jsonl
+            ${{ runner.temp }}/faults/*/node*.log
+            ${{ runner.temp }}/faults/*/viz
           retention-days: 14

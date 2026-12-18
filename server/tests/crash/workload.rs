@@ -9,7 +9,7 @@
 //! none.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -81,7 +81,15 @@ impl Worker {
     }
 
     /// Send requests to `addr` until `stop` is set or the node goes away.
-    pub fn run(&mut self, addr: SocketAddr, stop: &AtomicBool, pace: Pace) -> Outcome {
+    /// `answered` counts the requests that were answered, for the round to
+    /// know when the first was.
+    pub fn run(
+        &mut self,
+        addr: SocketAddr,
+        stop: &AtomicBool,
+        pace: Pace,
+        answered: &AtomicU64,
+    ) -> Outcome {
         let mut outcome = Outcome::default();
         let Ok(mut client) = Client::connect(addr, ANSWER_LIMIT) else {
             return outcome;
@@ -101,11 +109,19 @@ impl Worker {
                 outcome.in_flight = ops;
                 return outcome;
             };
+            if answer.status == 504 {
+                // The node held the write back for longer than it will and
+                // dropped it unapplied: a disk that does not sync for ten
+                // seconds, with a busy machine around it. Nothing happened to
+                // the write, and so nothing to the model.
+                continue;
+            }
             match self.check(&ops, &expected, &answer) {
                 Ok(lsns) => {
                     self.model = after;
                     self.last_lsn = *lsns.last().expect("a request has an operation");
                     outcome.acked.extend(lsns);
+                    answered.fetch_add(1, Relaxed);
                 }
                 Err(violation) => {
                     outcome.violation = Some(violation);

@@ -55,6 +55,8 @@ use axum::Router;
 use tokio::sync::watch;
 
 #[cfg(unix)]
+mod admin_api;
+#[cfg(unix)]
 mod apply;
 pub mod archive;
 #[cfg(unix)]
@@ -71,6 +73,8 @@ mod pool;
 mod preset;
 mod priority;
 #[cfg(unix)]
+pub mod raft;
+#[cfg(unix)]
 mod recover;
 mod refs;
 mod source;
@@ -81,7 +85,7 @@ pub mod wal;
 mod write;
 mod write_api;
 
-pub use config::{Config, Source, USAGE};
+pub use config::{Config, GroupConfig, Source, USAGE};
 pub use http::routes;
 pub use log::Log;
 pub use preset::{DEFAULT_PRESET, Floor, Preset, Presets};
@@ -95,6 +99,10 @@ use source::{Loaded, Reloader};
 pub(crate) struct App {
     pub(crate) config: Config,
     pub(crate) current: Arc<ArcSwap<Loaded>>,
+    /// The log position of that catalog, told as it moves; `None` for a node
+    /// that has no log (it serves a directory or an archive's snapshot). What
+    /// a search that carries `x-min-lsn` waits on.
+    pub(crate) progress: Option<watch::Receiver<u64>>,
     pub(crate) pool: Pool,
     pub(crate) metrics: Arc<Metrics>,
     /// A catalog is loaded and the server is not draining. Shared with the
@@ -105,6 +113,10 @@ pub(crate) struct App {
     /// Where writes queue; `None` for a node that only reads.
     #[cfg(unix)]
     pub(crate) writes: Option<write::Writes>,
+    /// The group the node is a member of; its writes go through it, not
+    /// through `writes`. `None` for a node that leads its own log.
+    #[cfg(unix)]
+    pub(crate) group: Option<raft::Group>,
 }
 
 impl App {
@@ -137,6 +149,21 @@ impl Node {
             // Process-wide: merges, here or on the merge thread, leave the
             // other cores to the searches.
             hashtally::set_max_threads(config.merge_threads);
+            if let Some(group) = &config.group {
+                let started =
+                    raft::Group::start(&config, group, ready.clone(), metrics.clone()).await?;
+                let current = started.current();
+                let progress = Some(started.progress());
+                return Self::serving(
+                    config,
+                    (current, progress),
+                    ready,
+                    metrics,
+                    None,
+                    Some(started),
+                    None,
+                );
+            }
             let (path, wal, opening) = (path.clone(), wal.clone(), config.clone());
             let counting = metrics.clone();
             let opened = tokio::task::spawn_blocking(move || {
@@ -146,6 +173,7 @@ impl Node {
             .map_err(|e| e.to_string())??;
             recover::log_opened(&config.log, &opened);
             let current = opened.applier.current().clone();
+            let progress = Some(opened.applier.progress());
             let settings = write::Settings {
                 queue: config.write_queue,
                 schedule: checkpoint::Schedule::new(
@@ -164,7 +192,15 @@ impl Node {
                 metrics.clone(),
             )
             .map_err(|e| format!("write threads: {e}"))?;
-            return Self::serving(config, current, ready, metrics, Some(writes), None);
+            return Self::serving(
+                config,
+                (current, progress),
+                ready,
+                metrics,
+                Some(writes),
+                None,
+                None,
+            );
         }
         #[cfg(not(unix))]
         if matches!(config.source, Source::Store { .. }) {
@@ -179,19 +215,28 @@ impl Node {
         let current = Arc::new(ArcSwap::from_pointee(loaded));
         let reloading = Some(current.clone());
         #[cfg(unix)]
-        return Self::serving(config, current, ready, metrics, None, reloading);
+        return Self::serving(
+            config,
+            (current, None),
+            ready,
+            metrics,
+            None,
+            None,
+            reloading,
+        );
         #[cfg(not(unix))]
-        Self::serving(config, current, ready, metrics, reloading)
+        Self::serving(config, (current, None), ready, metrics, reloading)
     }
 
     /// Start the search threads over `current` and, for a catalog another
     /// process writes (`reload`), the task that reloads it.
     fn serving(
         config: Config,
-        current: Arc<ArcSwap<Loaded>>,
+        (current, progress): (Arc<ArcSwap<Loaded>>, Option<watch::Receiver<u64>>),
         ready: Arc<AtomicBool>,
         metrics: Arc<Metrics>,
         #[cfg(unix)] writes: Option<write::Writes>,
+        #[cfg(unix)] group: Option<raft::Group>,
         reload: Option<Arc<ArcSwap<Loaded>>>,
     ) -> Result<Self, String> {
         let pool = Pool::start(
@@ -229,12 +274,15 @@ impl Node {
         let app = Arc::new(App {
             config,
             current,
+            progress,
             pool,
             metrics,
             ready,
             digesting: AtomicBool::new(false),
             #[cfg(unix)]
             writes,
+            #[cfg(unix)]
+            group,
         });
         app.set_ready(true);
         Ok(Self {
@@ -267,6 +315,12 @@ impl Node {
         let reload = self.reload.lock().map(|mut r| r.take()).unwrap_or_default();
         if let Some(reload) = reload {
             let _ = reload.await;
+        }
+        // A node of a group leaves it as it stops: the peer port closes,
+        // openraft shuts down and the state machine makes a last checkpoint.
+        #[cfg(unix)]
+        if let Some(group) = &self.app.group {
+            group.stop().await;
         }
         let app = self.app.clone();
         let _ = tokio::task::spawn_blocking(move || {

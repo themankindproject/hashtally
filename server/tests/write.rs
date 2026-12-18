@@ -943,3 +943,225 @@ async fn a_log_that_does_not_go_on_from_the_checkpoint_is_refused() {
         "{refused}"
     );
 }
+
+/// A search of `pairs` that carries `headers`: the status and the answer.
+async fn search_with(
+    router: &Router,
+    pairs: &[(u32, u32)],
+    headers: &[(&str, &str)],
+) -> (StatusCode, Value) {
+    let mut request = Request::post("/v1/search");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    send(router, request.body(Body::from(body(pairs))).unwrap()).await
+}
+
+/// The keys of the candidates of an answer with at least 100 votes.
+fn keys_of(answer: &Value) -> Vec<String> {
+    answer["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .filter(|c| c["votes"].as_u64() >= Some(100))
+        .map(|c| c["key"].as_str().expect("a key").to_owned())
+        .collect()
+}
+
+/// A node that writes, whose deadline is long: a search can only shorten it
+/// (`x-deadline-ms`), and these wait on a machine that may be busy.
+fn patient(scratch: &Path) -> Config {
+    let mut config = writer(scratch);
+    config.deadline = Duration::from_secs(30);
+    config
+}
+
+/// A search that names a log position (`x-min-lsn`) is answered at once by a
+/// node that has applied it, waits for one that has not and is woken by the
+/// write that reaches it, and is answered 504 when its deadline passes first.
+/// A search that does not name one is not counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_that_names_a_position_waits_for_the_node_to_reach_it() {
+    let scratch = TempDir::new("min-lsn");
+    let node = Node::start(patient(&scratch.0)).await.expect("a node");
+    let router = node.router();
+    let (key0, key1) = (uuid(&key_of(0)), uuid(&key_of(1)));
+    assert_eq!(put(&router, 0, 1, &rows(0)).await, ("added".into(), 1));
+
+    // Applied already, the position and any before it: answered at once, and
+    // not counted as a wait.
+    for min in ["0", "1"] {
+        let (status, answer) = search_with(&router, &clip(0), &[("x-min-lsn", min)]).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["lsn"], 1);
+        assert_eq!(keys_of(&answer), std::slice::from_ref(&key0));
+    }
+    assert_eq!(metric(&router, "hashtally_min_lsn_waits_total").await, 0);
+
+    // Not a position: a 400, and nothing waits.
+    for value in ["soon", "-1", "1.5", "", "18446744073709551616"] {
+        let started = Instant::now();
+        let (status, answer) = search_with(&router, &clip(0), &[("x-min-lsn", value)]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value:?}: {answer}");
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    // A position the node does not reach: 504 at the deadline, not before and
+    // not long after, and the answer says where the node was.
+    let started = Instant::now();
+    let (status, answer) = search_with(
+        &router,
+        &clip(0),
+        &[("x-min-lsn", "2"), ("x-deadline-ms", "200")],
+    )
+    .await;
+    let took = started.elapsed();
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{answer}");
+    assert!(took >= Duration::from_millis(190), "{took:?}");
+    assert!(took < Duration::from_millis(900), "{took:?}");
+    let message = answer["error"].as_str().expect("a message");
+    assert!(message.contains("log position 2"), "{message}");
+    assert!(message.contains("applied 1"), "{message}");
+    assert_eq!(metric(&router, "hashtally_min_lsn_waits_total").await, 1);
+    assert_eq!(metric(&router, "hashtally_min_lsn_timeouts_total").await, 1);
+    assert_eq!(
+        metric(&router, "hashtally_min_lsn_wait_seconds_count").await,
+        1
+    );
+
+    // A search that waits is woken by the write that gets the node there, and
+    // finds it.
+    let waiting = {
+        let router = router.clone();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let answer = search_with(
+                &router,
+                &clip(1),
+                &[("x-min-lsn", "2"), ("x-deadline-ms", "5000")],
+            )
+            .await;
+            (answer, started.elapsed())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!waiting.is_finished(), "it waits for position 2");
+    assert_eq!(put(&router, 1, 1, &rows(1)).await, ("added".into(), 2));
+    let ((status, answer), took) = waiting.await.expect("the search ends");
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["lsn"], 2);
+    assert_eq!(keys_of(&answer), [key1]);
+    assert!(took >= Duration::from_millis(140), "{took:?}");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert_eq!(metric(&router, "hashtally_min_lsn_waits_total").await, 2);
+    assert_eq!(metric(&router, "hashtally_min_lsn_timeouts_total").await, 1);
+
+    // After a restart the node has applied what its log holds, and is where
+    // it was.
+    node.stop().await;
+    let node = Node::start(patient(&scratch.0))
+        .await
+        .expect("a node again");
+    let router = node.router();
+    let (status, answer) = search_with(&router, &clip(1), &[("x-min-lsn", "2")]).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (status, _) = search_with(
+        &router,
+        &clip(1),
+        &[("x-min-lsn", "3"), ("x-deadline-ms", "100")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    node.stop().await;
+}
+
+/// Many searches wait at once, each for a position of its own: each is
+/// answered once the write at its position is applied, with that write in
+/// what it finds, and none before the write was made.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_searches_wait_each_for_its_own_position() {
+    const WAITING: u32 = 60;
+    let scratch = TempDir::new("min-lsn-many");
+    let node = Node::start(patient(&scratch.0)).await.expect("a node");
+    let router = node.router();
+    assert_eq!(put(&router, 0, 1, &rows(0)).await, ("added".into(), 1));
+
+    // Searches for the writes to come: write i is at position 2 + i.
+    let started = Arc::new(AtomicUsize::new(0));
+    let mut waiting = Vec::new();
+    for i in 0..WAITING {
+        let (router, started) = (router.clone(), started.clone());
+        waiting.push(tokio::spawn(async move {
+            let min = (2 + i).to_string();
+            let (status, answer) = search_with(
+                &router,
+                &clip(100 + i),
+                &[("x-min-lsn", min.as_str()), ("x-deadline-ms", "30000")],
+            )
+            .await;
+            // The write that was waited for had begun when this was answered.
+            let begun = started.load(Ordering::SeqCst);
+            (status, answer, begun)
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(waiting.iter().all(|w| !w.is_finished()));
+
+    for i in 0..WAITING {
+        started.fetch_add(1, Ordering::SeqCst);
+        let lsn = put(&router, 100 + i, 1, &rows(100 + i)).await.1;
+        assert_eq!(lsn, u64::from(2 + i));
+    }
+    for (i, waiter) in waiting.into_iter().enumerate() {
+        let (status, answer, begun) = waiter.await.expect("the search ends");
+        assert_eq!(status, StatusCode::OK, "search {i}: {answer}");
+        assert!(begun > i, "search {i} was answered before its write began");
+        assert!(answer["lsn"].as_u64() >= Some(2 + i as u64), "{answer}");
+        assert_eq!(
+            keys_of(&answer),
+            [uuid(&key_of(100 + i as u32))],
+            "search {i} finds its write"
+        );
+    }
+    assert_eq!(
+        metric(&router, "hashtally_min_lsn_waits_total").await,
+        u64::from(WAITING)
+    );
+    assert_eq!(metric(&router, "hashtally_min_lsn_timeouts_total").await, 0);
+    node.stop().await;
+}
+
+/// A node that has no log has no position to wait for but 0, which every
+/// node has applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_a_log_answers_a_position_it_cannot_reach_with_400() {
+    let scratch = TempDir::new("min-lsn-read-only");
+    let dir = scratch.0.join("catalog");
+    let mut store = CatalogStore::create(&dir).expect("a store");
+    store.set_spill_postings(0);
+    store.upsert(key_of(0), 1, rows(0)).expect("an upsert");
+    store.save().expect("a save");
+    let mut config = Config::new(Source::Dir {
+        path: dir,
+        sync_from: None,
+    });
+    config.search_threads = 1;
+    config.log = Log::off();
+    let node = Node::start(config).await.expect("a node");
+    let router = node.router();
+    let (status, answer) = search_with(&router, &clip(0), &[("x-min-lsn", "0")]).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["lsn"], Value::Null);
+    let started = Instant::now();
+    let (status, answer) = search_with(&router, &clip(0), &[("x-min-lsn", "1")]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert!(started.elapsed() < Duration::from_millis(500), "no wait");
+    assert!(
+        answer["error"]
+            .as_str()
+            .expect("a message")
+            .contains("no log position"),
+        "{answer}"
+    );
+    node.stop().await;
+}

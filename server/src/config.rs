@@ -142,6 +142,105 @@ pub struct Config {
     pub slow_search: Duration,
     /// Where log lines go: the standard output, unless told otherwise.
     pub log: Log,
+    /// The group this node is a member of, over `--store`: replication by
+    /// raft, with the peer port. `None` for a node that leads its own log.
+    pub group: Option<GroupConfig>,
+}
+
+/// What a node of a replicated group is told besides what a single node is:
+/// who it is, who the others are, where it listens for them, and the
+/// certificates that make them trust each other. Written on the command line
+/// as `--node-id`, `--peer-listen`, `--peer`, `--peer-ca`, `--peer-cert` and
+/// `--peer-key` (required together; `--peer` only to bootstrap), or in the file.
+#[derive(Clone, Debug)]
+pub struct GroupConfig {
+    /// This node's id: a number, the same for ever, one in the group.
+    pub node_id: u64,
+    /// The address of the peer port, where the other nodes connect over
+    /// mutual TLS.
+    pub peer_listen: SocketAddr,
+    /// The members the group is initialized with: node id and the address the
+    /// others reach it at. The same list on every node, this one included.
+    /// Empty for a node that joins a group that is running: it learns the
+    /// membership from the log.
+    pub members: BTreeMap<u64, String>,
+    /// The PEM file of the certificate authority every node's certificate is
+    /// signed by: what a node checks the other's certificate against, whether it
+    /// dials or accepts.
+    pub ca: PathBuf,
+    /// The PEM file of this node's certificate chain.
+    pub cert: PathBuf,
+    /// The PEM file of this node's private key.
+    pub key: PathBuf,
+    /// The DNS name every node's certificate carries, which a dialing node
+    /// checks the certificate it is shown for: one name for the group, so that
+    /// a node's address may change without a new certificate.
+    pub tls_name: String,
+    /// Initialize the group with `members` if this node has no log and no vote
+    /// yet. Harmless on every node: only one initialization takes, and a node
+    /// that is initialized already does nothing.
+    pub bootstrap: bool,
+    /// How often a leader tells the others it leads: 250 ms.
+    pub heartbeat: Duration,
+    /// The shortest and the longest a node waits for a leader before it
+    /// stands for election, the wait drawn at random between them: 1.5 s and 3 s.
+    pub election_min: Duration,
+    /// See `election_min`.
+    pub election_max: Duration,
+    /// How long dialing a peer, handshake included, may take: 1 s.
+    pub connect_timeout: Duration,
+    /// How long a peer may stay silent while a request waits for its answer
+    /// before the connection is given up: 3 s.
+    pub timeout: Duration,
+    /// The most append requests in flight to one peer: 16.
+    pub window: usize,
+    /// The most bytes of append requests in flight to one peer, beyond the
+    /// request that takes it over the limit: 16 MiB.
+    pub window_bytes: usize,
+    /// The most bytes a second the files of a checkpoint are sent at to a peer,
+    /// 0 for no limit: 256 MiB.
+    pub copy_rate: u64,
+    /// How many log entries before the checkpoint that decides what the log
+    /// keeps are kept too, for peers that are a little behind: 1000.
+    pub log_keep: u64,
+    /// How long the log is kept past the checkpoint that covers it: an hour. A
+    /// peer that was away less long catches up from the log, a peer that was
+    /// away longer from a copy of a checkpoint.
+    pub log_keep_for: Duration,
+}
+
+impl GroupConfig {
+    /// The defaults for a node `node_id` of `members`, which listens at
+    /// `peer_listen` and holds the certificates at `ca`, `cert` and `key`.
+    pub fn new(
+        node_id: u64,
+        peer_listen: SocketAddr,
+        members: BTreeMap<u64, String>,
+        ca: PathBuf,
+        cert: PathBuf,
+        key: PathBuf,
+    ) -> Self {
+        Self {
+            node_id,
+            peer_listen,
+            members,
+            ca,
+            cert,
+            key,
+            tls_name: "hashtally-peer".into(),
+            bootstrap: false,
+            heartbeat: Duration::from_millis(250),
+            election_min: Duration::from_millis(1500),
+            election_max: Duration::from_millis(3000),
+            connect_timeout: Duration::from_secs(1),
+            timeout: Duration::from_secs(3),
+            window: 16,
+            window_bytes: 16 << 20,
+            copy_rate: 256 << 20,
+            log_keep: 1000,
+            log_keep_for: Duration::from_hours(1),
+        }
+    }
 }
 
 impl Config {
@@ -177,6 +276,7 @@ impl Config {
             presets: Presets::default(),
             slow_search: Duration::from_millis(250),
             log: Log::stdout(),
+            group: None,
         }
     }
 
@@ -201,13 +301,15 @@ impl Config {
         }
         let mut config = Self::new(Source::Snapshot(PathBuf::new()));
         let mut from_file = Sources::default();
+        let mut group_file = GroupParts::default();
         if let Some(path) = config_flag(&args)? {
             let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            from_file = config
+            (from_file, group_file) = config
                 .apply_file(&text)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
         let mut flags = Sources::default();
+        let mut group_flags = GroupParts::default();
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -249,7 +351,11 @@ impl Config {
                 "--allow-keyless" => config.allow_keyless = true,
                 "--slow-search-ms" => config.slow_search = millis(&flag, &value()?)?,
                 "--default-preset" => config.presets.set_default(&value()?)?,
-                other => return Err(format!("unknown argument {other}")),
+                other => {
+                    if !group_flags.flag(other, &mut value)? {
+                        return Err(format!("unknown argument {other}"));
+                    }
+                }
             }
         }
         let sources = if flags.dir.is_some() || flags.snapshot.is_some() || flags.store.is_some() {
@@ -262,6 +368,10 @@ impl Config {
             }
         };
         config.source = sources.into_source()?;
+        config.group = group_file.over(group_flags).finish()?;
+        if config.group.is_some() && !matches!(config.source, Source::Store { .. }) {
+            return Err("a group (--node-id, --peer, ...) needs --store and --wal".into());
+        }
         if config.search_threads == 0 || config.io_threads == 0 {
             return Err("thread counts must be at least 1".into());
         }
@@ -275,7 +385,7 @@ impl Config {
     /// it names. Every problem in the presets is reported at once; a
     /// problem in the syntax, an unknown key or a value of the wrong type
     /// stops at the first.
-    fn apply_file(&mut self, text: &str) -> Result<Sources, String> {
+    fn apply_file(&mut self, text: &str) -> Result<(Sources, GroupParts), String> {
         let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
         set(&mut self.listen, file.listen);
         set(&mut self.verify, file.verify);
@@ -326,13 +436,35 @@ impl Config {
             Err(found) => errors.extend(found),
         }
         if errors.is_empty() {
-            Ok(Sources {
-                dir: file.dir,
-                snapshot: file.snapshot,
-                store: file.store,
-                wal: file.wal,
-                sync_from: file.sync_from,
-            })
+            Ok((
+                Sources {
+                    dir: file.dir,
+                    snapshot: file.snapshot,
+                    store: file.store,
+                    wal: file.wal,
+                    sync_from: file.sync_from,
+                },
+                GroupParts {
+                    node_id: file.node_id,
+                    peer_listen: file.peer_listen,
+                    peers: file.peers,
+                    ca: file.peer_ca,
+                    cert: file.peer_cert,
+                    key: file.peer_key,
+                    tls_name: file.peer_name,
+                    bootstrap: file.bootstrap,
+                    heartbeat: file.heartbeat_ms.map(Duration::from_millis),
+                    election_min: file.election_min_ms.map(Duration::from_millis),
+                    election_max: file.election_max_ms.map(Duration::from_millis),
+                    connect_timeout: file.peer_connect_ms.map(Duration::from_millis),
+                    timeout: file.peer_timeout_ms.map(Duration::from_millis),
+                    window: file.peer_window,
+                    window_bytes: file.peer_window_bytes,
+                    copy_rate: file.copy_rate,
+                    log_keep: file.raft_log_keep,
+                    log_keep_for: file.raft_log_keep_ms.map(Duration::from_millis),
+                },
+            ))
         } else {
             Err(errors.join("\n"))
         }
@@ -425,8 +557,251 @@ struct File {
     allow_keyless: Option<bool>,
     slow_search_ms: Option<u64>,
     default_preset: Option<String>,
+    node_id: Option<u64>,
+    peer_listen: Option<SocketAddr>,
+    /// `"ID=ADDR"`, one for each member, this node included.
+    peers: Option<Vec<String>>,
+    peer_ca: Option<PathBuf>,
+    peer_cert: Option<PathBuf>,
+    peer_key: Option<PathBuf>,
+    peer_name: Option<String>,
+    bootstrap: Option<bool>,
+    heartbeat_ms: Option<u64>,
+    election_min_ms: Option<u64>,
+    election_max_ms: Option<u64>,
+    peer_connect_ms: Option<u64>,
+    peer_timeout_ms: Option<u64>,
+    peer_window: Option<usize>,
+    peer_window_bytes: Option<usize>,
+    copy_rate: Option<u64>,
+    raft_log_keep: Option<u64>,
+    raft_log_keep_ms: Option<u64>,
     #[serde(default)]
     presets: BTreeMap<String, Settings>,
+}
+
+/// The group options a file or a command line gives, before they are put
+/// together and checked.
+#[derive(Debug, Default)]
+struct GroupParts {
+    node_id: Option<u64>,
+    peer_listen: Option<SocketAddr>,
+    peers: Option<Vec<String>>,
+    ca: Option<PathBuf>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    tls_name: Option<String>,
+    bootstrap: Option<bool>,
+    heartbeat: Option<Duration>,
+    election_min: Option<Duration>,
+    election_max: Option<Duration>,
+    connect_timeout: Option<Duration>,
+    timeout: Option<Duration>,
+    window: Option<usize>,
+    window_bytes: Option<usize>,
+    copy_rate: Option<u64>,
+    log_keep: Option<u64>,
+    log_keep_for: Option<Duration>,
+}
+
+impl GroupParts {
+    /// Take the group flag `flag`, with its value from `value`; false for a
+    /// flag that is not one of the group's.
+    fn flag(
+        &mut self,
+        flag: &str,
+        value: &mut impl FnMut() -> Result<String, String>,
+    ) -> Result<bool, String> {
+        match flag {
+            "--node-id" => self.node_id = Some(parse(flag, &value()?)?),
+            "--peer-listen" => self.peer_listen = Some(parse(flag, &value()?)?),
+            "--peer" => self.peers.get_or_insert_with(Vec::new).push(value()?),
+            "--peer-ca" => self.ca = Some(PathBuf::from(value()?)),
+            "--peer-cert" => self.cert = Some(PathBuf::from(value()?)),
+            "--peer-key" => self.key = Some(PathBuf::from(value()?)),
+            "--peer-name" => self.tls_name = Some(value()?),
+            "--bootstrap" => self.bootstrap = Some(true),
+            "--heartbeat-ms" => self.heartbeat = Some(millis(flag, &value()?)?),
+            "--election-min-ms" => self.election_min = Some(millis(flag, &value()?)?),
+            "--election-max-ms" => self.election_max = Some(millis(flag, &value()?)?),
+            "--peer-connect-ms" => self.connect_timeout = Some(millis(flag, &value()?)?),
+            "--peer-timeout-ms" => self.timeout = Some(millis(flag, &value()?)?),
+            "--peer-window" => self.window = Some(parse(flag, &value()?)?),
+            "--peer-window-bytes" => self.window_bytes = Some(parse(flag, &value()?)?),
+            "--copy-rate" => self.copy_rate = Some(parse(flag, &value()?)?),
+            "--raft-log-keep" => self.log_keep = Some(parse(flag, &value()?)?),
+            "--raft-log-keep-ms" => self.log_keep_for = Some(millis(flag, &value()?)?),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// What `self`, the file's, says as `flags` change it: each option the
+    /// flags give replaces the file's, the list of peers whole.
+    fn over(self, flags: Self) -> Self {
+        Self {
+            node_id: flags.node_id.or(self.node_id),
+            peer_listen: flags.peer_listen.or(self.peer_listen),
+            peers: flags.peers.or(self.peers),
+            ca: flags.ca.or(self.ca),
+            cert: flags.cert.or(self.cert),
+            key: flags.key.or(self.key),
+            tls_name: flags.tls_name.or(self.tls_name),
+            // A flag that switches something on does not switch off what
+            // the file switched on.
+            bootstrap: match (flags.bootstrap, self.bootstrap) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (a, b) => a.or(b),
+            },
+            heartbeat: flags.heartbeat.or(self.heartbeat),
+            election_min: flags.election_min.or(self.election_min),
+            election_max: flags.election_max.or(self.election_max),
+            connect_timeout: flags.connect_timeout.or(self.connect_timeout),
+            timeout: flags.timeout.or(self.timeout),
+            window: flags.window.or(self.window),
+            window_bytes: flags.window_bytes.or(self.window_bytes),
+            copy_rate: flags.copy_rate.or(self.copy_rate),
+            log_keep: flags.log_keep.or(self.log_keep),
+            log_keep_for: flags.log_keep_for.or(self.log_keep_for),
+        }
+    }
+
+    /// The group, `None` when nothing names one; an error when something
+    /// does and it is not whole or contradicts itself.
+    fn finish(self) -> Result<Option<GroupConfig>, String> {
+        let Self {
+            node_id,
+            peer_listen,
+            peers,
+            ca,
+            cert,
+            key,
+            tls_name,
+            bootstrap,
+            heartbeat,
+            election_min,
+            election_max,
+            connect_timeout,
+            timeout,
+            window,
+            window_bytes,
+            copy_rate,
+            log_keep,
+            log_keep_for,
+        } = self;
+        let named = node_id.is_some()
+            || peer_listen.is_some()
+            || peers.is_some()
+            || ca.is_some()
+            || cert.is_some()
+            || key.is_some();
+        if !named {
+            // The tuning of a group nobody asked for is a mistake worth
+            // saying so.
+            let tuned = tls_name.is_some()
+                || bootstrap.is_some()
+                || heartbeat.is_some()
+                || election_min.is_some()
+                || election_max.is_some()
+                || connect_timeout.is_some()
+                || timeout.is_some()
+                || window.is_some()
+                || window_bytes.is_some()
+                || copy_rate.is_some()
+                || log_keep.is_some()
+                || log_keep_for.is_some();
+            return if tuned {
+                Err(
+                    "a group option is set without a group: --node-id, --peer-listen, \
+                     --peer, --peer-ca, --peer-cert and --peer-key are all needed"
+                        .into(),
+                )
+            } else {
+                Ok(None)
+            };
+        }
+        let need = "a group needs --node-id, --peer-listen, --peer-ca, --peer-cert and --peer-key, \
+                    and --peer (one for each member, this node included) to bootstrap";
+        let (Some(node_id), Some(peer_listen), Some(ca), Some(cert), Some(key)) =
+            (node_id, peer_listen, ca, cert, key)
+        else {
+            return Err(need.into());
+        };
+        // The members are what a group is initialized with: a node that joins
+        // a group that is running (it was seeded from a checkpoint and is added
+        // by the leader) has no use for them.
+        let members = members(&peers.unwrap_or_default(), node_id)?;
+        if bootstrap == Some(true) && members.is_empty() {
+            return Err(
+                "--bootstrap initializes the group with the --peer members: there are none".into(),
+            );
+        }
+        let mut group = GroupConfig::new(node_id, peer_listen, members, ca, cert, key);
+        if let Some(name) = tls_name {
+            if name.is_empty() {
+                return Err("--peer-name is empty".into());
+            }
+            group.tls_name = name;
+        }
+        group.bootstrap = bootstrap.unwrap_or(false);
+        set(&mut group.heartbeat, heartbeat);
+        set(&mut group.election_min, election_min);
+        set(&mut group.election_max, election_max);
+        set(&mut group.connect_timeout, connect_timeout);
+        set(&mut group.timeout, timeout);
+        set(&mut group.window, window);
+        set(&mut group.window_bytes, window_bytes);
+        set(&mut group.copy_rate, copy_rate);
+        set(&mut group.log_keep, log_keep);
+        set(&mut group.log_keep_for, log_keep_for);
+        check(&group)?;
+        Ok(Some(group))
+    }
+}
+
+/// The members the `--peer` flags name: `ID=ADDR` each, this node's among them
+/// unless there are none.
+fn members(peers: &[String], node_id: u64) -> Result<BTreeMap<u64, String>, String> {
+    let mut members = BTreeMap::new();
+    for peer in peers {
+        let (id, addr) = peer
+            .split_once('=')
+            .ok_or_else(|| format!("--peer {peer:?} is not ID=ADDR"))?;
+        let id: u64 = id
+            .trim()
+            .parse()
+            .map_err(|_| format!("--peer {peer:?}: {id:?} is not a node id"))?;
+        let addr = addr.trim();
+        if addr.is_empty() {
+            return Err(format!("--peer {peer:?} has no address"));
+        }
+        if members.insert(id, addr.to_owned()).is_some() {
+            return Err(format!("--peer names node {id} twice"));
+        }
+    }
+    if !peers.is_empty() && !members.contains_key(&node_id) {
+        return Err(format!(
+            "--node-id {node_id} is not among the --peer members: list this node too"
+        ));
+    }
+    Ok(members)
+}
+
+/// An error for a group whose timers or windows cannot work.
+fn check(group: &GroupConfig) -> Result<(), String> {
+    if group.heartbeat.is_zero() || group.heartbeat >= group.election_min {
+        return Err("--heartbeat-ms must be positive and below --election-min-ms".into());
+    }
+    if group.election_min >= group.election_max {
+        return Err("--election-min-ms must be below --election-max-ms".into());
+    }
+    if group.window == 0 || group.window_bytes == 0 {
+        return Err("--peer-window and --peer-window-bytes must be at least 1".into());
+    }
+    if group.connect_timeout.is_zero() || group.timeout.is_zero() {
+        return Err("--peer-connect-ms and --peer-timeout-ms must be positive".into());
+    }
+    Ok(())
 }
 
 fn set<T>(slot: &mut T, value: Option<T>) {
@@ -505,6 +880,33 @@ serving
   --merge-threads N     threads a merge may take, 0 for every core (2)
   --drain-ms N          keep answering for N ms after SIGTERM while not ready (0)
   --slow-search-ms N    log a search that takes N ms or more, arrival to answer, 0 for none (250)
+
+group (replication over --store and --wal; the peer port is mutual TLS)
+  --node-id N           this node's id, a number that never changes, one in the group
+  --peer-listen ADDR    the address of the peer port
+  --peer ID=ADDR        a member of the group and the address the others reach it at; one for
+                        each member, this node included, the same list on every node. Only
+                        --bootstrap needs them: a node that joins a running group (see `seed`)
+                        has none
+  --peer-ca FILE        PEM: the authority the certificates of all the nodes are signed by
+  --peer-cert FILE      PEM: this node's certificate chain
+  --peer-key FILE       PEM: this node's private key
+  --peer-name NAME      the DNS name every node's certificate carries (hashtally-peer)
+  --bootstrap           initialize the group with the --peer members if this node has no log
+                        and no vote; harmless on a node that is initialized already
+  --heartbeat-ms N      how often a leader says it leads (250)
+  --election-min-ms N   the shortest wait for a leader before standing for election (1500)
+  --election-max-ms N   the longest, the wait drawn between the two (3000)
+  --peer-connect-ms N   how long dialing a peer, handshake included, may take (1000)
+  --peer-timeout-ms N   how long a peer may be silent while a request waits for it (3000)
+  --peer-window N       append requests in flight to one peer (16)
+  --peer-window-bytes N bytes of append requests in flight to one peer, one request over (16777216)
+  --copy-rate N         bytes a second a checkpoint is sent to a peer at, 0 for no limit (268435456)
+  --raft-log-keep N     log entries kept before the checkpoint that decides what the log keeps, for
+                        peers a little behind (1000)
+  --raft-log-keep-ms N  how long the log is kept past the checkpoint that covers it, so that a
+                        peer that was away less long catches up from the log, not from a copy of
+                        a checkpoint; 0 purges up to the newest checkpoint (3600000)
 
 search
   --default-preset NAME the preset of searches that name none (default)
@@ -740,5 +1142,193 @@ mod tests {
             err.contains("presets.a") && err.contains("presets.b"),
             "{err}"
         );
+    }
+
+    const GROUP: &str = "--store /s --wal /w --node-id 2 --peer-listen 0.0.0.0:7000 \
+        --peer 1=a:7000 --peer 2=b:7000 --peer 3=c:7000 \
+        --peer-ca /ca.pem --peer-cert /c.pem --peer-key /k.pem";
+
+    #[test]
+    fn a_node_that_names_no_group_is_a_single_node() {
+        assert!(
+            args("--store /s --wal /w")
+                .unwrap()
+                .unwrap()
+                .group
+                .is_none()
+        );
+        assert!(args("--dir /c").unwrap().unwrap().group.is_none());
+    }
+
+    #[test]
+    fn a_group_is_the_node_its_members_and_the_certificates_with_defaults_for_the_rest() {
+        let group = args(GROUP).unwrap().unwrap().group.expect("a group");
+        assert_eq!(group.node_id, 2);
+        assert_eq!(group.peer_listen, SocketAddr::from(([0, 0, 0, 0], 7000)));
+        assert_eq!(
+            group
+                .members
+                .iter()
+                .map(|(id, a)| (*id, a.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "a:7000"), (2, "b:7000"), (3, "c:7000")]
+        );
+        assert_eq!(group.ca, PathBuf::from("/ca.pem"));
+        assert_eq!(group.cert, PathBuf::from("/c.pem"));
+        assert_eq!(group.key, PathBuf::from("/k.pem"));
+        assert_eq!(group.tls_name, "hashtally-peer");
+        assert!(!group.bootstrap);
+        assert_eq!(group.heartbeat, Duration::from_millis(250));
+        assert_eq!(group.election_min, Duration::from_millis(1500));
+        assert_eq!(group.election_max, Duration::from_millis(3000));
+        assert_eq!((group.window, group.window_bytes), (16, 16 << 20));
+        assert_eq!((group.copy_rate, group.log_keep), (256 << 20, 1000));
+        assert_eq!(group.log_keep_for, Duration::from_hours(1));
+
+        let tuned = args(&format!(
+            "{GROUP} --bootstrap --peer-name raft.internal --heartbeat-ms 40 --election-min-ms 200 \
+             --election-max-ms 400 --peer-connect-ms 500 --peer-timeout-ms 1500 --peer-window 4 \
+             --peer-window-bytes 65536 --copy-rate 0 --raft-log-keep 50 --raft-log-keep-ms 90000"
+        ))
+        .unwrap()
+        .unwrap()
+        .group
+        .expect("a group");
+        assert!(tuned.bootstrap);
+        assert_eq!(tuned.tls_name, "raft.internal");
+        assert_eq!(tuned.heartbeat, Duration::from_millis(40));
+        assert_eq!(tuned.election_min, Duration::from_millis(200));
+        assert_eq!(tuned.election_max, Duration::from_millis(400));
+        assert_eq!(tuned.connect_timeout, Duration::from_millis(500));
+        assert_eq!(tuned.timeout, Duration::from_millis(1500));
+        assert_eq!((tuned.window, tuned.window_bytes), (4, 65536));
+        assert_eq!((tuned.copy_rate, tuned.log_keep), (0, 50));
+        assert_eq!(tuned.log_keep_for, Duration::from_secs(90));
+    }
+
+    #[test]
+    fn a_node_that_joins_a_group_that_is_running_needs_no_list_of_members() {
+        let none = GROUP.replace(" --peer 1=a:7000 --peer 2=b:7000 --peer 3=c:7000", "");
+        let group = args(&none).unwrap().unwrap().group.expect("a group");
+        assert_eq!(group.node_id, 2);
+        assert!(group.members.is_empty());
+        assert!(!group.bootstrap);
+        // A list it does give must have it in it, as ever.
+        assert!(args(&format!("{none} --peer 1=a:7000")).is_err());
+        assert!(args(&format!("{none} --peer 2=b:7000")).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_group_that_is_not_whole_or_says_two_things_is_refused() {
+        for line in [
+            // Part of a group.
+            "--store /s --wal /w --node-id 1",
+            "--store /s --wal /w --peer-listen 0.0.0.0:7000",
+            "--store /s --wal /w --peer 1=a:1",
+            "--store /s --wal /w --bootstrap",
+            "--store /s --wal /w --peer-window 4",
+            // This node is not a member, a member twice, or none has an address.
+            "--store /s --wal /w --node-id 9 --peer-listen 0.0.0.0:7000 --peer 1=a:1 --peer-ca /a --peer-cert /c --peer-key /k",
+            "--store /s --wal /w --node-id 1 --peer-listen 0.0.0.0:7000 --peer 1=a:1 --peer 1=b:1 --peer-ca /a --peer-cert /c --peer-key /k",
+            "--store /s --wal /w --node-id 1 --peer-listen 0.0.0.0:7000 --peer 1= --peer-ca /a --peer-cert /c --peer-key /k",
+            "--store /s --wal /w --node-id 1 --peer-listen 0.0.0.0:7000 --peer a:1 --peer-ca /a --peer-cert /c --peer-key /k",
+            "--store /s --wal /w --node-id 1 --peer-listen 0.0.0.0:7000 --peer x=a:1 --peer-ca /a --peer-cert /c --peer-key /k",
+            "--store /s --wal /w --node-id 1 --peer-listen nowhere --peer 1=a:1 --peer-ca /a --peer-cert /c --peer-key /k",
+        ] {
+            assert!(args(line).is_err(), "{line:?}");
+        }
+        // Timers that cannot work: a heartbeat as slow as an election, an
+        // election with no range, empty windows, no timeouts.
+        for tuning in [
+            "--heartbeat-ms 0",
+            "--heartbeat-ms 1500",
+            "--heartbeat-ms 2000",
+            "--election-min-ms 3000",
+            "--election-max-ms 1000",
+            "--peer-window 0",
+            "--peer-window-bytes 0",
+            "--peer-connect-ms 0",
+            "--peer-timeout-ms 0",
+            "--peer-name",
+        ] {
+            assert!(args(&format!("{GROUP} {tuning}")).is_err(), "{tuning:?}");
+        }
+        // A group that bootstraps has members to start with.
+        let none = GROUP.replace(" --peer 1=a:7000 --peer 2=b:7000 --peer 3=c:7000", "");
+        assert!(
+            args(&format!("{none} --bootstrap")).is_err(),
+            "bootstrap without members"
+        );
+        // A group is of stores: there is no log to replicate without one.
+        let dir = GROUP.replace("--store /s --wal /w", "--dir /c");
+        assert!(args(&dir).is_err(), "a group with a directory to read");
+        let snapshot = GROUP.replace("--store /s --wal /w", "--snapshot /f");
+        assert!(args(&snapshot).is_err(), "a group with a snapshot to read");
+    }
+
+    #[test]
+    fn a_file_gives_a_group_and_the_flags_replace_what_they_say() {
+        let file = TempFile::new(
+            r#"
+            store = "/s"
+            wal = "/w"
+            node_id = 1
+            peer_listen = "0.0.0.0:7001"
+            peers = ["1=a:7001", "2=b:7001", "3=c:7001"]
+            peer_ca = "/ca.pem"
+            peer_cert = "/c.pem"
+            peer_key = "/k.pem"
+            peer_name = "raft.internal"
+            bootstrap = true
+            heartbeat_ms = 50
+            election_min_ms = 300
+            election_max_ms = 600
+            peer_window = 8
+            copy_rate = 1000
+            raft_log_keep = 20
+            raft_log_keep_ms = 0
+            "#,
+        );
+        let group = args(&file.arg()).unwrap().unwrap().group.expect("a group");
+        assert_eq!(group.node_id, 1);
+        assert_eq!(group.peer_listen, SocketAddr::from(([0, 0, 0, 0], 7001)));
+        assert_eq!(group.members.len(), 3);
+        assert!(group.bootstrap);
+        assert_eq!(group.tls_name, "raft.internal");
+        assert_eq!(group.heartbeat, Duration::from_millis(50));
+        assert_eq!(
+            (group.window, group.copy_rate, group.log_keep),
+            (8, 1000, 20)
+        );
+        assert_eq!(group.log_keep_for, Duration::ZERO);
+
+        // A flag replaces what the file says, the list of peers whole.
+        let group = args(&format!(
+            "{} --node-id 2 --peer 1=x:1 --peer 2=y:2 --peer-window 2",
+            file.arg()
+        ))
+        .unwrap()
+        .unwrap()
+        .group
+        .expect("a group");
+        assert_eq!(group.node_id, 2);
+        assert_eq!(group.members.len(), 2);
+        assert_eq!(group.members[&2], "y:2");
+        assert_eq!(group.window, 2);
+        assert!(group.bootstrap, "what the file switched on stays on");
+        assert_eq!(group.copy_rate, 1000);
+        assert!(
+            args(&format!(
+                "{} --node-id 3 --peer 1=x:1 --peer 2=y:2",
+                file.arg()
+            ))
+            .is_err(),
+            "node 3 is no member"
+        );
+
+        // A file with a bad peer is refused.
+        let bad =
+            TempFile::new("store = \"/s\"\nwal = \"/w\"\npeers = [\"nonsense\"]\nnode_id = 1\n");
+        assert!(args(&bad.arg()).is_err());
     }
 }

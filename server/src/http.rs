@@ -18,6 +18,8 @@ use tokio::sync::oneshot::{self, error::RecvError};
 use tokio::time::error::Elapsed;
 
 use crate::App;
+#[cfg(unix)]
+use crate::admin_api;
 use crate::config::Config;
 use crate::digests;
 use crate::metrics::Outcome;
@@ -71,6 +73,30 @@ const ROUTES: &[Route] = &[
         method: "GET",
         path: "/v1/admin/digests",
         mount: |_| get(digests),
+    },
+    #[cfg(unix)]
+    Route {
+        method: "GET",
+        path: "/v1/admin/members",
+        mount: |_| get(admin_api::members),
+    },
+    #[cfg(unix)]
+    Route {
+        method: "PUT",
+        path: "/v1/admin/members/{id}",
+        mount: |_| put(admin_api::put_member).layer(DefaultBodyLimit::max(admin_api::MAX_BODY)),
+    },
+    #[cfg(unix)]
+    Route {
+        method: "DELETE",
+        path: "/v1/admin/members/{id}",
+        mount: |_| delete(admin_api::remove_member),
+    },
+    #[cfg(unix)]
+    Route {
+        method: "POST",
+        path: "/v1/admin/members/{id}/promote",
+        mount: |_| post(admin_api::promote),
     },
     Route {
         method: "GET",
@@ -280,6 +306,16 @@ pub(crate) fn unavailable(message: &'static str) -> Response {
     response
 }
 
+/// [`unavailable`] with a message made at run time.
+#[cfg(unix)]
+pub(crate) fn unavailable_with(message: String) -> Response {
+    let mut response = error(StatusCode::SERVICE_UNAVAILABLE, message);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    response
+}
+
 /// Any path that is not a route, the unversioned ones of earlier releases
 /// among them.
 async fn no_such_path() -> Response {
@@ -303,6 +339,9 @@ struct Accepted<'a> {
     preset: Preset,
     /// The name of that preset as the configuration has it.
     name: &'a str,
+    /// The log position the request waits for the node to have applied
+    /// (`x-min-lsn`), if it names one.
+    min_lsn: Option<u64>,
 }
 
 /// Check what a search request says. The error is the status and message
@@ -342,6 +381,18 @@ fn accept<'a>(
             }
         },
     };
+    let min_lsn = match headers.get("x-min-lsn") {
+        None => None,
+        Some(value) => match value.to_str().ok().and_then(|v| v.parse().ok()) {
+            Some(lsn) => Some(lsn),
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "x-min-lsn is a log position, a whole number".into(),
+                ));
+            }
+        },
+    };
     let presets = &app.config.presets;
     let (name, preset) = match params.preset.as_deref() {
         None => presets.default_preset(),
@@ -365,7 +416,65 @@ fn accept<'a>(
         budget,
         preset,
         name,
+        min_lsn,
     })
+}
+
+/// Wait, until `deadline`, for the catalog searches read to have applied log
+/// position `min` (`x-min-lsn`). `Ok` when it has; otherwise the outcome and
+/// the answer to give. A node that is there already answers without waiting,
+/// and a search that does not name a position never comes here.
+async fn applied_to(app: &App, min: u64, deadline: Instant) -> Result<(), (Outcome, Response)> {
+    // The mutant of the network fault tests: a search that does not wait for the
+    // position it carries. Never build a node that serves with it.
+    if cfg!(feature = "mutant-ignore-min-lsn") {
+        return Ok(());
+    }
+    // The start of every log, which every node has reached: this is also
+    // what a node that has no log can say.
+    if min == 0 {
+        return Ok(());
+    }
+    let Some(progress) = &app.progress else {
+        return Err((
+            Outcome::BadRequest,
+            error(
+                StatusCode::BAD_REQUEST,
+                "this node has no log position to wait for: x-min-lsn is for a node that writes",
+            ),
+        ));
+    };
+    if *progress.borrow() >= min {
+        return Ok(());
+    }
+    app.metrics.lsn_waits.fetch_add(1, Relaxed);
+    let mut progress = progress.clone();
+    let waited = Instant::now();
+    let reached = tokio::time::timeout_at(
+        deadline.into(),
+        progress.wait_for(|applied| *applied >= min),
+    )
+    .await
+    .map(|reached| reached.map(|_| ()));
+    app.metrics.lsn_wait.observe(waited.elapsed());
+    match reached {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err((Outcome::Rejected, unavailable("the node is stopping"))),
+        Err(_) => {
+            app.metrics.lsn_timeouts.fetch_add(1, Relaxed);
+            let applied = *progress.borrow();
+            Err((
+                Outcome::Expired,
+                error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!(
+                        "the deadline passed before the node applied log position {min} \
+                         (it had applied {applied})"
+                    ),
+                ),
+            ))
+        }
+    }
 }
 
 /// How a search that was queued ended, and the answer to give.
@@ -485,6 +594,7 @@ async fn search(
         budget,
         preset,
         name,
+        min_lsn,
     } = match accept(&app, params, &headers, body) {
         Ok(accepted) => accepted,
         Err((status, message)) => {
@@ -500,6 +610,15 @@ async fn search(
     let rows = body.len() / 8;
     let options = preset.options(rows, config.min_floor, config.max_votes);
     let deadline = arrived + budget;
+    if let Some(min) = min_lsn
+        && let Err((outcome, response)) = applied_to(&app, min, deadline).await
+    {
+        app.metrics.count(outcome);
+        if matches!(outcome, Outcome::Expired) {
+            app.metrics.request.observe(arrived.elapsed());
+        }
+        return response;
+    }
     let (reply, answer) = oneshot::channel();
     let job = Job {
         body,
@@ -629,9 +748,10 @@ async fn digests(
         // A node that writes: the store's catalog and keys, between batches.
         KeyTable::Live(_) => {
             #[cfg(unix)]
-            let snapshot = match &app.writes {
-                Some(writes) => writes.snapshot().await,
-                None => None,
+            let snapshot = match (&app.writes, &app.group) {
+                (Some(writes), _) => writes.snapshot().await,
+                (None, Some(group)) => group.snapshot().await,
+                (None, None) => None,
             };
             #[cfg(not(unix))]
             let snapshot = None;
@@ -681,6 +801,26 @@ struct Status {
     heap_bytes: usize,
     search_threads: usize,
     queued: usize,
+    /// What the node knows of its group, on a node of one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<GroupStatus>,
+}
+
+#[cfg(unix)]
+use crate::raft::GroupStatus;
+/// Without a group to ask: nothing that is serialized.
+#[cfg(not(unix))]
+#[derive(Serialize)]
+struct GroupStatus {}
+
+#[cfg(unix)]
+fn group_status(app: &App) -> Option<GroupStatus> {
+    app.group.as_ref().map(crate::raft::Group::status)
+}
+
+#[cfg(not(unix))]
+fn group_status(_app: &App) -> Option<GroupStatus> {
+    None
 }
 
 /// `GET /status`: the catalog served, as JSON.
@@ -702,6 +842,7 @@ async fn status(State(app): State<Arc<App>>) -> Json<Status> {
         heap_bytes: catalog.heap_bytes(),
         search_threads: app.config.search_threads,
         queued: app.metrics.queued.load(Relaxed),
+        group: group_status(&app),
     })
 }
 
@@ -744,6 +885,16 @@ fn write_gauges(app: &App, applied: Option<u64>) -> Vec<Gauge> {
                 extent.bytes() as f64,
             ),
         ];
+    }
+    #[cfg(unix)]
+    if let (Some(group), Some(applied)) = (&app.group, applied) {
+        let mut gauges = group.gauges();
+        gauges.push((
+            "hashtally_applied_lsn",
+            "The log position of the last operation applied and served.",
+            applied as f64,
+        ));
+        return gauges;
     }
     #[cfg(not(unix))]
     let _ = (app, applied);
@@ -806,6 +957,11 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
         ),
     ];
     gauges.extend(write_gauges(&app, loaded.lsn));
-    let text = app.metrics.render(&gauges);
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut text = app.metrics.render(&gauges);
+    #[cfg(unix)]
+    if let Some(group) = &app.group {
+        group.render_metrics(&mut text);
+    }
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text).into_response()
 }

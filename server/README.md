@@ -27,6 +27,10 @@ target/release/hashtally-server --dir /local/catalog --sync-from /mnt/writer/cat
 target/release/hashtally-server --snapshot /data/catalog.afc
 # A node that owns its catalog and takes writes (Unix only):
 target/release/hashtally-server --store /data/catalog --wal /data/wal
+# A node of a replicated group (Unix only; see "The peer port"):
+target/release/hashtally-server --store /data/catalog --wal /data/wal \
+    --node-id 1 --peer-listen 0.0.0.0:7000 --peer 1=a:7000 --peer 2=b:7000 --peer 3=c:7000 \
+    --peer-ca ca.pem --peer-cert node1.pem --peer-key node1-key.pem
 ```
 
 `--help` lists every option. The ones that matter in production:
@@ -132,6 +136,19 @@ a 400.
 
 An `x-deadline-ms` header can shorten the deadline, never extend it.
 
+An `x-min-lsn` header makes the search **read its writes**: it waits, up to its
+deadline, until the node has applied that log position (the `lsn` a write
+answered, on any node of a group) and then searches the catalog as it stands,
+which holds that write and every one before it. A node that has applied the
+position answers at once; a search without the header never waits and pays
+nothing for it. A node still behind when the deadline passes answers 504, and the
+same search sent when it has caught up (or to the node the write went to) answers.
+`0` is always applied. A node that has no log (it serves a directory or a snapshot,
+where `lsn` is `null`) answers 400 for any other position, at once. The waiting is
+on a watch of the position the apply path publishes, after the catalog it
+published, so a search that sees the position finds the catalog; no search thread
+is held and nothing polls.
+
 ```json
 {
   "lsn": null,
@@ -148,8 +165,8 @@ An `x-deadline-ms` header can shorten the deadline, never extend it.
 
 `key` names the reference: the UUID (lowercase, hyphenated) it was added
 with. `reference` is the catalog's own id for it, which callers need not
-use. `lsn` is the log position the node had applied; there is no log yet, so
-it is `null`. `generation` is the manifest generation searched (`null` for a
+use. `lsn` is the log position the node had applied (`null` on a node that has no
+log). `generation` is the manifest generation searched (`null` for a
 snapshot); `version` counts the loads since the server started.
 
 Asked for (`near_bins`, `second_peak`, in the query string or the preset),
@@ -162,11 +179,11 @@ Not asked for, the fields are not there and cost nothing.
 | Status | When |
 |---|---|
 | 200 | candidates, possibly none |
-| 400 | a body that is not whole pairs, an unknown parameter or preset, a value that does not parse, a bad header |
+| 400 | a body that is not whole pairs, an unknown parameter or preset, a value that does not parse, a bad header (`x-min-lsn` is a whole number), or an `x-min-lsn` above 0 sent to a node that has no log |
 | 413 | a body over `--max-body` |
 | 422 | the search refused: too many votes, or a vote total overflowed |
 | 503 | not ready (starting or draining), or the queue is full; `retry-after: 1` |
-| 504 | the deadline passed |
+| 504 | the deadline passed, in the queue, or before the node had applied the position `x-min-lsn` names |
 
 A search that panics answers 500. Tokens, and with them 401 and 403, come
 in a later release.
@@ -182,7 +199,10 @@ version and the rows it holds, from the catalog as loaded:
 ```
 
 A key that was removed is still known, at the version of its removal:
-`"live": false`, `"rows": null`. `rows` counts each `(hash, time)` row once.
+`"live": false`, `"rows": null`. On a node that writes, the lookup reads the
+table of keys as it is, which can hold an operation that was applied and not yet
+published to searches (a batch is published when it is done): the answer can be
+a state ahead of its `lsn`, never behind it. `rows` counts each `(hash, time)` row once.
 Status: 200, 400 for a key that is not a hyphenated UUID, 404 for a key the
 catalog has never had.
 
@@ -265,10 +285,21 @@ and every key is unknown to `GET /v1/refs/{key}`.
 - `GET /readyz`: 200 once a catalog is loaded, 503 while draining
   (readiness).
 - `GET /status`: the catalog served as JSON (generation, version,
-  postings, references, segments, heap bytes, queued searches).
+  postings, references, segments, heap bytes, queued searches). A node of a
+  group adds `group`: its id, its state (`leader`, `follower`, `candidate`,
+  `learner`), the leader it knows, the term, the log positions it has
+  appended, committed, applied, snapshotted and purged, the voters and
+  learners, the log position of the entry that holds the membership in effect
+  (`membership`), whether a change of it is under way (`changing`), on the leader
+  how far each other member is behind (`replication`), and the address of its peer
+  port. A node that is not in a group has no `group`, and its answer is what it
+  was.
 - `GET /metrics`: Prometheus text: searches by outcome, request and search
   latency histograms, queued searches, reloads and their failures, sync
-  failures, and the catalog's gauges. A node that writes adds the write
+  failures, the searches that carried an `x-min-lsn` and found the node behind
+  it (`hashtally_min_lsn_waits_total`, `hashtally_min_lsn_timeouts_total` and the
+  `hashtally_min_lsn_wait_seconds` histogram of how long they waited, which count only
+  those searches), and the catalog's gauges. A node that writes adds the write
   path's: its latencies, batches, log positions and checkpoints (see
   [Write-path metrics](#write-path-metrics)).
 
@@ -283,7 +314,8 @@ It is written by hand and held to the server by `tests/openapi.rs`, which CI
 runs (`cargo test --test openapi`). The test starts nodes on small catalogs
 and sends every route the requests the document describes: every status code
 it lists, each parameter and header at its example, at the ends of its range
-and past them, whole rows and other lengths of body. It fails on a path,
+and past them, whole rows and other lengths of body (for a JSON body, its example,
+the example with a member added or missing, and text that is not JSON). It fails on a path,
 method, parameter, header, status code or body that the document lists and the
 server does not give, or that the server gives and the document leaves out.
 The routes it compares come from `hashtally_server::routes()`, the list the
@@ -815,8 +847,8 @@ buffers: 61–64 ms freezes, and a search p99.9 of 31 ms against 3.7 ms.
 ## Write-ahead log
 
 `hashtally_server::wal` is the log every write goes through, and that
-openraft's log store will be built on: every write is durable here before it
-is answered. Unix only.
+openraft's log store is built on (see [The raft log store](#the-raft-log-store)):
+every write is durable here before it is answered. Unix only.
 
 A log is a directory of segment files named by the index of their first
 record (`00000000000000000001.wal`) and a purge record (`purged`). A segment
@@ -832,9 +864,11 @@ Integers are little-endian.
 The record's checksum covers every byte after it, so a damaged length is
 caught like a damaged payload, and a record of zeros (a file a crash extended
 and never wrote) does not pass for an empty one. The term, the node id and
-the index are what openraft's log id holds. The tag is the caller's (blank,
-normal and membership entries, say) and the payload is opaque. The index is
-the log position the API answers as `lsn`.
+the index are what openraft's log id holds. The tag is the caller's and the
+payload is opaque: the write path puts an operation's tag and payload there
+(1 an upsert, 2 a removal), and the raft log store the tags of its blank (3)
+and membership (4) entries. The index is the log position the API answers as
+`lsn`.
 
 What it promises:
 
@@ -845,7 +879,10 @@ What it promises:
   were written. A call is cut into batches of at most 1 MiB; a larger record
   is a batch of its own. Nothing is copied per record: the heads are built on
   the stack and go to the kernel with the caller's payloads in one vectored
-  write. A call allocates once, for the channel its caller waits on.
+  write. A call allocates once, for the channel its caller waits on; a caller
+  that only passes the news on (the raft log store) gives a callback instead,
+  which the sync thread makes itself right after the `fdatasync`, so no task is
+  spawned and no thread woken to await it.
 - **A torn tail is cut on open.** In the last segment, the first record that
   is short, out of sequence or fails its checksum ends the log; the file is
   cut there and synced. Whatever followed was never acknowledged. A damaged
@@ -865,7 +902,9 @@ What it promises:
   log after a power cut and openraft refused to start (the spike's finding).
 - **A purge keeps its id** and a log may start after one: reads are clipped to
   the first index, and `Wal::seed` makes an empty log that starts after a
-  checkpoint's log id.
+  checkpoint's log id. A purge past the last record (a checkpoint installed
+  ahead of the log) drops every record and moves the end of the log to the
+  id.
 
 | Operation | |
 |---|---|
@@ -873,9 +912,10 @@ What it promises:
 | `Wal::seed(dir, purged: LogId) -> Result<(), Error>` | an empty log whose first record is `purged.index + 1` |
 | `append(&[Record]) -> Result<Pending, Error>` | at the next index; `Pending` is a future (`.await`) or `.wait()`s on a thread, and resolves to the indexes once durable |
 | `append_at(first, &[Record]) -> Result<Pending, Error>` | at a named index, which must follow the last record (`Error::Gap`) |
+| `append_at_then(first, &[Record], then) -> Result<Range<u64>, Error>` | as `append_at`, with `then(Result<(), Error>)` called on the sync thread once the records are durable instead of a `Pending` |
 | `read(Range<u64>, max_bytes) -> Result<Vec<Entry>, Error>` | clipped to the first index; one `pread` per segment, every checksum verified, payloads are slices of one buffer |
 | `truncate_after(Option<u64>) -> Result<(), Error>` | cut an uncommitted tail, durably |
-| `purge(LogId) -> Result<(), Error>` | drop records up to and including the id, keep the id |
+| `purge(LogId) -> Result<(), Error>` | drop records up to and including the id, keep the id; past the last record, empty the log and move its end to the id |
 | `first_index`, `last_index`, `last_id`, `purged`, `next_index` | where the log starts and ends |
 | `extent() -> Arc<Extent>` | the first and last index, the last one a sync made durable, and the bytes of the files, read from atomics without the log's lock |
 | `set_committed`, `committed` | the committed position, in memory |
@@ -898,6 +938,842 @@ Costs worth knowing:
   wait one sync every 64 MiB.
 - A sealed segment is opened when a read needs it, so only the last segment
   holds a descriptor.
+
+### The raft log store
+
+`hashtally_server::raft` is openraft's log storage (`RaftLogStorage` and
+`RaftLogReader`) on that log, and the type configuration every openraft type is
+instantiated with. openraft is pinned exactly, `=0.10.2`, without its default
+features (those add `clap`); it adds 38 packages to the lock file. The state
+machine is [below](#the-raft-state-machine), the peer transport and the node that
+runs them [after it](#the-peer-port). A node started without the group's
+options does not use the store or the state machine: it still logs every
+operation as term 1 of node 1, as before.
+
+The store keeps everything in the log's directory:
+
+| openraft | Where |
+|---|---|
+| an entry | a WAL record: the entry's log id is the record's term, node id and index. A normal entry is **one operation**: its tag is the record's tag (1 an upsert, 2 a removal, the tags [`ops`](src/ops.rs) defines) and its payload is the record's payload, so the log holds the bytes the single-node write path logs, and a read hands a payload back as a slice of the buffer it filled. A blank entry is tag 3 with no payload, a membership change tag 4 with the membership as JSON (rare, and text keeps a log written by one release readable by the next). A normal entry whose tag is 0 or 3 to 15 is refused, and a record of any other tag is an error when read, not something to skip |
+| the vote | the file `vote`: term `u64`, node id `u64`, committed `u8`, CRC-32C `u32` (21 bytes), replaced atomically on every `save_vote` (written beside, synced, renamed over, the directory synced), so it is the old vote or the new one after a crash. Read once at open and kept; a vote that fails its checksum or is the wrong length stops the node, since one that forgot its vote could vote twice in a term |
+| `purge` | the log's purge record. A purge past the last record, which is what installing a checkpoint ahead of the log makes openraft ask for, empties the log and moves its end to that id |
+| `truncate_after` | `Wal::truncate_after`, durable when it returns, after waiting for the appends whose sync is still awaited, so that no entry it cuts is reported durable afterwards |
+| the committed position | memory only (`Wal::set_committed`): see the log's promises. After a restart `read_committed` is `None` and the group says what is committed again |
+| a seeded node | `LogStore::seed(dir, purged, vote)`: an empty log that starts after a checkpoint's log id, with, for a group restored from the archive, a vote in a term above every earlier one (without it openraft panics in replication) |
+
+The leader id is openraft's advanced one (a term and a node id), which is what
+the log's records carry; a log written under the other leader id type cannot
+be read under this one, so it is a format decision.
+
+**Byte caps.** openraft counts entries and the service's are up to 16 MiB, so
+the store caps by bytes, at the log's batch cap (1 MiB): an `append` is cut by
+the log into batches of at most that, each written with one vectored write,
+and `limited_get_log_entries` (what replication reads through) returns entries
+until that many bytes have been taken, at least one, so an entry over the cap
+is sent alone. `try_get_log_entries` is not capped: openraft's contract is to
+return every entry of the range.
+
+**Where the blocking happens.** An append is written on openraft's core task,
+into the page cache (the 11 µs of a 33 KiB entry below), and the log's sync
+thread calls openraft's `IOFlushed` callback itself right after the
+`fdatasync` that covers it, so the callback fires only once the entries are
+durable and appends that arrive during a sync share the next one. A segment
+roll syncs the segment it leaves before the append returns, once every 64 MiB.
+Reads, the vote, `truncate_after` and `purge` run on the blocking pool.
+
+**Tests.** `cargo test --test raft_log` runs openraft's own log-storage suite
+(`openraft::testing::log::Suite`, 46 cases, with a state machine that keeps
+only what the suite looks at; the service's own state machine runs it too, with
+the log store, in `raft::machine_tests`) three times: with the log's own settings, with
+segments of 200 bytes and batches of 80 (so that every roll, every purge that
+removes files and every truncation across files happens), and with a segment
+that holds one record. The unit tests (`cargo test --lib raft`) hold what the
+suite does not: the three kinds of entry round-trip, refused tags, the vote
+file (every byte flipped and every cut), the committed position never written,
+seeding, the byte caps (batches seen through the sync reports), a callback
+that comes only after its sync (a sync gated shut), a truncation that waits for
+one, a failed sync reaching openraft, a purge past the end, a damaged record
+read back.
+
+**Cost.** `cargo run --release --example raft_log_bench -- DIR [ROUNDS]` times
+three ways to append one entry and wait for it to be durable, taking turns
+round by round: the log directly (`Wal::append` awaited), the store, and the
+store as it was first written (a task spawned to await the log and call
+openraft back). On tmpfs, where a sync costs nothing and what remains is the
+software, 15 rounds, median of rounds (the range of the rounds in brackets):
+
+| | log directly | store | task per append |
+|---|---|---|---|
+| one 33 KiB entry, call until woken, less its sync | 11.4 µs (11.3 to 11.7) | 11.5 µs (11.5 to 11.8) | 14.6 µs (13.0 to 14.8) |
+| 1 MiB batch of 31, call until woken, less its sync | 240 µs (221 to 259) | 221 µs (207 to 257) | 229 µs (224 to 265) |
+
+The store costs what the log costs, and the task per append cost a quarter
+more on a small entry: the thread wake-up the callback saves. On the NVMe the
+figure beyond the `fdatasync` is 20 to 170 µs and the same for all three: it
+is the wake-up from an idle core, and moves between those values from run to
+run. Reads, from the page cache: one entry 10.4 µs through the store against
+5.5 µs from the log (the hop to the blocking pool and the entry's decode), 31
+entries (1 MiB) 131 µs against 115 µs.
+
+### The raft state machine
+
+`hashtally_server::raft::StateMachine` is openraft's `RaftStateMachine` over the
+catalog store, and its snapshots are the store's checkpoints. It is the other
+mode of the apply path, not a change to it: a node that leads its own log runs
+exactly what it ran, and a node of a group runs the same `Applier` on the
+entries openraft commits.
+
+**Applying.** openraft hands `apply` the entries of one or more commits, already
+read; the state machine passes them to a thread of its own (priority of the
+write path's apply thread), which owns the store, and returns when they are
+applied. The thread works in groups of at most 64 entries: apply each, publish
+the catalog once, then answer each entry's responder.
+
+| entry | what it does | what the request that wrote it is answered |
+|---|---|---|
+| an operation (tag 1 or 2) | decoded as the log's records are, applied by version: an upsert or a removal | `Applied`: `Added`, `Replaced`, `Removed` or `Ignored`, the status of a single node's write, with the entry's log id as the `lsn` |
+| a blank entry | the position moves on | `NoOperation` |
+| a membership change | the position moves on, and the membership as of it is remembered | `NoOperation` |
+
+The answer is sent only after the catalog is published, so a search that starts
+after a write was answered sees it, as on a single node. An entry no request
+waits for, which is every entry on a follower, has no responder. Merges that
+are too large to run between two entries go to a merge thread and the apply
+thread holds entries back when there are too many segments, as on a single node.
+openraft's first entry (the membership a group starts with) is at index 0, where a
+single node's log starts at 1, so the `Applier` counts from 0 in this mode.
+**An entry that cannot be applied** (a payload that does not decode, a store
+error, a position that is not the next) stops the state machine for good: it and
+every call after it return the error, which stops openraft, and the node reports
+itself not ready. A node that skipped an entry would differ from the others, and
+the check is the one that makes a log that lost an entry loud. The leader must
+refuse a payload that does not decode before it appends it, since every node
+would stop on it.
+
+**Transient.** What was applied since the last checkpoint is in memory only; the
+log holds it and is replayed after a restart. `applied_state` reports the position
+and membership of the store's last checkpoint (both are in its manifest's metadata:
+format 2 of the checkpoint metadata, which a node of its own log refuses to open),
+and openraft applies the log from
+there as the group tells it what is committed.
+
+**A snapshot is a checkpoint.** openraft builds one when its policy says
+(`SnapshotPolicy::LogsSinceLast`), when the node asks (`trigger().snapshot()`, for
+a timer), and when a peer needs one. The builder makes the library's checkpoint
+in three steps, the same ones a single node's checkpoint takes: a **freeze** on
+the apply thread between two entries (the catalog and keys as of the last entry
+applied, with that log id and the membership in the manifest), a **write** on a
+thread of its own (lowest priority) while entries go on being applied, and a
+**finish** on the apply thread, the rename of the manifest. A freeze begins when
+the write buffer is small or no write has come for a second, or at once when a
+peer is waiting. Then the checkpoint thread **pins** it: it hard-links the
+store's files into `pins/<index>-<n>/`, the manifest last, and removes from the
+store's directory the files the checkpoint made unneeded. The pin is the
+snapshot's data (an `Arc<Pinned>`): a directory that stays as it is whatever the
+store merges and saves next, for as long as a handle does, and the newest one is
+what `get_current_snapshot` returns. One checkpoint is in flight at a time and a
+request that comes during one gets its pin. A stop makes a last checkpoint, so the
+next start has nothing to replay (a crash does not, and the log is replayed).
+The log up to the snapshot is purged by openraft (`max_in_snapshot_log_to_keep`,
+`purge_batch_size`); a node that keeps the log longer for the archive sets the
+policy to purge nothing and purges itself.
+
+**Out of band, and a small install.** The pin is what a peer copies (`replica::sync`
+from the pin's directory into `StateMachine::receive_dir()` on the receiver's file
+system: file by file, verified, resumable) while the sender goes on writing; openraft
+is then given the copy (`Pinned::received`) and installs it:
+
+1. its manifest must say what openraft says (log id and membership) and
+   `verify::dir` must find it clean, or the snapshot is refused and the node is as
+   it was;
+2. its files are hard-linked into a new generation of the store directory
+   (`live-<n>`), which is opened and its rows counted;
+3. `LIVE` is replaced to name it (a crash before leaves the old store, a crash after
+   the new one), and the apply thread swaps it in, publishes it, and the checkpoint
+   thread removes the old directory.
+
+Searches go on on the old catalog until the swap and finish on it after; no byte of
+a checkpoint goes through openraft, whose snapshot data is a path. An install waits
+for a checkpoint in flight. A node can also start from a copied checkpoint:
+`StateMachine::seed(dir, checkpoint)` makes its directory and `LogStore::seed` its log.
+
+```text
+<dir>/LIVE            the number n of the store directory in use, replaced atomically
+<dir>/live-<n>/       the store: a catalog directory, the one the apply thread writes
+<dir>/pins/<i>-<m>/   pinned checkpoints, and copies received before they are installed
+```
+
+`pins` must be on the file system of the store, for hard links: a link the file
+system refuses is an error, and nothing is copied instead. A start keeps the newest
+whole pin and removes the others, and any `live-*` the `LIVE` file does not name.
+
+**Seen from outside.** Events: `state_machine_opened` (`lsn`, `generation`,
+`count_ms`), `checkpoint` (as a single node's), `pinned` (`lsn`, `pin_us`),
+`snapshot_installed` (`verify_ms`, `link_ms`, `count_ms`, `total_ms`),
+`snapshot_swapped` (`swap_us`), `merge`, and `checkpoint_failed`,
+`write_failed`, `pin_failed` and `merge_failed` as errors. The state machine counts
+what it does in the write path's metrics (operations by status, apply, merges,
+checkpoint writes); a node that runs it serves them.
+
+**Tests.** `cargo test --lib raft::machine_tests` holds them:
+
+- three nodes in one process (a router in place of the network, `Link`) fed 600
+  random operations by four concurrent clients (a pool of 40 keys, versions that
+  are new, a little old and sometimes the same, one removal in eight, 1 to 40
+  rows from an alphabet small enough that searches find several references), with
+  a snapshot every 60 entries. They end with the same keys, versions, liveness,
+  per-reference digests and results of 24 searches, read from the catalog of
+  each node's apply path and from what it published to readers; the answers the
+  clients were given are the ones a single apply of the leader's log gives, and
+  so is the final state. The seed is printed (`HASHTALLY_SEED` repeats a run);
+- a follower cut off while the others write past what they keep of the log is
+  sent a checkpoint (copied out of band) and installs it; restarts (a stop, a
+  crash, the leader) take up from the last checkpoint and the log; a learner that
+  starts from a seeded checkpoint is brought up from the log alone;
+- the state machine alone: the answers, the position and membership, a
+  failure that stops it for good, a pin that stays as it was while the store
+  moves on and is removed with its last handle, an install (and a restart after
+  it), a snapshot that does not say what its manifest says or is damaged, seeding,
+  a stop's last checkpoint, merges off the apply thread;
+- openraft's suite (`Suite::test_all`, 46 cases) three times, over the log store
+  and this state machine, which is built to let entries skip positions in this
+  one test (the suite applies entries from wherever it likes, as no group does).
+
+**Cost.** `cargo test --release --lib raft::machine_tests::costs -- --ignored
+--nocapture` (`HASHTALLY_BENCH_DIR` names a directory; tmpfs here) applies the same
+entries to the `Applier` as a single node's batch does it (apply each, publish once
+in 64, merges run inline) and to the state machine, taking turns, median of 5
+rounds (`HASHTALLY_BENCH_ROUNDS`; 7 by default):
+
+| entries | `Applier` | state machine, 64 entries a call | state machine, 1 a call |
+|---|---|---|---|
+| 20,000 of 40 rows, default buffers (a few buffered per entry) | 0.8 µs | 1.6 µs | 19.7 µs |
+| 20,000 of 40 rows, tiny buffers (a merge every few entries) | 20.7 µs | 23.5 µs | 39.9 µs |
+| 600 of 4,150 rows, default buffers | 336 µs | 264 µs | 268 µs |
+
+The overhead is the hop to the apply thread and back (about 20 µs a call, two
+wake-ups) and under a microsecond an entry; at real sizes it is not seen, and the
+state machine is faster because merges run beside the apply instead of in it. A
+snapshot of 2,000 references of 4,150 rows (54 MiB): the first checkpoint, written
+and pinned, 140 to 180 ms; the next, after one more entry, 0.4 to 4 ms (only what
+changed is written, the rest is linked); the out-of-band copy 120 to 150 ms; the
+install 230 to 290 ms: 80 ms to verify, 0.1 ms to link, about 100 ms to open and
+106 ms to count the rows, on one thread (about 12 ns a posting here, 8.3 million).
+
+### The peer port
+
+A node started with the group's options is a member of a replicated group: it
+runs openraft over the log store and the state machine above, listens on a
+**peer port** for the other members, and dials them at the addresses of the
+membership. A node without them is a single node exactly as before (no peer port,
+no extra thread or counter, the same flags, answers and write path). Only Unix.
+
+| Option | Default | |
+|---|---|---|
+| `--node-id` | required | this node's id: a number, the same for ever, one in the group |
+| `--peer-listen` | required | the peer port's address |
+| `--peer ID=ADDR` | required to bootstrap | a member and the address the others reach it at; once for each member, this node included, the same list on every node. A node that joins a group that is running takes none: it is added by the leader (see *Learners and membership changes*) |
+| `--peer-ca`, `--peer-cert`, `--peer-key` | required | PEM files: the authority every node's certificate is signed by, this node's certificate chain and its key |
+| `--peer-name` | `hashtally-peer` | the DNS name every node's certificate carries and a dialing node checks it for: one name for the group, so that an address can change without a new certificate |
+| `--bootstrap` | off | with no log and no vote yet, initialize the group with the members above (so it needs `--peer`); harmless on every node (only one initialization takes) |
+| `--heartbeat-ms` | 250 | how often a leader tells the others it leads |
+| `--election-min-ms`, `--election-max-ms` | 1500, 3000 | the wait for a leader before a node stands for election, drawn between the two |
+| `--peer-connect-ms` | 1000 | dialing a peer, handshake included |
+| `--peer-timeout-ms` | 3000 | a peer silent this long while a request waits is given up on |
+| `--peer-window`, `--peer-window-bytes` | 16, 16 MiB | append requests in flight to a peer, and their bytes (one request over) |
+| `--copy-rate` | 268435456 | bytes a second a checkpoint is sent at; 0 for no limit |
+| `--raft-log-keep` | 1000 | log entries kept behind a checkpoint for peers that are a little behind |
+| `--raft-log-keep-ms` | 3600000 (an hour) | how long the log is kept behind a checkpoint: only what a checkpoint at least this old covers, less `--raft-log-keep` entries, is purged; 0 for no wait |
+
+The options are in the configuration file as `node_id`, `peer_listen`, `peers` (a
+list of `"ID=ADDR"`), `peer_ca`, `peer_cert`, `peer_key`, `peer_name`, `bootstrap`,
+`heartbeat_ms`, `election_min_ms`, `election_max_ms`, `peer_connect_ms`,
+`peer_timeout_ms`, `peer_window`, `peer_window_bytes`, `copy_rate`,
+`raft_log_keep` and `raft_log_keep_ms`. They need `--store` and `--wal`; naming part of a group, or tuning
+one that is not named, stops the node at start with the list of what is missing.
+`--checkpoint-entries` and `--checkpoint-ms` are the snapshot policy (see
+*Checkpoints and the log* below).
+
+A group of three, certificates from one authority (the name is what `--peer-name`
+checks, so it is in each certificate's subject alternative names, and a node both
+serves and dials, so each certificate says so):
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
+  -subj /CN=authority -keyout ca-key.pem -out ca.pem \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign
+printf 'subjectAltName=DNS:hashtally-peer\nextendedKeyUsage=serverAuth,clientAuth\n' > ext.cnf
+for n in 1 2 3; do
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=node$n \
+    -keyout node$n-key.pem -out node$n.csr
+  openssl x509 -req -in node$n.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial \
+    -days 365 -extfile ext.cnf -out node$n.pem
+done
+```
+
+**Mutual TLS.** TLS 1.3 only, on rustls with ring (no OpenSSL, no aws-lc); AES-128-GCM
+first and ChaCha20-Poly1305 after. Both ends present a certificate and both check
+the other's against `--peer-ca`, whether they dial or accept, and a dialing node
+checks the name above: a peer without a certificate of the group's authority, with
+one of another's, or one for another name never gets to say a byte of the
+protocol; a plain TCP or HTTP client is closed (a handshake that does not finish
+in 5 s is closed too). The certificate files are read at start. Being signed by the authority is
+what makes a peer a member as far as the transport goes; who the members are is
+the membership's business.
+
+**Frames.** Everything that passes is a frame: a kind (1 byte), 3 reserved bytes that
+must be 0, and a length (4 bytes, little-endian), at most 64 MiB, then the body. A
+reply's kind is the request's with 0x80 set; kind 0xFF is an error with a message,
+after which the connection is closed. A frame's body is read into one buffer of the
+size its header says, so a header past the limit costs no memory. The first frame
+of a connection is a hello (protocol version, node id, what the connection is for);
+a node refuses a peer whose protocol is more than one from its own (the nodes of
+two releases are in a group while it is upgraded). Append requests and answers are
+binary (the entries' payloads are written from the buffers they were read into and
+read as slices of the frame's buffer, with no copy); votes, a leadership transfer
+and a checkpoint's meta are JSON.
+
+**Connections.** A connection is for one purpose, which the hello says, and is
+used by one thing at a time, so a reply is the next frame back and nothing needs an
+id: a **replication** connection per peer (appends, pipelined, and the votes of an
+election between them), a **heartbeat** connection of its own, so that a heartbeat is
+never held behind a request of megabytes, a **snapshot** connection for a
+checkpoint, and, from a follower to the leader, a **forward** connection that carries
+the writes of the follower's clients (the one kind that is shared, see below).
+Connections persist: one that is whole and idle goes to the peer's pool
+(up to 4) for the next link that needs one; one with a request unanswered or half
+written, or one that failed, is closed, never reused; one that nobody used for a
+minute is not trusted and is dialed anew (the accepting end closes after 5 minutes
+of silence). TCP keep-alive (Linux: 10 s idle, 5 s apart, 3 probes) finds a peer that
+vanished in about 25 s. Each end reads and writes a connection in separate tasks, so
+a request being written never stops its answers from being read. A node takes 64
+connections at once.
+
+**Appends.** openraft hands the network a stream of requests and wants the
+answers in order. The transport writes a request as soon as openraft has made it
+and reads the next from openraft only while fewer than `--peer-window` requests and
+`--peer-window-bytes` are unanswered, so what a slow follower costs the leader is that
+bound, not how far behind it is (openraft reads the log for a request when the
+stream is asked for one). A follower hands the requests to openraft's own
+pipeline, which answers each in order once it is on disk; on a conflict or a
+higher vote it ends the stream and closes the connection, since the requests
+behind are no longer to be answered. A peer silent for `--peer-timeout-ms` (or for
+openraft's own deadline for the request, if that is longer) with requests in
+flight is given up on, as an unreachable one, with openraft's backoff.
+
+**Checkpoints.** A snapshot is a pinned directory (see the state machine above),
+copied file by file over a snapshot connection, verified, and then handed to the
+follower's openraft to install. One is received at a time. The sender sends an offer
+(the meta, the manifest, and for each file its name, length and last 64 bytes); the
+receiver answers with a plan, a byte for each file: have it or need it. A file is
+had when a file of that name, length and tail is there in the receiver's directory
+for this checkpoint, which only a file that arrived whole is (a file is written as
+`<name>.part`, synced, then renamed). Then the sender sends the needed files in
+pieces of 1 MiB, read ahead on the blocking pool and paced at `--copy-rate`, so a
+copy does not take the disk or the CPU from searches and writes at its peak, and the
+commit. The receiver writes the manifest last (temporary, synced, renamed), runs
+`verify::dir` over the whole directory, and on any fault removes the faulty files and
+the manifest and fails the copy (the sender's openraft tries again, and the plan
+then asks only for what was removed); clean, it installs. The directory is
+`pins/recv-<index>-<crc of the manifest>`: the same for a retry, so that a copy cut
+short is found again; one whose name another whole copy has gets a number, and
+other partial copies are removed when an offer comes. A start keeps the newest
+partial copy and removes the others. File names are checked against the names a
+catalog has (`seg-<8 hex>.afs`, `keys-<8 hex>.afk`), so a peer cannot name a path.
+Resume is by files, not bytes: a file cut in the middle is sent again from its start.
+The checkpoint's files are verified twice (by the receiver's copy and by the install);
+the second pass is the state machine's own and is where the install spends 80 ms of a
+54 MiB checkpoint (see its cost).
+
+**Seen from outside.** Events: `peer_listening` (`addr`, `node`), `group_initialized`,
+`peer_connection_failed` and `peer_connection_refused` as warnings,
+`snapshot_sent` (`lsn`, `files`, `skipped`, `bytes`, `transfer_ms`, `ms`) on the sender and
+`snapshot_received` (`lsn`, `skipped`, `copy_ms`, `ms`) on the receiver, and `snapshot_triggered`
+(`applied`, `reason`: the clock) and `purge_requested` (`upto`) from the node's own task.
+`/metrics` adds
+`hashtally_peer_*_total` counters (connections dialed, dial failures, accepted;
+appends sent and received and their bytes; checkpoints sent and installed, files and
+bytes sent and received, files skipped, checkpoints that failed verification),
+`hashtally_raft_*` gauges (leader, current leader, term, last log, committed, applied,
+snapshot and purged positions, the voters and learners, the log position of the
+membership in effect and whether a change of it is under way) and counters (leader
+changes this node saw, checkpoints the clock asked for, purges asked for, membership
+changes this node made as the leader), on the leader
+`hashtally_raft_replication_matched_index{node,role}` and
+`hashtally_raft_replication_lag{node,role}` (entries a member is behind; `role` is
+`voter` or `learner`), and for writes through a follower
+`hashtally_forwarded_writes_total` and `hashtally_forward_failures_total` (writes that did
+not reach the leader or got no answer), the `hashtally_forward_seconds` histogram (a forwarded
+write as the follower saw it: from the send to the leader's answer, so the leader's apply
+and replication included) and, on the leader, `hashtally_forwards_received_total` and
+`hashtally_forwards_refused_total` (forwarded writes that did not decode or were refused).
+`/v1/admin/digests` reads the state machine's
+catalog between two entries. A node not in a group has none of these.
+
+**What a write does in a group.** `PUT`, `DELETE` and `POST /v1/refs:batch` are taken by
+**every node**, and answered as the leader answers them: what each operation did and
+its log position, the statuses and versions of a single node, an idempotent retry
+(`ignored`) at a later position. On the leader they go to openraft's `client_write` (one
+operation) or `client_write_many` (a batch: one log entry for each operation, in
+order, and one round trip to the followers for all) and are answered when applied. On a
+follower the node **forwards** the write to the leader and returns what the leader
+answers (below). A node that knows no leader, or whose leader cannot be reached, answers
+**503 with `Retry-After: 1`**, the way an election is told to a client; the same write
+sent again goes through when a leader is known, and is `ignored` if the first had
+landed. Searches are served by every node from the catalog its apply path publishes.
+
+The routing is a read of openraft's server metrics (a watch channel; nothing is
+asked of the raft core): a node that leads appends, a follower or learner whose
+committed vote names another node forwards to it, and the others answer 503 at once
+(an uninitialized group, or one that has just lost its leader: a follower of a dead
+leader goes on naming it until its election timeout, and its forwards fail as
+unreachable, which is also a 503). A leader that cannot take the write at the moment (it
+is handing leadership over, or a quorum has not answered it for a lease, as in the first
+second after an election) refuses it; when it names the leader to go to the node tries
+that one, once, and any other refusal is a 503. `LogEntryDiscarded`
+(the entry was cut off in a change of leader, so what became of it is not known) is a
+503 too, not a failure: the client's retry settles it, and its version makes that safe.
+A write that is refused for what it is, not for where it was sent, keeps its own
+status: a body that does not decode is 400 and one past the limits 413, from the node
+that got it and, if it got that far, from the leader that checked it again.
+
+**Forwarding.** A follower sends the write over the peer port on a **forward** connection
+(hello role 4, frame kind 9), and not by redirecting the client or proxying it over HTTP,
+because the clients of a node reach that node's client port and may not reach the
+leader's (a redirect would have to name an address the client cannot use), and a second
+TLS handshake and HTTP parse for each write is what the peer connection already has paid
+for. The connection is made when a write needs it, shared by every write in flight (each
+carries an id, the answers come back in any order, so the writes of many clients are in
+the leader's log together instead of waiting for the sync of the one before) and closed
+when the node's leader changes, or the membership puts the leader at another address than
+the one dialed (checked every 500 ms, on every failure, and for the connection each write
+is about to use), or nothing is heard on it for `--peer-timeout-ms` while a write waits; every write waiting on a connection
+that broke is answered 503 at once. After a dial that fails, writes to that leader are
+refused for 250 ms without a dial. A write's frame is `id` and the body exactly as the
+client sent it to `/v1/refs:batch` (a single `PUT` is a batch of one), held in the buffer it
+was read into and written to the connection from it, with no copy; the reply is `id` and,
+for each operation, a status and a log position, or a refusal. **The leader decodes the
+batch again (`Batch::parse`, with its own limits) before it appends any of it**: an entry
+that cannot be applied stops every node's state machine, so nothing the leader has not
+decoded is ever appended, whether it came from a client or from a peer. The leader takes
+up to 1,024 forwarded writes at a time (a task for each, the rest wait on the connection,
+which is the follower's window) and never forwards: a node that is not the leader answers
+that it is not and names who it thinks is.
+
+**Reading your writes.** A write answers with its log position, and a search carrying that
+position in `x-min-lsn` on any node waits until the node has applied it, so a client that
+wrote through one node and searches through another (or the same: a follower applies
+after the leader answers) finds its write. The apply path publishes the catalog and then
+the position it reached to a watch (once per batch of entries, as it publishes the
+catalog; not at all when a merge's result changes the catalog and not the position);
+a search that finds its node behind waits on a clone of the receiver until the position
+is at least its own or its deadline (the same `x-deadline-ms` and `--deadline-ms`)
+passes, then goes to the search pool as any search does and reads the catalog it finds
+there, which is at least as new. A search that names nothing, or a position the
+node has applied, touches no more than it did: a header parse and a read of the watch.
+A node waits for what its own log has applied, so a follower that was cut off or is
+being sent a checkpoint answers 504 until it has caught up, and the client may go to
+another node. A group node's position is that of the last operation applied (a blank
+entry or a membership change does not move it: a write's position is always an
+operation's).
+
+**Batching.** One write is one log entry for each operation, because each operation has a
+log position of its own that a client holds to its search (`x-min-lsn`) and because the
+state machine applies the log entry by entry; a batch of small writes (`POST
+/v1/refs:batch`) pays the round trip to the followers once for all its entries
+(`client_write_many`). Putting several operations in one entry would save an entry header
+(about 40 bytes; no CPU difference showed above the noise in a batch of 100 operations: 26.9
+us an operation on the leader and 26 on the followers against 31 on a single node) and would
+cost the operations a position each; the measurements below show where the time goes, which
+is the three applies on the same cores and, for a write alone, the round trip, neither of
+which an entry holding several operations changes.
+
+**Checkpoints and the log.** A group's snapshot is a checkpoint (see the state machine). openraft asks for one after
+`--checkpoint-entries` entries, and a clock asks for one **`--checkpoint-ms` (5 minutes)
+after the newest** if anything was applied since, so that a node that gets few writes
+still has a checkpoint to start from and to send a peer. The log is **not** purged by
+openraft's own policy (`max_in_snapshot_log_to_keep` is set so that it purges nothing);
+a task that wakes every 500 ms purges it, to the newest checkpoint that is at least
+`--raft-log-keep-ms` (an hour) old, less `--raft-log-keep` entries (1,000), so that a
+follower that is down for a while or a little behind finds what it needs in the log and
+only one that is further behind is sent a checkpoint. A checkpoint is never purged past:
+openraft purges only what a snapshot covers. The archive of the log (a segment is purged
+once it is archived too) is the next step and adds a bound to this one. The same task
+counts leader changes and, on the leader, reports how far behind each follower is.
+
+**Tests.** The wire (append requests and answers round-trip, cut or lying frames
+are refused at every length, a frame past the limit is refused unread, the window
+holds its numbers; a forwarded write and each kind of answer to it round-trip, and a
+reply cut at any length, one that claims four billion operations, one with a status
+that is none or an answer of no kind is refused), the TLS (a member connects; a
+certificate of another authority, a node that trusts another authority, another name,
+no certificate, plain TCP and a hello two protocols away are all refused and leave the
+port as it was; each unusable file is named), the options (`cargo test --lib config`)
+and, in `raft::net::tests`, groups of three nodes in one process over loopback TLS: they
+elect, replicate 150 random operations from four clients and three of 4,150 rows and
+end equal; a leader transfers leadership; a node that was stopped is sent a checkpoint
+and installs it; a copy cut by a proxy after the first files is resumed with the files
+that arrived (skipped on the sender's counter), with one of them damaged in its middle
+(found by the checksums, sent again) and ends equal. For forwarding: a write through
+each of the three nodes is answered the same (added, then ignored at a later position),
+a batch through a follower gets its operations' statuses at consecutive positions, 100
+concurrent writes through one follower each get a position of their own over one
+connection, the counters are exact (103 sent, 105 received by the leader, none sent by
+it); the leader appends nothing it cannot decode (an empty batch, one cut short, an
+operation that is none, a removal with rows, an upsert with none, a tag with bytes
+after it, more rows than the limit: refused as invalid, the last as too large, the
+leader's last log position unchanged and the connection still good for a whole write;
+a frame that is not a forward ends the connection, and so does a forward on a
+replication connection); a node that knows no leader refuses at once and one whose
+leader does not answer dials once, not for every write; and with the leader stopped while
+a follower writes, every answer is one to try again (or the write's own), and the write
+goes through when sent again, ignored if it had landed. The upkeep task's choice of what
+to purge (to the newest checkpoint an hour old, less the entries kept) is tested with a
+clock that is told the time. `cargo test --test group` starts `hashtally-server`
+processes with certificates made by the test: three elect, every node takes writes (a
+put, the same put again, a newer one, a removal and a batch through a follower; the
+answers and positions are the leader's, and the counters say which node forwarded), 60
+references (every fifth of 4,150 rows) are written to the leader and every node holds the
+same digests and answers the same searches, a node that was killed while the leader
+wrote past its log is sent a checkpoint and installs it (one installed, counted on the
+leader and the node), the leader is killed and the other two elect and take writes while
+the old leader comes back and catches up, and all three stop on SIGTERM (exit 0) and
+start again; with two of three stopped the one left answers every write for 3 s with 503
+and a `retry-after` (first as the leader it cannot reach, then as a node that knows none),
+and when they are back the same write goes through and, sent again, is ignored; a node
+of one with a clock of 1.5 s and a log kept 6 s is checkpointed by the clock alone and
+purges its log to the checkpoint less the 5 entries kept, not before 3 s have passed. For `x-min-lsn`, `cargo test --test write` holds a search that names a position the node has
+applied (answered at once, not counted as a wait), one whose header is not a position (400),
+one for a position the node does not reach (504 at its 200 ms deadline, saying where the node
+was), one that waits and is woken by the write that gets the node there (and finds it), sixty
+that wait together each for its own position and are each answered after its own write began
+and not before (finding it), a restart (the node is where its log left it) and a node without a
+log (0 is applied; 1 is a 400); and `cargo test --test group` writes through each of three
+processes in turn, ninety times, and at once searches through each of the other two with the
+position it was answered, finding the write every time (some of the 180 found their node behind
+and waited; none timed out), and stops a follower's process (SIGSTOP) while the others take 40
+references, puts a search for the last one in its socket, lets it go on, and has its answer after
+it has applied them all (counted as a wait, not a timeout), and 504s for a position the group does
+not reach on all three. A node without a group has no `group` in its status and no peer counters.
+
+**Cost.** Laptop, 8 threads, shared and noisy (load average 5 to 7, the disk's
+fsync swings between 1 and 60 ms from minute to minute), runs interleaved,
+medians, [range] of 5 to 8 rounds:
+
+| a node's own write path, tmpfs (no fsync), 8 clients | this build | before the peer port |
+|---|---|---|
+| CPU per 4,150-row write (user + system) | 2.18 ms [1.95 to 3.12] | 2.38 ms [1.81 to 3.17] |
+| CPU per 40-row write | 161 us [145 to 211] | 170 us [129 to 200] |
+| writes a second, 4,150 rows / 40 rows | 1128 / 21757 | 1064 / 19783 |
+| search p50 / p99 (1,500 a second, 16 writes alongside) | 1.42 / 3.09 ms | 1.50 / 2.69 ms |
+
+The differences are inside the noise in both directions; the log and the write path
+are not touched (`wal_bench` and `raft_log_bench` ran the same).
+
+| writes through the leader, tmpfs, one client at a time (60 a second of 4,150 rows; 300 a second of 40 rows) | single node | group of three |
+|---|---|---|
+| 4,150 rows: p50 / p90 / p99 | 1.94 / 2.61 / 74 ms | 2.38 / 3.58 / 94 ms |
+| 40 rows: p50 / p90 / p99 | 1.43 / 2.04 / 2.98 ms | 1.63 / 2.38 / 3.56 ms |
+
+Replication costs 0.2 to 0.45 ms at the median over loopback and TLS (a hop to
+each follower and its answer) on top of an apply that is done three times. With the
+disk: when its fsync was 1 ms, a single node's write of 4,150 rows had a p50 of
+3.1 ms and the group's 4.2 ms (a follower's sync after the leader's own); at the
+disk's other moods both swung between 3 and 65 ms from one run to the next, which
+says nothing about either.
+
+Saturated (8 clients as fast as the node answers, tmpfs), one machine runs the
+load generator and all three nodes: 578 writes of 4,150 rows a second against 1546
+for one node, 4,988 of 40 rows against 20,433. That is the three applies on the
+same eight cores, not the transport: in the clean round each node spent 1.9 ms of
+CPU on a write of 4,150 rows (the leader 5 % more), against 2.2 ms for a single
+node, and 245 us (leader) and 170 us (followers) on one of 40 rows. A group on
+three machines applies in parallel. The leader sends 37.7 MB/s of rows to each
+follower at 1,135 writes a second of 4,150 rows. One write is one log entry,
+so small writes pay a round trip each; batches (`POST /v1/refs:batch`) pay it once.
+
+**Writes through a follower.** Tmpfs, one client at a time (closed loop, medians of 4 to
+5 interleaved rounds of 6 s), the node the client talks to named:
+
+| writes | single node | group, through the leader | group, through a follower |
+|---|---|---|---|
+| 40 rows: p50 / mean | 0.05 / 0.05 ms | 0.17 / 0.21 ms | 0.20 / 0.23 ms |
+| 4,150 rows: p50 / mean | 0.32 / 0.71 ms | 0.80 / 1.65 ms | 0.87 / 1.69 ms |
+| 40 rows, 16 clients: writes a second | 42,400 | 18,000 | 15,100 |
+| CPU per write, 16 clients: the leader / the followers (through a follower: the leader / the follower written to / the other) | 83 us (the one) | 133 / 74 / 75 us | 147 / 133 / 89 us |
+
+Forwarding adds one hop on loopback and TLS to what the leader does: 30 to 70 us at the
+median (a frame each way, a task and a wake-up on each side). At saturation the follower
+that takes the clients' writes spends 133 us of CPU on each (HTTP, the batch, the forward
+and the answer, where the leader spends 133 on the write, the replication and the apply,
+and a follower that is only replicated to 74), and the leader 147 instead of 133 (the
+forwarded frame and its answer, the task it runs on); the other follower's 89 us is the
+smaller appends it gets at the lower rate. The rate through a follower is 84 % of the
+leader's here, on the same eight cores that run the load generator and the three nodes.
+A write through a follower of 4,150 rows reads its body once on the follower and once on
+the leader, with no copy in between. The same runs on the build before forwarding (through
+the leader, which is all it could do): 0.17 ms and 0.16 to 0.17 ms for 40 rows, 0.81 and 0.80
+ms for 4,150, 131 / 74 / 74 us at saturation; at one client the later build's rate was 3 %
+lower in the rounds after the first (4,630 against 4,790 writes a second, p50 equal), at 16
+clients and at 4,150 rows it was the same (CPU per write of the three nodes: 129 to 133
+against 131 to 133 us in four rounds each, and 3,413 against 3,379 us), and the single node's
+CPU (83 against 82 us) and rate (42,400 against 41,700) are the same to the percent. The 3 %
+at one client is inside what moving the code around moves (the followers, which this change
+does not touch on the path of a write, show it too). With the disk (fsync as it was in a
+good mood, 330 writes a second at one client, 4,150 rows) the leader's p50 was 2.36 ms
+before and 2.38 ms after, and a follower's 2.48 ms; the disk's other mood (16 to 25 writes a
+second, p50 35 to 55 ms) came and went from one run to the next whichever build ran, which
+says nothing about either.
+
+**`x-min-lsn`.** Same machine and manner (tmpfs, interleaved rounds, medians; the build before this
+one, this one without the header and this one with it):
+
+| | before | this build | with `x-min-lsn` |
+|---|---|---|---|
+| single node, 16 clients, 40-row writes: writes a second / CPU per write (8 rounds) | 41,560 / 82.1 us | 41,400 / 82.6 us | |
+| single node, 1 client: writes a second (5 rounds, thermal drift 21,000 to 13,000) | 14,170 | 15,650 | |
+| group leader, 16 clients: writes a second / CPU per write on the leader | 15,370 / 154 us | 16,090 / 145 us | |
+| single node, 1,000 searches a second beside 100 writes of 300 rows: p50 / p99 as the client sees them | 1.46 / 2.12 ms | 1.46 / 2.13 ms | 1.49 / 2.12 ms |
+| the same, the node's own mean time from arrival to answer (6 rounds; noise 10 us) | 93.8 us | 89.3 us | 84.5 us |
+| group, 500 searches a second on a follower beside 100 writes a second on the leader: p50 / p99 | 1.64 / 3.40 ms | 1.63 / 2.95 ms | 1.51 / 3.01 ms |
+
+The publish tells the watch once for each batch of entries, which is a lock and an atomic
+(the write path's figures above move by less than their rounds do), and a search without the
+header does not touch it. With the header on a node that has applied the position (every search
+of the single node: the answer to a write is sent after the catalog is published) the cost is a parse
+and a read: nothing the node's own mean shows. On the follower, 0 to 15 of 4,000 searches (median 4)
+found it behind the write and waited, with writes at 100 a second, and 8, 12 and 52 with 1,000
+a second: the waits were between 0.2 and 10 ms except in one round, when the follower's disk
+stalled for 100 ms (the 52, mean 32 ms, p99.9 75 ms for these searches): the search waited
+for the stall where one without the header would have answered a catalog without the write.
+
+A checkpoint (`--copy-rate 0` unless said; the sender goes on writing meanwhile):
+687 MB in 16 files at the default 256 MiB/s limit: 2.56 s to send (268 MB/s, the
+limit), 3.2 s until the receiver had verified it, 6.9 s until installed (621 ms
+to verify again, 1.6 s to count rows, in the state machine's own install). 277 MB in
+7 files unlimited, disk in a good mood: 0.47 s to send (590 MB/s, into the page
+cache and the socket), 0.81 s until verified on the receiver (340 MB/s, with the
+fsync of every file), 2.96 s installed. In a bad mood of the disk the receiver's
+fsyncs dominate: 81 to 93 MB took 30 to 45 s. The copy resumed after a cut sends
+only the files that did not arrive (tested; the cost is the offer's few hundred
+bytes a file).
+
+### Learners and membership changes
+
+A node joins a group that is running as a **learner**: it receives the log and takes no
+part in an election or a quorum, so a node that is far behind, or never comes, costs the
+group nothing. It is **promoted** to a voter once it has caught up, and a node that leaves
+is **removed**. These are the changes of the membership; they are made **one at a time**
+and **only by the leader**, through the admin routes below. A node that replaces another
+starts from a checkpoint that was copied to its volume by any means (`hashtally-server
+seed`), so that the group sends it nothing but the log after that checkpoint: no snapshot
+crosses the peer port.
+
+**`hashtally-server seed`** makes the directories of a node that starts from a checkpoint:
+
+```bash
+hashtally-server seed --checkpoint DIR --store DIR --wal DIR --node-id N [--vote-term T]
+```
+
+`--checkpoint` is a checkpoint of a node of the group, copied to this node's volume: the
+newest directory of another node's `<store>/pins/` (`<index>-<n>`, the one with the
+highest index), whole. A pin is a directory of files that never change, so `cp -r`,
+`rsync`, a volume snapshot or an object store all make a copy; a node removes a pin when a
+newer one replaces it, so a copy that finds it gone is made again. The command verifies the
+checkpoint (the checksums of its files, and that its manifest records a log position and
+the membership of the group that wrote it), makes `--store` from it with **hard links**
+(nothing is copied: the checkpoint and `--store` are on one file system, and the copy may be
+removed afterwards) and `--wal` as an empty log purged up to the checkpoint's position, so
+that the first entry the node asks for is the one after it. It prints one line of JSON
+(`seeded`: `node`, `term`, `index`, `vote_term`, `files`, `bytes`, `us`) and exits 0; it
+exits 1 with the reason when it refuses and 2 for a command line it cannot read. It refuses
+a `--store` or `--wal` that exists, a checkpoint that is damaged, one that records no log
+position or no membership (a node that is in no group), and a `--node-id` that is a voter of
+the membership the checkpoint records: that node would stand for election with a log that
+stops at the checkpoint, a voter that has lost its vote. A node joins under a new id, or
+under the id of a node that was removed before the checkpoint was taken. Where it fails
+part-way, the directories it made are removed.
+
+**Joining.** Seed the node, start it with its usual group options and **no `--bootstrap`
+and no `--peer`** (`--peer` is for the members a group is initialized with: this node's
+membership is the checkpoint's, and then the leader's), and tell the leader:
+
+```bash
+rsync -a node2:/data/catalog/pins/NEWEST/ /data/incoming/
+hashtally-server seed --checkpoint /data/incoming --store /data/catalog --wal /data/wal --node-id 4
+hashtally-server --store /data/catalog --wal /data/wal --node-id 4 --peer-listen 0.0.0.0:7000 \
+    --peer-ca ca.pem --peer-cert node4.pem --peer-key node4-key.pem
+curl -X PUT   leader:8080/v1/admin/members/4 -d '{"addr":"d:7000"}'   # a learner
+curl          leader:8080/v1/admin/members                            # until its lag is small
+curl -X POST  leader:8080/v1/admin/members/4/promote                  # a voter
+curl -X DELETE leader:8080/v1/admin/members/3                         # the node it replaced
+```
+
+The node starts as a `learner` with no leader (`/status`), answers searches from the
+checkpoint's catalog, and when the leader adds it takes up from the log: the leader keeps
+its log an hour past a checkpoint (`--raft-log-keep-ms`), so a checkpoint that is newer
+than that is one the log reaches. A node whose checkpoint is older than the log is sent a
+checkpoint, as any node that fell behind is.
+
+**The admin routes** ([`openapi.json`](openapi.json) has them whole):
+
+| Route | What | Answers |
+|---|---|---|
+| `GET /v1/admin/members` | the membership as this node knows it: `node`, `leader`, `log_index`, `settled`, and for each member `id`, `addr`, `role` (`voter`, `learner`) and, on the leader, `matched` and `lag` | 200; 409 `no_group`; 503 |
+| `PUT /v1/admin/members/{id}` `{"addr": "host:port"}` | add the node as a learner at that address, or, if it is a member, set its address (the way to tell a member that moved) | 200; 400; 409; 413; 421; 503; 504 |
+| `POST /v1/admin/members/{id}/promote?max_lag=N` | a learner becomes a voter if the leader's log says it is within `N` entries (1,000 without it); a learner the leader has heard nothing from is not within any | 200; 400; 404; 409; 421; 503; 504 |
+| `DELETE /v1/admin/members/{id}` | take the node out, voter or learner | 200; 400; 409; 421; 503; 504 |
+
+A change answers when it is **committed**, with `changed` and the membership as the node then
+has it. Each is **idempotent**: what it asks for may be so already (a node at the address, a
+voter promoted again, a node that is not a member removed), and that is a 200 with
+`changed: false`, so a request that timed out is sent again as it was. The body of an error is
+the `{"error"}` of every path and a `reason` that a program can tell apart:
+
+| Status | `reason` | When |
+|---|---|---|
+| 400 | | the id is not a whole number, the body is not `{"addr": "host:port"}` and nothing else, or a parameter is not an integer from 0 |
+| 404 | `not_a_member` | promote a node that is none: add it first |
+| 409 | `no_group` | the node is not a member of a group |
+| 409 | `change_in_progress` | another change is under way (below) |
+| 409 | `joint` | the membership is a joint one, which these routes never make: a change made by other means was cut short |
+| 409 | `not_caught_up` | the learner is more than `max_lag` entries behind (`lag`, and `max_lag`; no `lag` when the leader has heard nothing of it) |
+| 409 | `last_voter` | removing it would leave no voter |
+| 409 | `address_taken` | another member is at that address |
+| 413 | | the body is over 4,096 bytes |
+| 421 | `not_leader` | this node is not the leader: `leader` names the one it knows. The node does not forward the change; the leader's client address is not something the membership holds, and any node says who leads |
+| 503 | `no_leader`, `leader_not_ready`, `leader_changed`, `stopping` | no leader is known; the leader was elected a moment ago and has committed nothing of its own; leadership moved as the change was made and whether it landed is not known (look, and send it again); the node is stopping. `Retry-After: 1`. Also 503 for a node that is not ready |
+| 504 | `not_committed` | the change is in the log and a quorum has not answered it within 30 s: it takes effect when one does, and until then no other is made |
+
+**Admin role.** These are admin routes, as `/v1/admin/digests` is: the token roles are a later
+change, and these four routes, `GET` included, are for the admin role (`/status` stays open).
+Until then they are open to whoever reaches the client port. The
+`membership_changed` event names the change, the node and the log position, never an address
+or anything a request carried.
+
+**One change at a time.** A second change is refused (409 `change_in_progress`), not queued
+behind the first, when any of these says one is under way: another request is being served
+by this node (a lock tried and never waited for), the membership entry in effect is not
+committed (the leader's own change, or one its predecessor left in the log: `settled` is
+false in `GET /v1/admin/members` and `changing` in `/status`), or openraft says so itself.
+The change is made only if the membership is still the one the request looked at
+(`Precondition::LastMembershipLogId`), so a change that slipped in cannot be overwritten. A
+leader elected a moment ago has committed nothing of its own and is not settled either (503
+`leader_not_ready`: send it again). A change a quorum does not answer waits for it and is
+answered 504; the entry is in the log, so the next change is refused until a quorum is back
+and commits it, and asked again then it is a `changed: false`.
+
+**Removing.** Each change moves one voter, so openraft writes the new membership as a single
+entry and no joint configuration is made (and every old quorum meets every new one). The
+leader may be removed: it leads until the change is committed, and the others elect another.
+A voter is removed **without asking whether the voters that remain are up**: promote its
+replacement first and remove it when the replacement votes (a group of three that replaces
+a node goes through four voters, which tolerate one failure as three do, and loses none
+while it is done); a transfer of leadership before removing the leader, and a check of the
+remaining quorum, are left to the operations change. A node is seeded under the id of one that
+was removed only from a checkpoint taken after the removal.
+
+**What a node says.** `/status` adds, in `group`, `membership` (the log position of the
+entry that holds the membership in effect), `changing`, and on the leader `replication`
+(for each other member: `node`, `role`, `matched` and `lag`). `/metrics` adds
+`hashtally_raft_voters`, `hashtally_raft_learners`, `hashtally_raft_membership_index`,
+`hashtally_raft_membership_changing`, `hashtally_raft_membership_changes_total`, and the
+replication gauges (`hashtally_raft_replication_matched_index` and `..._lag`) carry the
+member's `role`: a learner that is catching up shows as `{node="4",role="learner"}`, and one
+that never comes as a lag that does not fall (a learner the leader has heard nothing of has a
+null `matched` in `/status`, and in the metrics 0 and the whole log as its lag).
+
+**An address that moves.** A follower's connection to the leader is to an address, not to a
+node id: when `PUT /v1/admin/members/{id}` gives the leader another address, the follower
+drops the connection (the 500 ms task, and each write that is about to use it, compare the
+address it dialed with the membership's) and dials the new one, and the 250 ms in which a leader
+that could not be dialed is not tried again holds for that address only. The per-write cost is
+one read of the membership that openraft publishes (see the cost below).
+
+**A restored group.** `seed --vote-term T` is the other use of the command: every node of a
+group restored from the archive is seeded from the same checkpoint, with a vote in term `T`
+(`T` must be above every term of the log it holds, the checkpoint's own included, and the
+command refuses a lower one), and the nodes, voters of the checkpoint's membership included,
+start together and elect in a term above it. Without the vote openraft elects a leader whose
+term is below the terms of the entries behind it and panics replicating (the archive restore
+itself is the archive change's).
+
+**Tests.** `cargo test --lib config`: a node that joins takes no `--peer`, one that bootstraps
+needs them. In `raft::net::tests` (three nodes over loopback TLS and spares): a follower whose
+leader the membership moves to a proxy dials the proxy for its next write and, moved back,
+lets go of it and dials the leader again (and a connection to an address that is held is not
+dialed again); a node is added as a learner (refused by a follower, naming the leader; asked
+again it is added already), catches up from the log with no snapshot sent, is refused an
+address that is another member's, promoted only when within the lag (a learner at an address
+nothing listens at is not: `lag` none), promoted and asked again, a voter removed and the
+group takes writes, the leader removed and the others elect and are settled; two changes at
+once (one is made, the other refused), a change that cannot commit with both followers stopped
+(timed out, the next refused, the one in the log landing when they are back and asked again
+a no-op), the last voter that stays, a joint membership written by hand that no change is added
+to. The state machine's test of a learner seeded from a checkpoint (in process, no snapshot
+sent) is as it was. `cargo test --test group` starts processes with certificates made by the
+test: **a node replaced from nothing** (a node is killed and its directory deleted; the group goes
+on writing past a checkpoint; another node's newest pin is copied to the new node's volume, `seed`
+is run, the node starts as a learner with no leader, a follower refuses to add it (421 naming the
+leader), the leader adds it, it takes the log after the checkpoint, the leader's lag for it is 0,
+a write through it is forwarded and a search that names the write's position finds it there; it is
+promoted, the lost node is removed, each asked again is unchanged; the leader is killed and the
+other two elect and take writes; **`hashtally_peer_snapshots_sent_total` is 0 on every node, and
+`snapshots_installed`, `snapshot_files_received` and `snapshot_files_sent` 0**, digests equal,
+searches equal); the admin routes' answers (the four routes on every node, the 400s and the 413,
+the 404, the 409s of an address that is taken, a learner that is not caught up and a last voter,
+and a follower's 421 for each; a change that cannot commit with both followers stopped by
+SIGSTOP is in the log, a second is refused at once, the answer of the first comes when they
+continue, and `changing` is true and then false); a group restored from one checkpoint (all
+three directories deleted, seeded with a vote term, the first seed without it refused for a
+voter's id and the second for a term not above, the nodes start in the term of the vote, elect in
+one above it, hold what the group held and take writes); and the seed command's refusals (a voter's
+id, a directory that exists, a damaged file, a node's store that is in no group, the command line),
+none leaving anything behind. `cargo test --test openapi` has a node of a group of one for the
+membership routes, a probe for a JSON request body (the example is taken, with only its required
+members taken, a member the document lacks, one missing, `nope`, an array and an empty body
+refused) and drifts of the new paths; the examples of the answers it cannot provoke (421, 504,
+500) are held to the `Error` schema.
+
+**Cost.** Interleaved A/B, medians [range] of 8 rounds, tmpfs (no fsync), a catalog of 300
+references of 4,150 rows (4 to 6 MB of checkpoint), release build, the laptop idle (load average
+0.5). `cargo test --release --test group -- --ignored --nocapture learner_join_cost` runs it
+(`JOIN_REFS`, `JOIN_TAIL`, `JOIN_ROUNDS`, `JOIN_WINDOW`):
+
+| a node joins from a checkpoint copy | |
+|---|---|
+| the checkpoint copied out of band (`cp`, on one file system) | 2 to 4 ms |
+| `seed` (5 or 6 files, 4 to 6 MB, hard-linked and verified) | 11 to 23 ms |
+| start to listening | 9 to 12 ms |
+| catch-up from the log, 604 to 845 entries (20 to 28 MB) written past the checkpoint | 50 to 60 ms: 11,200 to 15,800 entries a second, 540 to 700 MB/s on the peer port |
+| snapshots sent or installed | 0 |
+
+On the disk (2,000 references, 27 to 45 MB of checkpoint, 3,000 entries (100 MB) past it, 6 rounds) the
+seed took 26 to 106 ms (a read of every file once, at 0.4 to 1.3 GB/s from the page cache; 180 ms,
+0.15 GB/s, for the first, with the files out of it), the start 31 to 107 ms, and the catch-up 0.16 to
+0.21 s in three rounds (15,000 to 19,000 entries a second) and 12, 20 and 25 s in the others (130 to
+270 a second: the learner syncs its log for every request it takes, and the disk was in its slow
+mood, which also took 8 to 129 s for the 3,000 writes of a round that had no learner in the group).
+A node that is sent the checkpoint instead pays the transfer and the install above (6.9 s for 687 MB).
+
+The group does not notice the learner. 40 writes a second of 4,150 rows and 200 searches a second
+(600 rows) to the leader, in 6 s windows, one with no learner in the group and one that begins as the
+learner is added and catches up (50 ms of the 6 s; the rest is the learner, a fourth node, being sent
+every write), the two interleaved and their order alternating:
+
+| | no learner | learner joins |
+|---|---|---|
+| writes (240 a window): p50 | 1.06 [0.90 to 1.11] ms | 1.07 [1.03 to 1.09] ms |
+| writes: p99 | 1.48 [1.39 to 1.54] ms | 1.48 [1.39 to 1.78] ms |
+| searches (about 1,200 a window): p50 | 5.05 [4.62 to 5.11] ms | 5.05 [4.91 to 5.39] ms |
+| searches: p99 | 5.67 [5.61 to 6.64] ms | 5.68 [5.63 to 6.63] ms |
+
+The medians are equal and the ranges overlap. The write path, the log and the append path of the
+leader are untouched, and a single node has none of this. What a write through a follower pays for the
+check of the leader's address (`is_at`, in `raft::net::tests`, `what_the_address_check_costs...`) is
+15 ns (7 rounds of 20 million calls: 15.1 to 18.7 ns; 13.4 ns for reading the leader's id off the same
+watch), against the 30 to 70 us of the forwarded hop: 0.03 %.
+
 
 ### Write-path metrics
 
@@ -1085,6 +1961,187 @@ cargo test --release --test crash -- --ignored --nocapture kill_loop power_cut_l
 
 `.github/workflows/nightly.yml` runs 1,000 kills and 200 power cuts on tmpfs and
 on the runner's disk, then the mutation check, every night.
+
+## Network faults
+
+`tests/faults/` is the standing test of the replicated group (specification,
+"Phases and gates", phase 2): three real server processes in containers, the
+network between them made to misbehave, and the history of every write and
+search checked by a model of what a correct service does. A node that answers a
+write that was not committed, or a search that does not wait for the position it
+was told to, must fail it.
+
+```bash
+cargo test --release --test faults -- --ignored --nocapture smoke    # every fault once, about 2 minutes
+cargo test --release --test faults -- --ignored --nocapture full     # FAULTS_SECONDS (600) of random faults, a node replaced
+cargo test --release --test faults -- --ignored --nocapture mutant   # both broken nodes must be caught
+```
+
+It needs Linux, `docker` (the containers take `NET_ADMIN`; the host needs the
+`sch_netem`, `sch_prio` and `cls_u32` modules) and `go` (the checker is built
+from `tests/faults/checker` into the run's directory; its two dependencies are
+pinned in its `go.sum`). Nothing is left behind: the containers, volumes,
+network and image of a run are labelled and removed when it ends or fails.
+
+- **The cluster.** A bridge network of its own (a subnet nobody else uses) with
+  a fixed address a node, and a small image: `debian:bookworm-slim`, `iproute2`
+  and `iptables`, the server binary the test was pointed at (the host's release
+  binary: `FAULTS_SERVER`, or the one cargo built) and a certificate each. A
+  container has 512 MB, 2 CPUs and a volume of its own for its store and its
+  log; it runs `hashtally-server` with the group flags, a short checkpoint
+  period and a short log (`--checkpoint-entries 400 --raft-log-keep 50`), so that
+  a node that was away is sent a checkpoint. The driver, on the host, reaches
+  each node's client port on the container's address. Node 1 is started with
+  `--bootstrap`.
+- **The faults.** Applied from the host with `docker exec`, in the container's
+  own network namespace, to the peer port (7000) only, so that the driver's
+  requests are not part of what is broken.
+  - *netem* (a `prio` qdisc, a filter for the peer port, `netem` on its third
+    band): a delay with jitter (up to 100 ms and 60), loss (up to 5%),
+    duplication (2%) and reordering (10%), a different draw on every node at
+    every round, or none.
+  - *iptables* (a chain `HT` that drops by destination address): the leader
+    isolated from the others, a follower isolated, a pair cut both ways
+    (a bridge), one direction cut (`a` cannot send to `b`, `b` can to `a`),
+    each healed after 4 to 12 s.
+  - *processes*: `docker kill -s KILL` of the leader or a follower and a start
+    again (the container's network is made again, and the faults put back), and
+    `docker pause` of either.
+  - *membership*, once in a full run: a node is killed and lost with its disk,
+    another node's newest checkpoint is copied out of its volume, a new node
+    is seeded from it (`hashtally-server seed`), joins as a learner, is cut off
+    from the group for four seconds while it catches up, is promoted, and the lost
+    node is removed (ticket 24's routes), all under the same writes and netem.
+  A round makes one fault, holds it, lifts it, waits until every node is up and
+  agrees on a leader and none is far behind, and rests a few seconds. The
+  smoke run is a fixed script (a quiet round, the leader isolated, the leader
+  killed, a bridge, a follower paused, one way, a follower isolated); a full run
+  is drawn from the seed (`FAULTS_SEED`), which repeats the faults and the
+  workload but not the instant of anything.
+- **The workload.** Six writer threads (`FAULTS_WRITERS`) send upserts at
+  growing versions, removals, batches and, now and again, a write that the
+  version rule turns away (an old version, or the last one again), to any of the
+  nodes, a private slot of keys each and a few hot keys all share; a request that
+  is not answered (a timeout, a 503, a reset) is sent again, to any node, until
+  it is. Five reader threads send searches that carry `x-min-lsn` (strong: the
+  highest position any answer has named so far; session: the reader's own) and
+  lookups (`GET /v1/refs/{key}`), to any node, with a deadline. A key at version
+  *v* is written with *v*+1 rows `(hash, t)` for `t` from 0 to *v*, so that a
+  search for the one row `(hash, 0)` (the `probe` preset: `min_floor = 1`,
+  `min_total_votes = 1`) answers *v*+1 votes: the search tells the version it
+  saw, from the catalog at exactly the position it names.
+- **The model** (Porcupine, one register for each key, `checker/model.go`). The
+  state is the version and whether the key is live; an upsert at a version above
+  the latest is `added` or `replaced` and sets it, one at or below it is
+  `ignored`; a removal at a version above the latest is `removed`, otherwise
+  `ignored`. A write that was answered is an operation that returned that status. A
+  write that was **not** answered (a 503 from a node that could not reach a
+  leader, a timeout, a connection lost) is indeterminate, as it must be: it may
+  have been committed or not, and when: it is an operation that never returns
+  (its return is after the last event), so the checker may place it anywhere
+  after its call, or never. Retries of one write are one operation whose answer
+  is the last attempt's: an `ignored` answer to a retry is allowed to hide an
+  `added` that the first attempt did and did not report. A search that
+  carried a position (`strong`) is a read of the register, and must be
+  linearizable with the writes: it is held to the real time order of the writes
+  that were answered before it began, and sees a state that some order of the
+  others (in flight, indeterminate) can explain.
+- **What else is checked** (`checker/invariants.go`), each of which needs no
+  model of the register and holds on any correct run: log positions are unique
+  and follow real time (a write answered after another was invoked has the higher
+  position; so does one begun after a read that was answered); a search answered
+  at a position below its `x-min-lsn` (`stale-read`), and the final reads, which
+  must be at the position the group rested at; a read that does not see a write
+  at or below its own position (`read-misses-write`), a version or content no
+  write sent (`phantom-value`, `content-mismatch`: the rows of a version are
+  known); two reads at one position that disagree, or a key whose version goes
+  backwards as the position grows (`replica-divergence`, `version-backwards`);
+  a node's position going down while its process lives (`lsn-backwards`; a start
+  after a kill is a new process, and begins again from its checkpoint); a
+  write answered 200 by a node that had been isolated before the write began
+  (`ack-while-isolated`: an isolated node must answer 503, and does); the digests
+  of every node at the end (`GET /v1/admin/digests`: rows are *v*+1 and their
+  checksum is the one recomputed from the version, and every node's is the same).
+  A lookup reads the node's key table as it is, which can be ahead of the position
+  it names by the operations applied and not yet published (never behind it),
+  so a lookup is held to those checks that a later state does not break.
+- **The nightly job** (`.github/workflows/nightly.yml`, `network-faults`): installs
+  the netem modules on the runner, runs the checker's own tests, builds the server
+  and the two mutants, runs the smoke run, a full run of 20 minutes
+  (`FAULTS_SECONDS`, the `fault_seconds` input; the seed is the run's id, or the
+  `seed` input) and the mutation check, and keeps the history, the nodes' logs
+  and the checker's drawing of the keys that are not linearizable (`FAULTS_KEEP`,
+  an artifact) of a failed run. A clean run is no anomalies, and also a run
+  that covered what it is for (below).
+- **The mutation check.** `--features mutant-ack-before-replication` makes a
+  leader answer a write 100 ms after it handed it to the log even if it was not
+  committed, with a position that it guesses; `--features mutant-ignore-min-lsn`
+  makes a search answer at once without waiting for its `x-min-lsn`. The test
+  runs the smoke script against each (`FAULTS_MUTANT_ACK_SERVER`,
+  `FAULTS_MUTANT_MINLSN_SERVER`, prebuilt) and fails unless the checker finds
+  anomalies: 150 for the first (duplicate positions, positions out of order,
+  reads that miss a write that was answered, a register that is not
+  linearizable, writes answered by an isolated node), 1,924 for the second
+  (searches answered below their `x-min-lsn`, not linearizable).
+- **Settings**, as environment variables: `FAULTS_SECONDS` (600), `FAULTS_SEED`,
+  `FAULTS_WRITERS` (6), `FAULTS_READERS` (5), `FAULTS_VMAX` (100: a key's last
+  version before its slot moves to a new one), `FAULTS_REPLACE=0` (no node
+  replaced), `FAULTS_NETEM=0` (no netem), `FAULTS_WRITE_PACE_MIN_MS` and
+  `_MAX_MS` (15 and 60), `FAULTS_READ_PACE_MIN_MS` and `_MAX_MS` (10 and 40),
+  `FAULTS_TAKEOVER_S` (25: how long the others have to elect a leader after
+  the leader is isolated, killed or paused), `FAULTS_DIR` (where a run keeps its
+  history; the default is cargo's scratch directory), `FAULTS_KEEP` (keep it
+  when the run is clean), `FAULTS_SERVER`, `FAULTS_CHECKER` (a prebuilt checker).
+  A run that finds an anomaly says where its history is; the checker reads it
+  alone: `checker -history history.jsonl -viz dir -show 50`.
+- **What it must cover.** The test fails unless every fault of the schedule was
+  made, answers were got from every node, the leader was isolated and its writes
+  were answered 503 and none 200, a new leader took over in time (a takeover is
+  measured and printed: about 5 to 7 s with a 250 ms heartbeat and a 1.5 to
+  3 s election, under netem on every node), the node that was replaced was
+  replaced, and every node was read at rest.
+- **A busy machine.** What is about the clock gets time, and what is about safety
+  does not. The group's own formation says how slow the machine is (a few
+  seconds is normal), and the takeover and start-up limits are given that many
+  times as long (up to 12) when it is not. A group that has to settle after a fault
+  is waited for as long as something moves (the slowest node's position, the
+  leader, the term): it fails the run only if nothing has for 90 s, or after
+  nine minutes in all. The checker's invariants take no account of time except
+  the order of real time. It was checked with 24 busy
+  loops and 4 writers that sync (a load average of 35 to 45 on 8 cores): the
+  invariants held (no anomaly in 37,000 operations while the group formed in
+  200 s and answered one write in ten), and it was the limits that failed
+  until they were scaled. The older tests got the same care: a crash round's
+  delay is counted from the first write the node answers (so that a node that is
+  slow to start is not a round of nothing), a 504 from a node whose disk will not
+  sync ("held back too long, nothing applied") is not a finding of the crash test,
+  and the group tests' elections take a second or two, not 300 ms, and wait for
+  "answered", not for a number of seconds.
+- **Cost, and results.** About 2 minutes for the smoke run, with the image built
+  (`debian:bookworm-slim` is a 116 MB layer; the server binary 15 MB); a full run
+  is its `FAULTS_SECONDS` and 30 to 60 s more (the group is brought to rest, then
+  every node is read for every key and its digests taken); the nightly's 1,200 s
+  are about 21 minutes. Runs on a laptop that was doing other work, all with 0
+  anomalies: 300 s, seeds 4 and 5, a node replaced in each: 11,800 and 12,500
+  writes (of which 380 and 660 needed a second try), 130 keys, 33,000 and 36,000
+  operations for Porcupine; 900 s, seed 6: 39,100 writes (28,000 requests answered
+  and 4,200 not), 63,400 reads (61,000 answered), 388 keys, 107,600 operations for
+  Porcupine (a quarter of a second), 24 isolations (15 of the leader: none of the
+  writes begun at the old leader after the cut was answered 200), 12 kills, 12 pauses, 8
+  bridges, 5 one-way cuts, a node replaced, and 27 takeovers of 3.2 to 8.8 s (a
+  250 ms heartbeat, an election of 1.5 to 3 s, and the netem on the links). The
+  node replacement takes 9 to 40 s from a copy of a checkpoint to a promoted
+  learner (the longer when the disk was busy with other work). The two mutants: the
+  smoke script finds 150 anomalies in the first and 1,900 in the second, in about
+  2 minutes each.
+- **Limits.** The workload is small (hundreds of operations a second): it
+  looks for ordering bugs, not throughput; the model is one register for each key,
+  so that nothing is said of the order of writes to two keys beyond their log
+  positions (a batch's operations have consecutive positions, which is
+  checked); the faults are on the peer port and on whole processes, not on the
+  disk (the power cuts are the crash test's); and a bug that needs a particular
+  instant is found as often as that instant is hit, which the seeds and the
+  nightly's length are for.
 
 ## Container
 

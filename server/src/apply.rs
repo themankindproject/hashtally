@@ -7,9 +7,11 @@
 //! It knows nothing of where the operations came from: a node that is its
 //! own leader gives it each once its log has synced them (see
 //! [`write`](crate::write)); a restart gives it the log's records
-//! ([`recover`](crate::recover)); the group of a later phase gives it the
-//! entries openraft commits. In all three it must see every position once, in
-//! order, and refuses a position that is not the next.
+//! ([`recover`](crate::recover)); a node of a group gives it the entries
+//! openraft commits, the blank ones and the membership changes too, which only
+//! move the position on (see [`machine`](crate::raft)). In all three it must
+//! see every position once, in order, and refuses a position that is not the
+//! next. A log of the first kind counts its positions from 1, openraft's from 0.
 //!
 //! What it does for an operation is the library's: `CatalogStore::upsert`
 //! and `remove_key` decide by version, and the status they give is the
@@ -32,6 +34,7 @@ use hashtally::{
     CatalogStore, Checkpoint, Leftovers, Saved, StorageError, StoreMerge, StoreMerged, Upsert,
     Written,
 };
+use tokio::sync::watch;
 
 use crate::checkpoint;
 use crate::ops::{DecodeError, Kind, Operation, ROW_LEN};
@@ -134,8 +137,15 @@ pub(crate) struct Applier {
     store: CatalogStore,
     refs: Arc<Refs>,
     current: Arc<ArcSwap<Loaded>>,
-    /// The log position of the last operation applied; 0 before the first.
-    applied: u64,
+    /// The position of the catalog last published, for the searches that wait
+    /// for one (`x-min-lsn`): told after the catalog is in `current`, so a
+    /// search that sees the position finds the catalog.
+    progress: watch::Sender<u64>,
+    /// The log position the next entry must have: one past the last applied.
+    next: u64,
+    /// The position the first entry has, when none was applied: 1 for the log
+    /// of a node that leads its own, whose records are counted from 1.
+    first: u64,
     /// Its log id; `None` before the first.
     position: Option<LogId>,
     /// The version of the catalog last published.
@@ -145,6 +155,10 @@ pub(crate) struct Applier {
     scratch: Vec<u64>,
     /// See [`Applier::set_max_segments`]; 0 for no bound.
     max_segments: usize,
+    /// Tests only: entries may skip positions. openraft's conformance suite
+    /// applies entries from wherever it likes, which no group does.
+    #[cfg(test)]
+    gaps: std::sync::atomic::AtomicBool,
 }
 
 impl Applier {
@@ -165,11 +179,45 @@ impl Applier {
             store,
             refs,
             current: Arc::new(ArcSwap::from_pointee(first)),
-            applied,
+            progress: watch::channel(applied).0,
+            next: applied + 1,
+            first: 1,
             position,
             version: 1,
             scratch: Vec::new(),
             max_segments: 0,
+            #[cfg(test)]
+            gaps: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Tests only: let entries skip positions (but not go back).
+    #[cfg(test)]
+    pub(crate) fn allow_gaps(&self) {
+        self.gaps.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether position `got` may follow when `expected` is next.
+    #[cfg(test)]
+    fn skips(&self, got: u64, expected: u64) -> bool {
+        self.gaps.load(std::sync::atomic::Ordering::Relaxed) && got > expected
+    }
+
+    /// Whether position `got` may follow when `expected` is next: never.
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self)]
+    #[inline]
+    fn skips(&self, _got: u64, _expected: u64) -> bool {
+        false
+    }
+
+    /// Count the log's positions from `first` when no entry was applied
+    /// yet: openraft's first entry, the membership the group is started
+    /// with, is at position 0.
+    pub(crate) fn set_first_position(&mut self, first: u64) {
+        self.first = first;
+        if self.position.is_none() {
+            self.next = first;
         }
     }
 
@@ -178,9 +226,38 @@ impl Applier {
         &self.current
     }
 
-    /// The log position of the last operation applied.
+    /// The position of the catalog searches read, which changes whenever
+    /// [`Applier::publish`] has applied more. A search that waits for a
+    /// position waits on this (and takes nothing from the apply path when no
+    /// search does: a send is one lock and one atomic when nobody waits).
+    pub(crate) fn progress(&self) -> watch::Receiver<u64> {
+        self.progress.subscribe()
+    }
+
+    /// The log position of the last operation applied; 0 before the first.
     pub(crate) fn applied(&self) -> u64 {
-        self.applied
+        self.next.saturating_sub(1)
+    }
+
+    /// The log id of the last entry applied, or `None` before the first.
+    pub(crate) fn position(&self) -> Option<LogId> {
+        self.position
+    }
+
+    /// Take the entry `id`, which is not an operation (the blank entry a new
+    /// leader appends, a membership change), as applied: the store is as it
+    /// was, and the position moves on. A group's log holds such entries
+    /// between the operations, and the applied position must pass them.
+    pub(crate) fn advance(&mut self, id: LogId) -> Result<(), ApplyError> {
+        if id.index != self.next && !self.skips(id.index, self.next) {
+            return Err(ApplyError::Order {
+                expected: self.next,
+                got: id.index,
+            });
+        }
+        self.next = id.index + 1;
+        self.position = Some(id);
+        Ok(())
     }
 
     /// Apply the operation of the log record `id`, whose `tag` and
@@ -194,10 +271,10 @@ impl Applier {
         tag: u8,
         payload: &[u8],
     ) -> Result<Status, ApplyError> {
-        let (index, expected) = (id.index, self.applied + 1);
-        if index != expected {
+        let index = id.index;
+        if index != self.next && !self.skips(index, self.next) {
             return Err(ApplyError::Order {
-                expected,
+                expected: self.next,
                 got: index,
             });
         }
@@ -206,7 +283,7 @@ impl Applier {
             Kind::Upsert => self.upsert(&op)?,
             Kind::Remove => self.remove(&op)?,
         };
-        self.applied = index;
+        self.next = index + 1;
         self.position = Some(id);
         Ok(status)
     }
@@ -220,11 +297,38 @@ impl Applier {
     /// Moves the write buffer into a segment first (see the `checkpoint`
     /// module), and may leave a merge for [`Applier::take_merge`].
     pub(crate) fn checkpoint(&mut self) -> Result<Option<(Checkpoint, LogId)>, StorageError> {
+        self.checkpoint_with(checkpoint::encode)
+    }
+
+    /// [`Applier::checkpoint`] with the manifest's metadata made by
+    /// `metadata` from the position: a group's checkpoint records the
+    /// membership beside it.
+    pub(crate) fn checkpoint_with(
+        &mut self,
+        metadata: impl FnOnce(LogId) -> Vec<u8>,
+    ) -> Result<Option<(Checkpoint, LogId)>, StorageError> {
         let Some(position) = self.position else {
             return Ok(None);
         };
-        self.store.set_metadata(checkpoint::encode(position));
+        self.store.set_metadata(metadata(position));
         Ok(Some((self.store.checkpoint()?, position)))
+    }
+
+    /// Replace the store with another, which stands at log id `position`
+    /// (the one a checkpoint received from a peer holds), and publish it:
+    /// searches serve the new catalog from the next one on, and a search
+    /// that is under way finishes on the old. The old store and its table
+    /// of keys go once the last search that holds them does.
+    ///
+    /// The new store must be set up as the old one was (its merge limit and
+    /// write buffer); this does not touch them.
+    pub(crate) fn replace(&mut self, store: CatalogStore, refs: Refs, position: Option<LogId>) {
+        self.store = store;
+        self.refs = Arc::new(refs);
+        self.next = position.map_or(self.first, |p| p.index + 1);
+        self.position = position;
+        self.scratch = Vec::new();
+        self.publish();
     }
 
     /// Make a written checkpoint the store on disk: a rename and a directory
@@ -337,14 +441,22 @@ impl Applier {
     /// its liveness table (a byte an id), and an allocation.
     pub(crate) fn publish(&mut self) {
         self.version += 1;
+        let applied = self.applied();
         let loaded = Loaded::published(
             self.store.catalog().clone(),
             self.refs.clone(),
             self.store.generation(),
             self.version,
-            self.applied,
+            applied,
         );
         self.current.store(Arc::new(loaded));
+        // After the catalog is in place. Not at all when the position stayed
+        // (a merge's result is published too).
+        self.progress.send_if_modified(|seen| {
+            let moved = *seen != applied;
+            *seen = applied;
+            moved
+        });
     }
 }
 

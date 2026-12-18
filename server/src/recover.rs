@@ -70,24 +70,8 @@ pub(crate) fn open(
     metrics: &Arc<Metrics>,
 ) -> Result<Opened, String> {
     let dir = store;
-    let (mut store, created) = open_store(dir, config.verify)?;
-    // Written references wait in memory until they fill a segment: the
-    // replay below and every write after it skip the merges smaller than
-    // that.
-    store
-        .set_buffer_limit((config.buffer_postings > 0).then_some(config.buffer_postings))
-        .map_err(|e| format!("setting the write buffer: {e}"))?;
-    let keyless = store
-        .catalog()
-        .live_count()
-        .saturating_sub(store.keys().len());
-    if keyless > 0 && !config.allow_keyless {
-        return Err(format!(
-            "{keyless} of {} live references have no key, and callers name references by key: \
-             add them with CatalogStore::upsert, or serve them as they are with --allow-keyless",
-            store.catalog().live_count()
-        ));
-    }
+    let (store, created) = open_store(dir, config.verify)?;
+    let store = prepare(config, store)?;
     let position =
         checkpoint::decode(store.metadata()).map_err(|e| format!("{}: {e}", dir.display()))?;
     let options = wal::Options {
@@ -97,12 +81,7 @@ pub(crate) fn open(
     };
     let wal = Wal::open(log, options).map_err(|e| format!("{}: {e}", log.display()))?;
     follows(&wal, position).map_err(|e| format!("{} and {}: {e}", log.display(), dir.display()))?;
-    let started = Instant::now();
-    let rows = count_rows(store.catalog());
-    let refs = Refs::from_store(&store, &rows);
-    drop(rows);
-    let counting = started.elapsed();
-    let mut applier = Applier::new(store, refs, position);
+    let (mut applier, counting) = take_over(store, position);
     let checkpoint = applier.applied();
     let started = Instant::now();
     // The replay merges inline: nothing waits on it, and nothing would run
@@ -126,8 +105,49 @@ pub(crate) fn open(
     })
 }
 
+/// Set up a store that was opened, as a node that writes it needs: the write
+/// buffer (written references wait in memory until they fill a segment, so
+/// that the replay and every write after it skip the merges smaller than
+/// that), and a check that every live reference has a key, unless the node is
+/// to serve keyless ones.
+pub(crate) fn prepare(config: &Config, mut store: CatalogStore) -> Result<CatalogStore, String> {
+    store
+        .set_buffer_limit((config.buffer_postings > 0).then_some(config.buffer_postings))
+        .map_err(|e| format!("setting the write buffer: {e}"))?;
+    let keyless = store
+        .catalog()
+        .live_count()
+        .saturating_sub(store.keys().len());
+    if keyless > 0 && !config.allow_keyless {
+        return Err(format!(
+            "{keyless} of {} live references have no key, and callers name references by key: \
+             add them with CatalogStore::upsert, or serve them as they are with --allow-keyless",
+            store.catalog().live_count()
+        ));
+    }
+    Ok(store)
+}
+
+/// The table of the references of `store` that readers look keys and row
+/// counts up in, and how long counting the rows took: a pass over every
+/// posting of the catalog.
+pub(crate) fn tabulate(store: &CatalogStore) -> (Refs, Duration) {
+    let started = Instant::now();
+    let rows = count_rows(store.catalog());
+    let refs = Refs::from_store(store, &rows);
+    drop(rows);
+    (refs, started.elapsed())
+}
+
+/// Count the rows of the references of `store`, which stands at log id
+/// `position`, and hand it to an apply path, with how long counting took.
+pub(crate) fn take_over(store: CatalogStore, position: Option<LogId>) -> (Applier, Duration) {
+    let (refs, counting) = tabulate(&store);
+    (Applier::new(store, refs, position), counting)
+}
+
 /// Open the store of `path`, or make an empty one where there is no catalog.
-fn open_store(path: &Path, verify: bool) -> Result<(CatalogStore, bool), String> {
+pub(crate) fn open_store(path: &Path, verify: bool) -> Result<(CatalogStore, bool), String> {
     let fail = |e: StorageError| format!("{}: {e}", path.display());
     if !path
         .join(Manifest::FILE_NAME)

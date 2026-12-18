@@ -11,6 +11,11 @@
 //! request it held up. Without it, `--concurrency` requests are kept in
 //! flight. References are keys `--first` to `--first + --refs`, each of
 //! `--rows` rows drawn from its key, at `--version`.
+//!
+//! `--search-url` sends the searches to another node than the writes (a
+//! follower of the group the writes go to), and `--search-min-lsn` makes each
+//! carry the position of the latest write answered, as `x-min-lsn`: the
+//! node it reaches has to have applied that write before it searches.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -38,6 +43,10 @@ struct Args {
     rate: Option<f64>,
     search_rate: Option<f64>,
     search_preset: String,
+    /// Where the searches go, if not to `url`.
+    search_url: Option<String>,
+    /// Searches carry the position of the latest write answered.
+    search_min_lsn: bool,
     version: u64,
     /// Bodies of real clips to search with, one per `.csv` file of
     /// `hash,time` lines, in place of clips cut from the written rows.
@@ -58,6 +67,8 @@ fn args() -> Result<Args, String> {
         rate: None,
         search_rate: None,
         search_preset: "default".into(),
+        search_url: None,
+        search_min_lsn: false,
         version: 1,
         clips: Arc::new(Vec::new()),
         secs: None,
@@ -76,6 +87,8 @@ fn args() -> Result<Args, String> {
             "--rate" => out.rate = Some(value()?.parse().map_err(|e| bad(&e))?),
             "--search-rate" => out.search_rate = Some(value()?.parse().map_err(|e| bad(&e))?),
             "--search-preset" => out.search_preset = value()?,
+            "--search-url" => out.search_url = Some(value()?),
+            "--search-min-lsn" => out.search_min_lsn = true,
             "--version" => out.version = value()?.parse().map_err(|e| bad(&e))?,
             "--clips" => out.clips = Arc::new(read_clips(&value()?)?),
             "--secs" => out.secs = Some(value()?.parse().map_err(|e| bad(&e))?),
@@ -236,6 +249,20 @@ impl Tally {
     }
 }
 
+/// The greatest log position any answer has told of.
+static LATEST_LSN: AtomicU64 = AtomicU64::new(0);
+
+/// Note the log positions of an answer (`"lsn":N`): the one of a write, or of
+/// each operation of a batch.
+fn note_lsn(body: &str) {
+    for part in body.split("\"lsn\":").skip(1) {
+        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(lsn) = digits.parse::<u64>() {
+            LATEST_LSN.fetch_max(lsn, Relaxed);
+        }
+    }
+}
+
 async fn send(http: &Http, request: Request<Full<Bytes>>) -> String {
     match http.request(request).await {
         Ok(response) => {
@@ -249,6 +276,7 @@ async fn send(http: &Http, request: Request<Full<Bytes>>) -> String {
             if status.is_success() {
                 // The word of a PUT, or "batch".
                 let text = std::str::from_utf8(&body).unwrap_or("");
+                note_lsn(text);
                 text.split("\"status\":\"")
                     .nth(1)
                     .and_then(|s| s.split('"').next())
@@ -298,14 +326,15 @@ fn start_searches(
             } else {
                 args.clips[(n - 1) as usize % args.clips.len()].clone()
             };
-            let request = Request::builder()
-                .method(Method::POST)
-                .uri(format!(
-                    "{}/v1/search?preset={}",
-                    args.url, args.search_preset
-                ))
-                .body(Full::new(body))
-                .unwrap();
+            let mut request = Request::builder().method(Method::POST).uri(format!(
+                "{}/v1/search?preset={}",
+                args.search_url.as_deref().unwrap_or(&args.url),
+                args.search_preset
+            ));
+            if args.search_min_lsn {
+                request = request.header("x-min-lsn", LATEST_LSN.load(Relaxed).to_string());
+            }
+            let request = request.body(Full::new(body)).unwrap();
             let (http, searches) = (http.clone(), searches.clone());
             tasks.push(tokio::spawn(async move {
                 let status = send(&http, request).await;
