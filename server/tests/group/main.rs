@@ -19,6 +19,7 @@
 mod certs;
 #[path = "../crash/client.rs"]
 mod client;
+mod credentials;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
@@ -192,6 +193,22 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// The flags of a node with no group, over the directories `store` and `wal`
+/// of `dir`, listening on a port of its own, with the credentials of its client
+/// port.
+fn single(dir: &std::path::Path) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "--store".into(),
+        dir.join("store").display().to_string(),
+        "--wal".into(),
+        dir.join("wal").display().to_string(),
+        "--listen".into(),
+        "127.0.0.1:0".into(),
+    ];
+    args.extend(credentials::credentials().flags(&dir.join("client")));
+    args
+}
+
 /// The group: where each node's peer port is, the certificates, and the
 /// processes that run.
 struct Group {
@@ -273,6 +290,8 @@ impl Group {
         if bootstrap {
             args.push("--bootstrap".into());
         }
+        // The client port: TLS, and tokens.
+        args.extend(credentials::credentials().flags(&self.dir.0.join("client")));
         args.extend(self.flags.iter().cloned());
         let proc = Proc::spawn(&args).unwrap_or_else(|e| panic!("node {id}: {e}"));
         self.procs.insert(id, proc);
@@ -832,15 +851,7 @@ fn three_processes_elect_replicate_copy_a_checkpoint_and_elect_again() {
 #[test]
 fn a_node_without_a_group_is_as_it_was_and_its_status_has_no_group() {
     let dir = TempDir::new("single");
-    let proc = Proc::spawn(&[
-        "--store".into(),
-        dir.0.join("store").display().to_string(),
-        "--wal".into(),
-        dir.0.join("wal").display().to_string(),
-        "--listen".into(),
-        "127.0.0.1:0".into(),
-    ])
-    .expect("a node");
+    let proc = Proc::spawn(&single(&dir.0)).expect("a node");
     let mut client = Client::connect(proc.addr, Duration::from_secs(30)).expect("a connection");
     let status = client.get("/status").expect("an answer");
     let status: Value = serde_json::from_slice(&status.body).expect("JSON");
@@ -965,7 +976,9 @@ fn writes_during_an_election_get_503_and_succeed_when_sent_again() {
 #[test]
 fn the_clock_checkpoints_a_node_and_the_log_is_kept_for_a_time_past_the_checkpoint() {
     // No checkpoint by entries: only the clock makes one, 1.5 s after the last.
-    // The log behind a checkpoint is kept 6 s, and 5 entries before it.
+    // The log behind a checkpoint is kept 12 s, and 5 entries before it: long
+    // enough that a busy machine, where each request of this test is a TLS
+    // handshake, is not slower than the clock between the writes and the check.
     let mut group = Group::new(
         "clock",
         &[1],
@@ -983,7 +996,7 @@ fn the_clock_checkpoints_a_node_and_the_log_is_kept_for_a_time_past_the_checkpoi
             "--raft-log-keep",
             "5",
             "--raft-log-keep-ms",
-            "6000",
+            "12000",
             "--wal-segment-bytes",
             "1024",
         ],
@@ -1016,8 +1029,8 @@ fn the_clock_checkpoints_a_node_and_the_log_is_kept_for_a_time_past_the_checkpoi
         g.status(1)["group"]["purged"].as_u64().filter(|&p| p > 0)
     });
     assert!(
-        seen.elapsed() >= Duration::from_secs(3),
-        "the log was kept {:?} past the checkpoint (the clock says 6 s, less the time to see it)",
+        seen.elapsed() >= Duration::from_secs(6),
+        "the log was kept {:?} past the checkpoint (the clock says 12 s, less the time to see it)",
         seen.elapsed()
     );
     assert_eq!(
@@ -1110,6 +1123,254 @@ fn a_search_with_the_position_of_a_write_on_another_node_always_sees_it() {
                 .is_some_and(|e| e.contains("applied")),
             "{answer}"
         );
+    }
+}
+
+/// The roles hold on every node of a group. A write that a follower takes is
+/// checked at the follower, by the write token, and forwarded to the leader
+/// over the peer port: the leader never sees the caller's token, and a write
+/// that the follower refuses is not forwarded.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one group walked through each role on each node, start to end"
+)]
+#[test]
+fn the_roles_hold_on_every_node_and_a_follower_checks_the_token_of_the_write_it_forwards() {
+    use hashtally_server::Role;
+
+    let mut group = Group::new(
+        "roles",
+        &[1, 2, 3],
+        &[
+            "--heartbeat-ms",
+            "50",
+            "--election-min-ms",
+            "1000",
+            "--election-max-ms",
+            "2000",
+        ],
+    );
+    let leader = start_group(&mut group);
+    let follower = [1u64, 2, 3].into_iter().find(|&id| id != leader).unwrap();
+    let rows = [(1u32, 1u32), (2, 2), (3, 3)];
+    let (path, other) = (
+        format!("/v1/refs/{}", uuid(&key(0))),
+        format!("/v1/refs/{}", uuid(&key(1))),
+    );
+    let bearer = |role: Role, which: usize| {
+        (
+            "authorization",
+            format!("Bearer {}", credentials::credentials().token(role, which)),
+        )
+    };
+    // A request to node `id` that sends exactly the headers it is given.
+    let call = |id: u64, method: &str, path: &str, headers: &[(&str, String)], body: &[u8]| {
+        group
+            .client(id)
+            .without_tokens()
+            .send(method, path, headers, body)
+            .unwrap_or_else(|e| panic!("node {id} {method} {path}: {e}"))
+            .status
+    };
+    let version = ("x-version", "1".to_owned());
+
+    // On every node, in turn: a write with no token, with a token of each
+    // other role and with an unknown one is refused, and nothing is written.
+    for id in [follower, leader] {
+        let unknown = (
+            "authorization",
+            "Bearer an-unknown-token-of-more-than-32-chars".to_owned(),
+        );
+        let refused = [
+            (401, vec![version.clone()]),
+            (401, vec![version.clone(), unknown]),
+            (403, vec![version.clone(), bearer(Role::Search, 0)]),
+            (403, vec![version.clone(), bearer(Role::Admin, 1)]),
+            (403, vec![version.clone(), bearer(Role::Metrics, 0)]),
+        ];
+        for (status, headers) in refused {
+            assert_eq!(
+                call(id, "PUT", &path, &headers, &row_bytes(&rows)),
+                status,
+                "node {id}: {headers:?}"
+            );
+        }
+        assert_eq!(
+            group.get(id, &path).status,
+            404,
+            "node {id} wrote what it refused"
+        );
+    }
+    // Each node counts the five refusals it made itself: a follower does not
+    // pass a refused write on, so the leader is never asked.
+    let denied = |id: u64| -> u64 {
+        ["missing", "unknown", "forbidden"]
+            .iter()
+            .map(|why| {
+                group.counter(
+                    id,
+                    &format!("hashtally_auth_denied_total{{reason=\"{why}\"}}"),
+                )
+            })
+            .sum()
+    };
+    assert_eq!(denied(follower), 5);
+    assert_eq!(denied(leader), 5);
+
+    // The follower takes the write with the write token (the second one, to
+    // show that either is good) and forwards it; the leader answers.
+    let answer = group
+        .client(follower)
+        .without_tokens()
+        .send(
+            "PUT",
+            &path,
+            &[version.clone(), bearer(Role::Write, 1)],
+            &row_bytes(&rows),
+        )
+        .expect("an answer");
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    let lsn = serde_json::from_slice::<Value>(&answer.body).unwrap()["lsn"]
+        .as_u64()
+        .unwrap();
+    group.applied(lsn);
+    // It was the follower that checked that token: the leader counts no use of
+    // it, the follower one.
+    let used = |id: u64| {
+        group.counter(
+            id,
+            "hashtally_auth_token_requests_total{role=\"write\",slot=\"2\"}",
+        )
+    };
+    assert_eq!((used(follower), used(leader)), (1, 0));
+    // A write through the leader with the first token.
+    let answer = call(
+        leader,
+        "PUT",
+        &other,
+        &[version.clone(), bearer(Role::Write, 0)],
+        &row_bytes(&rows),
+    );
+    assert_eq!(answer, 200);
+
+    // Every node searches and looks up with a search token, and refuses the
+    // others'; the digests and the metrics and the status each take theirs.
+    let clip = row_bytes(&rows);
+    for id in [1u64, 2, 3] {
+        let checks: [(&str, &str, Role, &[u8]); 4] = [
+            ("POST", "/v1/search", Role::Search, &clip),
+            ("GET", &path, Role::Search, &[]),
+            ("GET", "/v1/admin/digests", Role::Admin, &[]),
+            ("GET", "/metrics", Role::Metrics, &[]),
+        ];
+        for (method, route, role, body) in checks {
+            assert_eq!(
+                call(id, method, route, &[], body),
+                401,
+                "node {id} {method} {route}: no token"
+            );
+            for wrong in Role::ALL.into_iter().filter(|&r| r != role) {
+                let status = call(id, method, route, &[bearer(wrong, 0)], body);
+                assert_eq!(
+                    status,
+                    403,
+                    "node {id} {method} {route}: the {} token",
+                    wrong.name()
+                );
+            }
+            for which in 0..2 {
+                let status = call(id, method, route, &[bearer(role, which)], body);
+                assert_eq!(
+                    status,
+                    200,
+                    "node {id} {method} {route}: the {} token {which}",
+                    role.name()
+                );
+            }
+        }
+        // The membership routes, a read of them, take the admin token only.
+        assert_eq!(
+            call(id, "GET", "/v1/admin/members", &[], &[]),
+            401,
+            "node {id}"
+        );
+        assert_eq!(
+            call(
+                id,
+                "GET",
+                "/v1/admin/members",
+                &[bearer(Role::Search, 0)],
+                &[]
+            ),
+            403,
+            "node {id}"
+        );
+        assert_eq!(
+            call(
+                id,
+                "PUT",
+                "/v1/admin/members/9",
+                &[bearer(Role::Write, 0)],
+                b"{}"
+            ),
+            403,
+            "node {id}"
+        );
+        assert_eq!(
+            call(id, "DELETE", "/v1/admin/members/9", &[], &[]),
+            401,
+            "node {id}"
+        );
+        assert_eq!(
+            call(
+                id,
+                "POST",
+                "/v1/admin/members/9/promote",
+                &[bearer(Role::Metrics, 1)],
+                &[]
+            ),
+            403,
+            "node {id}"
+        );
+        // The probes and the status take none, and the status is the same
+        // with a token of any role.
+        for route in ["/healthz", "/readyz", "/status"] {
+            assert_eq!(call(id, "GET", route, &[], &[]), 200, "node {id} {route}");
+            assert_eq!(
+                call(id, "GET", route, &[bearer(Role::Search, 0)], &[]),
+                200,
+                "node {id} {route}"
+            );
+        }
+    }
+    // The leader's members, with the admin token.
+    let members = group
+        .client(leader)
+        .get("/v1/admin/members")
+        .expect("an answer");
+    assert_eq!(
+        members.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&members.body)
+    );
+
+    // No node's log holds a token.
+    for id in [1u64, 2, 3] {
+        let tail = group.procs[&id].tail(10_000);
+        for role in Role::ALL {
+            for which in 0..2 {
+                assert!(
+                    !tail.contains(credentials::credentials().token(role, which)),
+                    "node {id}'s log holds a token"
+                );
+            }
+        }
     }
 }
 
@@ -2026,15 +2287,7 @@ fn the_seed_command_refuses_what_would_start_a_node_wrongly_and_leaves_nothing_a
     // A checkpoint of a node that is in no group records no membership.
     group.shut_down(1);
     let plain_dir = TempDir::new("seed-plain");
-    let mut plain = Proc::spawn(&[
-        "--store".into(),
-        plain_dir.0.join("store").display().to_string(),
-        "--wal".into(),
-        plain_dir.0.join("wal").display().to_string(),
-        "--listen".into(),
-        "127.0.0.1:0".into(),
-    ])
-    .expect("a node");
+    let mut plain = Proc::spawn(&single(&plain_dir.0)).expect("a node");
     let mut client = Client::connect(plain.addr, Duration::from_secs(30)).expect("a connection");
     let answer = client
         .send(

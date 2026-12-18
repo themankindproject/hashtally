@@ -22,10 +22,6 @@
 
 #![cfg(target_os = "linux")]
 
-#[allow(
-    dead_code,
-    reason = "the parts of the group tests' helper this test does not use"
-)]
 #[path = "../group/certs.rs"]
 mod certs;
 #[allow(
@@ -34,6 +30,8 @@ mod certs;
 )]
 #[path = "../crash/client.rs"]
 mod client;
+#[path = "../group/credentials.rs"]
+mod credentials;
 #[allow(
     dead_code,
     reason = "the parts of the crash tests' helper this test does not use"

@@ -11,6 +11,7 @@ use hashtally::SearchOptions;
 use serde::Deserialize;
 
 use crate::archive_config::{ArchiveConfig, ArchiveParts};
+use crate::auth::Tokens;
 use crate::log::Log;
 use crate::ops;
 use crate::preset::{Presets, Settings};
@@ -49,6 +50,19 @@ pub enum Source {
         /// It belongs on the disk the log is to be made durable on.
         wal: PathBuf,
     },
+}
+
+/// Where the tokens of the four roles come from.
+#[derive(Clone, Debug)]
+pub enum TokenSource {
+    /// A file (`--tokens`; its lines are in `Tokens::parse`), which the node
+    /// reads at start and looks at again for changes: a rotation needs no
+    /// restart.
+    File(PathBuf),
+    /// Tokens given to a node that a program starts in its own process, a
+    /// test or a benchmark. The server's command line has no way to give any:
+    /// a token on it would be in the process list.
+    Fixed(Tokens),
 }
 
 /// Everything the server is told at start.
@@ -149,6 +163,19 @@ pub struct Config {
     /// The archive the node's checkpoints are uploaded to, and how; `None`
     /// for a node that archives nothing.
     pub archive: Option<ArchiveConfig>,
+    /// The PEM file of the certificate chain of the client port, which speaks
+    /// TLS and nothing else. The node does not listen without it (see
+    /// `run`), and no option makes it.
+    pub tls_cert: Option<PathBuf>,
+    /// The PEM file of the key of `tls_cert`.
+    pub tls_key: Option<PathBuf>,
+    /// The bearer tokens of the four roles. A node does not start without
+    /// them: every route but `/healthz`, `/readyz` and `/status` takes one.
+    pub tokens: Option<TokenSource>,
+    /// How often the node looks at the tokens file and the certificate files
+    /// for a change, to take it into use without a restart: 5 s. A `SIGHUP`
+    /// looks at once. Zero for never (only the signal does).
+    pub credentials_poll: Duration,
 }
 
 /// What a node of a replicated group is told besides what a single node is:
@@ -282,6 +309,10 @@ impl Config {
             log: Log::stdout(),
             group: None,
             archive: None,
+            tls_cert: None,
+            tls_key: None,
+            tokens: None,
+            credentials_poll: Duration::from_secs(5),
         }
     }
 
@@ -358,6 +389,10 @@ impl Config {
                 "--allow-keyless" => config.allow_keyless = true,
                 "--slow-search-ms" => config.slow_search = millis(&flag, &value()?)?,
                 "--default-preset" => config.presets.set_default(&value()?)?,
+                "--tls-cert" => config.tls_cert = Some(PathBuf::from(value()?)),
+                "--tls-key" => config.tls_key = Some(PathBuf::from(value()?)),
+                "--tokens" => config.tokens = Some(TokenSource::File(PathBuf::from(value()?))),
+                "--credentials-poll-ms" => config.credentials_poll = millis(&flag, &value()?)?,
                 other => {
                     if !group_flags.flag(other, &mut value)?
                         && !archive_flags.flag(other, &mut value)?
@@ -386,6 +421,9 @@ impl Config {
             return Err(
                 "an archive (--archive-dir, --archive-s3-bucket) needs --store and --wal".into(),
             );
+        }
+        if config.tls_cert.is_some() != config.tls_key.is_some() {
+            return Err("--tls-cert and --tls-key go together".into());
         }
         if config.search_threads == 0 || config.io_threads == 0 {
             return Err("thread counts must be at least 1".into());
@@ -437,6 +475,19 @@ impl Config {
         set(
             &mut self.slow_search,
             file.slow_search_ms.map(Duration::from_millis),
+        );
+        if file.tls_cert.is_some() {
+            self.tls_cert = file.tls_cert;
+        }
+        if file.tls_key.is_some() {
+            self.tls_key = file.tls_key;
+        }
+        if let Some(path) = file.tokens {
+            self.tokens = Some(TokenSource::File(path));
+        }
+        set(
+            &mut self.credentials_poll,
+            file.credentials_poll_ms.map(Duration::from_millis),
         );
         let mut errors = Vec::new();
         match Presets::from_settings(&file.presets) {
@@ -580,6 +631,10 @@ struct File {
     drain_ms: Option<u64>,
     allow_keyless: Option<bool>,
     slow_search_ms: Option<u64>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    tokens: Option<PathBuf>,
+    credentials_poll_ms: Option<u64>,
     default_preset: Option<String>,
     node_id: Option<u64>,
     peer_listen: Option<SocketAddr>,
@@ -912,6 +967,15 @@ serving
   --drain-ms N          keep answering for N ms after SIGTERM while not ready (0)
   --slow-search-ms N    log a search that takes N ms or more, arrival to answer, 0 for none (250)
 
+security (there is no plaintext port and no route open to anyone with the address; see the README)
+  --tls-cert FILE       PEM: the certificate chain of the client port, TLS 1.3 only (needed to listen)
+  --tls-key FILE        PEM: its private key
+  --tokens FILE         the bearer tokens: lines of 'ROLE TOKEN', the roles search, write, admin and
+                        metrics, one token or two (a rotation) for each (needed to start)
+  --credentials-poll-ms N
+                        look at the tokens and the certificate files for a change every N ms and
+                        take a new one into use; SIGHUP looks at once; 0 for the signal only (5000)
+
 group (replication over --store and --wal; the peer port is mutual TLS)
   --node-id N           this node's id, a number that never changes, one in the group
   --peer-listen ADDR    the address of the peer port
@@ -1190,6 +1254,72 @@ mod tests {
             err.contains("presets.a") && err.contains("presets.b"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn the_credentials_of_the_client_port_come_from_flags_or_the_file() {
+        // Given none, a config has none: it is the start that refuses it.
+        let config = args("--dir /c").unwrap().unwrap();
+        assert!(config.tls_cert.is_none() && config.tls_key.is_none() && config.tokens.is_none());
+        assert_eq!(config.credentials_poll, Duration::from_secs(5));
+
+        let config = args(
+            "--dir /c --tls-cert /n.pem --tls-key /k.pem --tokens /t --credentials-poll-ms 250",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.tls_cert, Some(PathBuf::from("/n.pem")));
+        assert_eq!(config.tls_key, Some(PathBuf::from("/k.pem")));
+        assert!(matches!(&config.tokens, Some(TokenSource::File(p)) if p == &PathBuf::from("/t")));
+        assert_eq!(config.credentials_poll, Duration::from_millis(250));
+
+        // A certificate without its key, or a key without its certificate, is a
+        // mistake of the command line, and so is a poll that is not a number.
+        for line in [
+            "--dir /c --tls-cert /n.pem",
+            "--dir /c --tls-key /k.pem",
+            "--dir /c --tls-cert",
+            "--dir /c --tokens",
+            "--dir /c --credentials-poll-ms often",
+        ] {
+            assert!(args(line).is_err(), "{line:?}");
+        }
+        let error = args("--dir /c --tls-cert /n.pem").unwrap_err();
+        assert!(error.contains("go together"), "{error}");
+
+        // The file's keys, and the flags replace what the file says one by one.
+        let file = TempFile::new(
+            "dir = \"/c\"\ntls_cert = \"/f.pem\"\ntls_key = \"/fk.pem\"\ntokens = \"/ft\"\ncredentials_poll_ms = 0\n",
+        );
+        let config = args(&file.arg()).unwrap().unwrap();
+        assert_eq!(config.tls_cert, Some(PathBuf::from("/f.pem")));
+        assert_eq!(config.tls_key, Some(PathBuf::from("/fk.pem")));
+        assert!(matches!(&config.tokens, Some(TokenSource::File(p)) if p == &PathBuf::from("/ft")));
+        assert_eq!(
+            config.credentials_poll,
+            Duration::ZERO,
+            "0: on a signal only"
+        );
+        let config = args(&format!(
+            "--tls-cert /n.pem --tokens /t {} --credentials-poll-ms 100",
+            file.arg()
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.tls_cert, Some(PathBuf::from("/n.pem")));
+        assert_eq!(config.tls_key, Some(PathBuf::from("/fk.pem")));
+        assert!(matches!(&config.tokens, Some(TokenSource::File(p)) if p == &PathBuf::from("/t")));
+        assert_eq!(config.credentials_poll, Duration::from_millis(100));
+        // A key of the file that is no option: no way to say the port is plain.
+        for key in [
+            "tls = false",
+            "insecure = true",
+            "plaintext = true",
+            "tokens = 7",
+        ] {
+            let file = TempFile::new(&format!("dir = \"/c\"\n{key}\n"));
+            assert!(args(&file.arg()).is_err(), "{key}");
+        }
     }
 
     const GROUP: &str = "--store /s --wal /w --node-id 2 --peer-listen 0.0.0.0:7000 \

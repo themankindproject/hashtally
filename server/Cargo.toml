@@ -53,6 +53,9 @@ hyper-util     = { version = "0.1", default-features = false, features = ["clien
 hyper-rustls   = { version = "0.27", default-features = false, features = ["http1", "ring", "webpki-roots", "tls12"] }
 http-body-util = "0.1"
 ring           = "0.17"
+# Constant-time comparison of a token's hash with the hashes of the tokens that
+# are valid (ring deprecates its own); already in the tree through rustls.
+subtle         = { version = "2.6", default-features = false, features = ["core_hint_black_box"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The nice value of a thread (setpriority on its id), so that the threads

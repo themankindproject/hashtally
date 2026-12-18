@@ -10,6 +10,7 @@ use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query as UrlQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, delete, get, post, put};
 use hashtally::Candidate;
@@ -20,6 +21,7 @@ use tokio::time::error::Elapsed;
 use crate::App;
 #[cfg(unix)]
 use crate::admin_api;
+use crate::auth::{Guard, Role, guard};
 use crate::config::Config;
 use crate::digests;
 use crate::metrics::Outcome;
@@ -37,6 +39,9 @@ struct Route {
     /// sends every other method to the path and expects a 405.
     method: &'static str,
     path: &'static str,
+    /// The role of the token the route takes (see `crate::auth`); `None` for
+    /// a route that takes none: `/healthz`, `/readyz` and `/status`.
+    role: Option<Role>,
     mount: fn(&Config) -> MethodRouter<Arc<App>>,
 }
 
@@ -47,75 +52,89 @@ const ROUTES: &[Route] = &[
     Route {
         method: "POST",
         path: "/v1/search",
+        role: Some(Role::Search),
         mount: |_| post(search),
     },
     Route {
         method: "GET",
         path: "/v1/refs/{key}",
+        role: Some(Role::Search),
         mount: |_| get(reference),
     },
     Route {
         method: "PUT",
         path: "/v1/refs/{key}",
+        role: Some(Role::Write),
         mount: |config| put(write_api::put).layer(DefaultBodyLimit::max(config.max_write_body)),
     },
     Route {
         method: "DELETE",
         path: "/v1/refs/{key}",
+        role: Some(Role::Write),
         mount: |_| delete(write_api::delete),
     },
     Route {
         method: "POST",
         path: "/v1/refs:batch",
+        role: Some(Role::Write),
         mount: |config| post(write_api::batch).layer(DefaultBodyLimit::max(config.max_write_body)),
     },
     Route {
         method: "GET",
         path: "/v1/admin/digests",
+        role: Some(Role::Admin),
         mount: |_| get(digests),
     },
     #[cfg(unix)]
     Route {
         method: "GET",
         path: "/v1/admin/members",
+        role: Some(Role::Admin),
         mount: |_| get(admin_api::members),
     },
     #[cfg(unix)]
     Route {
         method: "PUT",
         path: "/v1/admin/members/{id}",
+        role: Some(Role::Admin),
         mount: |_| put(admin_api::put_member).layer(DefaultBodyLimit::max(admin_api::MAX_BODY)),
     },
     #[cfg(unix)]
     Route {
         method: "DELETE",
         path: "/v1/admin/members/{id}",
+        role: Some(Role::Admin),
         mount: |_| delete(admin_api::remove_member),
     },
     #[cfg(unix)]
     Route {
         method: "POST",
         path: "/v1/admin/members/{id}/promote",
+        role: Some(Role::Admin),
         mount: |_| post(admin_api::promote),
     },
     Route {
         method: "GET",
         path: "/healthz",
+        role: None,
         mount: |_| get(healthz),
     },
     Route {
         method: "GET",
         path: "/readyz",
+        role: None,
         mount: |_| get(readyz),
     },
     Route {
         method: "GET",
         path: "/status",
+        role: None,
         mount: |_| get(status),
     },
     Route {
         method: "GET",
         path: "/metrics",
+        role: Some(Role::Metrics),
         mount: |_| get(metrics),
     },
 ];
@@ -128,11 +147,21 @@ pub fn routes() -> impl Iterator<Item = (&'static str, &'static str)> {
 
 pub(crate) fn router(app: Arc<App>) -> Router {
     let max_body = app.config.max_body;
-    // Rows of one path merge into one method router.
+    // Rows of one path merge into one method router. The layer of a role is
+    // `route_layer`: it runs for a method the route takes, so that a method it
+    // does not take is still a 405, whoever asks.
     ROUTES
         .iter()
         .fold(Router::new(), |router, route| {
-            router.route(route.path, (route.mount)(&app.config))
+            let mut mounted = (route.mount)(&app.config);
+            if let Some(role) = route.role {
+                let guarded = Guard {
+                    auth: app.auth.clone(),
+                    role,
+                };
+                mounted = mounted.route_layer(from_fn_with_state(guarded, guard));
+            }
+            router.route(route.path, mounted)
         })
         .fallback(no_such_path)
         .method_not_allowed_fallback(wrong_method)
@@ -561,6 +590,7 @@ fn note(app: &App, name: &str, rows: usize, done: &Answered, took: Duration) {
     }
     let micros = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
     let fields = [
+        ("role", Role::Search.name().into()),
         ("preset", name.into()),
         ("rows", rows.into()),
         ("outcome", done.outcome.label().into()),
@@ -963,5 +993,6 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
     if let Some(group) = &app.group {
         group.render_metrics(&mut text);
     }
+    app.auth.render_metrics(&mut text);
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text).into_response()
 }

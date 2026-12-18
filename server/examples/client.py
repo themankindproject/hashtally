@@ -1,15 +1,24 @@
 """Plain httpx and NumPy against a hashtally-server: a search with a preset and
 an override, a search with a deadline, a lookup by key, and the retry rule.
 
-    python examples/client.py [NODE_URL ...]      # default http://127.0.0.1:8080
+    HASHTALLY_CA=ca.pem HASHTALLY_SEARCH_TOKEN=... \
+        python examples/client.py [NODE_URL ...]   # default https://127.0.0.1:8080
+
+A node speaks TLS and takes tokens. HASHTALLY_CA is the PEM file of the authority
+that signed the node's certificate; the client trusts that and nothing else, and
+speaks TLS 1.3 only. HASHTALLY_SEARCH_TOKEN is a token of the `search` role, which
+searches and lookups take; it is sent as `authorization: Bearer ...` and is read
+from the environment, never from the command line, where other users see it.
 
 It expects the demo catalog (`cargo run --example demo_catalog -- DIR`) served
-with `--config examples/demo.toml`; `sh examples/run-client.sh` builds it, starts
-a node and runs this against it. Each step checks its answer, so the script
-fails when a node answers otherwise. Several NODE_URLs are several nodes of one
-group: a retry goes to the next one.
+with `--config examples/demo.toml`; `sh examples/run-client.sh` builds it, makes
+credentials, starts a node and runs this against it. Each step checks its
+answer, so the script fails when a node answers otherwise. Several NODE_URLs are
+several nodes of one group: a retry goes to the next one.
 """
 
+import os
+import ssl
 import sys
 import time
 
@@ -37,18 +46,30 @@ def demo_clip(k: int) -> np.ndarray:
     return clip
 
 
+def tls_context(ca_file: str) -> ssl.SSLContext:
+    """TLS 1.3 that trusts the authority in ca_file and no other."""
+    context = ssl.create_default_context(cafile=ca_file)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    return context
+
+
 class Client:
     """One httpx client, reused so that connections stay open."""
 
-    def __init__(self, nodes: list[str], timeout: float = 2.0):
+    def __init__(self, nodes: list[str], ca_file: str, token: str, timeout: float = 2.0):
         self.nodes = [node.rstrip("/") for node in nodes]
-        self.http = httpx.Client(timeout=timeout)
+        self.http = httpx.Client(
+            timeout=timeout,
+            verify=tls_context(ca_file),
+            headers={"authorization": f"Bearer {token}"},
+        )
 
     def request(self, method: str, path: str, attempts: int = 4, **kwargs) -> httpx.Response:
         """Send a request, applying the one retry rule: on a 503 or a connection
         error, try again, on the next node (another node is fine). Anything else
         is the answer, a 504 included: a search too slow for its deadline would
-        be too slow again."""
+        be too slow again, and a 401 or 403 would be the same on any node: a
+        token the nodes do not have, or one of another role."""
         outcome = None
         for attempt in range(attempts):
             node = self.nodes[attempt % len(self.nodes)]
@@ -100,7 +121,16 @@ class Client:
 
 
 def main(nodes: list[str]) -> None:
-    client = Client(nodes)
+    ca_file, token = os.environ.get("HASHTALLY_CA"), os.environ.get("HASHTALLY_SEARCH_TOKEN")
+    if not ca_file or not token:
+        sys.exit("set HASHTALLY_CA (the authority's PEM file) and HASHTALLY_SEARCH_TOKEN")
+    client = Client(nodes, ca_file, token)
+
+    print("a call without the token is refused")
+    bare = httpx.Client(timeout=2.0, verify=tls_context(ca_file))
+    refused = bare.post(nodes[0].rstrip("/") + "/v1/search", content=b"")
+    assert refused.status_code == 401, refused
+    print(f"  401 {refused.json()['error']}")
 
     print("lookup by key")
     found = client.lookup(demo_key(1))
@@ -135,7 +165,7 @@ def main(nodes: list[str]) -> None:
     print(f"  0 ms: {response.status_code} {response.json()['error']}")
 
     print("the retry rule: the first node refuses connections")
-    retrying = Client(["http://127.0.0.1:1", *nodes])
+    retrying = Client(["https://127.0.0.1:1", *nodes], ca_file, token)
     found = retrying.lookup(demo_key(0))
     assert found and found["live"], found
     print(f"  answered by the next node: {found['key']} is live")
@@ -144,4 +174,4 @@ def main(nodes: list[str]) -> None:
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:] or ["http://127.0.0.1:8080"])
+    main(sys.argv[1:] or ["https://127.0.0.1:8080"])

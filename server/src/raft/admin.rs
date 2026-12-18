@@ -53,6 +53,7 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use super::{LogId, Raft, TypeConfig};
+use crate::auth::Role;
 use crate::log::Log;
 
 /// How long a change may take to commit before the request is answered that it
@@ -460,6 +461,7 @@ impl Admin {
         self.log.info(
             "membership_changed",
             &[
+                ("role", Role::Admin.name().into()),
                 ("change", what.into()),
                 ("member", id.into()),
                 ("index", index.into()),

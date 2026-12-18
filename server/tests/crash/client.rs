@@ -1,12 +1,23 @@
 //! A small HTTP/1.1 client over one keep-alive connection: enough to send the
 //! write routes and read what a node answers, with nothing the test crate
-//! would have to add (a request is a few lines of text, an answer has a
-//! length or is chunked).
+//! would have to add beyond rustls, which the server has (a request is a few
+//! lines of text, an answer has a length or is chunked).
+//!
+//! The connection is TLS 1.3 to the node's client port, which trusts nothing
+//! else: the client trusts the authority of `crate::credentials::credentials()` and
+//! verifies the node as `localhost`. Each request carries the token of the
+//! role its route takes (`crate::credentials::role_for`), as a caller that holds
+//! every role's token would send it, unless the request names an
+//! `authorization` header of its own or the client was made `without_tokens`.
 
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 /// What a node answered.
 #[derive(Debug)]
@@ -30,27 +41,56 @@ impl Response {
     }
 }
 
+/// A TLS 1.3 client configuration that trusts the authority `ca_pem`.
+#[allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider; it is the one the server is built on"
+)]
+pub fn tls_config(ca_pem: &str) -> Arc<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    for ca in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+        roots.add(ca.expect("a certificate")).expect("a root");
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Arc::new(
+        ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
+/// The configuration that trusts the test process's authority.
+fn trusting() -> Arc<ClientConfig> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| tls_config(crate::credentials::credentials().ca_pem()))
+        .clone()
+}
+
 /// One connection to a node. A request that fails leaves it unusable.
-#[derive(Debug)]
 pub struct Client {
-    stream: TcpStream,
+    stream: StreamOwned<ClientConnection, TcpStream>,
     /// Bytes read from the stream and not yet used: what follows the head
     /// of an answer, or the start of the next.
     buffered: Vec<u8>,
+    /// Send the token of the role each route takes.
+    tokens: bool,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client").finish_non_exhaustive()
+    }
 }
 
 impl Client {
     /// Connect to `addr`; every read and write gives up after `timeout`, so
     /// that a node that stops answering fails the test instead of hanging it.
+    /// The TLS handshake is made with the first request.
     pub fn connect(addr: SocketAddr, timeout: Duration) -> io::Result<Self> {
-        let stream = TcpStream::connect_timeout(&addr, timeout)?;
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
-        Ok(Self {
-            stream,
-            buffered: Vec::new(),
-        })
+        Self::open(addr, timeout, timeout, trusting())
     }
 
     /// Connect to `addr`, giving up on the connection after `connect` and on
@@ -62,14 +102,46 @@ impl Client {
         connect: Duration,
         timeout: Duration,
     ) -> io::Result<Self> {
-        let stream = TcpStream::connect_timeout(&addr, connect)?;
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
+        Self::open(addr, connect, timeout, trusting())
+    }
+
+    /// Connect with the TLS configuration `config`.
+    #[allow(dead_code, reason = "the tests that use this client use it or do not")]
+    pub fn open(
+        addr: SocketAddr,
+        connect: Duration,
+        timeout: Duration,
+        config: Arc<ClientConfig>,
+    ) -> io::Result<Self> {
+        let tcp = TcpStream::connect_timeout(&addr, connect)?;
+        tcp.set_nodelay(true)?;
+        tcp.set_read_timeout(Some(timeout))?;
+        tcp.set_write_timeout(Some(timeout))?;
+        let name = ServerName::try_from(crate::credentials::CLIENT_NAME).expect("a DNS name");
+        let connection = ClientConnection::new(config, name).map_err(io::Error::other)?;
         Ok(Self {
-            stream,
+            stream: StreamOwned::new(connection, tcp),
             buffered: Vec::new(),
+            tokens: true,
         })
+    }
+
+    /// This client without the token of a route's role: what it sends is what
+    /// it is given.
+    #[allow(dead_code, reason = "the tests that use this client use it or do not")]
+    #[must_use]
+    pub fn without_tokens(mut self) -> Self {
+        self.tokens = false;
+        self
+    }
+
+    /// The version of TLS the handshake settled on, once there has been one.
+    #[allow(dead_code, reason = "the tests that use this client use it or do not")]
+    pub fn protocol(&self) -> Option<String> {
+        self.stream
+            .conn
+            .protocol_version()
+            .map(|version| format!("{version:?}"))
     }
 
     /// Send a request and read its answer.
@@ -84,6 +156,15 @@ impl Client {
         for (name, value) in headers {
             let _ = write!(head, "{name}: {value}\r\n");
         }
+        let has_token = headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+        if self.tokens
+            && !has_token
+            && let Some(bearer) = crate::credentials::bearer_for(method, path)
+        {
+            let _ = write!(head, "authorization: {bearer}\r\n");
+        }
         if !body.is_empty() || method != "GET" {
             let _ = write!(head, "content-length: {}\r\n", body.len());
         }
@@ -96,6 +177,7 @@ impl Client {
     }
 
     /// `GET path`.
+    #[allow(dead_code, reason = "the tests that use this client use it or do not")]
     pub fn get(&mut self, path: &str) -> io::Result<Response> {
         self.send("GET", path, &[], &[])
     }

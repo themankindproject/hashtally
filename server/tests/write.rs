@@ -21,6 +21,11 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[path = "group/certs.rs"]
+mod certs;
+#[path = "group/credentials.rs"]
+mod credentials;
+
 /// A directory removed at the end of the test.
 struct TempDir(PathBuf);
 
@@ -100,10 +105,12 @@ fn writer(scratch: &Path) -> Config {
     });
     config.search_threads = 2;
     config.log = Log::off();
+    config.tokens = Some(credentials::credentials().token_source());
     config
 }
 
 async fn send(router: &Router, request: Request<Body>) -> (StatusCode, Value) {
+    let request = credentials::authorized(request);
     let response = router.clone().oneshot(request).await.expect("an answer");
     let status = response.status();
     let bytes = response
@@ -438,6 +445,7 @@ async fn the_digests_follow_the_writes() {
     let request = Request::get("/v1/admin/digests")
         .body(Body::empty())
         .unwrap();
+    let request = credentials::authorized(request);
     let response = router.clone().oneshot(request).await.expect("an answer");
     assert_eq!(response.status(), StatusCode::OK);
     let text = response.into_body().collect().await.unwrap().to_bytes();
@@ -505,6 +513,7 @@ async fn a_node_that_reads_refuses_writes() {
         sync_from: None,
     });
     config.log = Log::off();
+    config.tokens = Some(credentials::credentials().token_source());
     let node = Node::start(config).await.expect("a node");
     let request = Request::put(format!("/v1/refs/{}", uuid(&key_of(0))))
         .header("x-version", "2")
@@ -619,7 +628,7 @@ impl Captured {
 /// The value of the metric `name` (without labels) the node reports: a
 /// count or a log position.
 async fn metric(router: &Router, name: &str) -> u64 {
-    let request = Request::get("/metrics").body(Body::empty()).unwrap();
+    let request = credentials::authorized(Request::get("/metrics").body(Body::empty()).unwrap());
     let response = router.clone().oneshot(request).await.unwrap();
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let text = String::from_utf8(body.to_vec()).unwrap();
@@ -765,9 +774,10 @@ async fn a_node_without_a_log_reports_none() {
     });
     config.search_threads = 1;
     config.log = Log::off();
+    config.tokens = Some(credentials::credentials().token_source());
     let node = Node::start(config).await.expect("a node");
     let router = node.router();
-    let request = Request::get("/metrics").body(Body::empty()).unwrap();
+    let request = credentials::authorized(Request::get("/metrics").body(Body::empty()).unwrap());
     let response = router.clone().oneshot(request).await.unwrap();
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let text = String::from_utf8(body.to_vec()).unwrap();
@@ -1147,6 +1157,7 @@ async fn a_node_without_a_log_answers_a_position_it_cannot_reach_with_400() {
     });
     config.search_threads = 1;
     config.log = Log::off();
+    config.tokens = Some(credentials::credentials().token_source());
     let node = Node::start(config).await.expect("a node");
     let router = node.router();
     let (status, answer) = search_with(&router, &clip(0), &[("x-min-lsn", "0")]).await;

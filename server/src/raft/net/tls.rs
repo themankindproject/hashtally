@@ -15,12 +15,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use rustls::crypto::{CryptoProvider, ring};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls_pki_types::{PrivateKeyDer, ServerName};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::tls::certificates;
+pub(crate) use crate::tls::provider;
 
 /// What a node needs to speak TLS to its peers: to accept, to dial, and the
 /// name a dialed peer's certificate must carry.
@@ -37,31 +39,6 @@ impl std::fmt::Debug for Tls {
             .field("name", &self.name)
             .finish_non_exhaustive()
     }
-}
-
-#[allow(
-    deprecated,
-    reason = "rustls deprecates its ring provider for lack of post-quantum key exchange, which needs aws-lc; \
-              the peer port is inside the group's private network, and ring is what the build has"
-)]
-pub(crate) fn provider() -> Arc<CryptoProvider> {
-    let mut provider = ring::default_provider();
-    provider.cipher_suites = vec![
-        ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
-        ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-    ];
-    Arc::new(provider)
-}
-
-fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
-    let found = CertificateDer::pem_file_iter(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if found.is_empty() {
-        return Err(format!("{}: no certificate in the file", path.display()));
-    }
-    Ok(found)
 }
 
 impl Tls {

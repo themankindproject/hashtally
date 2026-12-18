@@ -497,11 +497,16 @@ impl<'a> Lineage<'a> {
             };
             shim.env(journal, plan.crash)
         });
+        // The client port is TLS and takes tokens: the node is given the
+        // certificate and tokens of this process's credentials, kept beside
+        // the stores, which are the only things a power cut reverts.
+        let mut flags = plan.pressure.flags();
+        flags.extend(crate::credentials::credentials().flags(&self.dir.join("credentials")));
         Node::spawn(&Launch {
             binary: settings.binary.clone(),
             store: self.store(),
             wal: self.wal(),
-            flags: plan.pressure.flags(),
+            flags,
             env,
         })
     }

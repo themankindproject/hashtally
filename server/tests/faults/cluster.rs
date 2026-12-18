@@ -33,6 +33,7 @@ use serde_json::Value;
 
 use crate::certs;
 use crate::client::Client;
+use crate::credentials;
 
 /// The peer port and the client port inside the containers.
 pub const PEER_PORT: u16 = 7000;
@@ -174,6 +175,9 @@ impl Cluster {
                 &["hashtally-peer"],
             );
         }
+        // The client port of every node: one certificate and the tokens of the
+        // roles, beside the nodes' own, which the containers mount.
+        credentials::credentials().write(&dir.join("certs"));
         // Every search of the tests: a preset that finds one vote.
         std::fs::create_dir_all(dir.join("conf")).map_err(|e| e.to_string())?;
         std::fs::write(
@@ -288,6 +292,12 @@ impl Cluster {
             &format!("/certs/node{id}.pem"),
             "--peer-key",
             &format!("/certs/node{id}-key.pem"),
+            "--tls-cert",
+            "/certs/client.pem",
+            "--tls-key",
+            "/certs/client-key.pem",
+            "--tokens",
+            "/certs/tokens",
             "--config",
             "/conf/faults.toml",
             "--search-threads",

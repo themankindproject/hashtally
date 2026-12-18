@@ -60,6 +60,7 @@ mod admin_api;
 mod apply;
 pub mod archive;
 mod archive_config;
+mod auth;
 #[cfg(unix)]
 mod checkpoint;
 #[cfg(unix)]
@@ -81,6 +82,7 @@ pub mod raft;
 mod recover;
 mod refs;
 mod source;
+mod tls;
 mod uuid;
 #[cfg(unix)]
 pub mod wal;
@@ -89,11 +91,14 @@ mod write;
 mod write_api;
 
 pub use archive_config::{ArchiveBackend, ArchiveConfig};
-pub use config::{Config, GroupConfig, Source, USAGE};
+pub use auth::{MAX_PER_ROLE, MAX_TOKEN, MIN_TOKEN, Role, Tokens};
+pub use config::{Config, GroupConfig, Source, TokenSource, USAGE};
 pub use http::routes;
 pub use log::Log;
 pub use preset::{DEFAULT_PRESET, Floor, Preset, Presets};
+pub use tls::ClientTls;
 
+use auth::Auth;
 use metrics::Metrics;
 use pool::Pool;
 use source::{Loaded, Reloader};
@@ -109,6 +114,8 @@ pub(crate) struct App {
     pub(crate) progress: Option<watch::Receiver<u64>>,
     pub(crate) pool: Pool,
     pub(crate) metrics: Arc<Metrics>,
+    /// Who may call what: the tokens in force, and the counts of refusals.
+    pub(crate) auth: Arc<Auth>,
     /// A catalog is loaded and the server is not draining. Shared with the
     /// write path, which clears it when it fails.
     pub(crate) ready: Arc<AtomicBool>,
@@ -253,6 +260,7 @@ impl Node {
         #[cfg(unix)] group: Option<raft::Group>,
         reload: Option<Arc<ArcSwap<Loaded>>>,
     ) -> Result<Self, String> {
+        let auth = Arc::new(Auth::new(&config)?);
         let pool = Pool::start(
             config.search_threads,
             config.queue,
@@ -291,6 +299,7 @@ impl Node {
             progress,
             pool,
             metrics,
+            auth,
             ready,
             digesting: AtomicBool::new(false),
             #[cfg(unix)]
@@ -320,6 +329,19 @@ impl Node {
     /// The routes, for `axum::serve` or a test.
     pub fn router(&self) -> Router {
         http::router(self.app.clone())
+    }
+
+    /// Look at the tokens file again and put what it holds in force if it
+    /// changed, as the node does by itself every `credentials_poll` and on
+    /// `SIGHUP`: `Ok(true)` if the tokens are new. A file that cannot be read
+    /// or does not parse changes nothing. `Ok(false)` for tokens that were
+    /// given in the configuration, which never change.
+    ///
+    /// # Errors
+    ///
+    /// The message of what is wrong with the file.
+    pub fn reload_tokens(&self) -> Result<bool, String> {
+        self.app.auth.reload()
     }
 
     /// Whether `/readyz` answers ready and searches are taken.
@@ -393,6 +415,18 @@ pub fn split_cpus(config: &Config) -> Result<(), String> {
     priority::keep_off(&config.write_cpus)
 }
 
+/// Serve `config` until SIGINT or SIGTERM: load, listen, then on a signal
+/// report not ready, keep answering for the drain period, finish the
+/// requests in flight and stop. The client port speaks TLS and nothing else,
+/// and every route but the health ones takes a token: without
+/// `config.tls_cert`, `config.tls_key` and `config.tokens` the node does not
+/// start, and nothing a command line or a file says gives it a plaintext port.
+/// A failure is logged as an `error` event named `failed` as well as
+/// returned.
+///
+/// # Errors
+///
+/// What the node could not start or keep serving for, as a message.
 pub async fn run(config: Config) -> Result<(), String> {
     let log = config.log.clone();
     let served = serve(config).await;
@@ -403,24 +437,31 @@ pub async fn run(config: Config) -> Result<(), String> {
 }
 
 async fn serve(config: Config) -> Result<(), String> {
-    use axum::serve::{Listener, ListenerExt};
-
     let listen = config.listen;
     let drain = config.drain;
+    let poll = config.credentials_poll;
     let log = config.log.clone();
+    // Before the store is opened and the log replayed: a node that cannot
+    // serve for want of its credentials says so at once.
+    let (Some(cert), Some(key)) = (&config.tls_cert, &config.tls_key) else {
+        return Err(
+            "the client port is TLS only: --tls-cert and --tls-key are needed (there is no \
+             plaintext port to fall back to)"
+                .into(),
+        );
+    };
+    let tls = Arc::new(ClientTls::load(cert, key)?);
+    Auth::new(&config)?;
     let open_files = limits::raise_open_files();
     let node = Node::start(config).await?;
-    let listener = tokio::net::TcpListener::bind(listen)
+    let tcp = tokio::net::TcpListener::bind(listen)
         .await
-        .map_err(|e| format!("listen on {listen}: {e}"))?
-        .tap_io(|tcp| {
-            // Answers are small; Nagle's delay would only hold them back.
-            let _ = tcp.set_nodelay(true);
-        });
+        .map_err(|e| format!("listen on {listen}: {e}"))?;
     // Not `listen`: the address asked for may have port 0.
-    let bound = listener
+    let bound = tcp
         .local_addr()
         .map_or_else(|_| listen.to_string(), |addr| addr.to_string());
+    let credentials = watch_credentials(node.app.clone(), tls.clone(), poll);
     log.info(
         "listening",
         &[
@@ -442,12 +483,82 @@ async fn serve(config: Config) -> Result<(), String> {
         );
         tokio::time::sleep(drain).await;
     };
-    axum::serve(listener, node.router())
-        .with_graceful_shutdown(draining)
-        .await
-        .map_err(|e| e.to_string())?;
+    let served = serve_on(&node, tcp, &tls, draining).await;
+    credentials.abort();
+    served?;
     node.stop().await;
     Ok(())
+}
+
+/// Serve the routes of `node` on `listener`, over TLS with the certificate of
+/// `tls`, until `shutdown` completes and the requests in flight are answered.
+/// This is the one way the library puts a router on a port: there is no
+/// plaintext one. A test or a benchmark that wants to drive the routes
+/// without a port uses [`Node::router`].
+///
+/// # Errors
+///
+/// The server's I/O failed.
+pub async fn serve_on(
+    node: &Node,
+    listener: tokio::net::TcpListener,
+    tls: &ClientTls,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<(), String> {
+    let listener = tls
+        .listen(listener, node.app.auth.clone())
+        .map_err(|e| e.to_string())?;
+    axum::serve(listener, node.router())
+        .with_graceful_shutdown(shutdown)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The task that takes new tokens and a new certificate into use: it looks at
+/// their files every `every` (never, if that is zero) and at once on `SIGHUP`.
+/// What it finds wrong is logged and counted, and changes nothing.
+fn watch_credentials(
+    app: Arc<App>,
+    tls: Arc<ClientTls>,
+    every: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        let mut hangup =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+        loop {
+            let tick = async {
+                if every.is_zero() {
+                    std::future::pending::<()>().await;
+                } else {
+                    tokio::time::sleep(every).await;
+                }
+            };
+            #[cfg(unix)]
+            {
+                let signal = async {
+                    match &mut hangup {
+                        Some(hangup) => hangup.recv().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    () = tick => {}
+                    _ = signal => {}
+                }
+            }
+            #[cfg(not(unix))]
+            tick.await;
+            let (app, tls) = (app.clone(), tls.clone());
+            // Small files, read on a thread that may block.
+            let _ = tokio::task::spawn_blocking(move || {
+                // A failure is logged and counted where it happens.
+                let _ = app.auth.reload();
+                let _ = tls.reload(&app.auth);
+            })
+            .await;
+        }
+    })
 }
 
 async fn shutdown_signal() {

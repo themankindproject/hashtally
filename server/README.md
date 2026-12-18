@@ -15,20 +15,28 @@ by key: use `CatalogStore::upsert`. Beside searches it streams the
 catalog's reference digests (`GET /v1/admin/digests`), which prove that two
 copies hold the same data.
 
+The client port speaks TLS 1.3 and every route but the three probes takes a
+token. There is no plaintext port and nothing turns either off (see
+[Security](#security)).
+
 ## Running
 
 ```bash
 cargo build --release
+# A node needs a certificate, its key and a file of tokens (see Security);
+# for a run on your own machine, this makes them:
+cargo run --release --example dev_credentials -- creds
+TLS="--tls-cert creds/node.pem --tls-key creds/node-key.pem --tokens creds/tokens"
 # The writer's directory, read in place (same host or a shared volume):
-target/release/hashtally-server --dir /data/catalog --listen 0.0.0.0:8080
+target/release/hashtally-server --dir /data/catalog --listen 0.0.0.0:8080 $TLS
 # A replica with its own copy, synced from the writer's directory:
-target/release/hashtally-server --dir /local/catalog --sync-from /mnt/writer/catalog
+target/release/hashtally-server --dir /local/catalog --sync-from /mnt/writer/catalog $TLS
 # A snapshot file, reloaded when a new file is renamed over it:
-target/release/hashtally-server --snapshot /data/catalog.afc
+target/release/hashtally-server --snapshot /data/catalog.afc $TLS
 # A node that owns its catalog and takes writes (Unix only):
-target/release/hashtally-server --store /data/catalog --wal /data/wal
+target/release/hashtally-server --store /data/catalog --wal /data/wal $TLS
 # A node of a replicated group (Unix only; see "The peer port"):
-target/release/hashtally-server --store /data/catalog --wal /data/wal \
+target/release/hashtally-server --store /data/catalog --wal /data/wal $TLS \
     --node-id 1 --peer-listen 0.0.0.0:7000 --peer 1=a:7000 --peer 2=b:7000 --peer 3=c:7000 \
     --peer-ca ca.pem --peer-cert node1.pem --peer-key node1-key.pem
 ```
@@ -37,6 +45,9 @@ target/release/hashtally-server --store /data/catalog --wal /data/wal \
 
 | Option | Default | |
 |---|---|---|
+| `--tls-cert`, `--tls-key` | required | PEM files: the certificate the client port serves (the chain, the node's own first) and its key |
+| `--tokens` | required | the file of tokens, a role and a token a line, two for each role at most |
+| `--credentials-poll-ms` | 5000 | how often those three files are looked at for a change; 0 looks when the node gets `SIGHUP` only |
 | `--search-threads` | one per core | threads that run searches |
 | `--queue` | 8 per thread | searches that may wait; past that, 503 at once |
 | `--config` | none | a TOML file of options and presets (below) |
@@ -70,6 +81,9 @@ listens.
 # Server options: the flags' names with underscores. All optional.
 dir            = "/data/catalog"
 listen         = "0.0.0.0:8080"
+tls_cert       = "/run/hashtally/node.pem"
+tls_key        = "/run/hashtally/node-key.pem"
+tokens         = "/run/hashtally/tokens"   # the files, not what is in them
 search_threads = 8
 deadline_ms    = 1000
 min_floor      = 2
@@ -114,7 +128,10 @@ protect the server, so they are not part of a preset.
 
 Everything is under `/v1`. Changes inside it are additive; the unversioned
 `POST /search` of earlier releases is gone. Errors, from any path, have the
-body `{"error": "..."}`.
+body `{"error": "..."}`. Every route but `/healthz`, `/readyz` and `/status` takes a
+token (`authorization: Bearer TOKEN`), over TLS: [Security](#security) says which
+role each route takes, and a request without the right token is a 401 or a 403
+before anything else about it is looked at.
 
 ### `POST /v1/search`
 
@@ -182,13 +199,14 @@ Not asked for, the fields are not there and cost nothing.
 |---|---|
 | 200 | candidates, possibly none |
 | 400 | a body that is not whole pairs, an unknown parameter or preset, a value that does not parse, a bad header (`x-min-lsn` is a whole number), or an `x-min-lsn` above 0 sent to a node that has no log |
+| 401 | no token, one that is not `Bearer TOKEN`, or one that no role has; `www-authenticate: Bearer` |
+| 403 | a valid token of another role: this route takes `search` |
 | 413 | a body over `--max-body` |
 | 422 | the search refused: too many votes, or a vote total overflowed |
 | 503 | not ready (starting or draining), or the queue is full; `retry-after: 1` |
 | 504 | the deadline passed, in the queue, or before the node had applied the position `x-min-lsn` names |
 
-A search that panics answers 500. Tokens, and with them 401 and 403, come
-in a later release.
+A search that panics answers 500.
 
 ### `GET /v1/refs/{key}`
 
@@ -205,8 +223,8 @@ A key that was removed is still known, at the version of its removal:
 table of keys as it is, which can hold an operation that was applied and not yet
 published to searches (a batch is published when it is done): the answer can be
 a state ahead of its `lsn`, never behind it. `rows` counts each `(hash, time)` row once.
-Status: 200, 400 for a key that is not a hyphenated UUID, 404 for a key the
-catalog has never had.
+Status: 200, 400 for a key that is not a hyphenated UUID, 401 and 403 as for a
+search (the `search` role), 404 for a key the catalog has never had.
 
 The rows are counted for every reference at once, by one pass over the
 catalog's postings (about 5 ns a posting on a laptop, so about 10 s at 2
@@ -265,11 +283,11 @@ error, never as an answer that looks complete.
 |---|---|
 | 200 | the digests, none for a catalog with no keyed reference |
 | 400 | `threads` is not an integer from 1 to 64, or another parameter |
+| 401, 403 | as for a search, the role being `admin` |
 | 503 | not ready, or a pass is already running; `retry-after: 1` |
 
-It is an admin path: access control comes with the tokens, in a later
-release, and until then it is open like the others, so keep it off any
-network the callers of searches share with strangers.
+It is an admin route: it takes a token of the `admin` role, which no caller of
+searches has.
 
 ### Keys
 
@@ -283,10 +301,10 @@ and every key is unknown to `GET /v1/refs/{key}`.
 
 ### Health and metrics
 
-- `GET /healthz`: 200 while the process runs (liveness).
+- `GET /healthz`: 200 while the process runs (liveness). No token.
 - `GET /readyz`: 200 once a catalog is loaded, 503 while draining
-  (readiness).
-- `GET /status`: the catalog served as JSON (generation, version,
+  (readiness). No token.
+- `GET /status` (no token): the catalog served as JSON (generation, version,
   postings, references, segments, heap bytes, queued searches). A node of a
   group adds `group`: its id, its state (`leader`, `follower`, `candidate`,
   `learner`), the leader it knows, the term, the log positions it has
@@ -296,14 +314,16 @@ and every key is unknown to `GET /v1/refs/{key}`.
   how far each other member is behind (`replication`), and the address of its peer
   port. A node that is not in a group has no `group`, and its answer is what it
   was.
-- `GET /metrics`: Prometheus text: searches by outcome, request and search
+- `GET /metrics` (a token of the `metrics` role): Prometheus text: searches by outcome, request and search
   latency histograms, queued searches, reloads and their failures, sync
   failures, the searches that carried an `x-min-lsn` and found the node behind
   it (`hashtally_min_lsn_waits_total`, `hashtally_min_lsn_timeouts_total` and the
   `hashtally_min_lsn_wait_seconds` histogram of how long they waited, which count only
   those searches), and the catalog's gauges. A node that writes adds the write
   path's: its latencies, batches, log positions and checkpoints (see
-  [Write-path metrics](#write-path-metrics)).
+  [Write-path metrics](#write-path-metrics)). Every node adds the refusals, the
+  requests each token made, the reloads of the credentials and the TLS handshakes
+  (see [Security](#security)).
 
 ### The contract
 
@@ -317,7 +337,9 @@ runs (`cargo test --test openapi`). The test starts nodes on small catalogs
 and sends every route the requests the document describes: every status code
 it lists, each parameter and header at its example, at the ends of its range
 and past them, whole rows and other lengths of body (for a JSON body, its example,
-the example with a member added or missing, and text that is not JSON). It fails on a path,
+the example with a member added or missing, and text that is not JSON), and each route no token, a token that is not one and a token of
+each role, expecting the 401, the 403 or the answer that the `security` of its
+operation says. It fails on a path,
 method, parameter, header, status code or body that the document lists and the
 server does not give, or that the server gives and the document leaves out.
 The routes it compares come from `hashtally_server::routes()`, the list the
@@ -333,6 +355,208 @@ and, if its parameters or body need a request of their own to be tried, a
 line to `base()`. `cargo test --test openapi` names what is missing. A
 release that changes `version` in `Cargo.toml` changes `info.version` of the
 document too.
+
+## Security
+
+The client port speaks TLS 1.3 and nothing else, and every route but three probes
+takes a token. There is no plaintext port, and no flag, key of the file,
+environment variable or build feature turns TLS or the tokens off: a node that is
+not given a certificate, its key and tokens ends at start, before it opens its
+store, with a `failed` line that says which is missing (exit code 1; a certificate
+without a key, or the other way round, is a mistake of the command line, exit code
+2). The peer port is mutual TLS under the group's authority (see *The peer
+port*); this section is about the client port.
+
+| Option | |
+|---|---|
+| `--tls-cert FILE`, `--tls-key FILE` | the PEM files of the certificate the client port serves (the chain, the node's own first) and its private key |
+| `--tokens FILE` | the tokens, below |
+| `--credentials-poll-ms N` | how often the three files are looked at for a change, 5000; 0 looks when the node gets `SIGHUP` only |
+
+In the configuration file they are `tls_cert`, `tls_key`, `tokens` and
+`credentials_poll_ms`.
+
+### TLS
+
+TLS 1.3 only, on rustls with ring, the provider the peer port uses (AES-128-GCM
+first, ChaCha20-Poly1305 after), and the protocol the connection speaks is
+HTTP/1.1. A client that speaks only TLS 1.2 is refused, and plain HTTP to the
+port gets no HTTP back: the first bytes are not a handshake, so the node
+answers with a TLS alert, or nothing, and closes the connection, and a probe, a
+scanner or a mistaken URL learns nothing about what is behind it. The node serves one certificate whatever name the client asks
+for (the server name it sends is not looked at), so the certificate names the
+node as callers reach it: a DNS name or an IP address in its subject
+alternative names, and a client verifies that. OpenSSL's strict verification, which
+Python 3.13 and later turn on, also wants an authority key identifier in the
+certificate (`authorityKeyIdentifier=keyid` among the extensions of `openssl x509
+-req`). No client certificate is asked
+for: a caller shows a token, and the mutual TLS is the peer port's. A handshake
+that has not finished in 5 s is closed, and no more than 512 are under way at
+once (a connection past that is closed at once), so connections that begin a
+handshake and stop hold up no request that is being served (the tests hold forty).
+
+### Tokens
+
+A token is an opaque string of 32 to 256 characters of the alphabet of a bearer
+token (letters, digits and `-._~+/`). A caller sends it as `authorization: Bearer
+TOKEN`: the scheme in any case, one space, one token, one header. There are four roles,
+and a token has one:
+
+| Role | Routes |
+|---|---|
+| `search` | `POST /v1/search`, `GET /v1/refs/{key}` |
+| `write` | `PUT /v1/refs/{key}`, `DELETE /v1/refs/{key}`, `POST /v1/refs:batch` |
+| `admin` | `GET /v1/admin/digests`, and the membership routes under `/v1/admin/members`, `GET` included |
+| `metrics` | `GET /metrics` |
+| none | `GET /healthz`, `GET /readyz`, `GET /status` |
+
+The roles are exact: a token of one role is no good for a route of another, the
+admin token included, so a token that leaks (the search token is in every caller)
+is worth what its role is and nothing else. The three routes with no token are
+what a load balancer, an orchestrator and an operator's first look need;
+`/status` shows positions and counts, and in a group the peer port's address,
+and is kept open as the membership routes' notes decided.
+
+A request with no `authorization` header, with more than one, with one that is not
+`Bearer TOKEN`, or with a token no role has is a **401** (`www-authenticate:
+Bearer`); one with a token of another role is a **403** that says which role the
+route takes. Both have the usual `{"error": "..."}` body, and neither says anything
+of the token, which is never echoed. The check is the first thing a route does:
+before the body is read, a parameter is looked at or a search joins the queue, so a
+caller without the token learns nothing about the route (a body over the limit is
+a 401 for them and a 413 for a caller with the token). A path that is no route is
+a 404, and a method a path does not take a 405, for every caller.
+
+The node never keeps a token. At start it reads the file, keeps the SHA-256 of
+each token (at most two for each role, eight in all) and drops the text. A token
+a request presents is hashed and compared in constant time with every hash,
+none skipped, and the answer is made when all are compared, so the time taken
+says nothing of how near a wrong token came to a right one. Debug output of the
+tokens holds counts, never a token; an error about the file names the line and
+the rule, never the token.
+
+The file has a role and a token on each line; lines that are empty or start with
+`#` are not read. Every role has one token at least and two at most, and no token
+is listed twice. A file that breaks a rule is refused whole, with the line.
+
+```text
+# a rotation in progress: the old token and the new one
+search  Ptd0DUwVcN6vJ8aW3hNqZgYHuFTLKcm1
+search  b2fK5w9Jt3EoaQz7XnLyUvM0dRiGCh4p
+write   mQ8sLx2pVbNfD6yKtJ3uWaRcHeZ9oG1i
+admin   Zc7YrTn4XwVqLk2oMs9PbJhUfAe3dG5i
+metrics R1tWz8KbNxQy4LcVo6SdJmFh2UaEg7pP
+```
+
+Make a token from the system's random source, 256 bits of it: `openssl rand
+-base64 32 | tr '+/' '-_' | tr -d '='`. A group's nodes check the token at the node
+that takes the request, whatever the route does next: a follower that forwards a
+write to the leader has checked the write token, and the forwarding is the peer
+port's, under the group's certificates, not a caller's token.
+
+### Delivery
+
+The certificate, its key and the tokens are **files the deployment writes**, from
+SSM Parameter Store (SecureString) or whatever holds them; the node has no SSM or
+AWS client, so it needs no IAM permission, no SDK in the binary and no network to a
+secret store, and the same node runs on a laptop, in a container and on a host. The
+deployment writes them to a tmpfs the node's user alone reads (`/run/hashtally/`,
+mode 0600), as it writes the peer certificates, and writes a new version beside
+the old and renames it over (so a node never reads half of a file). The files are
+paths on the command line; the tokens are never a flag or an environment variable,
+which every user of the machine can read in the process list and which container
+tooling prints.
+
+### Rotation, with no restart
+
+The node reads the three files again when they change: every
+`--credentials-poll-ms` it reads them and compares their SHA-256 with what is in
+force, and a `SIGHUP` does it at once (a deployment that has just written new files
+signals the node, and a node whose poll is 0 looks on the signal only). New
+tokens or a new certificate replace the old in one step (an atomic swap): a request
+is checked against all of the old or all of the new, never part of each, a request
+under way is not touched, and a connection that is open goes on with the
+certificate it was made under while the next is made under the new one. Nothing
+is refused for a rotation that its caller did not have a token or a trust for.
+
+A file that is not good (it does not parse, a token is short or twice there, a
+role has none, the key is not the certificate's, a file is gone) is refused whole:
+the credentials in force stay, the reload is counted, and the node logs it once for
+each message, so a file that stays bad makes one line, not one for each look (`error`
+says what is wrong, never a token). The certificate and its key are two files: a
+reload that falls between their renames finds a key that is not the certificate's,
+refuses it, and takes the pair on the next look, when the second has arrived.
+
+A token is rotated in three steps, with the two a role can have:
+
+1. Add the new token beside the old, so the role has two; the node takes it.
+2. Move the callers to the new one. `hashtally_auth_token_requests_total` counts
+   the requests that presented each token by role and place in the file (`slot` 1
+   or 2), so the old token's count stops when the last caller has moved.
+3. Remove the old token from the file; the node takes that.
+
+A third token for a role is refused (the file is whole or it is not), so one
+rotation of a role is under way at a time; the count of a token restarts at 0 with
+each file taken. A certificate is renewed by writing the new files and signalling
+the node. The peer port's certificates are read at start, and a group rotates them by a
+rolling restart, a node at a time (a quorum stays up); the nodes do not read those
+again, which is a limit of this release.
+
+### What it logs and counts
+
+A line about a caller names its role and never its token, its address or anything
+else it sent. `denied` (a request refused, warn) is written at most once a second,
+with the count of the refusals since the last that were not (`also`), so a client
+that retries a wrong token a thousand times a second cannot fill the log or hide
+what is in it; `tls_handshake_failed` is limited the same way. `credentials_reloaded`
+and `credentials_reload_failed` are in the table of events (see Logs). In `/metrics`:
+
+| Metric | |
+|---|---|
+| `hashtally_auth_denied_total{reason}` | refusals: `missing`, `malformed`, `unknown` (401), `forbidden` (403) |
+| `hashtally_auth_tokens{role}` | tokens in force for the role |
+| `hashtally_auth_token_requests_total{role,slot}` | requests that presented each token since the file was taken |
+| `hashtally_credentials_reloads_total{what,outcome}` | reloads of the `tokens` and the `certificate`, `ok` or `failed` |
+| `hashtally_credentials_loaded_timestamp_seconds{what}` | when each was taken: a renewal that never arrived is a timestamp that stops |
+| `hashtally_tls_handshakes_total{outcome}` | handshakes: `ok`, `failed`, `timeout`, `shed` (past the 512) |
+
+Alert on a failed reload, which means a rotation that did not happen, and on
+`unknown` refusals that climb, which are a caller with a token the node has not got (a
+rotation that left one behind) or someone guessing.
+
+### What it costs
+
+Measured on the laptop of the tables below while other jobs kept it at a load of 8 to 14
+on 8 threads (so absolute times moved by up to a factor of two from run to run, and only
+what a run compares with itself, or what an interleaved pair of runs shows, is worth
+reading; the ranges are the spread):
+
+| | |
+|---|---|
+| the token check, alone | 380 ns at the median of 17 runs (254 to 472 ns): the SHA-256 of a 43-character token and eight constant-time comparisons, an atomic add and the load of the tokens; 500 to 820 ns for a token of the longest length, which is not hashed past 256 characters. Against 60 to 250 µs for the smallest request through the server: well under 1% |
+| TLS on a request, on one open connection | the same queries over TLS 1.3 and over plain HTTP on two connections, in turn, 11 runs: a search takes −0.3 µs at the median more over TLS (−58 to +48), an empty request +0.6 µs (−17 to +37): too little to tell from noise; the records are a few KB of AES-GCM |
+| a new connection | with its first request, 0.53 to 0.78 ms plain and 4.8 to 5.7 ms over TLS (client and server in one process, one handshake in 4.3 to 5.1 ms of its own, 6.2 to 7.0 ms at the 99th percentile): reuse connections, as the Python client does |
+| the write path, 4,000 writes of 2,000 rows, 4 at a time (`examples/writeload.rs`, plain HTTP to the node before, TLS and a token now, a run of each in turn) | 6 runs before, 5 now (others were halved by other jobs' use of the disk, before and after alike): 432 to 580 writes a second before and 385 to 606 now, at about 2.6 ms of the node's CPU for each write before and after (1,036 and 1,061 CPU-ticks of 10 ms for a run, noise 5%); peak memory 580 to 640 MB both |
+| searches at 300 a second for 10 s alongside | 3 runs now, 2 before: p50 2.1 to 2.3 ms both, p99 3.4 to 3.7 ms before, 3.7 to 4.3 ms now; 0.67 to 0.81 ms of the node's CPU for each search before, 0.74 to 0.77 ms now. The slowest requests (p99.9 5 ms before, 21 to 39 ms now, maximum 5 to 8 ms before and 25 to 48 ms now) are probably the connections the client opens as its requests overlap, each with its handshake of about 5 ms on a busy machine (not checked one by one); the two legs on one open connection above show no such tail |
+| the binary | 15.3 MB before, 15.6 MB now (rustls was in it for the peer port and S3) |
+
+### On your machine, and in tests
+
+There is nothing to turn off, so a laptop runs the real thing: `cargo run --example
+dev_credentials -- DIR` makes an authority, a certificate for `localhost` and the
+loopback addresses, and a tokens file with two for each role (`ca.pem`, `node.pem`,
+`node-key.pem`, `tokens`), and `examples/run-client.sh` uses them. What it makes is
+for a laptop. The library's tests and the harnesses make their own for each run
+(`tests/group/certs.rs`, `credentials.rs`): an authority, a certificate for the same
+names and two random tokens for each role, written into each node's directory, and
+the shared test client (`tests/crash/client.rs`) speaks TLS 1.3, trusts that
+authority, and sends the token of the role of each route (a second table of roles,
+written out apart from the server's, in `credentials.rs`). A router made in process
+with `Node::router` (what most tests drive) checks tokens too, and a test that
+makes one gives it `TokenSource::Fixed`: that is the library's, for tests and for
+programs that embed a node, and the binary's flag has no such form. The only
+function that serves a router on a port is `serve_on`, which takes a TLS
+configuration.
 
 ## Importing a catalog
 
@@ -532,11 +756,15 @@ and `event`, then the fields of the event:
 | `listening` | info | the listener is bound | `addr` (the address bound), `server_version`, `open_files` (the limit on open files: the server raises its soft limit to the hard one at start, Linux only; every connection takes one) |
 | `draining` | info | a signal arrived | `drain_ms` |
 | `stopped` | info | the last search is answered | |
-| `slow_search` | warn | a search took `slow_search_ms` or longer, arrival to answer | `preset`, `rows`, `outcome` (as in `/metrics`), `status`, `request_us`, `search_us` (on its thread; 0 if it never ran), `candidates` |
+| `slow_search` | warn | a search took `slow_search_ms` or longer, arrival to answer | `preset`, `rows`, `outcome` (as in `/metrics`), `status`, `request_us`, `search_us` (on its thread; 0 if it never ran), `candidates`, `role` (`search`, the role of the token that asked) |
 | `reload_failed` | error | a new catalog could not be loaded; the one served stays | `kept_version`, `error` |
 | `sync_failed` / `sync_recovered` | error / info | the first failed `--sync-from` sync, and the first good one after it | `error` |
 | `pruned` / `prune_failed` | info / error | a replica removed files no manifest names | `files`; `path`, `error` |
-| `digests` | info / warn / error | a digest pass ended: `complete`, or warn when its caller went (`client_gone`) or stopped reading (`stalled`), error when it `panicked` | `references`, `threads`, `sum_ms` (the pass over the postings), `total_ms` (with the writing), `outcome` |
+| `digests` | info / warn / error | a digest pass ended: `complete`, or warn when its caller went (`client_gone`) or stopped reading (`stalled`), error when it `panicked` | `references`, `threads`, `sum_ms` (the pass over the postings), `total_ms` (with the writing), `outcome`, `role` (`admin`) |
+| `denied` | warn | a request was refused for its token: at most one line a second | `reason` (`missing`, `malformed`, `unknown`, `forbidden`), `needed` (the route's role), `presented` (the role of a valid token that is of another role, else null), `also` (refusals since the last line that were not logged) |
+| `tls_handshake_failed` | warn | a connection did not finish its handshake: plain HTTP, TLS 1.2, a stall; at most one line a second | `reason` (`failed`, `timeout`), `error` (rustls's words), `also` |
+| `credentials_reloaded` | info | new tokens or a new certificate are in force | `what` (`tokens` or `certificate`); for tokens, the number of tokens each role has |
+| `credentials_reload_failed` | error | the files changed and are not good: the ones in force stay; once for each message | `what`, `error` (what is wrong, never a token) |
 | `search_panicked` | error | a search thread panicked; the thread carries on | as `slow_search` |
 | `failed` | error | the server could not start, or stopped serving | `error` |
 
@@ -552,7 +780,10 @@ A line holds numbers, fixed words, the names of presets as the configuration
 spells them and the errors of the server's own operations on its own files.
 It never holds anything from a request: not a header, a parameter, a path or a
 body. A token a caller sends, in `authorization` or anywhere else, cannot
-reach a log line; the tests send one everywhere and read the stream back.
+reach a log line, and a line about a caller names the role of its token and never
+its address (the one address in the log is the node's own, in `listening`); the
+tests send tokens everywhere, and a node of a group is started on the loopback
+addresses, and read the stream back for both.
 
 ## A Python client
 
@@ -564,9 +795,15 @@ checks its answer, so it doubles as a smoke test of a node.
 
 ```bash
 pip install -r examples/requirements.txt
-sh examples/run-client.sh                          # builds a small keyed catalog, starts a node, runs the client
-python examples/client.py http://search-node:8080  # against a node serving that catalog (examples/demo.toml)
+sh examples/run-client.sh        # builds a small keyed catalog and credentials, starts a node, runs the client
+HASHTALLY_CA=ca.pem HASHTALLY_SEARCH_TOKEN=... \
+    python examples/client.py https://search-node:8080   # against a node serving that catalog (examples/demo.toml)
 ```
+
+The client trusts the authority in `HASHTALLY_CA` and no other, speaks TLS 1.3, and
+sends the `search` token as a bearer token. Both come from the environment: a command
+line is in the process list for every user of the machine to read. A 401 or a 403 is
+not retried, being the same on every node.
 
 Reuse the client so connections stay open, and send the rows as bytes
 (`rows.astype('<u4').tobytes()`): JSON-encoding thousands of numbers in
@@ -588,8 +825,15 @@ that fails is logged and counted, and the catalog served stays.
 - Logs are on the standard output as JSON lines (see Logs); leave the
   container's log driver on, and alert on `"level":"error"`.
 - Point the readiness probe at `/readyz` and the liveness probe at
-  `/healthz`. Set `--drain-ms` a little longer than your load balancer
+  `/healthz`. They take no token but, like every route, are TLS: an ALB health check
+  over HTTPS does not verify the node's certificate, and a probe that does is given
+  the authority. Set `--drain-ms` a little longer than your load balancer
   takes to notice an unready node, so a rolling restart drops no searches.
+- Write the certificate, its key and the tokens file from SSM to a tmpfs the node's
+  user alone reads, pass their paths, and signal the node (`SIGHUP`, or let
+  `--credentials-poll-ms` find the change) after a rotation: see Security. Scrape
+  `/metrics` with the `metrics` token, and alert on
+  `hashtally_credentials_reloads_total{outcome="failed"}`.
 - Keep the options and presets in a TOML file mounted into the container
   (`--config /etc/hashtally/server.toml`): a mistake in it stops the start
   instead of surfacing in a search.
@@ -800,6 +1044,14 @@ a small catalog (`-- 2000 300 50000 100 500`), the whole round trip adds
 25 µs at the median and `GET /healthz` takes 15 µs: much of the cost above
 is threads waking from idle. The laptop's timings move by tens of percent
 with its temperature.
+
+Every request the example sends carries a token, as the routes demand. It also
+sends each query over TLS 1.3, on a second keep-alive connection to the library's TLS
+listener (`serve_on`), a moment after the plain one (the plain leg is the example's own
+listener, the one place a router is put on a port without TLS), and prints what TLS adds
+to a request, what a new connection costs plain and with TLS, and what the token
+check costs alone; `OVERHEAD_TLS=0` leaves the TLS legs out. The numbers, and what
+they come to on a busy machine, are in *What it costs* under Security.
 
 ## Checkpoints and recovery
 
@@ -1471,7 +1723,8 @@ the other's against `--peer-ca`, whether they dial or accept, and a dialing node
 checks the name above: a peer without a certificate of the group's authority, with
 one of another's, or one for another name never gets to say a byte of the
 protocol; a plain TCP or HTTP client is closed (a handshake that does not finish
-in 5 s is closed too). The certificate files are read at start. Being signed by the authority is
+in 5 s is closed too). The certificate files are read at start (the client port's are
+read again when they change: see Security). Being signed by the authority is
 what makes a peer a member as far as the transport goes; who the members are is
 the membership's business.
 
@@ -1695,8 +1948,8 @@ the old leader comes back and catches up, and all three stop on SIGTERM (exit 0)
 start again; with two of three stopped the one left answers every write for 3 s with 503
 and a `retry-after` (first as the leader it cannot reach, then as a node that knows none),
 and when they are back the same write goes through and, sent again, is ignored; a node
-of one with a clock of 1.5 s and a log kept 6 s is checkpointed by the clock alone and
-purges its log to the checkpoint less the 5 entries kept, not before 3 s have passed. For `x-min-lsn`, `cargo test --test write` holds a search that names a position the node has
+of one with a clock of 1.5 s and a log kept 12 s is checkpointed by the clock alone and
+purges its log to the checkpoint less the 5 entries kept, not before 6 s have passed. For `x-min-lsn`, `cargo test --test write` holds a search that names a position the node has
 applied (answered at once, not counted as a wait), one whose header is not a position (400),
 one for a position the node does not reach (504 at its 200 ms deadline, saying where the node
 was), one that waits and is woken by the write that gets the node there (and finds it), sixty
@@ -1857,10 +2110,11 @@ rsync -a node2:/data/catalog/pins/NEWEST/ /data/incoming/
 hashtally-server seed --checkpoint /data/incoming --store /data/catalog --wal /data/wal --node-id 4
 hashtally-server --store /data/catalog --wal /data/wal --node-id 4 --peer-listen 0.0.0.0:7000 \
     --peer-ca ca.pem --peer-cert node4.pem --peer-key node4-key.pem
-curl -X PUT   leader:8080/v1/admin/members/4 -d '{"addr":"d:7000"}'   # a learner
-curl          leader:8080/v1/admin/members                            # until its lag is small
-curl -X POST  leader:8080/v1/admin/members/4/promote                  # a voter
-curl -X DELETE leader:8080/v1/admin/members/3                         # the node it replaced
+admin() { curl -sS --cacert client-ca.pem -H "authorization: Bearer $ADMIN_TOKEN" "$@"; }
+admin -X PUT    https://leader:8080/v1/admin/members/4 -d '{"addr":"d:7000"}'   # a learner
+admin           https://leader:8080/v1/admin/members                            # until its lag is small
+admin -X POST   https://leader:8080/v1/admin/members/4/promote                  # a voter
+admin -X DELETE https://leader:8080/v1/admin/members/3                          # the node it replaced
 ```
 
 The node starts as a `learner` with no leader (`/status`), answers searches from the
@@ -1899,11 +2153,10 @@ the `{"error"}` of every path and a `reason` that a program can tell apart:
 | 503 | `no_leader`, `leader_not_ready`, `leader_changed`, `stopping` | no leader is known; the leader was elected a moment ago and has committed nothing of its own; leadership moved as the change was made and whether it landed is not known (look, and send it again); the node is stopping. `Retry-After: 1`. Also 503 for a node that is not ready |
 | 504 | `not_committed` | the change is in the log and a quorum has not answered it within 30 s: it takes effect when one does, and until then no other is made |
 
-**Admin role.** These are admin routes, as `/v1/admin/digests` is: the token roles are a later
-change, and these four routes, `GET` included, are for the admin role (`/status` stays open).
-Until then they are open to whoever reaches the client port. The
-`membership_changed` event names the change, the node and the log position, never an address
-or anything a request carried.
+**Admin role.** These are admin routes, as `/v1/admin/digests` is: these four routes, `GET`
+included, take a token of the `admin` role (401 and 403 as for any route; `/status` stays open).
+The `membership_changed` event names the change, the node, the log position and the role
+(`admin`), never an address or anything a request carried.
 
 **One change at a time.** A second change is refused (409 `change_in_progress`), not queued
 behind the first, when any of these says one is under way: another request is being served
@@ -2193,6 +2446,11 @@ cargo test --release --test crash -- --ignored --nocapture kill_loop power_cut_l
   `CRASH_MUTANT_ROUNDS` (100) with a finding about the node (a lost write, a
   state no kill explains), not with an error of the harness. It fails in round
   1 to 5 in practice.
+- **Credentials.** The node serves TLS and takes tokens, so each node of a round is
+  started with a certificate and tokens that were made once for the test process
+  (`tests/group/certs.rs`, `credentials.rs`), and the client (`tests/crash/client.rs`) speaks
+  TLS 1.3 to it and sends the token of each route's role. The harness adds no cost a
+  node does not have in service.
 - **Settings**, as environment variables: `CRASH_KILL_ROUNDS` (1000),
   `CRASH_POWER_ROUNDS` (200), `CRASH_SEED`, `CRASH_ROUNDS_PER_STORE` (50),
   `CRASH_DIR` (where the stores are made; the default is cargo's scratch
@@ -2240,7 +2498,9 @@ network and image of a run are labelled and removed when it ends or fails.
 - **The cluster.** A bridge network of its own (a subnet nobody else uses) with
   a fixed address a node, and a small image: `debian:bookworm-slim`, `iproute2`
   and `iptables`, the server binary the test was pointed at (the host's release
-  binary: `FAULTS_SERVER`, or the one cargo built) and a certificate each. A
+  binary: `FAULTS_SERVER`, or the one cargo built) and its certificates (the peer
+  port's, and the client port's with tokens, made for the run and mounted from the run's
+  directory). A
   container has 512 MB, 2 CPUs and a volume of its own for its store and its
   log; it runs `hashtally-server` with the group flags, a short checkpoint
   period and a short log (`--checkpoint-entries 400 --raft-log-keep 50`), so that
@@ -2401,7 +2661,9 @@ network and image of a run are labelled and removed when it ends or fails.
 
 ```bash
 docker build -f server/Dockerfile -t hashtally-server .     # from the repository root
-docker run -p 8080:8080 -v /data/catalog:/catalog:ro hashtally-server --dir /catalog
+docker run -p 8080:8080 -v /data/catalog:/catalog:ro -v /run/hashtally:/run/hashtally:ro \
+    hashtally-server --dir /catalog --tls-cert /run/hashtally/node.pem \
+    --tls-key /run/hashtally/node-key.pem --tokens /run/hashtally/tokens
 ```
 
 The image (about 116 MB, Debian slim) runs as an unprivileged user and

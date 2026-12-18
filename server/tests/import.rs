@@ -18,6 +18,11 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
 
+#[path = "group/certs.rs"]
+mod certs;
+#[path = "group/credentials.rs"]
+mod credentials;
+
 /// The UUID ClickHouse's documentation gives, and the 16 bytes it writes for
 /// it: the first of the references of the export.
 const DOCS_UUID: &str = "61f0c404-5cb3-11e7-907b-a6006ad3dba0";
@@ -257,15 +262,15 @@ fn a_node_serves_the_catalog_under_the_uuids_of_the_export() {
         config.search_threads = 2;
         config.poll = Duration::from_secs(60);
         config.log = Log::off();
+        config.tokens = Some(credentials::credentials().token_source());
         let node = Node::start(config).await.expect("a node starts on it");
         let router = node.router();
         let get = |uri: String| {
             let router = router.clone();
             async move {
-                let response = router
-                    .oneshot(Request::get(uri).body(Body::empty()).unwrap())
-                    .await
-                    .unwrap();
+                let request =
+                    credentials::authorized(Request::get(uri).body(Body::empty()).unwrap());
+                let response = router.oneshot(request).await.unwrap();
                 let status = response.status();
                 let body = response.into_body().collect().await.unwrap().to_bytes();
                 (status, serde_json::from_slice::<Value>(&body).unwrap())
@@ -290,11 +295,10 @@ fn a_node_serves_the_catalog_under_the_uuids_of_the_export() {
                 .iter()
                 .flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain((t - 40).to_le_bytes()))
                 .collect();
-            let response = router
-                .clone()
-                .oneshot(Request::post("/v1/search").body(Body::from(clip)).unwrap())
-                .await
-                .unwrap();
+            let request = credentials::authorized(
+                Request::post("/v1/search").body(Body::from(clip)).unwrap(),
+            );
+            let response = router.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let body = response.into_body().collect().await.unwrap().to_bytes();
             let found: Value = serde_json::from_slice(&body).unwrap();
