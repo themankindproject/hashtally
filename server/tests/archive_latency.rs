@@ -182,9 +182,9 @@ async fn round(dir: &Path, archive: Option<(&Path, u64)>, refs: u32, rows: u32) 
     let mut config = config(dir);
     if let Some((archive, rate)) = archive {
         config.archive = Some(ArchiveConfig {
-            backend: ArchiveBackend::Dir(archive.to_owned()),
             checkpoint_every: Duration::from_mins(15),
             checkpoint_rate: rate,
+            ..ArchiveConfig::new(ArchiveBackend::Dir(archive.to_owned()))
         });
     }
     let node = Node::start(config).await.expect("a node");

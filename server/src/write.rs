@@ -184,6 +184,9 @@ pub(crate) struct Settings {
     pub(crate) schedule: crate::checkpoint::Schedule,
     /// The CPUs the threads of the path keep to; none for every CPU.
     pub(crate) cpus: Vec<usize>,
+    /// With an archive: the log is purged up to what a checkpoint covers and
+    /// the archive holds, not to the checkpoint alone.
+    pub(crate) archived: Option<Arc<crate::archiver::Archived>>,
 }
 
 /// The front of the write path: where a request queues its batch.
@@ -294,6 +297,7 @@ mod pipeline {
         Admission, Answer, Budget, Failure, Job, NODE, Outcome, Settings, Step, TERM, Writes,
     };
     use crate::apply::{Applier, Status};
+    use crate::archiver::Archived;
     use crate::checkpoint::{CHEAP_FLUSH, QUIET, Schedule};
     use crate::log::{Log, chain};
     use crate::metrics::Metrics;
@@ -352,6 +356,7 @@ mod pipeline {
                 queue,
                 schedule,
                 cpus,
+                archived,
             } = settings;
             let extent = wal.extent();
             let wal = Arc::new(wal);
@@ -392,7 +397,7 @@ mod pipeline {
                     .name("checkpoint".into())
                     .spawn(move || {
                         priority::enter(priority::MERGE, &cpus);
-                        checkpoint_all(&checkpointing, &results, &wal, &fatal);
+                        checkpoint_all(&checkpointing, &results, &wal, &fatal, archived.as_deref());
                     })?
             };
             let log_thread = {
@@ -828,6 +833,7 @@ mod pipeline {
         results: &Sender<Step>,
         wal: &Wal,
         fatal: &Fatal,
+        archived: Option<&Archived>,
     ) {
         let metrics = &fatal.metrics.writes;
         for job in jobs {
@@ -845,7 +851,15 @@ mod pipeline {
                     let started = Instant::now();
                     let _ = leftovers.clear();
                     // A purge that fails has stopped the log.
-                    if let Err(e) = wal.purge(through) {
+                    let purged = match archived {
+                        None => wal.purge(through),
+                        // The log waits for the archive too.
+                        Some(archived) => {
+                            archived.cover(through.index);
+                            archived.purge_covered(wal)
+                        }
+                    };
+                    if let Err(e) = purged {
                         fatal.set("purge", &chain(&e));
                     }
                     metrics.purge.observe(started.elapsed());

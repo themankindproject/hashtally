@@ -853,9 +853,9 @@ async fn a_node_with_one_store_archives_its_checkpoints_and_they_restore() {
     config.checkpoint_entries = 4;
     config.checkpoint_every = Duration::ZERO;
     config.archive = Some(ArchiveConfig {
-        backend: ArchiveBackend::Dir(archive_dir.clone()),
         checkpoint_every: Duration::from_millis(400),
         checkpoint_rate: 0,
+        ..ArchiveConfig::new(ArchiveBackend::Dir(archive_dir.clone()))
     });
     config.tokens = Some(credentials::credentials().token_source());
     let node = Node::start(config).await.expect("a node");

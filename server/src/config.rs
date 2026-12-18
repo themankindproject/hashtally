@@ -563,6 +563,8 @@ impl Config {
                     prefix: file.archive_s3_prefix,
                     checkpoint_every: file.archive_checkpoint_ms.map(Duration::from_millis),
                     checkpoint_rate: file.archive_checkpoint_rate,
+                    log_every: file.archive_log_ms.map(Duration::from_millis),
+                    log_bytes: file.archive_log_bytes,
                 },
             ))
         } else {
@@ -687,6 +689,8 @@ struct File {
     archive_s3_prefix: Option<String>,
     archive_checkpoint_ms: Option<u64>,
     archive_checkpoint_rate: Option<u64>,
+    archive_log_ms: Option<u64>,
+    archive_log_bytes: Option<u64>,
     #[serde(default)]
     presets: BTreeMap<String, Settings>,
 }
@@ -1028,7 +1032,8 @@ group (replication over --store and --wal; the peer port is mutual TLS)
                         peer that was away less long catches up from the log, not from a copy of
                         a checkpoint; 0 purges up to the newest checkpoint (3600000)
 
-archive (where --store's checkpoints are kept; see \"Archived checkpoints\" in the README)
+archive (where --store's checkpoints and log are kept; see \"Archived checkpoints\" and \"Log archive\"
+in the README)
   --archive-dir DIR     keep the archive in the directory DIR
   --archive-s3-bucket B keep the archive in the S3 bucket B instead (the credentials are looked for
                         as the AWS SDKs do: the environment, the shared file, the instance role)
@@ -1044,6 +1049,10 @@ archive (where --store's checkpoints are kept; see \"Archived checkpoints\" in t
   --archive-checkpoint-rate N
                         bytes a second the files of a checkpoint are uploaded at, 0 for no limit
                         (67108864)
+  --archive-log-ms N    ship the committed log (by the leader, or a node with no group, which keeps
+                        its log until it is shipped) when a record that is not archived has waited
+                        N ms (10000)
+  --archive-log-bytes N ship it when N bytes of it wait, in chunks of at most N (16777216)
 
 search
   --default-preset NAME the preset of searches that name none (default)

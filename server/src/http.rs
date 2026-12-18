@@ -994,5 +994,9 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
         group.render_metrics(&mut text);
     }
     app.auth.render_metrics(&mut text);
+    #[cfg(unix)]
+    if let Some(archived) = &app.archived {
+        archived.render(&mut text);
+    }
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text).into_response()
 }

@@ -50,6 +50,14 @@ pub struct LogReader {
     shared: Arc<Shared>,
 }
 
+impl LogReader {
+    /// The write-ahead log underneath, for tests that ship it.
+    #[cfg(test)]
+    pub(crate) fn wal(&self) -> Wal {
+        self.shared.wal.clone()
+    }
+}
+
 impl LogStore {
     /// Open the log store in `dir`, making it if there is none: open the
     /// [`Wal`] (which reads every record and cuts a torn tail) and read the

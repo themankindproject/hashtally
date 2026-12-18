@@ -15,6 +15,15 @@ use hashtally_server::archive::{Archive, Credentials, Error, S3Archive, S3Config
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
+// What the tests that start the server binary need: a client that speaks TLS
+// 1.3 and sends tokens, and the credentials it trusts and the node takes.
+#[path = "group/certs.rs"]
+mod certs;
+#[path = "crash/client.rs"]
+mod client;
+#[path = "group/credentials.rs"]
+mod credentials;
+
 /// The Last-Modified time the fake's answers carry, 2013-05-24T00:00:00Z,
 /// as Unix seconds.
 const MODIFIED: u64 = 1_369_353_600;
@@ -717,4 +726,440 @@ async fn nothing_is_sent_for_an_invalid_key() {
     ));
     assert!(matches!(a.head("a b").await, Err(Error::InvalidKey { .. })));
     assert!(fake.requests().is_empty());
+}
+
+/// The log archiver on a node, against a fake that keeps what it is sent, as a
+/// bucket does. The node is the server binary: it finds the credentials of S3
+/// in its environment, as it does in production, and speaks TLS and takes tokens.
+mod log_archive {
+    #![allow(clippy::float_cmp, reason = "gauges that hold whole numbers")]
+
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader};
+    use std::net::SocketAddr;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::PoisonError;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    use hashtally_server::archive::log;
+
+    use super::client::Client;
+    use super::credentials;
+    use super::*;
+
+    const BINARY: &str = env!("CARGO_BIN_EXE_hashtally-server");
+    const BUCKET: &str = "wire-bucket";
+    const PREFIX: &str = "prod/hashtally";
+    const KEYS: [(&str, &str); 2] = [
+        ("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE"),
+        (
+            "AWS_SECRET_ACCESS_KEY",
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        ),
+    ];
+
+    type Objects = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+
+    /// A bucket in memory: PUT with and without If-None-Match, GET of an object,
+    /// and LIST with a prefix and start-after, which is what the archiver and a
+    /// restore ask of it. While `skewed` is set it answers every request as S3
+    /// does one signed by a clock too far from its own.
+    fn bucket(objects: Objects, skewed: Arc<AtomicBool>) -> impl Fn(&Seen) -> Answer + Send + Sync {
+        move |r| {
+            if skewed.load(Ordering::SeqCst) {
+                return Answer::error(
+                    403,
+                    "RequestTimeTooSkewed",
+                    "The difference between the request time and the current time is too large.",
+                );
+            }
+            assert!(
+                r.header("authorization").starts_with("AWS4-HMAC-SHA256 "),
+                "a request is signed: {r:?}"
+            );
+            let mut objects = objects.lock().expect("lock");
+            let key = r
+                .path
+                .strip_prefix(&format!("/{BUCKET}/"))
+                .map(str::to_owned);
+            match (r.method.as_str(), key) {
+                ("PUT", Some(key)) => {
+                    if r.header("if-none-match") == "*" && objects.contains_key(&key) {
+                        return Answer::error(
+                            412,
+                            "PreconditionFailed",
+                            "At least one of the preconditions you specified did not hold.",
+                        );
+                    }
+                    objects.insert(key, r.body.clone());
+                    Answer::Reply(200, vec![("etag", "\"e\"".to_owned())], Vec::new())
+                }
+                ("GET", Some(key)) => match objects.get(&key) {
+                    Some(body) => Answer::Reply(200, Vec::new(), body.clone()),
+                    None => Answer::error(404, "NoSuchKey", "The specified key does not exist."),
+                },
+                ("GET", None) => {
+                    assert_eq!(r.query.get("list-type").map(String::as_str), Some("2"));
+                    let prefix = r.query.get("prefix").cloned().unwrap_or_default();
+                    let after = r.query.get("start-after").cloned().unwrap_or_default();
+                    let mut xml =
+                        String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+                    for (key, body) in objects
+                        .iter()
+                        .filter(|(k, _)| k.starts_with(&prefix) && **k > after)
+                    {
+                        let _ = write!(
+                            xml,
+                            "<Contents><Key>{key}</Key><LastModified>2013-05-24T00:00:00.000Z</LastModified><Size>{}</Size></Contents>",
+                            body.len()
+                        );
+                    }
+                    xml.push_str("</ListBucketResult>");
+                    Answer::xml(200, &xml)
+                }
+                // What the log archiver does not ask: not found, not allowed.
+                ("HEAD", _) => Answer::status(404),
+                _ => Answer::error(501, "NotImplemented", "The fake bucket does not do this."),
+            }
+        }
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "hashtally-s3-log-{name}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A server process that is killed when it is dropped.
+    struct Server {
+        child: Child,
+        lines: Arc<Mutex<Vec<String>>>,
+        addr: SocketAddr,
+    }
+
+    impl Server {
+        fn spawn(scratch: &Scratch, fake: &Fake) -> Self {
+            let mut args: Vec<String> = [
+                "--store",
+                scratch.0.join("store").to_str().unwrap(),
+                "--wal",
+                scratch.0.join("wal").to_str().unwrap(),
+                "--listen",
+                "127.0.0.1:0",
+                "--search-threads",
+                "2",
+                "--archive-s3-bucket",
+                BUCKET,
+                "--archive-s3-region",
+                "us-east-1",
+                "--archive-s3-endpoint",
+                &fake.endpoint,
+                "--archive-s3-prefix",
+                PREFIX,
+                "--archive-log-ms",
+                "100",
+                // Only the log: the checkpoints of the node are not what is looked at here.
+                "--archive-checkpoint-ms",
+                "0",
+            ]
+            .map(str::to_owned)
+            .into();
+            args.extend(credentials::credentials().flags(&scratch.0.join("credentials")));
+            let mut command = Command::new(BINARY);
+            command
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            for (k, v) in KEYS {
+                command.env(k, v);
+            }
+            let mut child = command.spawn().expect("the server starts");
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let (send, listening) = std::sync::mpsc::channel();
+            let streams: [Box<dyn std::io::Read + Send>; 2] = [
+                Box::new(child.stdout.take().unwrap()),
+                Box::new(child.stderr.take().unwrap()),
+            ];
+            for stream in streams {
+                let (lines, send) = (lines.clone(), send.clone());
+                thread::spawn(move || {
+                    for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                        if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line)
+                            && event["event"] == "listening"
+                            && let Some(addr) = event["addr"]
+                                .as_str()
+                                .and_then(|a| a.parse::<SocketAddr>().ok())
+                        {
+                            let _ = send.send(addr);
+                        }
+                        lines
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(line);
+                    }
+                });
+            }
+            let addr = listening
+                .recv_timeout(Duration::from_secs(90))
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "the server did not listen:\n{}",
+                        lines.lock().unwrap().join("\n")
+                    )
+                });
+            Self { child, lines, addr }
+        }
+
+        fn log(&self) -> String {
+            self.lines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .join("\n")
+        }
+
+        /// Stop as an orchestrator does, with SIGTERM: the node ships what is left
+        /// of the log first.
+        fn terminate(&mut self) {
+            let sent = Command::new("kill")
+                .args(["-TERM", &self.child.id().to_string()])
+                .status()
+                .expect("kill runs");
+            assert!(sent.success());
+            let started = std::time::Instant::now();
+            while self.child.try_wait().expect("wait").is_none() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(60),
+                    "the node did not stop:\n{}",
+                    self.log()
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        fn client(&self) -> Client {
+            Client::connect(self.addr, Duration::from_secs(60)).expect("a connection")
+        }
+
+        /// `PUT` reference `r`; its position in the log.
+        fn put(&self, r: u32) -> u64 {
+            let rows: Vec<u8> = (0..100u32)
+                .flat_map(|i| {
+                    (i * 7 + r)
+                        .to_le_bytes()
+                        .into_iter()
+                        .chain((100 + i).to_le_bytes())
+                })
+                .collect();
+            let answer = self
+                .client()
+                .send(
+                    "PUT",
+                    &format!("/v1/refs/0000a5a5-0000-0000-0000-{r:012x}"),
+                    &[("x-version", "1".to_owned())],
+                    &rows,
+                )
+                .expect("an answer");
+            assert_eq!(
+                answer.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&answer.body)
+            );
+            let body: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+            body["lsn"].as_u64().expect("a position")
+        }
+
+        fn metric(&self, name: &str) -> f64 {
+            let text =
+                String::from_utf8(self.client().get("/metrics").expect("metrics").body).unwrap();
+            text.lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+                .unwrap_or_else(|| panic!("no metric {name}"))
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    macro_rules! until {
+        ($server:expr, $what:expr, $cond:expr) => {{
+            let started = std::time::Instant::now();
+            while !$cond {
+                assert!(
+                    started.elapsed() < Duration::from_secs(60),
+                    "timed out waiting for {}:\n{}",
+                    $what,
+                    $server.log()
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+        }};
+    }
+
+    /// The archive as a restore reads it, through the same backend: each
+    /// position from `from` to `to` once.
+    async fn read(fake: &Fake, from: u64, to: u64) -> Vec<u64> {
+        let s3 = {
+            let mut c = S3Config::new(BUCKET);
+            c.endpoint = Some(fake.endpoint.clone());
+            c.prefix = PREFIX.to_owned();
+            c.credentials = Some(Credentials::new("AKIDEXAMPLE", "secret"));
+            S3Archive::new(c).expect("a configuration")
+        };
+        let chunks = log::list(&s3, None).await.expect("a listing");
+        let wanted = log::cover(&chunks, from, to).expect("no gap");
+        let scratch = Scratch::new("read");
+        let mut reader = log::Reader::new(&s3, wanted, from, to, &scratch.0);
+        let mut positions = Vec::new();
+        while let Some(batch) = reader.next_batch().await.expect("a chunk reads") {
+            positions.extend(batch.iter().map(|e| e.id.index));
+        }
+        positions
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_puts_each_chunk_to_s3_if_absent_and_after_a_restart_lists_from_where_the_archive_ends()
+     {
+        let objects = Objects::default();
+        let fake = serve(bucket(objects.clone(), Arc::default())).await;
+        let scratch = Scratch::new("restart");
+        let mut server = Server::spawn(&scratch, &fake);
+        until!(
+            server,
+            "it leads",
+            server.metric("hashtally_archive_log_active") == 1.0
+        );
+        for r in 0..6 {
+            assert_eq!(server.put(r), u64::from(r) + 1);
+            thread::sleep(Duration::from_millis(30));
+        }
+        until!(
+            server,
+            "the archive holds 6",
+            server.metric("hashtally_archive_log_lsn") == 6.0
+        );
+        server.terminate();
+        assert_eq!(read(&fake, 1, 6).await, [1, 2, 3, 4, 5, 6]);
+        let first_run: Vec<String> = objects.lock().unwrap().keys().cloned().collect();
+        assert!(
+            first_run
+                .iter()
+                .all(|k| k.starts_with(&format!("{PREFIX}/log/"))),
+            "chunks are under the log prefix: {first_run:?}"
+        );
+        for r in fake.requests().iter().filter(|r| r.method == "PUT") {
+            assert_eq!(
+                r.header("if-none-match"),
+                "*",
+                "a chunk is never overwritten: {}",
+                r.path
+            );
+            assert!(
+                r.header("authorization")
+                    .contains("SignedHeaders=host;if-none-match;"),
+                "the condition is signed: {}",
+                r.header("authorization")
+            );
+        }
+
+        // Another run: the end is read from a listing that starts after the log it
+        // has, and nothing is put twice.
+        let mut server = Server::spawn(&scratch, &fake);
+        until!(
+            server,
+            "it reads the end",
+            server.metric("hashtally_archive_log_lsn") == 6.0
+        );
+        for r in 6..9 {
+            server.put(r);
+        }
+        until!(
+            server,
+            "the archive holds 9",
+            server.metric("hashtally_archive_log_lsn") == 9.0
+        );
+        server.terminate();
+        assert_eq!(read(&fake, 1, 9).await, (1..=9).collect::<Vec<u64>>());
+        let puts: Vec<String> = fake
+            .requests()
+            .iter()
+            .filter(|r| r.method == "PUT")
+            .map(|r| r.path.clone())
+            .collect();
+        let mut unique = puts.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), puts.len(), "no chunk was put twice: {puts:?}");
+        assert!(
+            fake.requests().iter().any(|r| r.method == "GET"
+                && r.query
+                    .get("start-after")
+                    .is_some_and(|a| a.starts_with(&format!("{PREFIX}/log/")))),
+            "the end is read from a listing of the log prefix, after what the log holds"
+        );
+        assert!(
+            !server.log().contains("archive_log_failed"),
+            "{}",
+            server.log()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_clock_that_s3_refuses_is_named_in_the_log_and_a_gauge_and_the_archive_goes_on_when_it_is_right()
+     {
+        let objects = Objects::default();
+        let skewed = Arc::new(AtomicBool::new(true));
+        let fake = serve(bucket(objects.clone(), skewed.clone())).await;
+        let scratch = Scratch::new("skew");
+        let mut server = Server::spawn(&scratch, &fake);
+        server.put(0);
+        until!(
+            server,
+            "the gauge",
+            server.metric("hashtally_archive_log_clock_skewed") == 1.0
+        );
+        let text = server.log();
+        assert!(text.contains(r#""cause":"clock_skew""#), "{text}");
+        assert!(text.contains("RequestTimeTooSkewed"), "{text}");
+        assert!(server.metric("hashtally_archive_log_errors_total") >= 1.0);
+        assert!(objects.lock().unwrap().is_empty());
+        assert_eq!(server.metric("hashtally_archive_log_blocked"), 0.0);
+
+        // The clock is right again: what waited is shipped, and the gauge clears.
+        skewed.store(false, Ordering::SeqCst);
+        until!(
+            server,
+            "the archive holds it",
+            server.metric("hashtally_archive_log_lsn") == 1.0
+        );
+        until!(
+            server,
+            "the gauge clears",
+            server.metric("hashtally_archive_log_clock_skewed") == 0.0
+        );
+        server.terminate();
+        assert_eq!(read(&fake, 1, 1).await, [1]);
+    }
 }

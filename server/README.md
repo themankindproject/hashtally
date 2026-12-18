@@ -62,6 +62,8 @@ target/release/hashtally-server --store /data/catalog --wal /data/wal $TLS \
 | `--checkpoint-entries` | 30000 | with `--store`: checkpoint after this many operations |
 | `--archive-dir`, `--archive-s3-bucket` | none | with `--store`: archive checkpoints to a directory or an S3 bucket (see "Archived checkpoints") |
 | `--archive-checkpoint-ms` | 900000 | with an archive: at least this long between archived checkpoints; 0 is off |
+| `--archive-log-ms` | 10000 | with an archive: ship the log (see [Log archive](#log-archive)) when a record that is not archived has waited this long |
+| `--archive-log-bytes` | 16777216 | with an archive: ship it at once when this many bytes wait; the most a chunk holds |
 | `--wal-segment-bytes` | 67108864 | with `--store`: close a log segment once the next batch would pass this; the log drops whole segments, so small ones are for tests |
 
 ## Configuration file
@@ -321,7 +323,8 @@ and every key is unknown to `GET /v1/refs/{key}`.
   `hashtally_min_lsn_wait_seconds` histogram of how long they waited, which count only
   those searches), and the catalog's gauges. A node that writes adds the write
   path's: its latencies, batches, log positions and checkpoints (see
-  [Write-path metrics](#write-path-metrics)). Every node adds the refusals, the
+  [Write-path metrics](#write-path-metrics)), and with an archive the log
+  archive's (see [Log archive](#log-archive)). Every node adds the refusals, the
   requests each token made, the reloads of the credentials and the TLS handshakes
   (see [Security](#security)).
 
@@ -853,8 +856,8 @@ trait `Archive`, with two backends that pass the same tests: `S3Archive`
 (a bucket, in us-east-1 in production) and `DirArchive` (a directory, for
 tests and for adopters without S3). `AnyArchive` is either, chosen at start.
 The checkpoints a node archives are under `checkpoints/` (see [Archived
-checkpoints](#archived-checkpoints)); the shipped log, the collector and
-restore build on the same archive.
+checkpoints](#archived-checkpoints)) and the shipped log under `log/` (see [Log
+archive](#log-archive)); the collector and restore build on the same archive.
 
 | Method | |
 |---|---|
@@ -1020,6 +1023,161 @@ the file. The rates are the loopback's and the machine's, and move by a factor
 of two between runs. On the disk, a 256 MiB file took 30 to 60 s either way
 while `dd conv=fsync` ran at 5.8 MB/s: the laptop's NVMe was the limit.
 
+## Log archive
+
+A node that writes (`--store`) and has an archive ships its committed log there, so that
+a group or a single node that lost its disks can be rebuilt from the newest archived
+checkpoint and the log after it. The archive is the one of [Archived
+checkpoints](#archived-checkpoints), with the same options for where it is (`--archive-dir`, or
+`--archive-s3-bucket` with its region, endpoint and prefix); `--archive-log-ms` and
+`--archive-log-bytes` (`archive_log_ms` and `archive_log_bytes` in the configuration file) say
+when the log is shipped. Without an archive nothing is shipped and the log is purged behind each
+checkpoint as it was. A single node archives its own log, a group's **leader** archives the
+group's, and every node of a group gets the same options and the same archive. The log's
+uploads are not paced (`--archive-checkpoint-rate` is for checkpoints): it must keep up with the
+writes.
+
+- **When.** The archiver ships what the node has applied (so committed; a group's position is
+  the raft log's, so the blank entry of an election and a membership change are shipped without
+  a write after them), in chunks,
+  when the oldest record not yet archived has waited `--archive-log-ms` (10 s), or at once
+  when `--archive-log-bytes` (16 MiB) of it wait; a backlog goes as fast as the archive
+  takes it, in chunks of at most that many bytes. A node with nothing new makes no request.
+  A leader or single node that stops ships what is left (10 s at most) before it stops.
+  It only reads the log, which a write does not wait for, and a node that cannot reach
+  the archive goes on taking writes.
+- **The layout.** Chunks are under `log/`, one object each, named for the run of log
+  positions they hold:
+
+  ```text
+  log/<last>-<first>-<tail>      20 digits, 20 digits, 8 hex digits
+  ```
+
+  `last` first, zero-padded, so that a listing in key order ends with the archive's end
+  and a restore lists from a checkpoint's position with `start_after`; `tail` is the CRC-32C of
+  the last record, which covers its term, node, position and payload, so that two
+  nodes agree on a position only if they agree on the whole history before it. A chunk is
+  a file of the write-ahead log's format (see [Write-ahead log](#write-ahead-log)): the
+  20-byte header and the records, each with its own checksum, the blank entries and
+  membership changes too, so a restore replays the log the group had. It holds at most
+  16 MiB of records, one put each (below the S3 backend's part size, so never in parts).
+- **Reading it** (`hashtally_server::archive::log`, what restore uses): `list` the chunks
+  after a position, `cover` picks the fewest that hold the positions wanted (an error names a
+  gap), `Reader` downloads them one at a time into a scratch directory and gives the
+  records, each position once and in order. It checks every chunk against its name (header,
+  each record's checksum and position, the count, the tail checksum) and that terms never go
+  back, and fails with `Corrupt` rather than pass on a record it cannot vouch for.
+- **A new leader continues where the archive ends.** The archive, not the node, says where
+  the log was last shipped: a node that becomes leader lists it from just before its own
+  first position, and ships from the position after its last. Before it does it checks
+  that its log reaches back to that position (no gap) and that its own record at the
+  archive's last position is the archive's (the same history). If either is wrong it
+  **blocks**: ships nothing, logs `archive_log_blocked` with the reason (`gap`, `ahead`, `diverged`),
+  sets `hashtally_archive_log_blocked` to 1 and looks again every 30 s. A node seeded from
+  a checkpoint past the archive's end, or a restored group that was pointed at the archive of
+  the group it was restored from, ends up here: give a restored group an archive of its own.
+  An empty archive is begun at the first record the node's log holds.
+- **Two archivers at once.** Nothing locks: a leader that was cut off still believes it
+  leads until it hears of the new term, and a new leader that listed a moment before the
+  old one's upload landed ships some of it again. Concurrent uploads are made harmless
+  instead. Only applied records are shipped, and a record applied is committed, so every
+  chunk holds records every other node holds too. A chunk is named for its range, so the
+  same range is the same bytes, put with `If-None-Match: *` (the directory creates the
+  file new): a 412 is read as "already there" and the chunk is not put twice. Ranges that
+  differ overlap, and the reader takes each position from one chunk. No object is ever
+  overwritten or has a gap left before it. **A deposed leader's late upload** is
+  such a chunk: it holds committed records, it is stored beside the new leader's (the same
+  object, or one that overlaps it), and it changes nothing the archive reads as.
+  The tests make that happen, in process with a leader cut off by the test router and
+  with real processes.
+- **The log waits for the archive.** Every node keeps its log until it is archived, because
+  any node may be the next leader and continues from the archive's end. The archive is one
+  bound more on what is purged, beside the checkpoint: a single node purges up to the
+  lower of its checkpoint and the archive (whichever advances purges); a group's
+  purge task (see [The raft log store](#the-raft-log-store)) takes the minimum of its
+  checkpoint rule, an hour behind, and the archive. The archive's last record is kept too, for
+  the check above. A node that has not yet read where the archive ends, or finds it empty,
+  purges nothing, and one whose archive cannot be reached keeps its log while that lasts:
+  the disk alert is the limit, and the lag below is the first sign.
+- **Failures.** A failed request (after the S3 backend's own retries) logs
+  `archive_log_failed` with a `cause` (`clock_skew`, `credentials`, `log`, `archive`), at most
+  once a minute, and is tried again after 1, 2, 4, up to 30 s, beginning with a look at where
+  the archive ends, since the chunk may have been stored; `archive_log_recovered` says it
+  passed. A crash at any point of an upload leaves the chunk whole in the archive or not
+  there, and the next start finds out which; the staged copy (under `archive-stage/` in the
+  `--wal` directory) is removed after the put, and swept at the start.
+  **A clock more than 15 minutes from S3's** makes every signed request fail with
+  `RequestTimeTooSkewed`: it is named in the log (`cause` `clock_skew` and a hint to set the
+  node's clock) and in `hashtally_archive_log_clock_skewed`. Chunks carry no wall-clock
+  times: the only time on an object is the one the backend gives it (`modified`, which the collector
+  reads for age), so a restore to a point in time needs its time-to-position map from elsewhere.
+
+| Metric | Type | What |
+|---|---|---|
+| `hashtally_archive_log_lag_seconds` | gauge | how long the oldest record that is committed and not archived has waited, 0 when there is none: the age of what losing this node's disks would lose. Alert on more than 60 s on the node whose `active` is 1 |
+| `hashtally_archive_log_lag_entries` | gauge | records committed and not archived, read when scraped |
+| `hashtally_archive_log_lsn` | gauge | the last position the archive holds, as this node last saw it (followers read it every `--archive-log-ms`) |
+| `hashtally_archive_log_active` | gauge | 1 on the node that is shipping: the leader, or a single node |
+| `hashtally_archive_log_blocked` | gauge | 1 while the archiver will not continue the archive (above); alert on it |
+| `hashtally_archive_log_clock_skewed` | gauge | 1 while S3 refuses requests for the node's clock |
+| `hashtally_archive_log_uploads_total`, `_uploaded_bytes_total`, `_errors_total` | counter | chunks put and their bytes, and requests that failed |
+| `hashtally_archive_log_upload_seconds` | histogram | a chunk's put, from staging to the answer |
+
+**Tests.** `cargo test` runs the format (every byte of a chunk flipped and every length cut,
+lying keys, overlaps, gaps, a term that goes back), the archiver over a directory that
+fails as a script says (errors, a put that landed and was answered with an error, a hung
+put, a crash in the middle of an upload, a gap, a history that differs, the lag, the
+clock), groups of three nodes in one process (`raft::archive_tests`: random writes with the
+leader and then a follower cut off and healed over and over, a deposed leader whose upload
+hangs until the group has moved on, the archive read back and equal to every node's log), a
+single node (`tests/archive_log.rs`: a restart continues the archive, an archive that goes away
+and comes back while checkpoints are made and the log stays until it is shipped), three
+processes (`tests/group/archive.rs`: a leader killed, one stopped and continued, one restarted,
+the archive equal to the log of each node; the same retention over a directory made
+unavailable) and the S3 backend against a fake bucket that keeps what it is sent
+(`tests/archive_s3_wire.rs`: each chunk is put with `If-None-Match: *`, a restart lists after the
+log it has, a clock S3 refuses is named).
+
+**Measured.** The release build (thin LTO) with and without `--archive-dir`, the archive in a
+directory on the disk the log is on (a consumer NVMe, ext4), runs of `examples/writeload` interleaved off,
+on, on, off and so on, on a laptop whose load was 6 to 17 from other jobs: the disk's own sync
+swings the same run by an order of magnitude (a run of 4,000 writes took 9.5 to 112 s), so the
+runs that fell in such a phase are set apart.
+
+| 3,000 writes of 4,150 rows at 150 a second, 50 searches a second (5 MB/s of log) | no archive (4 runs) | archive (3 runs) |
+|---|---|---|
+| write p50 | 5.3 to 5.5 ms | 5.55 to 5.6 ms |
+| write p99 / p99.9 | 311 to 325 / 342 to 375 ms | 315 to 327 / 344 to 367 ms |
+| search p50 / p99 | 2.8 to 3.4 / 5.8 to 7.5 ms | 3.4 to 3.5 / 6.3 to 6.6 ms |
+| the process's CPU in 20 s | 19.6 to 20.3 s | 19.7 to 20.3 s |
+| the `io` threads' CPU, where the archiver runs | 1.9 to 2.0 s | 2.3 s |
+| a chunk, staged and put (16 MiB at most) | | 0.1 s (5 chunks of 16.8 MB) |
+
+Five runs in a disturbed phase (two without an archive, p50 89 and 189 ms; three with, p50 13 ms,
+1.3 s and 2.9 s, with 4.6 to 12 s for a chunk) are left out: the archive's synced put waits on the stalled
+disk too, so a disturbance costs a run with an archive more, but six runs each cannot say how much. The
+quiet paced runs show nothing beyond the noise, except perhaps half a millisecond on the search median.
+
+| 4,000 writes, 8 at a time as fast as the node takes them (13 MB/s of log) | no archive (6 runs) | archive (6 runs) |
+|---|---|---|
+| writes a second | 400 to 420 | 323 to 392, and 165 and 134 in a disturbed phase |
+| write p50 / p99 | 8.8 to 9.7 / 315 to 331 ms | 9.0 to 9.7 / 325 to 345 ms |
+| write p90 | 19 to 22 ms | 21 to 35 ms |
+| a chunk, staged and put | | 0.1 to 0.13 s; 1.7 to 7 s while the disk stalls |
+
+With the disk saturated by syncs, the directory backend's put of a chunk (16 MiB written, synced,
+renamed, the directory synced) makes the log's syncs wait for the same journal: throughput is 5
+to 20% lower and the 90th percentile higher, the median and 99th unchanged. That is the directory
+backend's sync (the staged copy is not synced and is deleted after the put), and the case of an
+archive on the log's disk; the S3 backend writes nothing synced locally. It was not measured, as no
+test touches AWS. A node with no archive is as it was: the only change on its path is a `None` that the
+checkpoint thread matches after each checkpoint.
+
+The archiver's own CPU is about 4.5 ms per MiB shipped on the `io` threads (0.5 s for the 117 MB of the
+closed runs, 2.4% of the process's 21.5 s; 0.3 s in 20 s of the paced ones): it reads the log,
+checks and writes each record into the staged file, and the directory backend copies it. An idle node
+makes no request; a follower lists the archive once every `--archive-log-ms`.
+
 ## Measuring what it adds
 
 ```bash
@@ -1061,7 +1219,8 @@ A node started with `--store` writes every operation to its write-ahead log
 `--checkpoint-entries`; 0 turns a trigger off), it **checkpoints** the store:
 the library's save in three steps, with the log id of the last operation
 applied recorded in the manifest in the same atomic rename. Then the log the
-checkpoint covers is dropped. A node that stops checkpoints once more, so it
+checkpoint covers is dropped (with an archive, the part of it the archive holds: see
+[Log archive](#log-archive)). A node that stops checkpoints once more, so it
 starts again without a replay.
 
 - **What a write waits for.** The apply thread only freezes the store
@@ -1121,7 +1280,8 @@ group one node at a time archives, and it is a follower.
 
 In the configuration file they are `archive_dir`, `archive_s3_bucket`,
 `archive_s3_region`, `archive_s3_endpoint`, `archive_s3_prefix`,
-`archive_checkpoint_ms` and `archive_checkpoint_rate`.
+`archive_checkpoint_ms` and `archive_checkpoint_rate`, and `archive_log_ms` and
+`archive_log_bytes` for [the log](#log-archive).
 
 ### Layout
 
@@ -1904,8 +2064,8 @@ a task that wakes every 500 ms purges it, to the newest checkpoint that is at le
 `--raft-log-keep-ms` (an hour) old, less `--raft-log-keep` entries (1,000), so that a
 follower that is down for a while or a little behind finds what it needs in the log and
 only one that is further behind is sent a checkpoint. A checkpoint is never purged past:
-openraft purges only what a snapshot covers. The archive of the log (a segment is purged
-once it is archived too) is the next step and adds a bound to this one. The same task
+openraft purges only what a snapshot covers. With an archive (see [Log archive](#log-archive)) the
+log is purged no further than the archive holds either: the task takes the lower of the two. The same task
 counts leader changes and, on the leader, reports how far behind each follower is.
 
 **Tests.** The wire (append requests and answers round-trip, cut or lying frames

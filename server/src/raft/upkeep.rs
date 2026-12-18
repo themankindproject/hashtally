@@ -16,10 +16,11 @@
 //! not from a copy of a checkpoint. The node purges
 //! (`trigger().purge_log`) up to the newest snapshot that is
 //! `--raft-log-keep-ms` old (an hour), less `--raft-log-keep` entries (1,000,
-//! for a peer that is a few behind). The archive of the log, which the
-//! specification also waits for, is not there yet: when it is, its position is
-//! one more bound on what is purged. A peer further behind than the log kept
-//! is sent a checkpoint.
+//! for a peer that is a few behind), and, on a node with an archive, no further
+//! than the archive holds (see [`Archived::purgeable`]): any node may be the next
+//! leader, and a new leader continues the archive of the log from where it ends.
+//! A node that has not yet read where the archive ends purges nothing. A peer
+//! further behind than the log kept is sent a checkpoint.
 //!
 //! The ages of the snapshots are known from when this task saw them (the one
 //! found at the start from its directory's time), so a node that was restarted
@@ -37,6 +38,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::{Raft, Writes};
+use crate::archiver::Archived;
 use crate::log::Log;
 
 /// How often the task looks.
@@ -106,7 +108,18 @@ impl History {
     }
 }
 
-/// Start the task. `age` is how old the snapshot the node starts with is.
+/// How far the log may be purged when the archive holds it up to
+/// `archived`: not past the archive, whatever the checkpoints allow; and not at
+/// all before the archive has been read. `None` for a node with no archive.
+fn held(upto: u64, archived: Option<&Archived>) -> Option<u64> {
+    match archived {
+        None => Some(upto),
+        Some(archived) => archived.purgeable().map(|archived| upto.min(archived)),
+    }
+}
+
+/// Start the task. `age` is how old the snapshot the node starts with is, and
+/// `archived` is what the log archiver of a node with an archive reports.
 pub(super) fn start(
     raft: Raft,
     writes: Arc<Writes>,
@@ -114,8 +127,9 @@ pub(super) fn start(
     age: Option<Duration>,
     counters: Arc<Counters>,
     log: Log,
+    archived: Option<Arc<Archived>>,
 ) -> JoinHandle<()> {
-    tokio::spawn(run(raft, writes, policy, age, counters, log))
+    tokio::spawn(run(raft, writes, policy, age, counters, log, archived))
 }
 
 async fn run(
@@ -125,6 +139,7 @@ async fn run(
     age: Option<Duration>,
     counters: Arc<Counters>,
     log: Log,
+    archived: Option<Arc<Archived>>,
 ) {
     let data = raft.data_metrics();
     let started = Instant::now();
@@ -190,6 +205,7 @@ async fn run(
         }
 
         if let Some(upto) = history.purge_to(now, policy.keep_for, policy.keep_entries)
+            && let Some(upto) = held(upto, archived.as_deref())
             && upto > asked_purge
             && snapshot.is_some_and(|snapshot| upto <= snapshot)
         {
@@ -240,6 +256,27 @@ mod tests {
             again.purge_to(at(60) - Duration::from_millis(1), HOUR, 0),
             None
         );
+    }
+
+    #[test]
+    fn the_log_is_not_purged_past_what_the_archive_holds() {
+        // No archive: the checkpoints decide.
+        assert_eq!(held(500, None), Some(500));
+        let archived = Archived::new();
+        // An archive not yet read, or with no chunk: nothing goes.
+        assert_eq!(held(500, Some(&archived)), None);
+        // An archive that ends at position 0 keeps it: nothing before it.
+        archived.set_last(Some(0));
+        assert_eq!(held(500, Some(&archived)), None);
+        // The position before the last one the archive holds is the most.
+        archived.set_last(Some(2));
+        assert_eq!(held(500, Some(&archived)), Some(1));
+        // The archive ahead of the checkpoints: the checkpoints decide again.
+        archived.set_last(Some(900));
+        assert_eq!(held(500, Some(&archived)), Some(500));
+        // The archive behind them: it does, and keeps its last position.
+        archived.set_last(Some(300));
+        assert_eq!(held(500, Some(&archived)), Some(299));
     }
 
     #[test]

@@ -2,7 +2,8 @@
 //! the options `--archive-*`.
 //!
 //! The log archiver and the archived checkpoints share one archive: the
-//! options that say where it is are the same, and each part adds its own.
+//! options that say where it is are the same, and each part adds its own
+//! (`--archive-checkpoint-*`, `--archive-log-*`).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -17,6 +18,14 @@ pub const DEFAULT_CHECKPOINT_EVERY: Duration = Duration::from_mins(15);
 /// first upload of a design-size catalog (8.65 GB) then takes about two and
 /// a half minutes.
 pub const DEFAULT_CHECKPOINT_RATE: u64 = 64 << 20;
+
+/// A position that is committed and not archived waits this long at most for
+/// the log to be shipped: 10 s.
+pub const DEFAULT_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// The log is shipped at once when this many bytes of it wait, and in chunks
+/// of at most this many: 16 MiB.
+pub const DEFAULT_LOG_BYTES: u64 = 16 << 20;
 
 /// Where the archive is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +102,13 @@ pub struct ArchiveConfig {
     /// searches and writes on the node that uploads do not wait for its disk
     /// or network; 0 for no limit. Default 64 MiB.
     pub checkpoint_rate: u64,
+    /// The log archiver ships the committed log when a record that is not
+    /// archived has waited this long (see `archiver` and the README's "Log
+    /// archive"). Default 10 s.
+    pub log_every: Duration,
+    /// The log is shipped at once when this many bytes of it wait, and in
+    /// chunks of at most this many (one record at least). Default 16 MiB.
+    pub log_bytes: u64,
 }
 
 impl ArchiveConfig {
@@ -103,6 +119,8 @@ impl ArchiveConfig {
             backend,
             checkpoint_every: DEFAULT_CHECKPOINT_EVERY,
             checkpoint_rate: DEFAULT_CHECKPOINT_RATE,
+            log_every: DEFAULT_LOG_EVERY,
+            log_bytes: DEFAULT_LOG_BYTES,
         }
     }
 }
@@ -118,6 +136,8 @@ pub(crate) struct ArchiveParts {
     pub(crate) prefix: Option<String>,
     pub(crate) checkpoint_every: Option<Duration>,
     pub(crate) checkpoint_rate: Option<u64>,
+    pub(crate) log_every: Option<Duration>,
+    pub(crate) log_bytes: Option<u64>,
 }
 
 impl ArchiveParts {
@@ -138,6 +158,10 @@ impl ArchiveParts {
                 self.checkpoint_every = Some(Duration::from_millis(parse(flag, &value()?)?));
             }
             "--archive-checkpoint-rate" => self.checkpoint_rate = Some(parse(flag, &value()?)?),
+            "--archive-log-ms" => {
+                self.log_every = Some(Duration::from_millis(parse(flag, &value()?)?));
+            }
+            "--archive-log-bytes" => self.log_bytes = Some(parse(flag, &value()?)?),
             _ => return Ok(false),
         }
         Ok(true)
@@ -154,6 +178,8 @@ impl ArchiveParts {
             prefix: flags.prefix.or(self.prefix),
             checkpoint_every: flags.checkpoint_every.or(self.checkpoint_every),
             checkpoint_rate: flags.checkpoint_rate.or(self.checkpoint_rate),
+            log_every: flags.log_every.or(self.log_every),
+            log_bytes: flags.log_bytes.or(self.log_bytes),
         }
     }
 
@@ -168,6 +194,8 @@ impl ArchiveParts {
             prefix,
             checkpoint_every,
             checkpoint_rate,
+            log_every,
+            log_bytes,
         } = self;
         let s3_tuned = region.is_some() || endpoint.is_some() || prefix.is_some();
         let backend = match (dir, bucket) {
@@ -190,7 +218,12 @@ impl ArchiveParts {
                 prefix: prefix.unwrap_or_default(),
             },
             (None, None) => {
-                return if s3_tuned || checkpoint_every.is_some() || checkpoint_rate.is_some() {
+                return if s3_tuned
+                    || checkpoint_every.is_some()
+                    || checkpoint_rate.is_some()
+                    || log_every.is_some()
+                    || log_bytes.is_some()
+                {
                     Err("an archive option is set without an archive: give --archive-dir or --archive-s3-bucket".into())
                 } else {
                     Ok(None)
@@ -204,6 +237,15 @@ impl ArchiveParts {
         }
         if let Some(rate) = checkpoint_rate {
             config.checkpoint_rate = rate;
+        }
+        if let Some(every) = log_every {
+            config.log_every = every;
+        }
+        if let Some(bytes) = log_bytes {
+            if bytes == 0 {
+                return Err("--archive-log-bytes must be at least 1".into());
+            }
+            config.log_bytes = bytes;
         }
         Ok(Some(config))
     }
@@ -234,6 +276,8 @@ mod tests {
                 backend: ArchiveBackend::Dir("/a".into()),
                 checkpoint_every: Duration::from_mins(15),
                 checkpoint_rate: 64 << 20,
+                log_every: Duration::from_secs(10),
+                log_bytes: 16 << 20,
             })
         );
     }
@@ -256,6 +300,57 @@ mod tests {
         );
         assert_eq!(archive.checkpoint_every, Duration::from_mins(1));
         assert_eq!(archive.checkpoint_rate, 0, "0 is no limit");
+    }
+
+    #[test]
+    fn the_logs_options_are_read_and_stand_on_an_archive() {
+        let line =
+            format!("{STORE} --archive-dir /a --archive-log-ms 250 --archive-log-bytes 4096");
+        let archive = args(&line).unwrap().unwrap().archive.unwrap();
+        assert_eq!(archive.log_every, Duration::from_millis(250));
+        assert_eq!(archive.log_bytes, 4096);
+        assert_eq!(
+            archive.checkpoint_every,
+            Duration::from_mins(15),
+            "the rest is as it was"
+        );
+        for line in ["--archive-log-ms 1000", "--archive-log-bytes 1"] {
+            let e = args(&format!("{STORE} {line}")).unwrap_err();
+            assert!(e.contains("without an archive"), "{line}: {e}");
+        }
+        let e = args(&format!("{STORE} --archive-dir /a --archive-log-bytes 0")).unwrap_err();
+        assert!(e.contains("at least 1"), "{e}");
+    }
+
+    #[test]
+    fn the_file_gives_the_logs_options_and_a_flag_replaces_them() {
+        let dir =
+            std::env::temp_dir().join(format!("hashtally-archive-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("server.toml");
+        std::fs::write(
+            &file,
+            "archive_dir = \"/a\"\narchive_log_ms = 2000\narchive_log_bytes = 1048576\n",
+        )
+        .unwrap();
+        let from_file = args(&format!("{STORE} --config {}", file.display()))
+            .unwrap()
+            .unwrap()
+            .archive
+            .unwrap();
+        assert_eq!(from_file.log_every, Duration::from_secs(2));
+        assert_eq!(from_file.log_bytes, 1 << 20);
+        let flagged = args(&format!(
+            "{STORE} --config {} --archive-log-ms 5",
+            file.display()
+        ))
+        .unwrap()
+        .unwrap()
+        .archive
+        .unwrap();
+        assert_eq!(flagged.log_every, Duration::from_millis(5));
+        assert_eq!(flagged.log_bytes, 1 << 20);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

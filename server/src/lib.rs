@@ -60,6 +60,8 @@ mod admin_api;
 mod apply;
 pub mod archive;
 mod archive_config;
+#[cfg(unix)]
+mod archiver;
 mod auth;
 #[cfg(unix)]
 mod checkpoint;
@@ -128,6 +130,10 @@ pub(crate) struct App {
     /// through `writes`. `None` for a node that leads its own log.
     #[cfg(unix)]
     pub(crate) group: Option<raft::Group>,
+    /// What the log archiver tells the node and the node tells it; `None` for
+    /// a node with no archive.
+    #[cfg(unix)]
+    pub(crate) archived: Option<Arc<archiver::Archived>>,
 }
 
 impl App {
@@ -149,12 +155,16 @@ pub struct Node {
     /// The thread that uploads the node's checkpoints to the archive, if it has one.
     #[cfg(unix)]
     archiver: Mutex<Option<checkpoint_archive::Archiver>>,
+    /// The task that ships the log to the archive.
+    #[cfg(unix)]
+    log_archiver: Option<archiver::Handle>,
 }
 
 impl Node {
     /// Load the catalog (after a first sync when the directory copies
     /// another), start the search threads and the reload task. Fails when
     /// there is no catalog to serve. Must run inside a Tokio runtime.
+    #[allow(clippy::too_many_lines, reason = "one start for each kind of node")]
     pub async fn start(config: Config) -> Result<Self, String> {
         let ready = Arc::new(AtomicBool::new(false));
         let metrics = Arc::new(Metrics::default());
@@ -163,19 +173,35 @@ impl Node {
             // Process-wide: merges, here or on the merge thread, leave the
             // other cores to the searches.
             hashtally::set_max_threads(config.merge_threads);
+            let log_state = config
+                .archive
+                .as_ref()
+                .map(|_| Arc::new(archiver::Archived::new()));
             if let Some(group) = &config.group {
-                let started =
-                    raft::Group::start(&config, group, ready.clone(), metrics.clone()).await?;
+                let started = raft::Group::start(
+                    &config,
+                    group,
+                    ready.clone(),
+                    metrics.clone(),
+                    log_state.clone(),
+                )
+                .await?;
                 let current = started.current();
-                let progress = Some(started.progress());
+                let log_archive = start_log_archiver(
+                    &config,
+                    log_state,
+                    (started.wal(), started.applied(), started.lead()),
+                    None,
+                )?;
                 let archiver = checkpoint_archive::start_for_group(&config, &started, &metrics)?;
                 let node = Self::serving(
                     config,
-                    (current, progress),
+                    (current, Some(started.progress())),
                     ready,
                     metrics,
                     None,
                     Some(started),
+                    log_archive,
                     None,
                 )?;
                 node.set_archiver(archiver);
@@ -191,7 +217,28 @@ impl Node {
             .map_err(|e| e.to_string())??;
             recover::log_opened(&config.log, &opened);
             let current = opened.applier.current().clone();
-            let progress = Some(opened.applier.progress());
+            let progress = opened.applier.progress();
+            // A node that leads its own log ships it, and purges what a
+            // checkpoint covers once the archive holds it too.
+            let purging = log_state.as_ref().map(|state| {
+                state.cover(opened.replayed.checkpoint);
+                let (state, wal) = (state.clone(), opened.wal.clone());
+                let after: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    let _ = state.purge_covered(&wal);
+                });
+                after
+            });
+            let applied = progress.clone();
+            let log_archive = start_log_archiver(
+                &config,
+                log_state.clone(),
+                (
+                    opened.wal.clone(),
+                    Arc::new(move || *applied.borrow()),
+                    Arc::new(|| true),
+                ),
+                purging,
+            )?;
             let settings = write::Settings {
                 queue: config.write_queue,
                 schedule: checkpoint::Schedule::new(
@@ -200,6 +247,7 @@ impl Node {
                     opened.replayed.checkpoint,
                 ),
                 cpus: config.write_cpus.clone(),
+                archived: log_state,
             };
             let writes = write::Writes::start(
                 opened.wal,
@@ -213,11 +261,12 @@ impl Node {
             let archiver = checkpoint_archive::start_for_store(&config, &store, &metrics)?;
             let node = Self::serving(
                 config,
-                (current, progress),
+                (current, Some(progress)),
                 ready,
                 metrics,
                 Some(writes),
                 None,
+                log_archive,
                 None,
             )?;
             node.set_archiver(archiver);
@@ -243,6 +292,7 @@ impl Node {
             metrics,
             None,
             None,
+            None,
             reloading,
         );
         #[cfg(not(unix))]
@@ -251,6 +301,10 @@ impl Node {
 
     /// Start the search threads over `current` and, for a catalog another
     /// process writes (`reload`), the task that reloads it.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the node's parts, some only on Unix"
+    )]
     fn serving(
         config: Config,
         (current, progress): (Arc<ArcSwap<Loaded>>, Option<watch::Receiver<u64>>),
@@ -258,6 +312,7 @@ impl Node {
         metrics: Arc<Metrics>,
         #[cfg(unix)] writes: Option<write::Writes>,
         #[cfg(unix)] group: Option<raft::Group>,
+        #[cfg(unix)] log_archive: Option<(Arc<archiver::Archived>, archiver::Handle)>,
         reload: Option<Arc<ArcSwap<Loaded>>>,
     ) -> Result<Self, String> {
         let auth = Arc::new(Auth::new(&config)?);
@@ -306,6 +361,8 @@ impl Node {
             writes,
             #[cfg(unix)]
             group,
+            #[cfg(unix)]
+            archived: log_archive.as_ref().map(|(archived, _)| archived.clone()),
         });
         app.set_ready(true);
         Ok(Self {
@@ -313,6 +370,7 @@ impl Node {
             stop,
             reload: Mutex::new(reload),
             #[cfg(unix)]
+            log_archiver: log_archive.map(|(_, handle)| handle),
             archiver: Mutex::new(None),
         })
     }
@@ -363,6 +421,12 @@ impl Node {
         if let Some(reload) = reload {
             let _ = reload.await;
         }
+        // The log is shipped while the node still leads and every answered write
+        // is applied: what a restart would find in its log is in the archive too.
+        #[cfg(unix)]
+        if let Some(archiver) = &self.log_archiver {
+            archiver.stop().await;
+        }
         // The upload of a checkpoint is dropped: its objects are whole or
         // absent, and the next start sends the rest.
         #[cfg(unix)]
@@ -395,6 +459,40 @@ impl Node {
         .await;
         self.app.config.log.info("stopped", &[]);
     }
+}
+
+/// Start the log archiver of a node that has an archive in its configuration:
+/// `parts` are its log, the position it has applied and whether it leads;
+/// `advanced` is told when the archive has moved.
+#[cfg(unix)]
+fn start_log_archiver(
+    config: &Config,
+    archived: Option<Arc<archiver::Archived>>,
+    parts: (wal::Wal, archiver::Applied, archiver::Lead),
+    advanced: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<Option<(Arc<archiver::Archived>, archiver::Handle)>, String> {
+    let (Some(archive), Some(archived), Source::Store { wal: dir, .. }) =
+        (&config.archive, archived, &config.source)
+    else {
+        return Ok(None);
+    };
+    let (wal, applied, lead) = parts;
+    let handle = archiver::start(archiver::Parts {
+        archive: archive
+            .backend
+            .open(0)
+            .map_err(|e| format!("the archive: {e}"))?,
+        wal,
+        applied,
+        lead,
+        state: archived.clone(),
+        settings: archiver::Settings::new(archive.log_every, archive.log_bytes),
+        stage: dir.join("archive-stage"),
+        log: config.log.clone(),
+        advanced,
+    })
+    .map_err(|e| format!("the archive's staging directory: {e}"))?;
+    Ok(Some((archived, handle)))
 }
 
 /// Serve `config` until SIGINT or SIGTERM: load, listen, then on a signal

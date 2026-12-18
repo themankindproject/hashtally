@@ -33,6 +33,7 @@ use super::net::{Net, Options, client::Factory, tls::Tls};
 use super::upkeep::{self, Counters, Policy};
 use super::{Answer, LogStore, Raft, StateMachine, Writes};
 use crate::apply::Applier;
+use crate::archiver::{Applied, Archived, Lead};
 use crate::config::{Config, GroupConfig, Source};
 use crate::metrics::Metrics;
 use crate::ops::Batch;
@@ -71,6 +72,8 @@ pub(crate) struct GroupStatus {
 /// A running node of a group.
 pub(crate) struct Group {
     raft: Raft,
+    /// The log, which the archiver reads.
+    wal: wal::Wal,
     machine: StateMachine,
     net: Arc<Net>,
     writes: Arc<Writes>,
@@ -123,11 +126,13 @@ impl Group {
     /// A log or a store that cannot be opened (or that must stop the node, as
     /// a log with a corrupt record), certificates that cannot be read, a peer
     /// port that cannot be bound.
+    #[allow(clippy::too_many_lines, reason = "the steps of a start, in order")]
     pub(crate) async fn start(
         config: &Config,
         group: &GroupConfig,
         ready: Arc<AtomicBool>,
         metrics: Arc<Metrics>,
+        archived: Option<Arc<Archived>>,
     ) -> Result<Self, String> {
         let Source::Store { path, wal: log_dir } = &config.source else {
             return Err("a group needs --store and --wal".into());
@@ -149,6 +154,7 @@ impl Group {
         })
         .await
         .map_err(|e| e.to_string())??;
+        let log_wal = log_store.wal().clone();
         let (opening, store_dir) = (config.clone(), path.clone());
         let (opened_ready, opened_metrics) = (ready.clone(), metrics.clone());
         let machine = tokio::task::spawn_blocking(move || {
@@ -218,9 +224,11 @@ impl Group {
             machine.snapshot_age(),
             counters.clone(),
             config.log.clone(),
+            archived,
         );
         Ok(Self {
             raft,
+            wal: log_wal,
             machine,
             net,
             writes,
@@ -243,6 +251,32 @@ impl Group {
     /// applies entries.
     pub(crate) fn current(&self) -> Arc<ArcSwap<Loaded>> {
         self.machine.current().clone()
+    }
+
+    /// The node's log: a handle on the files the group appends to, which the
+    /// log archiver reads.
+    pub(crate) fn wal(&self) -> wal::Wal {
+        self.wal.clone()
+    }
+
+    /// The log position this node has applied, for the log archiver: the raft
+    /// log's, which counts the blank entries of an election and the membership
+    /// changes that the catalog's position does not.
+    pub(crate) fn applied(&self) -> Applied {
+        let metrics = self.raft.metrics();
+        Arc::new(move || {
+            metrics
+                .borrow_watched()
+                .last_applied
+                .map_or(0, |id| id.index)
+        })
+    }
+
+    /// Whether this node leads the group now, for the log archiver, which ships
+    /// the log only from the leader.
+    pub(crate) fn lead(&self) -> Lead {
+        let metrics = self.raft.metrics();
+        Arc::new(move || metrics.borrow_watched().state == ServerState::Leader)
     }
 
     /// The position of the catalog this node serves, told as it moves.

@@ -16,6 +16,7 @@
 
 #![cfg(target_os = "linux")]
 
+mod archive;
 mod certs;
 #[path = "../crash/client.rs"]
 mod client;

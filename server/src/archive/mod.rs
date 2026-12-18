@@ -60,6 +60,8 @@
 pub mod checkpoints;
 mod dir;
 mod files;
+#[cfg(unix)]
+pub mod log;
 #[cfg(test)]
 pub(crate) mod mem;
 mod pace;

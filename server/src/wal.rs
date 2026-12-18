@@ -108,8 +108,13 @@ pub use recover::Recovery;
 
 use error::Failure;
 use flusher::{Callback, Done, Flusher, Request, sync_file};
-use record::{HEAD_LEN, parse_head};
-use segment::{Handle, Segment, append_records, file_name, sync_dir, verify};
+use record::parse_head;
+use segment::{Handle, Segment, append_records, file_name, sync_dir};
+
+// An object of the archived log is a run of records in the segment format
+// (see `archive::log`), so the archive reads and writes them with these.
+pub(crate) use record::{HEAD_LEN, encode_head};
+pub(crate) use segment::{HEADER_LEN, decode_header, encode_header, verify};
 
 /// The index the first record of a log gets when no one names one: index 0
 /// is left free, so that a position of 0 can mean "nothing".
@@ -376,6 +381,17 @@ impl State {
         }
         pieces
     }
+}
+
+/// Where a read would stop, and what it would read: see [`Wal::span`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    /// The index of the first record the read returns.
+    pub first: u64,
+    /// One past the last record it returns.
+    pub end: u64,
+    /// The bytes of those records, heads included.
+    pub bytes: u64,
 }
 
 /// A run of records within one segment, to read in one call.
@@ -942,6 +958,23 @@ impl Wal {
             .read()
             .expect("lock poisoned")
             .first_index()
+    }
+
+    /// What a read of `range` would return before its bytes pass `max_bytes`
+    /// (one record at least), without reading a byte: where it begins and ends
+    /// and how large it is, from the index of the records in memory (four
+    /// bytes a record). `None` when the range holds no record the log has.
+    /// The log archiver sizes what it ships with it.
+    pub fn span(&self, range: Range<u64>, max_bytes: u64) -> Option<Span> {
+        let state = self.inner.state.read().expect("lock poisoned");
+        let pieces = state.plan(&range, usize::try_from(max_bytes).unwrap_or(usize::MAX));
+        let first = pieces.iter().find(|p| p.count > 0)?;
+        let last = pieces.iter().rfind(|p| p.count > 0)?;
+        Some(Span {
+            first: first.first,
+            end: last.first + last.count as u64,
+            bytes: pieces.iter().map(|p| p.end - p.start).sum(),
+        })
     }
 
     /// The index of the last record. `None` when the log holds no record

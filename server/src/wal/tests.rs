@@ -619,6 +619,46 @@ fn a_purge_drops_records_keeps_the_purged_id_and_leaves_a_first_index() {
 }
 
 #[test]
+fn a_span_says_where_a_read_ends_and_how_large_it_is_without_reading() {
+    let dir = TempDir::new("span");
+    let wal = open_small(dir.path(), 300);
+    let specs: Vec<Spec> = (0..20).map(|i| Spec::new(i, 40 + i)).collect();
+    for chunk in specs.chunks(3) {
+        wal.append(&records(chunk)).unwrap().wait().unwrap();
+    }
+    let size = |i: usize| (HEAD_LEN + 40 + i) as u64;
+    // Everything, over several segments: the heads and payloads of the records.
+    let whole = wal.span(0..u64::MAX, u64::MAX).unwrap();
+    assert_eq!((whole.first, whole.end), (1, 21));
+    assert_eq!(whole.bytes, (0..20).map(size).sum::<u64>());
+    // A cap that falls inside a record stops before it, as a read does.
+    let capped = wal.span(1..21, size(0) + size(1) + size(2) - 1).unwrap();
+    assert_eq!((capped.first, capped.end), (1, 3));
+    assert_eq!(capped.bytes, size(0) + size(1));
+    let read = wal
+        .read(1..21, (size(0) + size(1) + size(2) - 1) as usize)
+        .unwrap();
+    assert_eq!(read.len() as u64, capped.end - capped.first);
+    // One record at least, however small the cap.
+    let one = wal.span(5..21, 1).unwrap();
+    assert_eq!((one.first, one.end, one.bytes), (5, 6, size(4)));
+    // A middle range, and one clipped to what the log holds.
+    let middle = wal.span(7..12, u64::MAX).unwrap();
+    assert_eq!((middle.first, middle.end), (7, 12));
+    assert_eq!(middle.bytes, (6..11).map(size).sum::<u64>());
+    assert_eq!(wal.span(18..100, u64::MAX).unwrap().end, 21);
+    assert_eq!(wal.span(21..30, u64::MAX), None);
+    assert_eq!(wal.span(5..5, u64::MAX), None);
+    // After a purge the range starts at the first record left.
+    let cut = id_of(&wal, 9);
+    wal.purge(cut).unwrap();
+    let after = wal.span(0..u64::MAX, u64::MAX).unwrap();
+    assert_eq!((after.first, after.end), (10, 21));
+    assert_eq!(after.bytes, (9..20).map(size).sum::<u64>());
+    assert_eq!(wal.span(1..10, u64::MAX), None);
+}
+
+#[test]
 fn purging_every_record_leaves_an_empty_log_that_takes_the_next_index() {
     let dir = TempDir::new("purge-all");
     let wal = open(dir.path());

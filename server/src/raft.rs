@@ -119,6 +119,8 @@
 mod admin;
 pub(crate) mod archive;
 #[cfg(test)]
+mod archive_log_tests;
+#[cfg(test)]
 mod archive_tests;
 #[cfg(test)]
 mod cluster;
