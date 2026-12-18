@@ -58,6 +58,10 @@ pub(crate) enum Refusal {
     Invalid { too_large: bool, message: String },
     /// The write could not be made.
     Failed(String),
+    /// The leader's disk is at the line past which it takes no writes
+    /// (`--disk-full-pct`): the reason, to be shown. Sent again once space is
+    /// freed.
+    DiskFull(String),
 }
 
 /// What an operation did and the log position it took.
@@ -192,6 +196,9 @@ pub(crate) struct Writes {
     /// not with every entry.
     status: WatchReceiverOf<TypeConfig, RaftServerMetrics<TypeConfig>>,
     forwarder: Forwarder,
+    /// The node's disks: this node refuses what it would append while one is
+    /// at the line.
+    disk: Arc<crate::disk::Disk>,
 }
 
 impl std::fmt::Debug for Writes {
@@ -231,7 +238,14 @@ impl Writes {
             raft: raft.clone(),
             status: raft.server_metrics(),
             forwarder: Forwarder::new(net),
+            disk: Arc::default(),
         }
+    }
+
+    /// The same, refusing writes while a disk of `disk` is at the line.
+    pub(crate) fn with_disk(mut self, disk: Arc<crate::disk::Disk>) -> Self {
+        self.disk = disk;
+        self
     }
 
     /// Where a write goes now. No lock is held past it: it reads what openraft
@@ -263,13 +277,56 @@ impl Writes {
             .await
     }
 
+    /// [`forward`](Self::forward) to `leader`, unless this node learns, while
+    /// the write is dialing or waiting, that another node leads or that none
+    /// does: `None` then, and the write is let go. What it waits on can be a
+    /// leader that hung or went: the dial of a leader that does not answer takes
+    /// the connect timeout (1 s) and the answer of one that stopped answering
+    /// the peer timeout (3 s), and an election that is over in the meantime must
+    /// not wait for either. A write that was let go after it was sent may have
+    /// landed; it is sent again at the node that leads, where its version
+    /// decides, as it is for a client that sends it again.
+    async fn forward_while_leading(&self, leader: u64, batch: &Batch) -> Option<Answer> {
+        let mut status = self.status.clone();
+        // A change that came between the look at the route and this one.
+        if self.leader() != Some(leader) {
+            return None;
+        }
+        let moved = async {
+            while status.changed().await.is_ok() {
+                if self.leader() != Some(leader) {
+                    return;
+                }
+            }
+            // The node has stopped: there is no change to wait for.
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            answer = self.forward(leader, batch) => Some(answer),
+            () = moved => None,
+        }
+    }
+
     /// Write `batch` wherever the group's leader is, and answer as the leader
     /// does.
     pub(crate) async fn write(&self, batch: &Batch) -> Answer {
-        let answer = match self.route() {
-            Route::Here => append(&self.raft, batch).await,
-            Route::Forward(leader) => self.forward(leader, batch).await,
-            Route::Nowhere => return Err(Refusal::NoLeader),
+        // The route is looked at again when the leader a write was waiting on
+        // is not the leader any more: twice at most, for a group that changes
+        // its mind that often has no leader worth waiting for.
+        let mut moved = 0;
+        let answer = loop {
+            match self.route() {
+                Route::Here if self.disk.refusing() => {
+                    break Err(Refusal::DiskFull(self.disk.refuse()));
+                }
+                Route::Here => break append(&self.raft, batch).await,
+                Route::Forward(leader) => match self.forward_while_leading(leader, batch).await {
+                    Some(answer) => break answer,
+                    None if moved < 2 => moved += 1,
+                    None => break Err(Refusal::NoLeader),
+                },
+                Route::Nowhere => return Err(Refusal::NoLeader),
+            }
         };
         match answer {
             // Leadership moved between the look and the write: once more, at

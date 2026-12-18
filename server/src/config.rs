@@ -129,6 +129,14 @@ pub struct Config {
     /// pass this many bytes: 64 MiB. The log drops whole segments only, so
     /// a small one is for tests that must see it roll and purge.
     pub wal_segment_bytes: u64,
+    /// A node refuses writes while a disk it writes to (the store's and the
+    /// log's) is this percent full or more, as `df` counts it (used over used
+    /// and available to a user), and takes them again once it is two points
+    /// under; 0 never refuses. The refusal is a 503 with `Retry-After`, made
+    /// by the leader of a group and by a node of none: searches, replication and
+    /// the node's own checkpoints go on, and a disk that fills past it fails
+    /// the log, which stops the node (see `raft::failure`). 95.
+    pub disk_full_pct: u8,
     /// The CPUs the threads that log, apply and merge keep to, and every
     /// other thread of the node keeps off (`split_cpus`); none to share
     /// every CPU, the writes at a lower priority. Give whole cores: both
@@ -230,8 +238,15 @@ pub struct GroupConfig {
     pub bootstrap: bool,
     /// How often a leader tells the others it leads: 250 ms.
     pub heartbeat: Duration,
-    /// The shortest and the longest a node waits for a leader before it
-    /// stands for election, the wait drawn at random between them: 1.5 s and 3 s.
+    /// The shortest and the longest wait, drawn at random between them, that
+    /// a node adds to the lease of the leader it follows before it stands for
+    /// election: 750 ms and 1.5 s. A follower grants no vote while the lease,
+    /// which is `election_max` long from the last heartbeat it had, runs, so a
+    /// leader that stops is replaced after `election_max` and the wait drawn
+    /// (2.25 to 3 s by default, and a vote or two more when two nodes stand at
+    /// once), and a longer `election_max` is a slower takeover. Keep
+    /// `election_min` at three heartbeats or more: a shorter one stands for
+    /// election against a leader a few late heartbeats away.
     pub election_min: Duration,
     /// See `election_min`.
     pub election_max: Duration,
@@ -278,8 +293,8 @@ impl GroupConfig {
             tls_name: "hashtally-peer".into(),
             bootstrap: false,
             heartbeat: Duration::from_millis(250),
-            election_min: Duration::from_millis(1500),
-            election_max: Duration::from_millis(3000),
+            election_min: Duration::from_millis(750),
+            election_max: Duration::from_millis(1500),
             connect_timeout: Duration::from_secs(1),
             timeout: Duration::from_secs(3),
             window: 16,
@@ -316,6 +331,7 @@ impl Config {
             checkpoint_every: Duration::from_secs(300),
             checkpoint_entries: 30_000,
             wal_segment_bytes: 64 << 20,
+            disk_full_pct: 95,
             write_cpus: Vec::new(),
             merge_threads: 2,
             scratch_limit: 256 << 20,
@@ -401,6 +417,7 @@ impl Config {
                 "--checkpoint-ms" => config.checkpoint_every = millis(&flag, &value()?)?,
                 "--checkpoint-entries" => config.checkpoint_entries = parse(&flag, &value()?)?,
                 "--wal-segment-bytes" => config.wal_segment_bytes = parse(&flag, &value()?)?,
+                "--disk-full-pct" => config.disk_full_pct = parse(&flag, &value()?)?,
                 "--write-cpus" => {
                     config.write_cpus =
                         priority::parse_cpus(&value()?).map_err(|e| format!("{flag}: {e}"))?;
@@ -480,6 +497,9 @@ impl Config {
         if self.max_connections == 0 || self.max_inflight_bytes == 0 {
             return Err("--max-connections and --max-inflight-bytes must be at least 1".into());
         }
+        if self.disk_full_pct > 100 {
+            return Err("--disk-full-pct is a percent: 0 for never, up to 100".into());
+        }
         Ok(())
     }
 
@@ -553,6 +573,7 @@ impl Config {
         );
         set(&mut self.checkpoint_entries, file.checkpoint_entries);
         set(&mut self.wal_segment_bytes, file.wal_segment_bytes);
+        set(&mut self.disk_full_pct, file.disk_full_pct);
         if let Some(cpus) = &file.write_cpus {
             self.write_cpus = priority::parse_cpus(cpus).map_err(|e| format!("write_cpus: {e}"))?;
         }
@@ -714,6 +735,7 @@ struct File {
     checkpoint_ms: Option<u64>,
     checkpoint_entries: Option<u64>,
     wal_segment_bytes: Option<u64>,
+    disk_full_pct: Option<u8>,
     write_cpus: Option<String>,
     merge_threads: Option<usize>,
     scratch_limit: Option<usize>,
@@ -1065,6 +1087,8 @@ serving
                         takes them (3,7 or 6-7), and the rest of the node keeps off: give
                         whole cores. Linux only. (none: writes share every CPU, at a lower
                         priority)
+  --disk-full-pct N     refuse writes (503) while the store's or the log's disk is N percent full or
+                        more, and take them again two points under; 0 never refuses (95)
   --merge-threads N     threads a merge may take, 0 for every core (2)
   --drain-ms N          keep answering for N ms after SIGTERM while not ready (0)
   --slow-search-ms N    log a search that takes N ms or more, arrival to answer, 0 for none (250)
@@ -1102,8 +1126,11 @@ group (replication over --store and --wal; the peer port is mutual TLS)
   --bootstrap           initialize the group with the --peer members if this node has no log
                         and no vote; harmless on a node that is initialized already
   --heartbeat-ms N      how often a leader says it leads (250)
-  --election-min-ms N   the shortest wait for a leader before standing for election (1500)
-  --election-max-ms N   the longest, the wait drawn between the two (3000)
+  --election-min-ms N   the shortest wait, drawn with the longest, that a node adds to a leader's
+                        lease before standing for election (750)
+  --election-max-ms N   the longest, and the lease of a leader a follower has heard from: a
+                        leader that stops is replaced after about this and a wait drawn
+                        between the two (1500)
   --peer-connect-ms N   how long dialing a peer, handshake included, may take (1000)
   --peer-timeout-ms N   how long a peer may be silent while a request waits for it (3000)
   --peer-window N       append requests in flight to one peer (16)
@@ -1554,8 +1581,8 @@ mod tests {
         assert_eq!(group.tls_name, "hashtally-peer");
         assert!(!group.bootstrap);
         assert_eq!(group.heartbeat, Duration::from_millis(250));
-        assert_eq!(group.election_min, Duration::from_millis(1500));
-        assert_eq!(group.election_max, Duration::from_millis(3000));
+        assert_eq!(group.election_min, Duration::from_millis(750));
+        assert_eq!(group.election_max, Duration::from_millis(1500));
         assert_eq!((group.window, group.window_bytes), (16, 16 << 20));
         assert_eq!((group.copy_rate, group.log_keep), (256 << 20, 1000));
         assert_eq!(group.log_keep_for, Duration::from_hours(1));
@@ -1616,10 +1643,10 @@ mod tests {
         // election with no range, empty windows, no timeouts.
         for tuning in [
             "--heartbeat-ms 0",
-            "--heartbeat-ms 1500",
+            "--heartbeat-ms 750",
             "--heartbeat-ms 2000",
             "--election-min-ms 3000",
-            "--election-max-ms 1000",
+            "--election-max-ms 700",
             "--peer-window 0",
             "--peer-window-bytes 0",
             "--peer-connect-ms 0",
@@ -1705,5 +1732,34 @@ mod tests {
         let bad =
             TempFile::new("store = \"/s\"\nwal = \"/w\"\npeers = [\"nonsense\"]\nnode_id = 1\n");
         assert!(args(&bad.arg()).is_err());
+    }
+
+    #[test]
+    fn the_line_a_disk_is_refused_writes_at_is_95_percent_unless_told_otherwise() {
+        assert_eq!(args("--dir /c").unwrap().unwrap().disk_full_pct, 95);
+        let tuned = args("--store /s --wal /w --disk-full-pct 90")
+            .unwrap()
+            .unwrap();
+        assert_eq!(tuned.disk_full_pct, 90);
+        // 0 is no line, 100 a disk that is full to the last block.
+        assert_eq!(
+            args("--dir /c --disk-full-pct 0")
+                .unwrap()
+                .unwrap()
+                .disk_full_pct,
+            0
+        );
+        assert!(args("--dir /c --disk-full-pct 101").is_err());
+        assert!(args("--dir /c --disk-full-pct -1").is_err());
+        assert!(args("--dir /c --disk-full-pct many").is_err());
+        let file = TempFile::new("store = \"/s\"\nwal = \"/w\"\ndisk_full_pct = 85\n");
+        assert_eq!(args(&file.arg()).unwrap().unwrap().disk_full_pct, 85);
+        // A flag replaces the file's.
+        let over = args(&format!("{} --disk-full-pct 70", file.arg()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(over.disk_full_pct, 70);
+        let too_much = TempFile::new("dir = \"/c\"\ndisk_full_pct = 120\n");
+        assert!(args(&too_much.arg()).is_err());
     }
 }

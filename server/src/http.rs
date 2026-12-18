@@ -114,6 +114,20 @@ const ROUTES: &[Route] = &[
         role: Some(Role::Admin),
         mount: |_| post(admin_api::promote),
     },
+    #[cfg(unix)]
+    Route {
+        method: "POST",
+        path: "/v1/admin/transfer-leader",
+        role: Some(Role::Admin),
+        mount: |_| post(admin_api::transfer_leader),
+    },
+    #[cfg(unix)]
+    Route {
+        method: "POST",
+        path: "/v1/admin/checkpoint",
+        role: Some(Role::Admin),
+        mount: |_| post(admin_api::checkpoint),
+    },
     Route {
         method: "GET",
         path: "/healthz",
@@ -1060,6 +1074,8 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
     if let Some(group) = &app.group {
         group.render_metrics(&mut text);
     }
+    #[cfg(unix)]
+    app.metrics.disk.render(&mut text);
     app.auth.render_metrics(&mut text);
     #[cfg(unix)]
     if let Some(archived) = &app.archived {

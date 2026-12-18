@@ -72,6 +72,8 @@ mod collector;
 mod config;
 mod digests;
 #[cfg(unix)]
+mod disk;
+#[cfg(unix)]
 #[doc(hidden)]
 pub mod fuzzing;
 mod http;
@@ -195,6 +197,11 @@ impl Node {
                 .archive
                 .as_ref()
                 .map(|_| Arc::new(archiver::Archived::new()));
+            metrics.disk.watch(
+                config.disk_full_pct,
+                vec![("store", path.clone()), ("wal", wal.clone())],
+                config.log.clone(),
+            );
             if let Some(group) = &config.group {
                 let started = raft::Group::start(
                     &config,

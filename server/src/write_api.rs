@@ -276,6 +276,9 @@ async fn submit(app: &Arc<App>, batch: Batch, shape: Shape, arrived: Instant) ->
         if !app.ready.load(Relaxed) {
             return unavailable("not ready");
         }
+        if app.metrics.disk.refusing() {
+            return disk_full(&app.metrics.disk.refuse());
+        }
         let answer = match writes.submit(batch, Instant::now() + LOG_DEADLINE) {
             Ok(answer) => answer,
             Err(Refused::Full) => return unavailable("the write queue is full"),
@@ -304,6 +307,20 @@ async fn submit(app: &Arc<App>, batch: Batch, shape: Shape, arrived: Instant) ->
             ),
         }
     }
+}
+
+/// The answer to a write refused because the disk is at the line
+/// (`--disk-full-pct`): a 503, the status of every refusal that is the node's
+/// state and not the request's, with a `Retry-After` for space is freed by a
+/// person or a purge, not at once.
+#[cfg(unix)]
+fn disk_full(why: &str) -> Response {
+    let mut response = error(StatusCode::SERVICE_UNAVAILABLE, why.to_owned());
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static(crate::disk::RETRY_AFTER),
+    );
+    response
 }
 
 /// The answer to a write that was made: one operation's, or each of a
@@ -402,6 +419,7 @@ async fn submit_to_group(
             },
             message,
         ),
+        Ok(Err(Refusal::DiskFull(why))) => disk_full(&why),
         Ok(Err(Refusal::Failed(why))) => {
             app.config.log.error(
                 "write_failed",

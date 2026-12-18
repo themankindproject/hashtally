@@ -542,7 +542,9 @@ fn coverage(s: &Settings, report: &Value, done: &schedule::Done) -> Vec<String> 
     );
     want("faults", n(&stats["faults"]["isolate"]), 1, &mut missing);
     if s.script == Script::Smoke {
-        for kind in ["isolate", "kill", "bridge", "pause", "oneway", "quiet"] {
+        for kind in [
+            "isolate", "kill", "bridge", "pause", "oneway", "quiet", "transfer",
+        ] {
             want(
                 &format!("{kind} faults"),
                 n(&stats["faults"][kind]),

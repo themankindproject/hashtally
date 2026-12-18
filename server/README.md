@@ -2449,7 +2449,7 @@ no extra thread or counter, the same flags, answers and write path). Only Unix.
 | `--peer-name` | `hashtally-peer` | the DNS name every node's certificate carries and a dialing node checks it for: one name for the group, so that an address can change without a new certificate |
 | `--bootstrap` | off | with no log and no vote yet, initialize the group with the members above (so it needs `--peer`); harmless on every node (only one initialization takes) |
 | `--heartbeat-ms` | 250 | how often a leader tells the others it leads |
-| `--election-min-ms`, `--election-max-ms` | 1500, 3000 | the wait for a leader before a node stands for election, drawn between the two |
+| `--election-min-ms`, `--election-max-ms` | 750, 1500 | the window in which a leader is taken to have gone: the others take over in `max` (the leader's lease) plus a draw between the two, 2.25 to 3 s by default (see *Failover*) |
 | `--peer-connect-ms` | 1000 | dialing a peer, handshake included |
 | `--peer-timeout-ms` | 3000 | a peer silent this long while a request waits is given up on |
 | `--peer-window`, `--peer-window-bytes` | 16, 16 MiB | append requests in flight to a peer, and their bytes (one request over) |
@@ -2896,7 +2896,9 @@ checkpoint, as any node that fell behind is.
 | `GET /v1/admin/members` | the membership as this node knows it: `node`, `leader`, `log_index`, `settled`, and for each member `id`, `addr`, `role` (`voter`, `learner`) and, on the leader, `matched` and `lag` | 200; 409 `no_group`; 503 |
 | `PUT /v1/admin/members/{id}` `{"addr": "host:port"}` | add the node as a learner at that address, or, if it is a member, set its address (the way to tell a member that moved) | 200; 400; 409; 413; 421; 503; 504 |
 | `POST /v1/admin/members/{id}/promote?max_lag=N` | a learner becomes a voter if the leader's log says it is within `N` entries (1,000 without it); a learner the leader has heard nothing from is not within any | 200; 400; 404; 409; 421; 503; 504 |
-| `DELETE /v1/admin/members/{id}` | take the node out, voter or learner | 200; 400; 409; 421; 503; 504 |
+| `DELETE /v1/admin/members/{id}` | take the node out, voter or learner; the leader hands leadership off first (421 `leadership_handed_off`), and a voter is kept if the others would have no reachable majority | 200; 400; 409; 421; 503; 504 |
+| `POST /v1/admin/transfer-leader?to=ID` | hand leadership to a voter (the nearest one that answers without `to`); answered when it leads | 200; 400; 404; 409; 421; 503; 504 |
+| `POST /v1/admin/checkpoint` | make this node's checkpoint if none covers what it has applied | 200; 409; 503; 504 |
 
 A change answers when it is **committed**, with `changed` and the membership as the node then
 has it. Each is **idempotent**: what it asks for may be so already (a node at the address, a
@@ -2913,13 +2915,17 @@ the `{"error"}` of every path and a `reason` that a program can tell apart:
 | 409 | `joint` | the membership is a joint one, which these routes never make: a change made by other means was cut short |
 | 409 | `not_caught_up` | the learner is more than `max_lag` entries behind (`lag`, and `max_lag`; no `lag` when the leader has heard nothing of it) |
 | 409 | `last_voter` | removing it would leave no voter |
+| 409 | `quorum_unreachable` | the voters that would remain do not answer by a majority (`reachable`, `needed`) |
+| 409 | `not_a_voter`, `unreachable`, `no_successor` | a hand-off: the node is a learner; it has not answered the leader within an election timeout; no other voter can take over |
 | 409 | `address_taken` | another member is at that address |
 | 413 | | the body is over 4,096 bytes |
 | 421 | `not_leader` | this node is not the leader: `leader` names the one it knows. The node does not forward the change; the leader's client address is not something the membership holds, and any node says who leads |
+| 421 | `leadership_handed_off` | the leader was asked to remove itself and has handed leadership to `leader`: send the `DELETE` there |
 | 503 | `no_leader`, `leader_not_ready`, `leader_changed`, `stopping` | no leader is known; the leader was elected a moment ago and has committed nothing of its own; leadership moved as the change was made and whether it landed is not known (look, and send it again); the node is stopping. `Retry-After: 1`. Also 503 for a node that is not ready |
 | 504 | `not_committed` | the change is in the log and a quorum has not answered it within 30 s: it takes effect when one does, and until then no other is made |
+| 504 | `not_transferred`, `checkpoint_pending` | the voter did not lead within two election timeouts of this node; the checkpoint is not finished in ten minutes. Both go on or can be sent again |
 
-**Admin role.** These are admin routes, as `/v1/admin/digests` is: these four routes, `GET`
+**Admin role.** These are admin routes, as `/v1/admin/digests` is: these routes, `GET`
 included, take a token of the `admin` role (401 and 403 as for any route; `/status` stays open).
 The `membership_changed` event names the change, the node, the log position and the role
 (`admin`), never an address or anything a request carried.
@@ -2938,13 +2944,13 @@ and commits it, and asked again then it is a `changed: false`.
 
 **Removing.** Each change moves one voter, so openraft writes the new membership as a single
 entry and no joint configuration is made (and every old quorum meets every new one). The
-leader may be removed: it leads until the change is committed, and the others elect another.
-A voter is removed **without asking whether the voters that remain are up**: promote its
-replacement first and remove it when the replacement votes (a group of three that replaces
-a node goes through four voters, which tolerate one failure as three do, and loses none
-while it is done); a transfer of leadership before removing the leader, and a check of the
-remaining quorum, are left to the operations change. A node is seeded under the id of one that
-was removed only from a checkpoint taken after the removal.
+leader may be removed: it hands leadership to the most caught-up voter that answers first (421
+`leadership_handed_off`, and the request is sent to the new leader), and a voter is removed only
+if a reachable majority of the voters that remain would be left (409 `quorum_unreachable`; see
+*Failover, leadership transfer and a failing disk*). Promote a replacement first and remove the
+node when the replacement votes (a group of three that replaces a node goes through four voters,
+which tolerate one failure as three do, and loses none while it is done). A node is seeded under
+the id of one that was removed only from a checkpoint taken after the removal.
 
 **What a node says.** `/status` adds, in `group`, `membership` (the log position of the
 entry that holds the membership in effect), `changing`, and on the leader `replication`
@@ -3047,6 +3053,131 @@ check of the leader's address (`is_at`, in `raft::net::tests`, `what_the_address
 15 ns (7 rounds of 20 million calls: 15.1 to 18.7 ns; 13.4 ns for reading the leader's id off the same
 watch), against the 30 to 70 us of the forwarded hop: 0.03 %.
 
+
+### Failover, leadership transfer and a failing disk
+
+**How long a takeover takes.** A follower that has heard from a leader refuses to vote for
+another candidate until the leader's lease has run out, and the lease is `--election-max-ms`
+(openraft sets it so); it then waits a time drawn between `--election-min-ms` and
+`--election-max-ms` before it stands for election, and an election that two nodes start
+together is decided at once by the higher node id. So the others take over from a leader that
+has gone in `election_max` plus a draw from `[min, max)`: **2.25 to 3 s** with the defaults
+(heartbeat 250 ms, election 750 to 1,500 ms), where the earlier 1.5 to 3 s election took 4.5 to
+6 s, and 10 s now and then. The pair is the window in which a leader is taken to have gone, and
+smaller is faster and falser: a leader that stalls for longer than `election_max` (a disk that
+syncs in seconds, a node that is paused) is replaced, which costs the group a takeover and the
+clients a retry but no write. `--election-min-ms 500 --election-max-ms 1000` takes over in about
+1.9 s and is the setting for a group on a network and disks that do not stall. The node
+refuses to start with a heartbeat that is not under the minimum or a minimum that is not under the
+maximum; keep the minimum at three heartbeats or more, as a shorter one stands for election
+against a leader that is a few late heartbeats away.
+
+The group test `failover_takeover` (`cargo test --test group -- --ignored --nocapture
+failover_takeover`; `TAKEOVER_MODE=kill|pause`, `TAKEOVER_ROUNDS`, `TAKEOVER_HEARTBEAT`,
+`TAKEOVER_MIN`, `TAKEOVER_MAX`) kills (SIGKILL) or pauses (SIGSTOP) the leader of three
+processes on one machine while a client writes through a follower, and measures the time to a new
+leader and to the first write the group answers 200 (a 503 is sent again at once). A debug build,
+a laptop doing other work, a 250 ms heartbeat:
+
+| Election | Leader | Rounds | A node leads: min, median, p90, max | A write lands: median, max |
+|---|---|---|---|---|
+| 1,500 to 3,000 ms | killed | 8 | 4.98 s, 5.91 s, 10.3 s, 10.7 s | 6.2 s |
+| **750 to 1,500 ms** | killed | 14 | 2.23 s, 2.53 s, 2.68 s, 2.85 s | 2.54 s, 2.84 s |
+| 750 to 1,500 ms | paused | 14 | 2.32 s, 2.72 s, 2.85 s, 2.91 s | 2.76 s, 2.99 s |
+| 500 to 1,000 ms | killed | 14 | 1.56 s, 1.91 s, 2.00 s, 2.10 s | 2.02 s |
+
+A first run of the paused leader, before a write that waits for a leader that has hung was let go
+when the node learns another leads, had every write wait out the peer timeout (a dial that takes
+the connect timeout, 1 s, and a connection that has stopped answering, 3 s): the median write
+landed at 3.5 s and one round at 6.8 s. It is now released at once (`Writes::write` looks again at
+the route when the leader it forwarded to is not the leader any more, twice at most), and lands
+within 50 to 100 ms of the election. The outliers (5 to 14 s) of some runs came from a machine that was
+busy with other work: a survivor's raft core was seen answering a vote 0.5 to 2 s late, behind an
+fsync that took 38 ms at the median. The settings that were measured are the ones a group's own
+network fault test runs with (250 ms, 750 to 1,500 ms).
+
+**Handing leadership over.** `POST /v1/admin/transfer-leader?to=ID` (an admin route, sent to the
+leader, 421 from any other node naming it) moves leadership to the voter `ID`, or, without `to`,
+to the voter that answers the leader and is nearest its log. The old leader refuses writes at
+once (the nodes that take them send them to whoever leads next), the voter stands for election
+without waiting for a lease, and the route answers when it leads **and** has committed an entry of
+its own term, `changed: true`. It follows the conventions of the membership routes: **idempotent**
+(the voter leads already: 200 `changed: false`, from any node, so a request that timed out is
+sent again as it was), one change at a time (409 `change_in_progress` while a membership change or
+another hand-off is under way), and `409` `not_a_voter`, `unreachable` (no heartbeat answer
+within an election timeout), `not_caught_up` (more than 1,000 entries behind) or `no_successor`
+when it cannot be done, with nothing changed (a refusal that rests on a heartbeat is given after the
+node has waited `--election-min-ms` for one: a leader elected a moment ago has heard none yet);
+`404 not_a_member`; and `504 not_transferred` when the
+voter did not lead within two election timeouts of the node's own (send it again: openraft's
+request is idempotent, and the node asks it again every 20 ms for the first `--election-min-ms`,
+because a request that arrives while the voter's log is a step behind the leader's is ignored).
+`hashtally_raft_leader_transfers_total` counts the hand-offs this node made, and the
+`leadership_transferred` event names the voter and how long it took. Measured with three
+processes, three clients writing through the three nodes as fast as they can (a refused write is
+sent again after 2 ms) and the leader handing leadership over and back 12 times, debug build, the
+laptop at rest: the route answers after a median 39 ms (min 26, p90 51, max 349), and **no write is
+answered for a median 25 ms (p90 29, max 316) from the moment of the request**, as the longest
+quiet between answers across all three clients, 30 ms (p90 54, max 333) for the worst-off client.
+`transfer_leader_write_gap` is the test (`TRANSFER_ROUNDS`). The in-process test counts every
+acknowledged write of a load that runs through it and asserts that all are held after it.
+
+**Removing the leader.** `DELETE /v1/admin/members/{id}` of the leader hands leadership to the
+most caught-up voter that answers, as above, and answers **421 `leadership_handed_off`** naming
+the new leader (`leader`), nothing yet removed: send the `DELETE` there. A voter is removed only if
+the voters that remain have a **reachable majority** (the leader itself, and each of the others
+that answered a heartbeat within an election timeout, count; learners are not asked): otherwise
+409 `quorum_unreachable`, with `reachable` and `needed`, and the membership as it was. With no voter
+to hand leadership to (409 `no_successor`) the leader is not removed either.
+
+**Admin calls sent to a follower** keep the 421 that names the leader; they are not forwarded.
+The membership holds the peer addresses, not the client addresses, so a follower could name the
+leader's peer port and not where a client reaches it; and a forwarded change would need a message
+of its own over the peer port and a timeout of its own (a change waits up to 30 s, a peer request
+3 s), and an admin tool that is told who leads and resends costs one round trip. Every admin route
+is idempotent, so the resend is safe. A client library or script follows `leader` in the 421.
+
+**A disk that fails to sync.** A write that the log's `fdatasync` fails is never answered. The
+log stops the group's node: openraft's core ends with the failure, and the node says it once as
+the `node_failed` error event (with the cause) and in `failure` in `/status` and
+`hashtally_raft_failed 1`; **`/readyz` is 503** (searches and writes answer 503 as for
+a node that is not ready; `/healthz` stays 200, because the process is up), the other nodes stop
+hearing it and elect a leader after the takeover window above if it led, and **restarting the node**
+(it replays what is durable and rejoins) is what clears it. The node steps down by dying, not by a
+vote: a leader that cannot write its log is not one a quorum is kept waiting for. The in-process
+test (`a_leader_whose_sync_fails_is_never_acknowledged_...`) fails the sync of a leader under load
+and checks that no write is answered 200 that the others do not hold, and that they elect.
+
+**A disk that fills.** `--disk-full-pct` (config file `disk_full_pct`; default **95**; 0 turns it
+off; at most 100) is a line on the percent of each of the node's two filesystems (`--store`, `--wal`)
+that is used (as `df` says: used over used plus what a user can still write). A node that leads (or
+a single node) that has a filesystem at the line **refuses writes with 503 `Retry-After: 30`** and
+says why (`the disk is 96 percent full, at the line of 95 (--disk-full-pct): writes are refused until
+space is freed`), through every node of a group (a follower's forward is refused by the leader's
+answer, kind 6 on the forward connection, which a node of the earlier build cannot decode: upgrade a
+group's nodes one at a time and expect a 503 from an old follower until they have all been). The
+nodes **go on** serving searches, replicating, taking checkpoints and purging the log, which is how
+space is freed; a follower at the line keeps appending what the leader sends and fails its log,
+through the path above, if the disk is really full. The line is sampled once a second; it is lifted
+when every filesystem is 2 points under it (so a node that sits at the line does not flap), and
+the `disk_full` (warn) and `disk_free` (info) events name the path and the percent.
+`hashtally_disk_total_bytes`, `..._free_bytes` and `..._used_ratio` (each with the `path` label:
+`store`, `wal`) are the gauges the 80% alert is made from; `hashtally_disk_full` is 1 while the node
+refuses writes and `hashtally_disk_writes_refused_total` counts them. The cost of the check on a write
+is one relaxed load of a flag (measured below).
+
+**`POST /v1/admin/checkpoint`** makes this node's checkpoint now, if none covers what it has
+applied, and answers when it is made: `changed`, `node`, `snapshot` and `applied` (log positions).
+It is the node's own, so any node of a group takes it (a follower too, and nothing is forwarded);
+asked again with nothing applied in between it is `changed: false`; 409 `no_group` on a single node
+(a node that leads its own log checkpoints on its schedule, `--checkpoint-ms` and
+`--checkpoint-entries`; an on-demand checkpoint of one needs a message to the apply loop and is
+not made); 504 `checkpoint_pending` if it is not finished in ten minutes (it goes on). **There is no
+`POST /v1/admin/compact`**: the spec names the route and not what it does, and the only compaction
+the catalog has is a full merge on the apply thread, which holds every write for as long as it
+takes, at the size of the design a long time, and needs the room of a second copy. A route that
+does that needs a background compaction in the catalog library, or a decision to hold the writes;
+neither is made here.
 
 ### Write-path metrics
 

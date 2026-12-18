@@ -37,6 +37,12 @@ use serde_json::Value;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_hashtally-server");
 
+/// The binary the nodes run: `GROUP_SERVER` if set (a measurement of another
+/// build), the one cargo built if not.
+fn binary() -> String {
+    std::env::var("GROUP_SERVER").unwrap_or_else(|_| BINARY.to_owned())
+}
+
 /// How long to wait for the group to do anything: elect, catch up, copy.
 const PATIENCE: Duration = Duration::from_secs(90);
 
@@ -71,13 +77,13 @@ struct Proc {
 
 impl Proc {
     fn spawn(args: &[String]) -> Result<Self, String> {
-        let mut child = Command::new(BINARY)
+        let mut child = Command::new(binary())
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("starting {BINARY}: {e}"))?;
+            .map_err(|e| format!("starting {}: {e}", binary()))?;
         let lines = Arc::new(Mutex::new(Vec::new()));
         let (send, listening) = std::sync::mpsc::channel();
         let mut readers = Vec::new();
@@ -540,7 +546,22 @@ impl Rng {
 /// caller to: a leader that was just elected takes no write until a quorum has
 /// answered it.
 fn put_status(group: &Group, id: u64, n: u32, version: u64, rows: &[(u32, u32)]) -> (String, u64) {
+    let (status, lsn, _) = put_status_tried(group, id, n, version, rows);
+    (status, lsn)
+}
+
+/// [`put_status`], and whether the write was sent again: the first try of one
+/// that was refused may have landed (`leadership moved as the write was made`),
+/// and what the second says of it is then `ignored`, not what the write was.
+fn put_status_tried(
+    group: &Group,
+    id: u64,
+    n: u32,
+    version: u64,
+    rows: &[(u32, u32)],
+) -> (String, u64, bool) {
     let started = Instant::now();
+    let mut tries = 0;
     let answer = loop {
         let answer = group
             .client(id)
@@ -558,6 +579,7 @@ fn put_status(group: &Group, id: u64, n: u32, version: u64, rows: &[(u32, u32)])
             answer.header("retry-after").is_some(),
             "a 503 says when to try again"
         );
+        tries += 1;
         thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(
@@ -570,6 +592,7 @@ fn put_status(group: &Group, id: u64, n: u32, version: u64, rows: &[(u32, u32)])
     (
         body["status"].as_str().expect("a status").to_owned(),
         body["lsn"].as_u64().expect("a log position"),
+        tries > 0,
     )
 }
 
@@ -635,14 +658,21 @@ fn every_node_takes_writes(group: &Group, leader: u64, follower: u64) -> u64 {
         .enumerate()
     {
         let n = 900 + n as u32;
-        let (status, lsn) = put_status(group, id, n, 1, &rows);
-        assert_eq!(status, "added", "through node {id}");
+        let (status, lsn, retried) = put_status_tried(group, id, n, 1, &rows);
+        // A write that was sent again after a refusal may have landed the first time.
+        assert!(
+            status == "added" || (retried && status == "ignored"),
+            "through node {id}: {status}"
+        );
         assert!(lsn > last, "positions grow: {lsn} after {last}");
         let (status, again) = put_status(group, id, n, 1, &rows);
         assert_eq!(status, "ignored", "the same write through node {id}");
         assert!(again > lsn, "an ignored write has a position too");
-        let (status, newer) = put_status(group, id, n, 2, &[(9, 9)]);
-        assert_eq!(status, "replaced", "a newer version through node {id}");
+        let (status, newer, retried) = put_status_tried(group, id, n, 2, &[(9, 9)]);
+        assert!(
+            status == "replaced" || (retried && status == "ignored"),
+            "a newer version through node {id}: {status}"
+        );
         assert!(newer > again);
         last = newer;
     }
@@ -2602,7 +2632,6 @@ fn learner_join_cost() {
     let _ = SeqCst;
 }
 
-
 // What a failover costs: the measurements of the failover settings.
 
 /// How long the group takes to replace a leader that is gone, as the clients
@@ -2631,13 +2660,15 @@ fn failover_takeover() {
     // A round that takes longer than this has its trace printed.
     let slow_ms: u64 = env("TAKEOVER_TRACE_MS", "4000").parse().expect("a number");
     let pause = env("TAKEOVER_MODE", "kill") == "pause";
+    // `TAKEOVER_WRITER=off` leaves the clients out: only the survivors are asked.
+    let with_writer = env("TAKEOVER_WRITER", "on") != "off";
     let timers = [
         "--heartbeat-ms".to_owned(),
         env("TAKEOVER_HEARTBEAT", "250"),
         "--election-min-ms".to_owned(),
-        env("TAKEOVER_MIN", "1500"),
+        env("TAKEOVER_MIN", "750"),
         "--election-max-ms".to_owned(),
-        env("TAKEOVER_MAX", "3000"),
+        env("TAKEOVER_MAX", "1500"),
     ];
     let flags: Vec<&str> = timers.iter().map(String::as_str).collect();
     let mut group = Group::new("takeover", &[1, 2, 3], &flags);
@@ -2657,12 +2688,13 @@ fn failover_takeover() {
             group.stop(leader);
         }
         // The clients' own clock: writes through `via`, tried again at once.
-        let writer = {
+        let writer = with_writer.then(|| {
             let mut client = group.client(via);
             let mut n = 0u64;
             thread::spawn(move || {
                 let body = row_bytes(&[(1, 1), (2, 2), (3, 3)]);
                 let mut failed = 0u32;
+                let mut last_said = String::new();
                 loop {
                     n += 1;
                     let version = 1_000_000 * u64::from(round + 1) + n;
@@ -2674,22 +2706,34 @@ fn failover_takeover() {
                     );
                     match sent {
                         Ok(answer) if answer.status == 200 => return (stopped.elapsed(), failed),
-                        Ok(_) => failed += 1,
+                        Ok(answer) => {
+                            failed += 1;
+                            let said = String::from_utf8_lossy(&answer.body).into_owned();
+                            if said != last_said {
+                                eprintln!(
+                                    "  {:.0} ms: a write through node {via} is refused with {}: {said}",
+                                    stopped.elapsed().as_secs_f64() * 1000.0,
+                                    answer.status
+                                );
+                                last_said = said;
+                            }
+                        }
                         Err(e) => panic!("a write through node {via}: {e}"),
                     }
-                    if stopped.elapsed() > PATIENCE {
-                        panic!("no write succeeded in {PATIENCE:?}");
-                    }
+                    assert!(
+                        stopped.elapsed() <= PATIENCE,
+                        "no write succeeded in {PATIENCE:?}"
+                    );
                     thread::sleep(Duration::from_millis(5));
                 }
             })
-        };
+        });
         // What the survivors say of themselves, each time it changes.
         let mut trace: Vec<String> = Vec::new();
         let mut seen: BTreeMap<u64, (String, u64, u64)> = BTreeMap::new();
         let mut new = None;
         let mut elected = Duration::ZERO;
-        while !writer.is_finished() || new.is_none() {
+        while writer.as_ref().is_some_and(|w| !w.is_finished()) || new.is_none() {
             for &id in &others {
                 let asked = Instant::now();
                 let status = group.status(id);
@@ -2725,7 +2769,7 @@ fn failover_takeover() {
             thread::sleep(Duration::from_millis(5));
         }
         let new = new.expect("a leader");
-        let (written, refused) = writer.join().expect("the writer");
+        let (written, refused) = writer.map_or((elected, 0), |w| w.join().expect("the writer"));
         if written.as_millis() > u128::from(slow_ms) {
             eprintln!("{}", trace.join("\n"));
         }
@@ -2741,7 +2785,9 @@ fn failover_takeover() {
         } else {
             group.start(leader, false);
         }
-        last = group.status(new)["group"]["last_log"].as_u64().unwrap_or(last);
+        last = group.status(new)["group"]["last_log"]
+            .as_u64()
+            .unwrap_or(last);
         group.applied(last);
         // The node is a follower of the new leader before the next round.
         group.wait("every node to follow the new leader", |g| {
@@ -2761,4 +2807,672 @@ fn failover_takeover() {
     };
     line("a survivor leads", leader_ms);
     line("a write lands", write_ms);
+}
+
+/// The flags of the groups of the tests of leadership and checkpoints: short
+/// timers, and no checkpoint but the one a test asks for.
+const MANUAL: [&str; 10] = [
+    "--heartbeat-ms",
+    "50",
+    "--election-min-ms",
+    "1000",
+    "--election-max-ms",
+    "2000",
+    "--checkpoint-entries",
+    "0",
+    "--checkpoint-ms",
+    "0",
+];
+
+/// `POST /v1/admin/transfer-leader`, with `to` when given, through node `id`.
+fn transfer(group: &Group, id: u64, to: Option<u64>) -> (u16, Value) {
+    let path = match to {
+        Some(to) => format!("/v1/admin/transfer-leader?to={to}"),
+        None => "/v1/admin/transfer-leader".to_owned(),
+    };
+    let (status, body, _) = group.admin(id, "POST", &path, &[]);
+    (status, body)
+}
+
+/// Hand leadership to `to` and wait until it leads, sending the request again as
+/// the route says to (it is idempotent): to the node that leads, or the one a
+/// 421 names. A machine that is busy may need more than one try.
+fn lead_to(group: &Group, to: u64) {
+    let started = Instant::now();
+    let mut via = group.leader().unwrap_or(to);
+    loop {
+        let (status, body) = transfer(group, via, Some(to));
+        match status {
+            200 => return,
+            421 => via = body["leader"].as_u64().unwrap_or(via),
+            _ => via = group.leader().unwrap_or(via),
+        }
+        assert!(
+            started.elapsed() < PATIENCE,
+            "leadership did not move to node {to} in {PATIENCE:?}: {status} {body}"
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn the_transfer_route_hands_leadership_over_by_the_conventions_of_the_membership_routes() {
+    let mut group = Group::new("transfer-route", &[1, 2, 3], &MANUAL);
+    let first = start_group(&mut group);
+    let mut rng = Rng(7);
+    let (clip, last) = fill(&group, first, &mut rng, 0, 20);
+    group.applied(last);
+    let (to, other) = {
+        let mut others = [1, 2, 3].into_iter().filter(|&id| id != first);
+        (
+            others.next().expect("a node"),
+            others.next().expect("a node"),
+        )
+    };
+
+    // A node that does not lead names the leader, and does not forward.
+    let (status, body) = transfer(&group, other, Some(to));
+    assert_eq!(status, 421, "{body}");
+    assert_eq!(body["reason"], "not_leader");
+    assert_eq!(body["leader"], first);
+    // What cannot be asked.
+    let (status, body) = transfer(&group, first, Some(9));
+    assert_eq!(
+        (status, &body["reason"]),
+        (404, &Value::from("not_a_member")),
+        "{body}"
+    );
+    for bad in ["to=x", "to=-1", "to=1.5", "nope=1"] {
+        let (status, _, _) = group.admin(
+            first,
+            "POST",
+            &format!("/v1/admin/transfer-leader?{bad}"),
+            &[],
+        );
+        assert_eq!(status, 400, "{bad}");
+    }
+    let (status, _, _) = group.admin(first, "GET", "/v1/admin/transfer-leader", &[]);
+    assert_eq!(status, 405);
+
+    // The hand-off: answered when the voter leads.
+    let (status, body) = transfer(&group, first, Some(to));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        (body["changed"].clone(), body["to"].clone()),
+        (true.into(), to.into())
+    );
+    assert_eq!(body["leader"], to, "the node that answers has seen it");
+    assert_eq!(group.status(to)["group"]["state"], "leader");
+    // Asked again of the old leader, the new one and the third: an answer,
+    // not an error, and nothing changes.
+    for id in [first, to, other] {
+        let (status, body) = transfer(&group, id, Some(to));
+        assert_eq!(status, 200, "node {id}: {body}");
+        assert_eq!(body["changed"], false, "node {id}");
+    }
+    // The old leader names the new one for a hand-off to anyone else.
+    let (status, body) = transfer(&group, first, Some(other));
+    assert_eq!(status, 421, "{body}");
+    assert_eq!(body["leader"], to);
+    // The group takes writes through every node, and holds what was written.
+    group.wait("every node to follow the new leader", |g| {
+        (g.leader() == Some(to)).then_some(())
+    });
+    let last = every_node_takes_writes(&group, to, first);
+    group.applied(last);
+    group.assert_equal(&[clip]);
+    // Without a name, the voter that answers and is nearest the log: not the
+    // leader itself.
+    let (status, body) = transfer(&group, to, None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["changed"], true);
+    assert_ne!(body["to"], to);
+    // It was counted where it was made.
+    assert_eq!(
+        group.counter(to, "hashtally_raft_leader_transfers_total"),
+        1
+    );
+    assert_eq!(
+        group.counter(first, "hashtally_raft_leader_transfers_total"),
+        1
+    );
+}
+
+#[test]
+fn the_leader_is_removed_by_the_one_it_hands_leadership_to_and_a_voter_is_not_removed_without_a_quorum_left()
+ {
+    let mut group = Group::new("remove-leader", &[1, 2, 3], &MANUAL);
+    let first = start_group(&mut group);
+    let mut rng = Rng(9);
+    let (_, last) = fill(&group, first, &mut rng, 0, 12);
+    group.applied(last);
+    group.wait("the leader to settle", |g| {
+        let (status, body, _) = g.admin(first, "GET", "/v1/admin/members", &[]);
+        (status == 200 && body["settled"] == true).then_some(())
+    });
+
+    // The leader leaves: it hands leadership off first and names the new
+    // leader, which the removal is sent to.
+    let (status, body) = group.remove_member(first, first);
+    assert_eq!(status, 421, "{body}");
+    assert_eq!(body["reason"], "leadership_handed_off");
+    let next = body["leader"].as_u64().expect("the new leader");
+    assert_ne!(next, first);
+    assert_eq!(group.status(next)["group"]["state"], "leader");
+    assert_eq!(
+        group.status(first)["group"]["voters"],
+        serde_json::json!([1, 2, 3])
+    );
+    group.wait("the new leader to settle", |g| {
+        let (status, body, _) = g.admin(next, "GET", "/v1/admin/members", &[]);
+        (status == 200 && body["settled"] == true).then_some(())
+    });
+    let (status, body) = group.remove_member(next, first);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["members"].as_array().map(Vec::len), Some(2));
+    let (status, body) = group.remove_member(next, first);
+    assert_eq!((status, &body["changed"]), (200, &Value::from(false)));
+    group.shut_down(first);
+    group.applied(last);
+
+    // One of the two that remain is down: the other cannot be asked to leave
+    // (the leader and a node that does not answer are no quorum), and the one
+    // that is down may.
+    let down = [1, 2, 3]
+        .into_iter()
+        .find(|&id| id != first && id != next)
+        .expect("a node");
+    group.stop(down);
+    group.wait("the leader to find the node silent", |g| {
+        let (status, body, _) = g.admin(next, "GET", "/v1/admin/members", &[]);
+        let member = body["members"]
+            .as_array()?
+            .iter()
+            .find(|m| m["id"] == down)?;
+        (status == 200 && member["lag"].as_u64().is_some()).then_some(())
+    });
+    // Two voters, one down: removing the leader would leave a voter that does
+    // not answer, and none that could take over.
+    std::thread::sleep(Duration::from_millis(1_500));
+    let (status, body) = group.remove_member(next, next);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["reason"], "quorum_unreachable", "{body}");
+    assert_eq!(
+        (body["reachable"].clone(), body["needed"].clone()),
+        (0.into(), 1.into())
+    );
+    assert_eq!(
+        group.status(next)["group"]["voters"]
+            .as_array()
+            .map(Vec::len),
+        Some(2),
+        "nothing changed"
+    );
+}
+
+#[test]
+fn a_checkpoint_asked_for_is_made_by_the_node_it_is_asked_of() {
+    let mut group = Group::new("checkpoint-route", &[1, 2, 3], &MANUAL);
+    let leader = start_group(&mut group);
+    let follower = [1, 2, 3]
+        .into_iter()
+        .find(|&id| id != leader)
+        .expect("a node");
+    let mut rng = Rng(13);
+    let (_, last) = fill(&group, leader, &mut rng, 0, 25);
+    group.applied(last);
+    for id in [follower, leader] {
+        assert_eq!(
+            group.status(id)["group"]["snapshot"],
+            Value::Null,
+            "node {id} has none yet"
+        );
+        let (status, body, _) = group.admin(id, "POST", "/v1/admin/checkpoint", &[]);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            (body["changed"].clone(), body["node"].clone()),
+            (true.into(), id.into()),
+            "{body}"
+        );
+        assert!(
+            body["snapshot"].as_u64() >= body["applied"].as_u64(),
+            "{body}"
+        );
+        assert_eq!(group.status(id)["group"]["snapshot"], body["snapshot"]);
+        // Asked again, with nothing applied since, it is made already.
+        let (status, again, _) = group.admin(id, "POST", "/v1/admin/checkpoint", &[]);
+        assert_eq!(status, 200, "{again}");
+        assert_eq!(again["changed"], false);
+        assert_eq!(again["snapshot"], body["snapshot"]);
+    }
+    // A node that leads its own log has its schedule only.
+    let dir = TempDir::new("checkpoint-single");
+    let mut node = Proc::spawn(&single(&dir.0)).expect("a node");
+    let answer = Client::connect(node.addr, Duration::from_secs(60))
+        .expect("a connection")
+        .send("POST", "/v1/admin/checkpoint", &[], &[])
+        .expect("an answer");
+    assert_eq!(answer.status, 409);
+    let body: Value = serde_json::from_slice(&answer.body).expect("JSON");
+    assert_eq!(body["reason"], "no_group");
+    node.kill();
+}
+
+#[test]
+fn a_leader_at_the_disk_line_refuses_writes_and_the_rest_goes_on() {
+    // The line is a percent of the real disk: one percent is under what any
+    // disk that holds this test has used.
+    let used = std::process::Command::new("df")
+        .args(["--output=pcent"])
+        .arg(std::env::temp_dir())
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| {
+            text.lines()
+                .nth(1)?
+                .trim()
+                .trim_end_matches('%')
+                .parse::<u64>()
+                .ok()
+        });
+    if used.is_none_or(|used| used < 3) {
+        eprintln!("skipped: the disk is not known to be 3 percent used ({used:?})");
+        return;
+    }
+    let mut group = Group::new("disk-line-process", &[1, 2, 3], &MANUAL);
+    let first = start_group(&mut group);
+    let mut rng = Rng(21);
+    let (clip, last) = fill(&group, first, &mut rng, 0, 15);
+    group.applied(last);
+    let (to, other) = {
+        let mut others = [1, 2, 3].into_iter().filter(|&id| id != first);
+        (
+            others.next().expect("a node"),
+            others.next().expect("a node"),
+        )
+    };
+    for id in [1, 2, 3] {
+        assert_eq!(group.counter(id, "hashtally_disk_full"), 0, "node {id}");
+    }
+    // Node `to` is started again with a line it is over.
+    group.stop(to);
+    group
+        .flags
+        .extend(["--disk-full-pct".to_owned(), "1".to_owned()]);
+    group.start(to, false);
+    group.flags.truncate(group.flags.len() - 2);
+    group.wait("the node to be over the line", |g| {
+        (g.counter(to, "hashtally_disk_full") == 1).then_some(())
+    });
+    group.wait("the node to follow the leader", |g| {
+        (g.leader() == Some(first)).then_some(())
+    });
+    let text = String::from_utf8(group.get(to, "/metrics").body).expect("text");
+    for gauge in [
+        "hashtally_disk_total_bytes{path=\"store\"}",
+        "hashtally_disk_free_bytes{path=\"wal\"}",
+        "hashtally_disk_used_ratio{path=\"store\"}",
+    ] {
+        assert!(text.contains(gauge), "{gauge} in {text}");
+    }
+    // A follower over the line takes what it is sent, and writes through it
+    // are made by the leader, which is under it.
+    let more = put(&group, to, 500, 1, &[(1, 1), (2, 2)]);
+    group.applied(more);
+    assert_eq!(group.counter(to, "hashtally_disk_writes_refused_total"), 0);
+    // Leadership moves to it: it refuses what it would append, and says why
+    // and when to try again. Searches and the rest go on.
+    lead_to(&group, to);
+    for id in [to, other, first] {
+        let answer = group
+            .client(id)
+            .send(
+                "PUT",
+                &format!("/v1/refs/{}", uuid(&key(501))),
+                &[("x-version", "1".to_owned())],
+                &row_bytes(&[(3, 3)]),
+            )
+            .expect("an answer");
+        assert_eq!(
+            answer.status,
+            503,
+            "through node {id}: {}",
+            String::from_utf8_lossy(&answer.body)
+        );
+        assert_eq!(answer.header("retry-after"), Some("30"));
+        let text = String::from_utf8_lossy(&answer.body).into_owned();
+        assert!(
+            text.contains("percent full") && text.contains("--disk-full-pct"),
+            "{text}"
+        );
+    }
+    assert!(group.counter(to, "hashtally_disk_writes_refused_total") >= 3);
+    group.assert_equal(std::slice::from_ref(&clip));
+    assert_eq!(
+        group.get(to, "/readyz").status,
+        200,
+        "the node is ready: searches go on"
+    );
+    // The leader moves back to a node under the line, and writes are taken.
+    lead_to(&group, first);
+    let later = put(&group, to, 502, 1, &[(4, 4)]);
+    group.applied(later);
+    group.assert_equal(&[clip]);
+}
+
+/// How long writes wait while leadership is handed over, as clients see it:
+/// three clients, one through each node, write one after another without a
+/// pause (a refused write is sent again at once), and the leader hands
+/// leadership to another voter `TRANSFER_ROUNDS` times. For each hand-off: how
+/// long the route took to answer, and the longest a client went with no write
+/// answered (the quiet is from one answer to the next, so it holds the time a
+/// write was refused or waiting).
+#[test]
+#[ignore = "a measurement"]
+#[allow(
+    clippy::too_many_lines,
+    reason = "a measurement, read from top to bottom"
+)]
+fn transfer_leader_write_gap() {
+    let rounds: u32 = std::env::var("TRANSFER_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10);
+    let mut group = Group::new("transfer-gap", &[1, 2, 3], &[]);
+    let first = start_group(&mut group);
+    let mut rng = Rng(5);
+    let (_, last) = fill(&group, first, &mut rng, 0, 20);
+    group.applied(last);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let begun = Instant::now();
+    let writers: Vec<_> = [1u64, 2, 3]
+        .into_iter()
+        .map(|via| {
+            let mut client = group.client(via);
+            let stop = stop.clone();
+            thread::spawn(move || {
+                let body = row_bytes(&[(1, 1), (2, 2), (3, 3)]);
+                let mut answered = Vec::new();
+                let mut n = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    n += 1;
+                    let sent = client.send(
+                        "PUT",
+                        &format!("/v1/refs/{}", uuid(&key(7_000 + (n % 64) as u32))),
+                        &[("x-version", (via * 1_000_000_000 + n).to_string())],
+                        &body,
+                    );
+                    match sent {
+                        Ok(answer) if answer.status == 200 => answered.push(begun.elapsed()),
+                        Ok(_) => thread::sleep(Duration::from_millis(2)),
+                        Err(e) => panic!("a write through node {via}: {e}"),
+                    }
+                }
+                answered
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(500));
+    let mut took = Vec::new();
+    let mut windows = Vec::new();
+    let mut leader = first;
+    for round in 0..rounds {
+        let to = [1u64, 2, 3]
+            .into_iter()
+            .filter(|&id| id != leader)
+            .nth(round as usize % 2)
+            .expect("a node");
+        let from = begun.elapsed();
+        let asked = Instant::now();
+        let (status, body) = transfer(&group, leader, Some(to));
+        let call = asked.elapsed();
+        assert_eq!(status, 200, "{body}");
+        took.push(call.as_secs_f64() * 1000.0);
+        windows.push((from, begun.elapsed() + Duration::from_millis(300)));
+        leader = to;
+        thread::sleep(Duration::from_millis(600));
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let answered: Vec<Vec<Duration>> = writers
+        .into_iter()
+        .map(|w| w.join().expect("a writer"))
+        .collect();
+    let mut every: Vec<Duration> = answered.iter().flatten().copied().collect();
+    every.sort();
+    let gap = |times: &[Duration], (from, to): (Duration, Duration)| -> f64 {
+        let inside: Vec<Duration> = std::iter::once(from)
+            .chain(times.iter().copied().filter(|&t| t >= from && t <= to))
+            .chain(std::iter::once(to))
+            .collect();
+        inside
+            .windows(2)
+            .map(|w| w[1].saturating_sub(w[0]).as_secs_f64() * 1000.0)
+            .fold(0.0, f64::max)
+    };
+    let (mut all_gaps, mut client_gaps) = (Vec::new(), Vec::new());
+    for window in &windows {
+        all_gaps.push(gap(&every, *window));
+        client_gaps.push(
+            answered
+                .iter()
+                .map(|times| gap(times, *window))
+                .fold(0.0, f64::max),
+        );
+    }
+    let line = |name: &str, mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        eprintln!(
+            "{name}: min {:.0}, median {:.0}, p90 {:.0}, max {:.0} ms over {} hand-offs",
+            v[0],
+            v[v.len() / 2],
+            v[(v.len() - 1) * 9 / 10],
+            v[v.len() - 1],
+            v.len()
+        );
+    };
+    eprintln!("{} writes answered in all", every.len());
+    line("the route answers after", took);
+    line("no write answered to any client, longest quiet", all_gaps);
+    line(
+        "no write answered to one client, longest quiet",
+        client_gaps,
+    );
+}
+
+#[test]
+fn a_write_waiting_on_a_leader_that_hung_is_let_go_when_the_group_elects_another() {
+    // The dial of a node that does not answer takes the connect timeout (5 s
+    // here), and a follower goes on naming a leader that hung until it stands
+    // for election, a second or so: the write it forwards in between is let go
+    // when it does, not when the dial gives up.
+    let flags = [
+        "--heartbeat-ms",
+        "50",
+        "--election-min-ms",
+        "300",
+        "--election-max-ms",
+        "600",
+        "--peer-connect-ms",
+        "5000",
+        "--peer-timeout-ms",
+        "5000",
+        "--checkpoint-entries",
+        "0",
+        "--checkpoint-ms",
+        "0",
+    ];
+    let mut group = Group::new("hung-leader", &[1, 2, 3], &flags);
+    let leader = start_group(&mut group);
+    let follower = [1, 2, 3]
+        .into_iter()
+        .find(|&id| id != leader)
+        .expect("a node");
+    // No write has gone through the follower: it holds no connection to the leader.
+    let mut client = group.client(follower);
+    group.pause(leader);
+    thread::sleep(Duration::from_millis(100));
+    let started = Instant::now();
+    let answer = client
+        .send(
+            "PUT",
+            &format!("/v1/refs/{}", uuid(&key(1))),
+            &[("x-version", "1".to_owned())],
+            &row_bytes(&[(1, 1), (2, 2)]),
+        )
+        .expect("an answer");
+    let took = started.elapsed();
+    group.resume(leader);
+    assert!(
+        matches!(answer.status, 200 | 503),
+        "{}: {}",
+        answer.status,
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert!(
+        took < Duration::from_millis(3_500),
+        "the write waited {took:?} on a leader that was paused: the group elects another in about a second, and the dial's limit is 5 s"
+    );
+    // Sent again, it goes through, and the group is whole.
+    let lsn = put(&group, follower, 1, 1, &[(1, 1), (2, 2)]);
+    group.applied(lsn);
+}
+
+/// The latencies of the paths a change must not slow, as one client sees them
+/// on a connection it keeps: writes through the leader and through a follower
+/// of a group of three, searches at a follower, and the same of a single
+/// node. `GROUP_SERVER` is the binary to run (the one cargo built if it is not
+/// set), so that two builds are measured by the same client, one after the other,
+/// and `AB_COUNT` the requests of each kind. One line of `AB ...` for each kind:
+/// microseconds at the 50th, 90th and 99th percentile and the mean.
+#[test]
+#[ignore = "a measurement"]
+#[allow(
+    clippy::too_many_lines,
+    reason = "a measurement, read from top to bottom"
+)]
+fn write_and_search_latency() {
+    let count: usize = std::env::var("AB_COUNT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1_500);
+    let label = std::env::var("AB_LABEL").unwrap_or_else(|_| "this".to_owned());
+    let line = |kind: &str, mut micros: Vec<f64>| {
+        micros.sort_by(f64::total_cmp);
+        let at = |p: usize| micros[(micros.len() - 1) * p / 100];
+        let mean = micros.iter().sum::<f64>() / micros.len() as f64;
+        eprintln!(
+            "AB {label} {kind} p50 {:.0} p90 {:.0} p99 {:.0} mean {mean:.0}",
+            at(50),
+            at(90),
+            at(99)
+        );
+    };
+    let time = |client: &mut Client,
+                method: &str,
+                path: &dyn Fn(usize) -> String,
+                headers: &dyn Fn(usize) -> Vec<(&'static str, String)>,
+                body: &[u8]|
+     -> Vec<f64> {
+        (0..count)
+            .map(|n| {
+                let started = Instant::now();
+                let answer = client
+                    .send(method, &path(n), &headers(n), body)
+                    .unwrap_or_else(|e| panic!("{method}: {e}"));
+                let micros = started.elapsed().as_secs_f64() * 1e6;
+                assert_eq!(
+                    answer.status,
+                    200,
+                    "{method} {}",
+                    String::from_utf8_lossy(&answer.body)
+                );
+                micros
+            })
+            .collect()
+    };
+    let rows = Rng(3).rows(40);
+    let body = row_bytes(&rows);
+    // `AB_FLAGS`: options for every node (a build's timers, to measure it with the other's).
+    let extra: Vec<String> = std::env::var("AB_FLAGS")
+        .map(|v| v.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default();
+    let flags: Vec<&str> = extra.iter().map(String::as_str).collect();
+    let mut group = Group::new("ab-group", &[1, 2, 3], &flags);
+    let leader = start_group(&mut group);
+    eprintln!("AB {label} the leader is node {leader}");
+    let follower = [1, 2, 3]
+        .into_iter()
+        .find(|&id| id != leader)
+        .expect("a node");
+    let mut rng = Rng(11);
+    let (clip, last) = fill(&group, leader, &mut rng, 0, 40);
+    group.applied(last);
+    let search = row_bytes(&clip);
+    // A warm-up, then each kind.
+    for (id, first, kind) in [
+        (leader, 100_000, "group write at the leader"),
+        (follower, 200_000, "group write at a follower"),
+    ] {
+        let mut client = group.client(id);
+        let put = |n: usize| format!("/v1/refs/{}", uuid(&key(first + n as u32)));
+        let version = |_: usize| vec![("x-version", "1".to_owned())];
+        time(&mut client, "PUT", &put, &version, &body);
+        let put = |n: usize| format!("/v1/refs/{}", uuid(&key(first + 50_000 + n as u32)));
+        line(kind, time(&mut client, "PUT", &put, &version, &body));
+    }
+    let mut client = group.client(follower);
+    let at = |_: usize| "/v1/search".to_owned();
+    let no_headers = |_: usize| Vec::new();
+    time(&mut client, "POST", &at, &no_headers, &search);
+    line(
+        "group search at a follower",
+        time(&mut client, "POST", &at, &no_headers, &search),
+    );
+    drop(group);
+
+    let dir = TempDir::new("ab-single");
+    let mut node = Proc::spawn(&single(&dir.0)).expect("a node");
+    let mut client = Client::connect(node.addr, Duration::from_secs(60)).expect("a connection");
+    let version = |_: usize| vec![("x-version", "1".to_owned())];
+    let mut rng = Rng(11);
+    // The same references, written one by one.
+    let mut clip = Vec::new();
+    for n in 0..40u32 {
+        let rows = if n % 5 == 0 {
+            rng.rows(4_150)
+        } else {
+            rng.rows(24 + (n as usize % 40))
+        };
+        if clip.is_empty() && rows.len() == 4_150 {
+            clip = rows[..600].to_vec();
+        }
+        let answer = client
+            .send(
+                "PUT",
+                &format!("/v1/refs/{}", uuid(&key(n))),
+                &[("x-version", "1".to_owned())],
+                &row_bytes(&rows),
+            )
+            .expect("a write");
+        assert_eq!(answer.status, 200);
+    }
+    for (first, kind) in [
+        (100_000u32, "single write (warm-up)"),
+        (150_000, "single write"),
+    ] {
+        let put = |n: usize| format!("/v1/refs/{}", uuid(&key(first + n as u32)));
+        let micros = time(&mut client, "PUT", &put, &version, &body);
+        if !kind.contains("warm-up") {
+            line(kind, micros);
+        }
+    }
+    let search = row_bytes(&clip);
+    time(&mut client, "POST", &at, &no_headers, &search);
+    line(
+        "single search",
+        time(&mut client, "POST", &at, &no_headers, &search),
+    );
+    node.kill();
 }

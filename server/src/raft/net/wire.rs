@@ -665,6 +665,10 @@ pub(crate) fn encode_forward_reply(id: u64, answer: &Answer) -> Out {
             out.put_u8(u8::from(*too_large));
             out.put_slice(message.as_bytes());
         }
+        Err(Refusal::DiskFull(text)) => {
+            out.put_u8(6);
+            out.put_slice(text.as_bytes());
+        }
     }
     out
 }
@@ -719,6 +723,7 @@ pub(crate) fn decode_forward_reply(body: Bytes) -> io::Result<(u64, Answer)> {
                 message: text(&reader),
             })
         }
+        6 => Err(Refusal::DiskFull(text(&reader))),
         other => return Err(invalid(format!("a forward answer of kind {other}"))),
     };
     Ok((id, answer))

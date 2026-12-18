@@ -72,10 +72,15 @@ const FRAMING: [&str; 2] = ["content-length", "date"];
 /// count of rows that fails, a write the log or the store fails, and one
 /// that waits past its deadline; on the membership routes the answer of a
 /// node that is not the leader (the group here is one node, which is), a
-/// change that a quorum does not answer, and one that fails inside the node.
+/// change that a quorum does not answer, and one that fails inside the node;
+/// a hand-off of leadership that the node asked for does not take, and a
+/// checkpoint that is not finished in ten minutes.
 /// Each answers with the shared `Error` body, which the lint below demands of
 /// every error, and the document's example of the answer is held to it.
-const NOT_PROVOKED: [(&str, &str, u16); 17] = [
+const NOT_PROVOKED: [(&str, &str, u16); 20] = [
+    ("post", "/v1/admin/transfer-leader", 421),
+    ("post", "/v1/admin/transfer-leader", 504),
+    ("post", "/v1/admin/checkpoint", 504),
     ("put", "/v1/admin/members/{id}", 421),
     ("put", "/v1/admin/members/{id}", 500),
     ("put", "/v1/admin/members/{id}", 504),
@@ -605,6 +610,16 @@ fn promote_member() -> Call {
         .with(Place::Path, "id", "1")
 }
 
+/// Hand leadership to node 1, which leads.
+fn transfer_leader() -> Call {
+    Call::new("POST", "/v1/admin/transfer-leader").on(Which::Group)
+}
+
+/// Checkpoint the group's node.
+fn checkpoint_now() -> Call {
+    Call::new("POST", "/v1/admin/checkpoint").on(Which::Group)
+}
+
 /// Remove node 7, which is a member or is not: either way it is not one after.
 fn remove_member() -> Call {
     Call::new("DELETE", "/v1/admin/members/{id}")
@@ -717,6 +732,62 @@ fn member_scenarios() -> Vec<Scenario> {
             vec![("/reason", json!("no_group"))],
         ),
         scenario(remove_member().draining(), 503, vec![]),
+        // Leadership: node 1 leads, and is asked to; the learner cannot, and with
+        // no other voter there is none to hand it to.
+        scenario(
+            transfer_leader().with(Place::Query, "to", "1"),
+            200,
+            vec![
+                ("/changed", json!(false)),
+                ("/to", json!(1)),
+                ("/leader", json!(1)),
+            ],
+        ),
+        scenario(
+            transfer_leader(),
+            409,
+            vec![("/reason", json!("no_successor"))],
+        ),
+        scenario(
+            transfer_leader().with(Place::Query, "to", MEMBER),
+            409,
+            vec![("/reason", json!("not_a_voter"))],
+        ),
+        scenario(
+            transfer_leader().with(Place::Query, "to", "8"),
+            404,
+            vec![("/reason", json!("not_a_member"))],
+        ),
+        scenario(
+            transfer_leader().with(Place::Query, "to", "nope"),
+            400,
+            vec![],
+        ),
+        scenario(
+            transfer_leader().with(Place::Query, "to", "-1"),
+            400,
+            vec![],
+        ),
+        scenario(
+            transfer_leader().with(Place::Query, "nope", "1"),
+            400,
+            vec![],
+        ),
+        scenario(
+            transfer_leader().on(Which::Normal),
+            409,
+            vec![("/reason", json!("no_group"))],
+        ),
+        scenario(transfer_leader().draining(), 503, vec![]),
+        // A checkpoint is the node's own, and a node of no group has none to
+        // make on request.
+        scenario(checkpoint_now(), 200, vec![("/node", json!(1))]),
+        scenario(
+            checkpoint_now().on(Which::Normal),
+            409,
+            vec![("/reason", json!("no_group"))],
+        ),
+        scenario(checkpoint_now().draining(), 503, vec![]),
         // The group's own status says what it is.
         scenario(
             Call::new("GET", "/status").on(Which::Group),
@@ -920,6 +991,10 @@ fn base(method: &str, template: &str) -> (Call, u16) {
         ("put", "/v1/admin/members/{id}") => (put_member(), 200),
         ("delete", "/v1/admin/members/{id}") => (remove_member(), 200),
         ("post", "/v1/admin/members/{id}/promote") => (promote_member(), 200),
+        ("post", "/v1/admin/transfer-leader") => {
+            (transfer_leader().with(Place::Query, "to", "1"), 200)
+        }
+        ("post", "/v1/admin/checkpoint") => (checkpoint_now(), 200),
         _ => (Call::new(method, template), 200),
     }
 }

@@ -39,16 +39,47 @@
 //! Voter changes move one voter at a time, so openraft proves every old quorum
 //! meets every new one and writes the new membership as a single entry: no
 //! joint configuration is made by these calls.
+//!
+//! # Leadership
+//!
+//! **Transfer** ([`Admin::transfer`]) hands leadership to a voter, the one
+//! asked for or the most caught up that answers: the old leader refuses what it
+//! is sent from the moment it asks for the transfer, and the voter, whose log
+//! is the leader's, stands for election at once, whatever lease the others
+//! hold (openraft's transfer, which only queues the request: it is asked again
+//! every few milliseconds until the voter leads, as a voter whose log was a
+//! step behind when it was asked ignores it). It is answered when the voter
+//! leads and has committed an entry of its own term, which takes a heartbeat
+//! at most; a voter that has not taken over after two election timeouts is an
+//! error (the old leader may lead on). A voter that has not answered the leader
+//! within an election timeout, or is far behind, is refused as the successor
+//! before anything is asked of it.
+//!
+//! **Removing the leader** hands leadership off first, to the most caught up
+//! voter of those that remain, and then answers that the node it asked is the
+//! leader ([`Refused::HandedOff`]): the removal is made by the new leader, and
+//! sent again there, as any change is. openraft would make the removal and
+//! step the leader down a moment later; a hand-off before the removal leaves no
+//! interval in which a node that is no member leads, and a removal that cannot
+//! be followed by a successor (none answering) is refused with nothing changed.
+//!
+//! **Removing a voter** is refused while the voters that would remain are not
+//! reachable by a majority: with two of three voters answering, taking out a
+//! third that is down is fine (two of two remain), and taking out one of those
+//! that answer is not (one of two would). A voter is reachable if it
+//! acknowledged the leader's heartbeat within an election timeout (the
+//! leader always is). A learner takes no part in a quorum and is removed
+//! whatever it answers.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use openraft::errors::{ChangeMembershipError, ClientWriteError, RaftError};
 use openraft::impls::BasicNode;
 use openraft::metrics::RaftMetrics;
 use openraft::type_config::async_runtime::WatchReceiver;
-use openraft::{ChangeMembers, Precondition, ServerState};
+use openraft::{ChangeMembers, Instant as _, Precondition, ServerState};
 use serde::Serialize;
 use tokio::sync::Mutex;
 
@@ -68,6 +99,20 @@ const SETTLE: Duration = Duration::from_secs(2);
 /// promoted, unless the request says otherwise: what openraft's own
 /// `replication_lag_threshold` is.
 pub(crate) const MAX_LAG: u64 = 1_000;
+
+/// How often a transfer that has not taken is asked for again, while the first
+/// ask is within its window.
+const RETRIGGER: Duration = Duration::from_millis(20);
+
+/// How long a node may have been silent to the leader and still be taken for
+/// reachable, and how long a transfer waits for its voter to lead, unless
+/// the node's timers say otherwise (see [`Admin::timed`]).
+const REACH: Duration = Duration::from_millis(750);
+const TRANSFER_WAIT: Duration = Duration::from_secs(3);
+
+/// How long a checkpoint asked for may take before the request is answered
+/// that it has not (it goes on).
+pub(crate) const CHECKPOINT_WAIT: Duration = Duration::from_secs(600);
 
 /// A member as the node sees it.
 #[derive(Debug, Serialize)]
@@ -141,10 +186,54 @@ pub(crate) enum Refused {
     Stopped(String),
     /// The change could not be made.
     Failed(String),
+    /// The node is a member and not a voter, where a voter is needed (a
+    /// leader's successor).
+    NotAVoter,
+    /// The node has not answered the leader for `silent` (never, since the
+    /// leader was elected, for `None`): it is not asked to lead.
+    Silent { silent: Option<Duration> },
+    /// No voter but this node answers the leader and is near enough to its log
+    /// to take over.
+    NoSuccessor,
+    /// The voter did not take over within the wait: who leads now, as this
+    /// node sees it (this node, if it went on).
+    NotTransferred(Option<u64>),
+    /// The voters that would remain are not answering by a majority.
+    QuorumUnreachable { reachable: usize, needed: usize },
+    /// This node was the leader and asked for leadership to move to the node,
+    /// which has it: the request is sent there.
+    HandedOff(u64),
+    /// The checkpoint did not finish within the wait: it goes on.
+    CheckpointPending,
+}
+
+/// What a hand-off did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Handoff {
+    /// The node that leads.
+    pub(crate) to: u64,
+    /// Leadership moved: it did not lead already.
+    pub(crate) moved: bool,
+}
+
+/// What a checkpoint asked for did.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Checkpointed {
+    /// A checkpoint was made: none covered what was applied.
+    pub(crate) changed: bool,
+    pub(crate) node: u64,
+    /// The log position of the node's checkpoint after it.
+    pub(crate) snapshot: Option<u64>,
+    /// The log position the node had applied when it was asked.
+    pub(crate) applied: Option<u64>,
 }
 
 /// What the node knows of its membership at one moment, taken in one look.
 struct View {
+    me: u64,
+    /// On the leader: how long ago each other node last answered it; `None`
+    /// for one that has not since this node became the leader.
+    silence: Option<BTreeMap<u64, Option<Duration>>>,
     leader: Option<u64>,
     leading: bool,
     log_id: Option<LogId>,
@@ -162,6 +251,13 @@ impl View {
         let stored = &metrics.membership_config;
         let membership = stored.membership();
         Self {
+            me: metrics.id,
+            silence: metrics.heartbeat.as_ref().map(|beats| {
+                beats
+                    .iter()
+                    .map(|(&id, at)| (id, at.as_ref().map(|at| at.elapsed())))
+                    .collect()
+            }),
             leader: metrics.current_leader,
             leading: metrics.state == ServerState::Leader,
             log_id: *stored.log_id(),
@@ -195,6 +291,64 @@ impl View {
     fn lag(&self, id: u64) -> Option<u64> {
         let matched = *self.matched.as_ref()?.get(&id)?;
         matched.map(|matched| lag(self.last, Some(matched)))
+    }
+
+    /// How long ago the leader (this node) last heard `id`; `None` if it has
+    /// not, or this node does not lead.
+    fn silence(&self, id: u64) -> Option<Duration> {
+        self.silence.as_ref()?.get(&id).copied().flatten()
+    }
+
+    /// Whether `id` answered the leader within `reach`: the leader itself
+    /// always did.
+    fn reaches(&self, id: u64, reach: Duration) -> bool {
+        id == self.me || self.silence(id).is_some_and(|silent| silent <= reach)
+    }
+
+    /// The voter to hand leadership to: `to`, if it is one that can take over,
+    /// or else the one of the other voters that is nearest the leader's log
+    /// (the lowest id among equals), if any can.
+    fn successor(&self, to: Option<u64>, reach: Duration) -> Result<u64, Refused> {
+        let fit =
+            |id: u64| self.reaches(id, reach) && self.lag(id).is_some_and(|lag| lag <= MAX_LAG);
+        if let Some(to) = to {
+            if !self.nodes.contains_key(&to) {
+                return Err(Refused::NotAMember);
+            }
+            if !self.voters.contains(&to) {
+                return Err(Refused::NotAVoter);
+            }
+            if !self.reaches(to, reach) {
+                return Err(Refused::Silent {
+                    silent: self.silence(to),
+                });
+            }
+            let behind = self.lag(to);
+            if behind.is_none_or(|behind| behind > MAX_LAG) {
+                return Err(Refused::NotCaughtUp {
+                    lag: behind,
+                    max_lag: MAX_LAG,
+                });
+            }
+            return Ok(to);
+        }
+        self.voters
+            .iter()
+            .copied()
+            .filter(|&id| id != self.me && fit(id))
+            .min_by_key(|&id| (self.lag(id), id))
+            .ok_or(Refused::NoSuccessor)
+    }
+
+    /// Whether the voters left once `id` is out are reachable by a majority.
+    fn quorum_without(&self, id: u64, reach: Duration) -> Result<(), Refused> {
+        let left: Vec<u64> = self.voters.iter().copied().filter(|&v| v != id).collect();
+        let needed = left.len() / 2 + 1;
+        let reachable = left.iter().filter(|&&v| self.reaches(v, reach)).count();
+        if reachable < needed {
+            return Err(Refused::QuorumUnreachable { reachable, needed });
+        }
+        Ok(())
     }
 
     fn address_taken(&self, id: u64, addr: &str) -> Option<u64> {
@@ -259,6 +413,13 @@ pub(crate) struct Admin {
     wait: Duration,
     /// Changes made: counted when they are committed.
     changes: AtomicU64,
+    /// Hand-offs of leadership made: counted when the voter leads.
+    transfers: AtomicU64,
+    /// How long ago a node may last have answered the leader and be taken for
+    /// reachable: the election timeout.
+    reach: Duration,
+    /// How long a hand-off waits for the voter to lead.
+    transfer_wait: Duration,
     log: Log,
 }
 
@@ -283,13 +444,37 @@ impl Admin {
             busy: Mutex::new(()),
             wait,
             changes: AtomicU64::new(0),
+            transfers: AtomicU64::new(0),
+            reach: REACH,
+            transfer_wait: TRANSFER_WAIT,
             log,
         }
+    }
+
+    /// The same, with the node's election timers: a node that answered the
+    /// leader within `election_min` is reachable, and a hand-off waits two
+    /// `election_max` for the voter to lead (the old leader gives it one, then
+    /// stands for election itself, and one more is the election).
+    pub(crate) fn timed(mut self, election_min: Duration, election_max: Duration) -> Self {
+        self.reach = election_min;
+        self.transfer_wait = election_max * 2;
+        self
     }
 
     /// Membership changes committed through this node.
     pub(crate) fn changes(&self) -> u64 {
         self.changes.load(Relaxed)
+    }
+
+    /// Hand-offs of leadership made by this node.
+    pub(crate) fn transfers(&self) -> u64 {
+        self.transfers.load(Relaxed)
+    }
+
+    /// Hold the one change at a time, as a request that is being served does.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.busy.try_lock().expect("no change is under way")
     }
 
     fn view(&self) -> View {
@@ -395,7 +580,10 @@ impl Admin {
         Ok(true)
     }
 
-    /// Take `id` out of the membership. `false` if it is not a member.
+    /// Take `id` out of the membership. `false` if it is not a member. A voter
+    /// goes only if a majority of those that remain answer; the leader is
+    /// removed by handing leadership to another voter first and being
+    /// [`Refused::HandedOff`].
     pub(crate) async fn remove(&self, id: u64) -> Result<bool, Refused> {
         let _busy = self.busy.try_lock().map_err(|_| Refused::InProgress)?;
         let view = self.settled()?;
@@ -405,6 +593,13 @@ impl Admin {
         let (edit, what) = if view.voters.contains(&id) {
             if view.voters.len() == 1 {
                 return Err(Refused::LastVoter);
+            }
+            self.hearing(|now| now.quorum_without(id, self.reach))
+                .await?;
+            if id == self.node {
+                let to = self.hearing(|now| now.successor(None, self.reach)).await?;
+                self.hand_to(to).await?;
+                return Err(Refused::HandedOff(to));
             }
             (
                 ChangeMembers::RemoveVoters(BTreeSet::from([id])),
@@ -418,6 +613,162 @@ impl Admin {
         };
         self.change(edit, &view, what, id).await?;
         Ok(true)
+    }
+
+    /// Hand leadership to the voter `to` if it is given, or to the voter that
+    /// is nearest this node's log of those that answer, and answer when it
+    /// leads. Nothing changes if `to` leads already.
+    pub(crate) async fn transfer(&self, to: Option<u64>) -> Result<Handoff, Refused> {
+        let _busy = self.busy.try_lock().map_err(|_| Refused::InProgress)?;
+        // Asked again, at the node that took over, or of one that has said it
+        // leads: nothing to do, which is an answer.
+        if let Some(to) = to
+            && self.view().leader == Some(to)
+        {
+            return Ok(Handoff { to, moved: false });
+        }
+        self.settled()?;
+        let to = self.hearing(|now| now.successor(to, self.reach)).await?;
+        self.hand_to(to).await?;
+        Ok(Handoff { to, moved: true })
+    }
+
+    /// `check` against what this node sees now, until it passes or `reach` has
+    /// gone by: the answers it is made of are the voters' last heartbeats, and a
+    /// leader that was elected a moment ago (by a hand-off, which is how a
+    /// leader is removed) has had none yet, and a voter whose answer was
+    /// late by a stall is not one that is gone. The last refusal is the answer
+    /// when none passes; one that does not depend on hearing (not a member, not a
+    /// voter) is given at once.
+    async fn hearing<T>(&self, check: impl Fn(&View) -> Result<T, Refused>) -> Result<T, Refused> {
+        let began = Instant::now();
+        loop {
+            match check(&self.view()) {
+                Err(
+                    Refused::Silent { .. }
+                    | Refused::NotCaughtUp { .. }
+                    | Refused::NoSuccessor
+                    | Refused::QuorumUnreachable { .. },
+                ) if began.elapsed() < self.reach => tokio::time::sleep(RETRIGGER).await,
+                other => return other,
+            }
+        }
+    }
+
+    /// Ask openraft to move leadership to `to`, and wait until it has.
+    ///
+    /// openraft only queues the request. The old leader refuses what it is
+    /// sent until `to` leads, or until an election timeout has passed (then it
+    /// stands for election itself, and may win again): the request is made again
+    /// every [`RETRIGGER`] for as long as that first window is open, because a
+    /// voter whose log is a step behind the leader's when it is asked ignores
+    /// it, which a leader that is taking writes makes likely. The voter leads
+    /// when this node's metrics say so; the answer waits for the first entry of
+    /// its term to commit, as far as this node sees it, so that what is sent
+    /// to it next finds a leader that takes writes.
+    async fn hand_to(&self, to: u64) -> Result<(), Refused> {
+        let began = Instant::now();
+        // The first ask's window: the shortest an election timeout is.
+        let window = self.reach;
+        loop {
+            if began.elapsed() < window {
+                self.raft
+                    .trigger()
+                    .transfer_leader(to)
+                    .await
+                    .map_err(|e| Refused::Stopped(e.to_string()))?;
+            }
+            let left = self.transfer_wait.saturating_sub(began.elapsed());
+            let step = if began.elapsed() < window {
+                RETRIGGER
+            } else {
+                left
+            };
+            if left.is_zero() {
+                break;
+            }
+            let led = self
+                .raft
+                .wait(Some(step.min(left)))
+                .metrics(|m| m.current_leader == Some(to), "the voter leads")
+                .await;
+            if led.is_ok() {
+                let _ = self
+                    .raft
+                    .wait(Some(SETTLE))
+                    .metrics(
+                        |m| {
+                            m.last_applied
+                                .as_ref()
+                                .is_some_and(|id| id.leader_id.term == m.current_term)
+                        },
+                        "an entry of the new term is committed",
+                    )
+                    .await;
+                self.transfers.fetch_add(1, Relaxed);
+                self.log.info(
+                    "leadership_transferred",
+                    &[
+                        ("role", Role::Admin.name().into()),
+                        ("from", self.node.into()),
+                        ("to", to.into()),
+                        ("took_ms", (began.elapsed().as_millis() as u64).into()),
+                    ],
+                );
+                return Ok(());
+            }
+        }
+        Err(Refused::NotTransferred(
+            self.raft.metrics().borrow_watched().current_leader,
+        ))
+    }
+
+    /// Make a checkpoint of what this node has applied, if none covers it,
+    /// and wait until it is made: the node's snapshot, written as the clock
+    /// and the entries between two would write it. Any node may be asked.
+    pub(crate) async fn checkpoint(&self, wait: Duration) -> Result<Checkpointed, Refused> {
+        let (applied, snapshot) = {
+            let metrics = self.raft.metrics();
+            let metrics = metrics.borrow_watched();
+            (
+                metrics.last_applied.map(|id| id.index),
+                metrics.snapshot.map(|id| id.index),
+            )
+        };
+        let covered = |applied: Option<u64>, snapshot: Option<u64>| match applied {
+            None => true,
+            Some(applied) => snapshot.is_some_and(|snapshot| snapshot >= applied),
+        };
+        if covered(applied, snapshot) {
+            return Ok(Checkpointed {
+                changed: false,
+                node: self.node,
+                snapshot,
+                applied,
+            });
+        }
+        self.raft
+            .trigger()
+            .snapshot()
+            .await
+            .map_err(|e| Refused::Stopped(e.to_string()))?;
+        let made = self
+            .raft
+            .wait(Some(wait))
+            .metrics(
+                |m| covered(applied, m.snapshot.map(|id| id.index)),
+                "the checkpoint is made",
+            )
+            .await;
+        match made {
+            Ok(m) => Ok(Checkpointed {
+                changed: true,
+                node: self.node,
+                snapshot: m.snapshot.map(|id| id.index),
+                applied,
+            }),
+            Err(_) => Err(Refused::CheckpointPending),
+        }
     }
 
     /// Write `edit` if the membership is still `view`'s, and wait for it to

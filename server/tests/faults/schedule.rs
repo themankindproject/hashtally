@@ -50,6 +50,9 @@ pub enum Fault {
     KillFollower,
     PauseLeader,
     PauseFollower,
+    /// Leadership handed to a voter (`POST /v1/admin/transfer-leader`) while
+    /// the clients write: nothing is lost, no write that was answered is lost.
+    TransferLeader,
     Quiet,
 }
 
@@ -64,6 +67,7 @@ impl Fault {
             Self::KillFollower => "kill follower",
             Self::PauseLeader => "pause leader",
             Self::PauseFollower => "pause follower",
+            Self::TransferLeader => "transfer leader",
             Self::Quiet => "quiet",
         }
     }
@@ -72,14 +76,15 @@ impl Fault {
 /// A fault drawn by weight.
 pub fn draw(rng: &mut Rng) -> Fault {
     match rng.below(100) {
-        0..24 => Fault::IsolateLeader,
-        24..34 => Fault::IsolateFollower,
-        34..44 => Fault::Bridge,
-        44..54 => Fault::OneWay,
-        54..66 => Fault::KillLeader,
-        66..76 => Fault::KillFollower,
-        76..84 => Fault::PauseLeader,
-        84..94 => Fault::PauseFollower,
+        0..22 => Fault::IsolateLeader,
+        22..32 => Fault::IsolateFollower,
+        32..42 => Fault::Bridge,
+        42..52 => Fault::OneWay,
+        52..64 => Fault::KillLeader,
+        64..74 => Fault::KillFollower,
+        74..82 => Fault::PauseLeader,
+        82..90 => Fault::PauseFollower,
+        90..97 => Fault::TransferLeader,
         _ => Fault::Quiet,
     }
 }
@@ -331,6 +336,7 @@ impl Scenario<'_> {
             }
             Fault::Bridge | Fault::OneWay => self.cut_round(fault == Fault::Bridge, hold),
             Fault::KillLeader | Fault::KillFollower => self.kill_round(fault, &leader, hold),
+            Fault::TransferLeader => self.transfer_round(&leader, hold),
             Fault::PauseLeader | Fault::PauseFollower => self.pause_round(fault, &leader, hold),
             Fault::Quiet => {
                 let start = self.shared.history.now();
@@ -456,6 +462,56 @@ impl Scenario<'_> {
         Some(())
     }
 
+    /// Leadership handed to a follower while the clients write, and handed
+    /// back before the round ends: the route answers when the voter leads, in
+    /// the time it took; the checker has the rest (a write that was answered
+    /// and is lost, a read that goes back).
+    fn transfer_round(&mut self, leader: &NodeView, hold: Duration) -> Option<()> {
+        let to = self.pick_follower(leader.id)?;
+        let history = &self.shared.history;
+        let start = history.now();
+        let began = Instant::now();
+        let mut detail = format!("{} to node {to}", Fault::TransferLeader.name());
+        let mut from = leader.id;
+        // There and back: the second hand-off is asked of the new leader.
+        for target in [to, leader.id] {
+            let asked = Instant::now();
+            let path = format!("/v1/admin/transfer-leader?to={target}");
+            match self.admin("POST", &path, &[], self.patience(Duration::from_secs(30))) {
+                Ok(moved) if moved["leader"].as_u64() == Some(target) => {
+                    let ms = asked.elapsed().as_millis() as u64;
+                    self.done.takeovers_ms.push(("hand-off".to_owned(), ms));
+                    let _ = write!(detail, "; {from} -> {target} in {ms} ms");
+                }
+                Ok(moved) => {
+                    self.shared.history.problem(&format!(
+                        "the hand-off to node {target} was answered and node {target} did not lead: {moved}"
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    self.shared
+                        .history
+                        .problem(&format!("the hand-off to node {target} failed: {e}"));
+                    break;
+                }
+            }
+            from = target;
+            // A moment of writes at each leader.
+            std::thread::sleep(Duration::from_millis(1_500));
+        }
+        Self::hold_until(hold, began);
+        self.shared.history.fault(
+            "transfer",
+            start,
+            self.shared.history.now(),
+            &[leader.id, to],
+            &detail,
+        );
+        self.log(&detail);
+        Some(())
+    }
+
     /// A node paused and let go.
     fn pause_round(&mut self, fault: Fault, leader: &NodeView, hold: Duration) -> Option<()> {
         let victim = self.victim(fault == Fault::PauseLeader, leader.id)?;
@@ -510,6 +566,7 @@ impl Scenario<'_> {
         let plan: Vec<(Fault, u64)> = match script {
             Script::Smoke => vec![
                 (Fault::Quiet, 4),
+                (Fault::TransferLeader, 5),
                 (Fault::IsolateLeader, 9),
                 (Fault::KillLeader, 4),
                 (Fault::Bridge, 5),

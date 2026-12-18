@@ -124,6 +124,7 @@ mod archive_log_tests;
 mod archive_tests;
 #[cfg(test)]
 mod cluster;
+mod failure;
 mod group;
 mod log;
 mod machine;

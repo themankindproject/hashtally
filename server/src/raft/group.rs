@@ -27,7 +27,8 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use super::admin::{self, Admin, Refused, Replica, Roster, changing};
+use super::admin::{self, Admin, Checkpointed, Handoff, Refused, Replica, Roster, changing};
+use super::failure;
 use super::net::server::{MAX_FORWARDS, Server, Shared};
 use super::net::{Net, Options, client::Factory, tls::Tls};
 use super::upkeep::{self, Counters, Policy};
@@ -67,6 +68,11 @@ pub(crate) struct GroupStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) replication: Option<Vec<Replica>>,
     pub(crate) peer_addr: String,
+    /// Why the node stopped, if it stopped for a failure of its log or its
+    /// state machine and not because it was told to: it takes nothing until
+    /// it is restarted (see `failure`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) failure: Option<String>,
 }
 
 /// A running node of a group.
@@ -186,6 +192,7 @@ impl Group {
             max_rows: config.max_rows,
             forwards: Arc::new(Semaphore::new(MAX_FORWARDS)),
             receiving: Semaphore::new(1),
+            disk: metrics.disk.clone(),
         });
         let peer_addr = listener.local_addr().map_err(|e| e.to_string())?;
         let server = Server::start(listener, shared);
@@ -210,8 +217,12 @@ impl Group {
                 Err(e) => return Err(format!("initializing the group: {e}")),
             }
         }
-        let writes = Arc::new(Writes::new(group.node_id, &raft, net.clone()));
-        let admin = Admin::new(group.node_id, &raft, config.log.clone());
+        let writes = Arc::new(
+            Writes::new(group.node_id, &raft, net.clone()).with_disk(metrics.disk.clone()),
+        );
+        let admin = Admin::new(group.node_id, &raft, config.log.clone())
+            .timed(group.election_min, group.election_max);
+        failure::watch(&raft, ready.clone(), config.log.clone());
         let counters = Arc::new(Counters::default());
         let upkeep = upkeep::start(
             raft.clone(),
@@ -310,6 +321,16 @@ impl Group {
         self.admin.remove(id).await
     }
 
+    /// Hand leadership to a voter: see [`Admin::transfer`].
+    pub(crate) async fn transfer_leader(&self, to: Option<u64>) -> Result<Handoff, Refused> {
+        self.admin.transfer(to).await
+    }
+
+    /// Checkpoint this node now: see [`Admin::checkpoint`].
+    pub(crate) async fn checkpoint(&self) -> Result<Checkpointed, Refused> {
+        self.admin.checkpoint(admin::CHECKPOINT_WAIT).await
+    }
+
     /// What this node knows of the group.
     pub(crate) fn status(&self) -> GroupStatus {
         let metrics = self.raft.metrics();
@@ -337,6 +358,7 @@ impl Group {
             changing: changing(&metrics),
             replication: admin::replicas(&metrics),
             peer_addr: self.peer_addr.to_string(),
+            failure: failure::cause(&metrics),
         }
     }
 
@@ -414,6 +436,11 @@ impl Group {
                 "1 while a membership change is under way: its entry is not committed, or the membership is joint.",
                 f64::from(u8::from(changing(&metrics))),
             ),
+            (
+                "hashtally_raft_failed",
+                "1 when the node stopped for a failure of its log or its state machine: it takes nothing until it is restarted.",
+                f64::from(u8::from(failure::cause(&metrics).is_some())),
+            ),
         ]
     }
 
@@ -448,6 +475,11 @@ impl Group {
             out,
             "# HELP hashtally_raft_membership_changes_total Membership changes this node made as the leader and saw committed.\n# TYPE hashtally_raft_membership_changes_total counter\nhashtally_raft_membership_changes_total {}",
             self.admin.changes()
+        );
+        let _ = writeln!(
+            out,
+            "# HELP hashtally_raft_leader_transfers_total Hand-offs of leadership this node made as the leader and saw taken: the transfer-leader route, and the removal of the leader.\n# TYPE hashtally_raft_leader_transfers_total counter\nhashtally_raft_leader_transfers_total {}",
+            self.admin.transfers()
         );
         // On the leader: how far each peer has matched its log, learners
         // among them. A node that does not lead has no peers to report.

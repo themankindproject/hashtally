@@ -159,6 +159,10 @@ pub(crate) struct Metrics {
     /// What the collector of the archive does, on a node that has one.
     #[cfg(unix)]
     pub(crate) collector: crate::collector::Stats,
+    /// How full the disks of a node that writes are, and whether it refuses
+    /// writes for that.
+    #[cfg(unix)]
+    pub(crate) disk: std::sync::Arc<crate::disk::Disk>,
 }
 
 /// The write path's latencies and counts.
