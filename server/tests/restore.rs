@@ -1083,6 +1083,34 @@ async fn a_node_that_is_lost_is_restored_by_the_command_and_continues_its_archiv
 
 // ------------------------------------------------------------- measurement
 
+/// What a process holds, in KiB, from its `/proc/<pid>/status`.
+struct Memory {
+    /// The most it has held in all (`VmHWM`).
+    hwm: u64,
+    /// Anonymous memory now: what it has allocated.
+    anon: u64,
+    /// File-backed pages now: mapped files, which the kernel can drop.
+    file: u64,
+}
+
+fn memory_of(status: &str) -> Option<Memory> {
+    let text = std::fs::read_to_string(status).ok()?;
+    let field = |name: &str| -> Option<u64> {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))?
+            .trim()
+            .strip_suffix("kB")?
+            .trim()
+            .parse()
+            .ok()
+    };
+    Some(Memory {
+        hwm: field("VmHWM")?,
+        anon: field("RssAnon")?,
+        file: field("RssFile")?,
+    })
+}
+
 /// What a restore costs on a store of size, and where the time goes. Run it by
 /// hand on a release build, and see the README's "Restore":
 ///
@@ -1150,7 +1178,17 @@ fn restore_cost() {
         let started = Instant::now();
         let mut written = 0usize;
         while written < refs + tail {
-            let upto = (written + 50).min(refs + tail);
+            // The checkpoint is of the first `refs` writes: the archive takes it
+            // before any of the tail is written, so that the restore has a tail to
+            // replay however fast the node writes.
+            if written == refs && tail > 0 {
+                until!(
+                    "the archive holds the checkpoint",
+                    metric(&router, "hashtally_archive_checkpoint_last_lsn").await >= refs as f64
+                );
+            }
+            let end = if written < refs { refs } else { refs + tail };
+            let upto = (written + 50).min(end);
             let mut body = Vec::new();
             for n in written..upto {
                 let mut key = [0x5Au8; 16];
@@ -1187,6 +1225,24 @@ fn restore_cost() {
         wrote
     });
     eprintln!("archive made: {refs} references + {tail} more, written in {made:?}");
+    if let Some(m) = memory_of("/proc/self/status") {
+        eprintln!(
+            "the node's process peaked at {:.0} MiB (anonymous now {:.0})",
+            m.hwm as f64 / 1024.0,
+            m.anon as f64 / 1024.0
+        );
+    }
+    if let Ok(keep) = std::env::var("RESTORE_KEEP") {
+        // The archive is left where it can be restored from again by hand.
+        let _ = std::fs::remove_dir_all(&keep);
+        assert!(
+            Command::new("cp")
+                .args(["-a", &archive.display().to_string(), &keep])
+                .status()
+                .expect("cp")
+                .success()
+        );
+    }
     // The node's store and log are not needed again.
     let _ = std::fs::remove_dir_all(dir.path("store"));
     let _ = std::fs::remove_dir_all(dir.path("wal"));
@@ -1211,7 +1267,8 @@ fn restore_cost() {
         a.push("--plan".into());
         a
     };
-    let (_, lines, _) = command(&plan_args.iter().map(String::as_str).collect::<Vec<_>>());
+    let (code, lines, stderr) = command(&plan_args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(code, Some(0), "{stderr}");
     let planned = event(&lines, "restore_planned");
     eprintln!(
         "plan: position {} from the checkpoint at {}: {} files, {:.1} MiB; {} chunks, {:.1} MiB of log",
@@ -1234,19 +1291,23 @@ fn restore_cost() {
             .spawn()
             .expect("the command runs");
         let pid = child.id();
-        let mut peak = 0u64;
+        let (mut peak, mut anon, mut mapped) = (0u64, 0u64, 0u64);
+        let mut timeline = String::new();
+        let mut next_mark = Duration::ZERO;
         let status = loop {
-            if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/status"))
-                && let Some(kib) = text.lines().find_map(|l| {
-                    l.strip_prefix("VmHWM:")?
-                        .trim()
-                        .strip_suffix("kB")?
-                        .trim()
-                        .parse::<u64>()
-                        .ok()
-                })
-            {
-                peak = peak.max(kib);
+            if let Some(m) = memory_of(&format!("/proc/{pid}/status")) {
+                peak = peak.max(m.hwm);
+                anon = anon.max(m.anon);
+                mapped = mapped.max(m.file);
+                if started.elapsed() >= next_mark {
+                    next_mark += Duration::from_secs(2);
+                    timeline.push_str(&format!(
+                        " {}s:{}/{}",
+                        started.elapsed().as_secs(),
+                        m.anon / 1024,
+                        m.file / 1024
+                    ));
+                }
             }
             if let Some(status) = child.try_wait().expect("a wait") {
                 break status;
@@ -1266,7 +1327,7 @@ fn restore_cost() {
         let saved = event(&lines, "restore_saved");
         let restored = event(&lines, "restored");
         eprintln!(
-            "run {run}: wall {wall:?}, total {} ms | plan {} | download {} ({} files, {:.1} MiB) | verify {} | open {} | replay {} (log download {} / apply {}; {} operations) | save {} ({:.1} MiB written) | verify {} ({:.1} MiB) | peak RSS {:.0} MiB",
+            "run {run}: wall {wall:?}, total {} ms | plan {} | download {} ({} files, {:.1} MiB) | verify {} | open {} | replay {} (log download {} / apply {}; {} operations) | save {} ({:.1} MiB written) | verify {} ({:.1} MiB) | peak RSS {:.0} MiB (anonymous {:.0}, file-backed {:.0}; catalog {:.0} MiB)",
             restored["total_ms"],
             planned["ms"],
             downloaded["ms"],
@@ -1283,6 +1344,19 @@ fn restore_cost() {
             saved["verify_ms"],
             saved["verified_bytes"].as_f64().unwrap() / 1_048_576.0,
             peak as f64 / 1024.0,
+            anon as f64 / 1024.0,
+            mapped as f64 / 1024.0,
+            saved["verified_bytes"].as_f64().unwrap() / 1_048_576.0,
+        );
+        eprintln!("  anonymous/file-backed MiB every 2 s:{timeline}");
+        let phase =
+            |lines: &serde_json::Value| format!("{}/{}", lines["anon_mib"], lines["rss_mib"]);
+        eprintln!(
+            "  allocated/resident MiB after download {}, replay {}, save {}; peak {}",
+            phase(downloaded),
+            phase(replayed),
+            phase(saved),
+            restored["peak_rss_mib"]
         );
         totals.push(wall.as_secs_f64());
         let _ = std::fs::remove_dir_all(&out);

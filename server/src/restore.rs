@@ -129,7 +129,7 @@ use crate::archive::checkpoints;
 use crate::archive::retention::Policy;
 use crate::archive::{self, Archive};
 use crate::checkpoint;
-use crate::log::Log;
+use crate::log::{Field, Log, Value};
 use crate::raft::seed;
 use crate::raft::{
     self, BLANK, MEMBERSHIP, Membership, StateMachine, StoredMembership, is_operation_tag,
@@ -569,7 +569,8 @@ pub async fn restore<A: Archive>(archive: &A, config: &Config) -> Result<Summary
     let fetched =
         checkpoints::fetch(archive, &plan.description, catalog.path(), config.parallel).await?;
     timings.download = downloading.elapsed();
-    log.info(
+    report(
+        log,
         "restore_downloaded",
         &[
             ("files", fetched.files.into()),
@@ -646,7 +647,8 @@ pub async fn restore<A: Archive>(archive: &A, config: &Config) -> Result<Summary
     timings.open = replayed.open;
     timings.replay = replayed.replay;
     timings.apply = replayed.apply;
-    log.info(
+    report(
+        log,
         "restore_replayed",
         &[
             ("entries", replayed.entries.into()),
@@ -681,7 +683,8 @@ pub async fn restore<A: Archive>(archive: &A, config: &Config) -> Result<Summary
             .map_err(|e| Error::Replay(format!("the save failed: {e}")))??;
     timings.checkpoint = counts.saved;
     timings.verify_result = counts.verified;
-    log.info(
+    report(
+        log,
         "restore_saved",
         &[
             ("files_written", counts.files_written.into()),
@@ -743,7 +746,8 @@ pub async fn restore<A: Archive>(archive: &A, config: &Config) -> Result<Summary
         postings: counts.postings,
         verified_bytes: counts.verified_bytes,
     };
-    log.info(
+    report(
+        log,
         "restored",
         &[
             ("term", position.term.into()),
@@ -764,6 +768,35 @@ pub async fn restore<A: Archive>(archive: &A, config: &Config) -> Result<Summary
         restored: Some(restored),
         timings,
     })
+}
+
+/// A line of the restore's log, with what the process holds appended: `rss_mib` is
+/// its resident memory, `anon_mib` the part of that it has allocated (the rest is
+/// mapped files, which the kernel can drop), `peak_rss_mib` the most it has held.
+/// They are absent where `/proc` does not say.
+fn report(log: &Log, event: &'static str, fields: &[Field<'_>]) {
+    let held = held();
+    let mut all = Vec::with_capacity(fields.len() + held.len());
+    all.extend_from_slice(fields);
+    all.extend(held);
+    log.info(event, &all);
+}
+
+fn held() -> [Field<'static>; 3] {
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let mib = |name: &str| -> Value<'static> {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+            .and_then(|l| l.trim().strip_suffix("kB")?.trim().parse::<u64>().ok())
+            .map(|kib| kib >> 10)
+            .into()
+    };
+    [
+        ("rss_mib", mib("VmRSS")),
+        ("anon_mib", mib("RssAnon")),
+        ("peak_rss_mib", mib("VmHWM")),
+    ]
 }
 
 fn millis(d: Duration) -> u64 {
