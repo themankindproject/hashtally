@@ -384,12 +384,30 @@ impl StateMachine {
     /// reading and linking its files. If it fails part-way, remove `dir` and
     /// start again.
     pub fn seed(dir: impl AsRef<Path>, checkpoint: impl AsRef<Path>) -> io::Result<Seeded> {
-        let (dir, checkpoint) = (dir.as_ref(), checkpoint.as_ref());
+        let checkpoint = checkpoint.as_ref();
         let seeded = Self::seeded_by(checkpoint)?;
         let report = verify::dir(checkpoint);
         if let Some(fault) = report.faults.first() {
             return Err(invalid(format!("the checkpoint is damaged: {fault:?}")));
         }
+        Self::seed_verified(dir, checkpoint, seeded)
+    }
+
+    /// [`StateMachine::seed`] for a checkpoint that was verified just now by
+    /// whoever calls (a restore verifies the one it saves, and reading every
+    /// byte of a design-size catalog again is the time it takes to read it):
+    /// `seeded` is what [`StateMachine::seeded_by`] said of it.
+    ///
+    /// # Errors
+    ///
+    /// As [`StateMachine::seed`], except a damaged checkpoint, which is not
+    /// looked for.
+    pub fn seed_verified(
+        dir: impl AsRef<Path>,
+        checkpoint: impl AsRef<Path>,
+        seeded: Seeded,
+    ) -> io::Result<Seeded> {
+        let (dir, checkpoint) = (dir.as_ref(), checkpoint.as_ref());
         fs::create_dir_all(dir)?;
         if dir.join(LIVE).try_exists()? {
             return Err(io::Error::new(

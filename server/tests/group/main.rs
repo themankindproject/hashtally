@@ -21,6 +21,7 @@ mod certs;
 #[path = "../crash/client.rs"]
 mod client;
 mod credentials;
+mod restore;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};

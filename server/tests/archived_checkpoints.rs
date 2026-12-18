@@ -1071,6 +1071,45 @@ async fn the_server_binary_archives_to_s3_and_what_it_archived_restores() {
     fetch(&archive, &d, &dest, 3).await.expect("a fetch");
     is_clean(&dest);
     assert_eq!(digests(&dest).len() as u64, points.last().unwrap().index);
+
+    // The restore command reads the same bucket over S3 and makes a node's
+    // directories from the newest checkpoint (the log was not shipped yet).
+    let (store, wal) = (dir.sub("restored-store"), dir.sub("restored-wal"));
+    let _ = fs::remove_dir_all(&store);
+    let _ = fs::remove_dir_all(&wal);
+    let output = Command::new(BINARY)
+        .args(["restore", "--latest", "--archive-s3-bucket", "wire-bucket"])
+        .args([
+            "--archive-s3-region",
+            "us-east-1",
+            "--archive-s3-endpoint",
+            &fake.endpoint,
+        ])
+        .args(["--archive-s3-prefix", "pre", "--store"])
+        .arg(&store)
+        .arg("--wal")
+        .arg(&wal)
+        .envs(KEYS)
+        .output()
+        .expect("the restore command runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let line = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find(|l| l.contains("\"event\":\"restored\""))
+        .expect("a restored line")
+        .to_owned();
+    let line: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(line["index"].as_u64(), Some(newest.index), "{line}");
+    is_clean(&store);
+    assert_eq!(digests(&store).len() as u64, newest.index);
+    assert!(
+        fake.with(|b| b.clobbered.is_empty()),
+        "a restore writes nothing"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

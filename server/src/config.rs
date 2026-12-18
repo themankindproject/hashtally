@@ -1016,6 +1016,7 @@ fn config_flag(args: &[String]) -> Result<Option<PathBuf>, String> {
 pub const USAGE: &str = "\
 usage: hashtally-server (--dir DIR [--sync-from SRC] | --snapshot FILE | --store DIR --wal DIR) [options]
        hashtally-server import --from FILE --dir DIR [options]   (see import --help)
+       hashtally-server restore --archive-dir DIR --latest --store DIR --wal DIR   (see restore --help)
 
 Every option can also be set in the TOML file named by --config, under its name
 with underscores (poll_ms, search_threads, ...); a flag overrides the file. The

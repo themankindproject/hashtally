@@ -88,6 +88,8 @@ pub mod raft;
 #[cfg(unix)]
 mod recover;
 mod refs;
+#[cfg(unix)]
+pub mod restore;
 mod serve;
 mod source;
 mod tls;

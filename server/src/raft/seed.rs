@@ -162,6 +162,20 @@ pub struct Summary {
 /// above the checkpoint's; directories that cannot be made or already hold a
 /// node.
 pub fn run(config: &Config) -> Result<Summary, String> {
+    run_with(config, false)
+}
+
+/// [`run`] for a checkpoint that was verified just now by the caller (the
+/// restore, which verifies the one it saves): its files are not read again.
+///
+/// # Errors
+///
+/// As [`run`], except a checkpoint that is damaged, which is not looked for.
+pub fn run_verified(config: &Config) -> Result<Summary, String> {
+    run_with(config, true)
+}
+
+fn run_with(config: &Config, verified: bool) -> Result<Summary, String> {
     let started = Instant::now();
     let checkpoint = &config.checkpoint;
     let seeded = StateMachine::seeded_by(checkpoint)
@@ -196,7 +210,12 @@ pub fn run(config: &Config) -> Result<Summary, String> {
     }
 
     let (store_there, wal_there) = (config.store.exists(), config.wal.exists());
-    let made = StateMachine::seed(&config.store, checkpoint)
+    let seeding = if verified {
+        StateMachine::seed_verified(&config.store, checkpoint, seeded.clone())
+    } else {
+        StateMachine::seed(&config.store, checkpoint)
+    };
+    let made = seeding
         .map_err(|e| format!("{}: {e}", config.store.display()))
         .and_then(|_| {
             let vote = config.vote_term.map(|term| Vote {

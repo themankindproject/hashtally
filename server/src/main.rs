@@ -12,6 +12,9 @@ fn main() -> ExitCode {
     if args.next_if(|first| first == "seed").is_some() {
         return run_seed(args);
     }
+    if args.next_if(|first| first == "restore").is_some() {
+        return run_restore(args);
+    }
     let config = match Config::from_args(args) {
         Ok(Some(config)) => config,
         Ok(None) => {
@@ -76,6 +79,51 @@ fn run_seed(args: impl Iterator<Item = String>) -> ExitCode {
 #[cfg(not(unix))]
 fn run_seed(_args: impl Iterator<Item = String>) -> ExitCode {
     eprintln!("hashtally-server seed: a node of a group needs a Unix host");
+    ExitCode::FAILURE
+}
+
+/// `hashtally-server restore`: a catalog, and the directories of a node or a
+/// group, made from the archive. Exit code 2 for a command line it cannot read,
+/// 1 for a restore that did not happen.
+#[cfg(unix)]
+fn run_restore(args: impl Iterator<Item = String>) -> ExitCode {
+    use hashtally_server::restore;
+
+    let config = match restore::Config::from_args(args) {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            print!("{}", restore::USAGE);
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("hashtally-server restore: {e}\n\n{}", restore::USAGE);
+            return ExitCode::from(2);
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_name("restore")
+        .enable_all()
+        .build();
+    let runtime = match runtime {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("hashtally-server restore: runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(restore::run(&config)) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("hashtally-server restore: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn run_restore(_args: impl Iterator<Item = String>) -> ExitCode {
+    eprintln!("hashtally-server restore: a restore needs a Unix host");
     ExitCode::FAILURE
 }
 

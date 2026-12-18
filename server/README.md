@@ -39,6 +39,8 @@ target/release/hashtally-server --store /data/catalog --wal /data/wal $TLS
 target/release/hashtally-server --store /data/catalog --wal /data/wal $TLS \
     --node-id 1 --peer-listen 0.0.0.0:7000 --peer 1=a:7000 --peer 2=b:7000 --peer 3=c:7000 \
     --peer-ca ca.pem --peer-cert node1.pem --peer-key node1-key.pem
+# The directories of a node or a group, made from the archive (see "Restore"):
+target/release/hashtally-server restore --archive-dir /mnt/archive --latest --store /data/catalog --wal /data/wal
 ```
 
 `--help` lists every option. The ones that matter in production:
@@ -1657,6 +1659,10 @@ archive's, the node's wait is on its own clock).
   What it may target is `archive::retention::plan` (see [Retention and the
   collector](#retention-and-the-collector)): outside it a checkpoint's objects
   or the log after it may be gone.
+- A restore to a time reads the **last-modified time of every chunk and description** (see
+  [Restore](#restore)): a collector must not copy, re-put or rewrite them with other times, or
+  the map from time to position moves. Deleting the oldest ones moves where the archive's window
+  begins, and nothing else.
 
 ## Retention and the collector
 
@@ -1831,6 +1837,179 @@ the interval, or `dangling_checkpoints` is above 0.
   after it read.
 - `archive_config` and `collector`: the options, who collects (only a leader, and it stops when deposed),
   a failing archive counted and retried.
+
+
+## Restore
+
+`hashtally-server restore` makes a catalog, and the directories of a node or a group,
+from the [archive](#archive): the newest archived checkpoint at or before the target, the
+archived log after it applied up to the target, a checkpoint of the result, the verifier
+run over it, and for a group a vote term to seed. It reads the archive and writes nothing to
+it. Unix only: the log is applied by the path a node applies it by.
+
+```bash
+# What would be restored and from what: a few listings, nothing downloaded or made.
+hashtally-server restore --archive-s3-bucket B --archive-s3-prefix P --latest --plan
+# A single node's archive, to the latest point, a position or a time:
+hashtally-server restore --archive-s3-bucket B --archive-s3-prefix P --latest      --store /data/catalog --wal /data/wal
+hashtally-server restore --archive-s3-bucket B --archive-s3-prefix P --at-position 1840213 --store ... --wal ...
+hashtally-server restore --archive-dir /mnt/archive --at-time 2026-12-10T12:15:00Z --store ... --wal ...
+# A group's archive: one checkpoint to seed every node from, on the addresses the nodes have now.
+hashtally-server restore --archive-s3-bucket B --latest --checkpoint /data/restored \
+    --member 1=a:7000 --member 2=b:7000 --member 3=c:7000
+```
+
+| Option | |
+|---|---|
+| `--archive-dir DIR`, `--archive-s3-bucket B` (`--archive-s3-region`, `--archive-s3-endpoint`, `--archive-s3-prefix`) | where the archive is; S3 credentials are the node's (the environment, or the instance's role) |
+| `--latest`, `--at-position N`, `--at-time T` | exactly one: the newest point the archive holds, the state after log position N (the `lsn` a write answered), the state the archive held at T (RFC 3339 with a zone: `2026-12-10T12:15:00Z`) |
+| `--store DIR --wal DIR` | make a node's directories. A single node's archive is restored into `--store` and gets a log that starts after the position; a group's is seeded as `seed` does, which needs `--node-id N` |
+| `--checkpoint DIR` | make a group's checkpoint in DIR (new or empty) for `hashtally-server seed` on each node |
+| `--node-id N`, `--vote-term T` | for a group's node: the id it runs as, and the term of its vote (default: one above the highest term of the checkpoint and the log up to the position, which every node computes alike) |
+| `--member ID=ADDR` | for a group on other addresses than before: member ID's peer address in the membership the nodes start with (once for each node that moved) |
+| `--plan` | say what would be restored and stop |
+| `--scratch DIR`, `--parallel N` | where log chunks are downloaded, one at a time (default: beside the output); files of the checkpoint downloaded at once (8) |
+
+It prints lines of JSON (`restore_planned`, `restore_downloaded`, `restore_replayed`,
+`restore_saved`, `restore_seeded`, `restored`, each with its milliseconds). Exit code 2 is a
+command line it cannot read, 1 a restore that did not happen. A restore that fails leaves nothing
+behind: the directories it made are removed (an empty one that was there stays, empty).
+
+### How it goes
+
+1. **Plan.** Two listings (the checkpoints, and the chunks of the log after the oldest
+   checkpoint the target needs) and one description: the target becomes a log position, the
+   checkpoint is the newest at or before it, the chunks are the ones that cover the positions
+   after it. `--plan` stops here.
+2. **Download** the checkpoint's files into the new directory, in parallel; each is checked
+   against the length the description gives, the manifest against its SHA-256 and the
+   description.
+3. **Verify** it: every checksum and every structural check (`hashtally::verify::dir`, on every
+   core). A restore never replays onto a catalog that is damaged: a damaged file that a merge
+   read would be written again, under a valid checksum.
+4. **Replay.** The chunks are downloaded one at a time, the next while the last is applied, and
+   each record is applied once and in order by the apply path a node uses (`Applier`), so the
+   result is what every node had at that position. The first record read is the checkpoint's own
+   (when the archive holds it) and must be the one the checkpoint names. The table of references
+   is not built (a node counts every reference's rows when it starts, which is a pass over every
+   posting, and a restore of a checkpoint does not need it).
+5. **Checkpoint** the result with the position and, for a group, the membership as of the
+   target, as a node's checkpoint records them; **verify** it again.
+6. **Seed**, if a node was asked for: a single node's log starts after the position
+   (`Wal::seed`); a node of a group is seeded as `hashtally-server seed` does it (its store hard-linked
+   from the checkpoint, its log empty and purged to the position, a vote in a term above every
+   term of the log: without that openraft panics replicating), without reading the checkpoint a
+   third time.
+
+### Starting a group
+
+A restore of a group's archive makes **one checkpoint** that every node starts from, and prints the
+vote term. Two ways, both tested with three real processes:
+
+- restore once (`--checkpoint DIR`), copy DIR to each node's volume by any means, and run
+  `hashtally-server seed --checkpoint DIR --store .. --wal .. --node-id N --vote-term T` on
+  each, with the T the restore printed;
+- or run `restore --store .. --wal .. --node-id N` on each node, which downloads from the archive
+  itself and seeds in one step: three downloads in parallel on three hosts, nothing copied between
+  them. Give every node the same `--at-position` (the one `--plan --latest` printed), so that all
+  are seeded at one position. The vote term is the same on all of them by construction.
+
+The new nodes may be on other addresses: the checkpoint's membership holds each member's peer
+address, so `--member ID=ADDR` replaces the address of member ID (a node not named keeps its old
+one; an ID that is no member of the group at that position is refused). Then start each node with
+its usual options, no `--bootstrap` and no `--peer`: the membership is the checkpoint's, and the
+group elects in a term above the vote it was seeded with.
+
+**Give the restored group an archive of its own** (another prefix or directory, even an empty
+one: it begins after the restored position). Its first leader would otherwise continue the old
+archive from the old end and refuse (`archive_log_blocked`), as a position restored earlier than
+the end of the archive is behind it, and what the group writes next is not what the archive holds
+after it. Restoring a single node's archive and then starting that node on the same archive is
+fine at the latest point (it continues where the archive ends: tested), and not at an earlier
+one, for the same reason.
+
+### What it refuses
+
+Each has its own message, and none leaves anything behind:
+
+| Refused | When |
+|---|---|
+| no checkpoint | the archive holds none: there is nothing to start from |
+| a target before the oldest checkpoint | the archive's window begins there; the message names both positions (a time: the earliest time that has a position) |
+| a target past the end | a position above both the end of the log and the newest checkpoint; a time after the newest object, which can say nothing of what came after: ask for `--latest` |
+| a gap in the log | no chunk holds a position the restore needs; the message names the first missing one and how far the archive does reach from that checkpoint (`--at-position` below it restores) |
+| a diverged history | two checkpoints at one position with different terms, two chunks that end at one position with different last records (the checksum in their keys), a log whose record at the checkpoint's position is not the one the checkpoint names, or terms that go back |
+| a damaged object | a checkpoint file that is not the length its description names or fails the verifier, a manifest that is not what the description hashes, a chunk that is not what its key says |
+| an output that is not empty, a member that is not one, `--vote-term` not above the log's terms, a node's flags for the wrong kind of archive | named, before anything is downloaded where it can be |
+
+### Times
+
+A time is a position, and neither a chunk nor a log record carries a time, and the nodes'
+clocks differ. The map is **the archive's own clock**: every object has a last-modified time the
+archive gave it when it was put (S3's, to the second; a directory's), one clock for the whole
+archive whichever node led or uploaded. A chunk says that every position up to its last had been
+committed before it was written; a checkpoint's description says the same of its position. So:
+
+> the position at time T is the largest position among the objects written at least one grain
+> (1 s: S3's rounding) before T.
+
+- **No write committed after T is in the restore**: every record in an object written before T was
+  committed before T, and the grain covers S3's rounding down.
+- **Every write committed more than one shipping interval before T is**: the log is shipped
+  when its oldest record has waited `--archive-log-ms` (10 s by default; a chunk goes at once when
+  16 MiB wait), plus the upload, plus the grain. A restore to a time is as fine as the archive was
+  fresh, about 12 s with the defaults; while the archive could not be reached it is as stale as
+  it was, which is also what a restore to that time would give.
+- **Monotonic across leader changes**: positions only grow along the archive's time, a chunk shipped
+  later holds or overlaps later positions, and an object put late by a deposed leader can only make
+  the map say more at a later time, never less than it said (the running maximum is taken). No
+  node's clock, lock or coordination takes part, so nothing can disagree.
+- **State precision**: the position, which is exact: the restore is the state after that
+  position and nothing else. `--plan` names the object that gave it and when.
+- **Cost**: a restore to a time lists every chunk after the oldest checkpoint (a thousand keys a
+  request; about 120,000 for 14 days at a chunk every 10 s), where a position or the latest point
+  lists only the chunks after one checkpoint.
+- **An archive copied without its modified times** (a plain `cp` of the directory, a bucket
+  restored from a backup) has the time of the copy on every object: a time before the copy is
+  refused (before the oldest, with the earliest time it has), a time after it is the end of the
+  archive. Restore such an archive by position.
+- **A change of format** (ticket 38's upgrade): none is needed or made. A later release that
+  stamps its chunks or its log would write the stamps only after the upgrade's `finalize`, and a
+  restore would read both: the object's time stays the floor. A collector (ticket 29) must not
+  copy or rewrite chunks without keeping their times, or the map moves.
+
+### Cost
+
+@@COST@@
+
+### Tests
+
+`tests/restore.rs` runs a real node (in this process) that archives to a directory, takes
+writes from six writers at once (upserts at new, equal and old versions, removals; each key
+one writer's, so the model needs no order between writers), and keeps a model of the catalog
+after each log position by the rules of the specification alone. It checks: the latest point and
+**fifty positions** (every checkpoint's and its neighbours', the oldest and the newest the archive
+can give, and the rest random) and **fifty times** each equal the model through the reference
+digests (key, version, distinct rows, checksum of the rows) with the verifier clean; for a time,
+that no write sent after it is in the restore, that every write answered over the archive's
+measured delay (the longest an answer waited for an object, printed) and a grain before it is, and
+that a later time never maps to an earlier position; that the restore changed nothing in the
+archive; a plan makes nothing; and every refusal above (the oldest time exactly: a millisecond
+before it is refused, at it is not; a missing chunk; a second chunk at one end; two terms at
+one position; a flipped byte in a chunk and in a checkpoint file) names itself and leaves nothing
+behind. A second test loses the node (its directories are deleted), restores the latest point with
+the command, starts the node over what it made, and shows that its next write is the next
+position, that the archive goes on from the old end, and that the archive then restores to all of
+it. `tests/group/restore.rs` does it with a group of three processes: a leader killed, a second
+paused, a third elected, archived checkpoints between rounds; fifty positions and fifty times
+against the model; then all three nodes lost, the latest point restored on other addresses
+(`--member`), node 1 seeded from the checkpoint by `seed` and nodes 2 and 3 straight from the
+archive, the group started: it holds what the model says, takes writes, and its own archive
+begins after the restored position. `archived_checkpoints` runs the command against the fake S3
+server.
+
+`restore_cost` (`cargo test --release --test restore -- --ignored --nocapture restore_cost`) is
+the measurement.
 
 ## Write-ahead log
 
