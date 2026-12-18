@@ -67,6 +67,8 @@ mod auth;
 mod checkpoint;
 #[cfg(unix)]
 mod checkpoint_archive;
+#[cfg(unix)]
+mod collector;
 mod config;
 mod digests;
 mod http;
@@ -158,6 +160,10 @@ pub struct Node {
     /// The task that ships the log to the archive.
     #[cfg(unix)]
     log_archiver: Option<archiver::Handle>,
+    /// The thread that deletes what falls out of the archive's retention, if
+    /// the node has an archive.
+    #[cfg(unix)]
+    collector: Mutex<Option<collector::Handle>>,
 }
 
 impl Node {
@@ -194,6 +200,7 @@ impl Node {
                     None,
                 )?;
                 let archiver = checkpoint_archive::start_for_group(&config, &started, &metrics)?;
+                let collecting = collector::start_for(&config, started.lead(), &metrics)?;
                 let node = Self::serving(
                     config,
                     (current, Some(started.progress())),
@@ -205,6 +212,7 @@ impl Node {
                     None,
                 )?;
                 node.set_archiver(archiver);
+                node.set_collector(collecting);
                 return Ok(node);
             }
             let (store, path, wal, opening) =
@@ -259,6 +267,7 @@ impl Node {
             )
             .map_err(|e| format!("write threads: {e}"))?;
             let archiver = checkpoint_archive::start_for_store(&config, &store, &metrics)?;
+            let collecting = collector::start_for(&config, Arc::new(|| true), &metrics)?;
             let node = Self::serving(
                 config,
                 (current, Some(progress)),
@@ -270,6 +279,7 @@ impl Node {
                 None,
             )?;
             node.set_archiver(archiver);
+            node.set_collector(collecting);
             return Ok(node);
         }
         #[cfg(not(unix))]
@@ -372,6 +382,8 @@ impl Node {
             #[cfg(unix)]
             log_archiver: log_archive.map(|(_, handle)| handle),
             archiver: Mutex::new(None),
+            #[cfg(unix)]
+            collector: Mutex::new(None),
         })
     }
 
@@ -382,6 +394,15 @@ impl Node {
             .archiver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = archiver;
+    }
+
+    /// Give the node the thread that collects its archive.
+    #[cfg(unix)]
+    fn set_collector(&self, collector: Option<collector::Handle>) {
+        *self
+            .collector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = collector;
     }
 
     /// The routes, for `axum::serve` or a test.
@@ -426,6 +447,19 @@ impl Node {
         #[cfg(unix)]
         if let Some(archiver) = &self.log_archiver {
             archiver.stop().await;
+        }
+        // A pass of the collector is dropped: what it deleted is deleted, and the
+        // next pass, here or on another node, finishes.
+        #[cfg(unix)]
+        {
+            let collector = self
+                .collector
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(collector) = collector {
+                let _ = tokio::task::spawn_blocking(move || collector.stop()).await;
+            }
         }
         // The upload of a checkpoint is dropped: its objects are whole or
         // absent, and the next start sends the rest.

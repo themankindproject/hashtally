@@ -46,6 +46,10 @@
 //!
 //! - `checkpoints/`: the archived checkpoints, in [`checkpoints`], which also
 //!   holds their layout and the code that writes and reads it.
+//! - `log/`: the shipped log, in [`log`].
+//! - `collector/`: what the collector leaves for itself: one small object that
+//!   it writes to read the archive's clock (see [`collect`]). What the collector
+//!   keeps and deletes is [`retention`].
 //!
 //! # Pacing
 //!
@@ -58,6 +62,8 @@
 
 #[cfg(unix)]
 pub mod checkpoints;
+#[cfg(unix)]
+pub mod collect;
 mod dir;
 mod files;
 #[cfg(unix)]
@@ -65,6 +71,7 @@ pub mod log;
 #[cfg(test)]
 pub(crate) mod mem;
 mod pace;
+pub mod retention;
 mod s3;
 
 use std::fmt;

@@ -470,6 +470,10 @@ impl Config {
     /// it names. Every problem in the presets is reported at once; a
     /// problem in the syntax, an unknown key or a value of the wrong type
     /// stops at the first.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one field of the file for each option"
+    )]
     fn apply_file(&mut self, text: &str) -> Result<(Sources, GroupParts, ArchiveParts), String> {
         let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
         set(&mut self.listen, file.listen);
@@ -565,6 +569,11 @@ impl Config {
                     checkpoint_rate: file.archive_checkpoint_rate,
                     log_every: file.archive_log_ms.map(Duration::from_millis),
                     log_bytes: file.archive_log_bytes,
+                    keep_log_days: file.archive_keep_log_days,
+                    keep_daily_days: file.archive_keep_daily_days,
+                    keep_monthly_months: file.archive_keep_monthly_months,
+                    collect_every: file.archive_collect_ms.map(Duration::from_millis),
+                    collect_grace: file.archive_collect_grace_ms.map(Duration::from_millis),
                 },
             ))
         } else {
@@ -691,6 +700,11 @@ struct File {
     archive_checkpoint_rate: Option<u64>,
     archive_log_ms: Option<u64>,
     archive_log_bytes: Option<u64>,
+    archive_keep_log_days: Option<u64>,
+    archive_keep_daily_days: Option<u64>,
+    archive_keep_monthly_months: Option<u32>,
+    archive_collect_ms: Option<u64>,
+    archive_collect_grace_ms: Option<u64>,
     #[serde(default)]
     presets: BTreeMap<String, Settings>,
 }
@@ -1053,6 +1067,20 @@ in the README)
                         its log until it is shipped) when a record that is not archived has waited
                         N ms (10000)
   --archive-log-bytes N ship it when N bytes of it wait, in chunks of at most N (16777216)
+  --archive-keep-log-days N
+                        point-in-time recovery: every checkpoint and all the log of the last N
+                        days (14) are kept; see \"Retention and the collector\" in the README
+  --archive-keep-daily-days N
+                        the last checkpoint of each UTC day is kept N days, 0 for none (35)
+  --archive-keep-monthly-months N
+                        the last checkpoint of each UTC month is kept N months, 0 for none (12)
+  --archive-collect-ms N
+                        the leader of the group, or a node with no group, deletes what falls out of
+                        the retention every N ms, 0 for never on this node (3600000)
+  --archive-collect-grace-ms N
+                        an object that no checkpoint names must be this old, and a checkpoint that
+                        retention dropped is kept this long, before anything is deleted: longer than
+                        any upload (21600000)
 
 search
   --default-preset NAME the preset of searches that name none (default)

@@ -258,3 +258,73 @@ fn the_log_stays_on_the_nodes_while_the_archive_cannot_take_it_and_is_purged_whe
     let read = read_archive(&archive, end);
     assert_eq!(read.len() as u64, end + 1);
 }
+
+#[test]
+fn only_the_leader_collects_and_the_leader_after_it_takes_over() {
+    let (_keep, archive) = archive_dir("archive-collect");
+    let path = archive.display().to_string();
+    // The collector runs every 300 ms, the first pass 30 ms after a node comes
+    // to lead; the retention is the default, so nothing expires in a test: what is
+    // looked at is who runs a pass.
+    let mut group = Group::new(
+        "archive-collect-group",
+        &[1, 2, 3],
+        &flags(&path, &["--archive-collect-ms", "300"]),
+    );
+    let first = start_group(&mut group);
+    let mut rng = Rng(3);
+    let (_, last) = fill(&group, first, &mut rng, 0, 12);
+    group.applied(last);
+
+    let leader = group.elected();
+    group.wait("the leader to have collected twice", |g| {
+        (g.counter(leader, "hashtally_archive_collector_passes_total") >= 2).then_some(())
+    });
+    for id in [1, 2, 3] {
+        assert_eq!(
+            group.counter(id, "hashtally_archive_collector_active"),
+            u64::from(id == leader),
+            "only the leader collects: node {id}"
+        );
+        assert_eq!(
+            group.counter(id, "hashtally_archive_collector_errors_total"),
+            0,
+            "node {id}"
+        );
+    }
+    assert!(
+        archive.join("collector/clock").is_file(),
+        "a pass read the archive's clock"
+    );
+
+    // The leader is killed: the one that is elected collects, the old one does not.
+    group.stop(leader);
+    let next = group.elected();
+    assert_ne!(next, leader);
+    let before = group.counter(next, "hashtally_archive_collector_passes_total");
+    group.wait("the new leader to collect", |g| {
+        (g.counter(next, "hashtally_archive_collector_passes_total") > before).then_some(())
+    });
+    assert_eq!(group.counter(next, "hashtally_archive_collector_active"), 1);
+    let other = [1, 2, 3]
+        .into_iter()
+        .find(|&id| id != leader && id != next)
+        .expect("a third node");
+    assert_eq!(
+        group.counter(other, "hashtally_archive_collector_active"),
+        0,
+        "the follower does not collect"
+    );
+    for id in [next, other] {
+        assert_eq!(
+            group.counter(id, "hashtally_archive_collector_errors_total"),
+            0,
+            "node {id}"
+        );
+        assert_eq!(
+            group.counter(id, "hashtally_archive_collector_dangling_checkpoints"),
+            0,
+            "node {id}"
+        );
+    }
+}

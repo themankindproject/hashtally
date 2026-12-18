@@ -153,6 +153,9 @@ pub(crate) struct Metrics {
     /// What archiving the node's checkpoints does, on a node that has an archive.
     #[cfg(unix)]
     pub(crate) checkpoint_archive: crate::checkpoint_archive::Stats,
+    /// What the collector of the archive does, on a node that has one.
+    #[cfg(unix)]
+    pub(crate) collector: crate::collector::Stats,
 }
 
 /// The write path's latencies and counts.
@@ -464,6 +467,8 @@ impl Metrics {
         self.writes.render(&mut out);
         #[cfg(unix)]
         self.checkpoint_archive.render(&mut out);
+        #[cfg(unix)]
+        self.collector.render(&mut out);
         let queued = self.queued.load(Relaxed) as f64;
         let queue = (
             "hashtally_queued_searches",

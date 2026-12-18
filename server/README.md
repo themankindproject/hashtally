@@ -64,6 +64,7 @@ target/release/hashtally-server --store /data/catalog --wal /data/wal $TLS \
 | `--archive-checkpoint-ms` | 900000 | with an archive: at least this long between archived checkpoints; 0 is off |
 | `--archive-log-ms` | 10000 | with an archive: ship the log (see [Log archive](#log-archive)) when a record that is not archived has waited this long |
 | `--archive-log-bytes` | 16777216 | with an archive: ship it at once when this many bytes wait; the most a chunk holds |
+| `--archive-keep-log-days`, `--archive-keep-daily-days`, `--archive-keep-monthly-months`, `--archive-collect-ms`, `--archive-collect-grace-ms` | 14, 35, 12, 3600000, 21600000 | with an archive: what the collector keeps and how often it runs (see [Retention and the collector](#retention-and-the-collector)) |
 | `--wal-segment-bytes` | 67108864 | with `--store`: close a log segment once the next batch would pass this; the log drops whole segments, so small ones are for tests |
 
 ## Configuration file
@@ -857,7 +858,9 @@ trait `Archive`, with two backends that pass the same tests: `S3Archive`
 tests and for adopters without S3). `AnyArchive` is either, chosen at start.
 The checkpoints a node archives are under `checkpoints/` (see [Archived
 checkpoints](#archived-checkpoints)) and the shipped log under `log/` (see [Log
-archive](#log-archive)); the collector and restore build on the same archive.
+archive](#log-archive)); the collector (see [Retention and the
+collector](#retention-and-the-collector)), which also keeps one small object, `collector/clock`,
+and restore build on the same archive.
 
 | Method | |
 |---|---|
@@ -1499,16 +1502,194 @@ archive's, the node's wait is on its own clock).
 ### Rules for the collector and for restore
 
 - The collector deletes an object under `files/` or `manifests/` only when no
-  description names it and it has been unnamed for long (hours): an upload that
+  description names it and it is older than the grace (hours): an upload that
   finds an object there keeps it and names it in a description it writes
-  later, so an object's own age says nothing, and a collector must note when
-  it first saw an object unnamed (two passes, a grace of hours), never guess
-  keys, and never delete the newest checkpoint. A description lists every
-  key (`Description::keys`).
+  later, so a description that retention dropped is kept a grace longer, which
+  keeps its objects named, and an object that was never named waits out the
+  grace by its own age (see [Retention and the collector](#retention-and-the-collector)).
+  It never guesses keys and never deletes the newest checkpoint. A description
+  lists every key (`Description::keys`).
 - A checkpoint that was not written last (a loser's objects) has no
   description: its objects are the collector's, after the grace.
 - Restore reads `checkpoints/points/`, and what it needs is in the description.
   A group checkpoint's `membership` is what a restored node is started with.
+  What it may target is `archive::retention::plan` (see [Retention and the
+  collector](#retention-and-the-collector)): outside it a checkpoint's objects
+  or the log after it may be gone.
+
+## Retention and the collector
+
+An archive that is only written to grows for ever. The **collector** keeps what the spec promises and
+deletes the rest: **14 days of point-in-time recovery** (every archived checkpoint, and all the log, of
+the last 14 days), the last checkpoint of each day for **35 days** and of each month for **12 months**.
+Only the service can do it, since only it knows which segment files a kept checkpoint still names.
+
+| Option | Default | |
+|---|---|---|
+| `--archive-keep-log-days` | 14 | the point-in-time window, in days, at least 1 |
+| `--archive-keep-daily-days` | 35 | how long the last checkpoint of each UTC day is kept; 0 keeps none |
+| `--archive-keep-monthly-months` | 12 | how many calendar months the last checkpoint of each UTC month is kept; 0 keeps none |
+| `--archive-collect-ms` | 3600000 | an hour: how often the collector runs; 0 turns it off on this node |
+| `--archive-collect-grace-ms` | 21600000 | 6 hours: how long what retention dropped lingers before it is deleted (see below); longer than any upload takes |
+
+In the configuration file: `archive_keep_log_days`, `archive_keep_daily_days`,
+`archive_keep_monthly_months`, `archive_collect_ms` and `archive_collect_grace_ms`. They go with an
+archive (`--archive-dir` or `--archive-s3-bucket`). Give every node of a group the same: the collector runs
+on whichever node leads.
+
+### What is promised
+
+**Every log position the group reached in the last 14 days can be restored**, to the end of what the
+log archiver had shipped (at most 10 s or 16 MiB behind the leader). A restore to such a position takes
+the newest kept checkpoint at or before it and the archived log after that checkpoint, and both are kept.
+Older than the window, only the checkpoints themselves are promised: the last checkpoint of each day for
+35 days and of each month for 12 months can be restored to *their own position*, and nothing between them
+(the log between two of them is not kept). The newest checkpoint is kept at any age, so an archive that
+is not written to does not lose the one it has.
+
+Exactly, with `window` the first option, and "written" the modified time of a checkpoint's description,
+by the archive's clock:
+
+- **kept in the window**: every checkpoint written in the last `window` + 1 hour (the hour absorbs the
+  difference between the archive's clock and the clocks of the nodes a restore *to a time* reads, and
+  the window sliding while a restore reads the log);
+- **the anchor**: the checkpoint with the highest log position among those written before that, which the
+  window's first moments restore from; the log is kept from the anchor's position on, and a chunk that
+  ends at or below it is deleted, except the one that reaches furthest (that is where a new leader finds
+  the end of the archive). Before the archive has a checkpoint older than the window, the whole log is
+  kept;
+- **daily**: the *last* checkpoint (by position) written in each UTC day, while it is less than 35 days
+  old, **monthly**: the last of each UTC calendar month, while it is less than 12 calendar months old
+  (31 March less a month is 28 or 29 February). The last and not the first, as restic and borg keep the last
+  snapshot of a period: it is the state at the end of the day, and while the day is going on it is the
+  newest, so that it is already kept;
+- **the newest checkpoint**, always.
+
+**The kept set is a function** a restore can use to list what it may target, so that what is promised and
+what is deleted are one definition: `hashtally_server::archive::retention::plan(points, now, &policy, usable)`
+returns a `Kept` with the checkpoints (`checkpoints()`, each with why it is kept), `log_floor()`,
+`keeps(key)`, `window_start()` and `checkpoint_for(position)`: the checkpoint a restore to the log position
+starts from, or `None` when no promise covers it. `points` is `archive::checkpoints::list`, `now` the
+archive's clock (`archive::collect::clock`), `usable` says which checkpoints are known to be missing an
+object (`|_| true` for none). It is pure: the same listing and moment give the same set.
+
+### Decisions
+
+- **Which node collects: the leader**, a node that leads its own log (a node with no group, a group of one)
+  or the leader of the group, as the node that ships the log. Nothing is elected, nothing is written to
+  say who: the group's election already did. A group with no leader collects nothing. The thread runs at
+  the lowest priority and on the CPUs of the other background work, like the checkpoint uploader's.
+  A follower would have had to be chosen, by rank and by a clock in the archive; the leader is exactly one,
+  and a deposed one stops between batches.
+- **Which clock: the archive's.** The age of a checkpoint is the modified time of its description (written
+  last, never replaced: it is when the checkpoint began to exist, and does not depend on the clock of the
+  node that uploaded it); the age of an object is its own modified time; and "now" is read from the archive
+  too, by writing a one-byte object (`collector/clock`) and reading its modified time back, so that no
+  node's clock decides what is deleted. S3's times are to the second.
+- **Daily and monthly: the last checkpoint** of the UTC day and month, as above.
+- **How often: an hour.** The kept set moves every 15 minutes; an hour of late deletion costs a few
+  megabytes of checkpoints, not a day of them. A pass lists the checkpoints (about 1,400 descriptions with
+  the defaults) twice and reads only the descriptions it has not read before (a description never
+  changes): four an hour.
+- **What an object waits for.** A description is deleted only when retention dropped it a **grace** ago
+  too (the kept set a grace earlier is computed from the same listing: it is a function of the time), so
+  the objects it names stay named, and an upload that began before it expired and is about to name them
+  again finds them. An object is deleted only when no description names it and it is itself older than
+  the grace: its own age says nothing about how long it has been unnamed, so the leftovers of an upload
+  that did not finish or lost the race for its description wait out the grace by age, and the objects of
+  a checkpoint that expired by the ghost description that kept them. No state is kept between passes, so
+  a new leader starts exactly where the old one was.
+
+### A pass
+
+1. Read the archive's clock; list `checkpoints/points/`.
+2. Plan the kept set now and a grace ago; read what those descriptions name
+   (`Description::keys()`), remembered by key and modified time.
+3. A kept checkpoint that names an object the archive does not have is **dangling**: it is reported, and it
+   is not the anchor (the anchor is the newest one before it that restores, which is kept too, and the log
+   from there), because its window's first moments would have nothing to start from.
+4. Delete the descriptions in neither set, then the objects under `checkpoints/files/` and
+   `checkpoints/manifests/` that no description names and that are older than the grace, in batches of
+   64 with 8 requests at a time, listing the descriptions again before each batch (an object a new
+   description names is left alone), then the chunks of the log that end at or below the floor.
+
+With no description in the archive it deletes nothing. A description it cannot read (a format this build
+does not know) may name anything, so no object is deleted that pass; expired descriptions and log chunks
+still go, and the pass is counted as skipped.
+
+### Two collectors, and a collector that is killed
+
+No lock keeps two nodes from collecting at once (a leader change, a partition), and none is needed. Both
+compute the same set from the same archive and clock, deleting what is gone succeeds, and a node
+only deletes what no description left names: whatever one deletes the other did not need. A collector that
+is killed or refused part of the way has deleted descriptions and some of their objects and no object a
+description it left names; the next pass finishes. What no order of deletions closes is an upload that is
+*about to* name an object that has been unnamed for the grace: it found the object, the collector deletes it
+before the description is written. The upload asks again for the files it kept when it took long (see
+[Archived checkpoints](#archived-checkpoints)), the collector asks for the descriptions again before every
+batch (a second), and what is left is a description that is written inside that second for an object that
+nobody named for six hours: the next upload that has the file puts it back (the key is the file's identity),
+and until then the pass reports the checkpoint as dangling (a metric and an error line) and the window
+restores from the one before it. A pass can also be told to stop between batches (a node that stopped
+leading).
+
+### Cost
+
+- **Requests**, an hour: three or four listings (the checkpoints, the objects, the log, and the
+  checkpoints again before each batch), a PUT and a HEAD of `collector/clock`, a GET for each new
+  description, and a DELETE for each object that expired. The log is listed whole, since a listing has no
+  limit: 14 days of chunks at one every 10 s is 121,000 objects, 120 pages of S3 and about 12 MB for the
+  pass (about a hundred bytes an object). It is only as large as the busiest group.
+- **Permissions**: besides what archiving needs (list, get, put), `s3:DeleteObject` on `checkpoints/*`,
+  `log/*` and `collector/*`. On a bucket with versioning a delete leaves a delete marker, and the
+  bucket's lifecycle rules (noncurrent versions after 14 days) free the space.
+- **The node**: a thread at nice 19; listings and deletes are not paced.
+
+### Seen from outside
+
+The log has `archive_collected` (`kept_checkpoints`, `log_floor`, `deleted_checkpoints`, `deleted_objects`,
+`deleted_chunks`, `deleted_bytes`, `waiting_objects`, `interrupted`, `ms`), `archive_collect_skipped` (warn),
+`archive_collect_dangling` (error: the count and the keys) and `archive_collect_failed` (error; `cause`
+`clock_skew` when S3 refuses this node's clock; the next try is after 30 s, 60 s and so on, at most the
+interval). Metrics, present when the node has an archive and collecting is on:
+
+| Metric | Type | What |
+|---|---|---|
+| `hashtally_archive_collector_active` | gauge | 1 while this node collects: it leads |
+| `hashtally_archive_collector_passes_total`, `..._errors_total`, `..._skipped_total` | counter | passes finished, failed, and left part undone |
+| `hashtally_archive_collector_deleted_checkpoints_total`, `..._objects_total`, `..._chunks_total`, `..._bytes_total` | counter | what it deleted |
+| `hashtally_archive_collector_last_success_timestamp_seconds`, `..._last_pass_milliseconds` | gauge | when the last pass ended, how long it took |
+| `hashtally_archive_collector_kept_checkpoints`, `..._log_floor_lsn` | gauge | at the last pass: what retention keeps, and below which position no log is |
+| `hashtally_archive_collector_waiting_objects` | gauge | objects nothing names that are younger than the grace |
+| `hashtally_archive_collector_dangling_checkpoints` | gauge | kept checkpoints that name an object the archive does not have: alert on above 0 |
+
+Alert on the archive, not on one node: no node of a group has `hashtally_archive_collector_active` at 1
+for more than the interval (the group has no leader), or the leader's last success is older than twice
+the interval, or `dangling_checkpoints` is above 0.
+
+### Tests
+
+- `archive::retention`: the kept set of a checkpoint every 15 minutes for three years, at 40 moments, each
+  against the rules written out the long way with a calendar of its own (days of month, leap years); the
+  anchor, the newest at any age, an anchor that cannot be restored from, out-of-order checkpoints, the
+  months' arithmetic.
+- `archive::collect`: **a simulated year** (a checkpoint every 15 minutes, a chunk of the log every 5, files
+  of a day and an hour, leftovers of losing uploads; a pass every 12 hours; at the start of each week
+  and at the end exactly the checkpoints, objects and chunks that retention and the grace name are there)
+  and 200 restores to random positions of the window and to every kept checkpoint (the checkpoint, its
+  objects, the log from it to the target); a collector killed at **every one of its deletions** and
+  finished by another (equal to a clean pass, a whole archive in between); two collectors taking turns at
+  every request, in 40 orders; an upload that names an old orphan while a pass is between its listings;
+  a dangling anchor; an unreadable description; the chunk at the end of the log below the floor; the clock.
+- `tests/collector.rs`: the same world in a directory whose objects were aged by their modified times (a
+  pass, a pass told to stop at each point, two collectors on two threads at once) and in a fake S3 with a
+  clock the test sets and pages of four keys (every listing paged; the pass equal to the directory's; a role
+  that may delete 0, 1, 7 or 30 objects and no more; a clock S3 refuses); and **a node in this process**
+  with a window of two seconds that is written for five seconds and collects its own archive: metrics, the
+  oldest position of the window restored from the archive, verified and compared with the store, the log
+  after it read.
+- `archive_config` and `collector`: the options, who collects (only a leader, and it stops when deposed),
+  a failing archive counted and retried.
 
 ## Write-ahead log
 

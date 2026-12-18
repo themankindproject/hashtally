@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::archive::retention::Policy;
 use crate::archive::{AnyArchive, DirArchive, S3Archive, S3Config};
 use crate::config::parse;
 
@@ -26,6 +27,12 @@ pub const DEFAULT_LOG_EVERY: Duration = Duration::from_secs(10);
 /// The log is shipped at once when this many bytes of it wait, and in chunks
 /// of at most this many: 16 MiB.
 pub const DEFAULT_LOG_BYTES: u64 = 16 << 20;
+
+/// The time between two passes of the collector: an hour.
+pub const DEFAULT_COLLECT_EVERY: Duration = Duration::from_hours(1);
+
+/// The most days a retention option may name: a hundred years.
+const MAX_DAYS: u64 = 36_500;
 
 /// Where the archive is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,6 +116,14 @@ pub struct ArchiveConfig {
     /// The log is shipped at once when this many bytes of it wait, and in
     /// chunks of at most this many (one record at least). Default 16 MiB.
     pub log_bytes: u64,
+    /// What the archive keeps: 14 days of point-in-time recovery, daily
+    /// checkpoints for 35 days, monthly for 12 months (see
+    /// `archive::retention` and the README's "Retention and the collector").
+    pub retention: Policy,
+    /// The leader of the group, or a node with no group, collects what falls
+    /// out of the retention this often. Zero turns collecting off on this
+    /// node. Default an hour.
+    pub collect_every: Duration,
 }
 
 impl ArchiveConfig {
@@ -121,6 +136,8 @@ impl ArchiveConfig {
             checkpoint_rate: DEFAULT_CHECKPOINT_RATE,
             log_every: DEFAULT_LOG_EVERY,
             log_bytes: DEFAULT_LOG_BYTES,
+            retention: Policy::DEFAULT,
+            collect_every: DEFAULT_COLLECT_EVERY,
         }
     }
 }
@@ -138,6 +155,11 @@ pub(crate) struct ArchiveParts {
     pub(crate) checkpoint_rate: Option<u64>,
     pub(crate) log_every: Option<Duration>,
     pub(crate) log_bytes: Option<u64>,
+    pub(crate) keep_log_days: Option<u64>,
+    pub(crate) keep_daily_days: Option<u64>,
+    pub(crate) keep_monthly_months: Option<u32>,
+    pub(crate) collect_every: Option<Duration>,
+    pub(crate) collect_grace: Option<Duration>,
 }
 
 impl ArchiveParts {
@@ -162,6 +184,17 @@ impl ArchiveParts {
                 self.log_every = Some(Duration::from_millis(parse(flag, &value()?)?));
             }
             "--archive-log-bytes" => self.log_bytes = Some(parse(flag, &value()?)?),
+            "--archive-keep-log-days" => self.keep_log_days = Some(parse(flag, &value()?)?),
+            "--archive-keep-daily-days" => self.keep_daily_days = Some(parse(flag, &value()?)?),
+            "--archive-keep-monthly-months" => {
+                self.keep_monthly_months = Some(parse(flag, &value()?)?);
+            }
+            "--archive-collect-ms" => {
+                self.collect_every = Some(Duration::from_millis(parse(flag, &value()?)?));
+            }
+            "--archive-collect-grace-ms" => {
+                self.collect_grace = Some(Duration::from_millis(parse(flag, &value()?)?));
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -180,6 +213,11 @@ impl ArchiveParts {
             checkpoint_rate: flags.checkpoint_rate.or(self.checkpoint_rate),
             log_every: flags.log_every.or(self.log_every),
             log_bytes: flags.log_bytes.or(self.log_bytes),
+            keep_log_days: flags.keep_log_days.or(self.keep_log_days),
+            keep_daily_days: flags.keep_daily_days.or(self.keep_daily_days),
+            keep_monthly_months: flags.keep_monthly_months.or(self.keep_monthly_months),
+            collect_every: flags.collect_every.or(self.collect_every),
+            collect_grace: flags.collect_grace.or(self.collect_grace),
         }
     }
 
@@ -196,7 +234,17 @@ impl ArchiveParts {
             checkpoint_rate,
             log_every,
             log_bytes,
+            keep_log_days,
+            keep_daily_days,
+            keep_monthly_months,
+            collect_every,
+            collect_grace,
         } = self;
+        let retention_set = keep_log_days.is_some()
+            || keep_daily_days.is_some()
+            || keep_monthly_months.is_some()
+            || collect_every.is_some()
+            || collect_grace.is_some();
         let s3_tuned = region.is_some() || endpoint.is_some() || prefix.is_some();
         let backend = match (dir, bucket) {
             (Some(_), Some(_)) => {
@@ -223,6 +271,7 @@ impl ArchiveParts {
                     || checkpoint_rate.is_some()
                     || log_every.is_some()
                     || log_bytes.is_some()
+                    || retention_set
                 {
                     Err("an archive option is set without an archive: give --archive-dir or --archive-s3-bucket".into())
                 } else {
@@ -247,8 +296,50 @@ impl ArchiveParts {
             }
             config.log_bytes = bytes;
         }
+        config.retention = retention(
+            keep_log_days,
+            keep_daily_days,
+            keep_monthly_months,
+            collect_grace,
+        )?;
+        if let Some(every) = collect_every {
+            config.collect_every = every;
+        }
         Ok(Some(config))
     }
+}
+
+/// The retention the options give, over the spec's defaults.
+fn retention(
+    log_days: Option<u64>,
+    daily_days: Option<u64>,
+    monthly_months: Option<u32>,
+    grace: Option<Duration>,
+) -> Result<Policy, String> {
+    let days = |flag: &str, days: u64| {
+        if days > MAX_DAYS {
+            return Err(format!("{flag} is at most {MAX_DAYS}"));
+        }
+        Ok(Duration::from_hours(days * 24))
+    };
+    let mut policy = Policy::DEFAULT;
+    if let Some(n) = log_days {
+        if n == 0 {
+            return Err("--archive-keep-log-days must be at least 1".into());
+        }
+        policy.window = days("--archive-keep-log-days", n)?;
+    }
+    if let Some(n) = daily_days {
+        policy.daily = days("--archive-keep-daily-days", n)?;
+    }
+    if let Some(n) = monthly_months {
+        policy.monthly = n;
+    }
+    if let Some(grace) = grace {
+        policy.grace = grace;
+    }
+    policy.check()?;
+    Ok(policy)
 }
 
 #[cfg(test)]
@@ -278,8 +369,52 @@ mod tests {
                 checkpoint_rate: 64 << 20,
                 log_every: Duration::from_secs(10),
                 log_bytes: 16 << 20,
+                retention: Policy::DEFAULT,
+                collect_every: Duration::from_hours(1),
             })
         );
+    }
+
+    #[test]
+    fn the_retention_defaults_are_the_specs_and_the_options_change_them() {
+        let archive = args(&format!("{STORE} --archive-dir /a"))
+            .unwrap()
+            .unwrap()
+            .archive
+            .unwrap();
+        assert_eq!(archive.retention.window, Duration::from_hours(14 * 24));
+        assert_eq!(archive.retention.daily, Duration::from_hours(35 * 24));
+        assert_eq!(archive.retention.monthly, 12);
+        assert!(archive.retention.grace >= Duration::from_hours(1));
+        assert_eq!(archive.collect_every, Duration::from_hours(1));
+        let line = format!(
+            "{STORE} --archive-dir /a --archive-keep-log-days 7 --archive-keep-daily-days 0 \
+             --archive-keep-monthly-months 3 --archive-collect-ms 60000 \
+             --archive-collect-grace-ms 1800000"
+        );
+        let archive = args(&line).unwrap().unwrap().archive.unwrap();
+        assert_eq!(archive.retention.window, Duration::from_hours(7 * 24));
+        assert_eq!(archive.retention.daily, Duration::ZERO);
+        assert_eq!(archive.retention.monthly, 3);
+        assert_eq!(archive.retention.grace, Duration::from_mins(30));
+        assert_eq!(archive.collect_every, Duration::from_mins(1));
+        // 0 turns collecting off on the node.
+        let off = args(&format!("{STORE} --archive-dir /a --archive-collect-ms 0"))
+            .unwrap()
+            .unwrap()
+            .archive
+            .unwrap();
+        assert!(off.collect_every.is_zero());
+        for (line, wanted) in [
+            ("--archive-keep-log-days 0", "at least 1"),
+            ("--archive-keep-log-days 99999", "at most"),
+            ("--archive-keep-daily-days x", "cannot read"),
+        ] {
+            let e = args(&format!("{STORE} --archive-dir /a {line}")).unwrap_err();
+            assert!(e.contains(wanted), "{line}: {e}");
+        }
+        let e = args(&format!("{STORE} --archive-collect-ms 1000")).unwrap_err();
+        assert!(e.contains("without an archive"), "{e}");
     }
 
     #[test]
