@@ -287,9 +287,10 @@ async fn an_unknown_path_under_admin_is_for_the_admin_and_nobody_else() {
     let paths = [
         "/v1/admin",
         "/v1/admin/",
-        "/v1/admin/transfer-leader",
-        "/v1/admin/checkpoint",
+        "/v1/admin/transfer-leader/now",
+        "/v1/admin/checkpoint/now",
         "/v1/admin/compact",
+        "/v1/admin/restore",
         "/v1/admin/members/7/nope",
         "/v1/admin/digests/more",
         "/v1/admin/%2e%2e/search",

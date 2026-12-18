@@ -129,7 +129,7 @@ fn retry(mut response: Response) -> Response {
     clippy::too_many_lines,
     reason = "one arm for each refusal, each with its status and its words"
 )]
-fn answer(refused: Refused, id: u64) -> Response {
+fn answer(app: &App, refused: Refused, id: u64) -> Response {
     match refused {
         Refused::NotLeader(Some(leader)) => (
             StatusCode::MISDIRECTED_REQUEST,
@@ -219,16 +219,28 @@ fn answer(refused: Refused, id: u64) -> Response {
              when one does (GET /v1/admin/members says `settled`), and until then no other \
              change is made",
         ),
-        Refused::Stopped(why) => retry(refusal(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "stopping",
-            format!("the node is stopping: {why}"),
-        )),
-        Refused::Failed(why) => refusal(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "failed",
-            format!("the change could not be made: {why}"),
-        ),
+        // What went wrong inside, which can name an address or a path, is for
+        // the log; a caller is told the sentence that is always the same.
+        Refused::Stopped(why) => {
+            app.config
+                .log
+                .warn("admin_stopping", &[("error", why.as_str().into())]);
+            retry(refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "stopping",
+                "the node is stopping",
+            ))
+        }
+        Refused::Failed(why) => {
+            app.config
+                .log
+                .error("admin_failed", &[("error", why.as_str().into())]);
+            refusal(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed",
+                "the change could not be made (see the log)",
+            )
+        }
         Refused::NotAVoter => refusal(
             StatusCode::CONFLICT,
             "not_a_voter",
@@ -426,7 +438,7 @@ pub(crate) async fn put_member(
             "addr is the node's peer address: host:port, a port from 1 to 65535",
         );
     }
-    changed(group, group.put_member(id, &put.addr).await, id)
+    changed(&app, group, group.put_member(id, &put.addr).await, id)
 }
 
 /// `POST /v1/admin/members/{id}/promote`: make the learner a voter.
@@ -452,7 +464,7 @@ pub(crate) async fn promote(
         Err(e) => return error(StatusCode::BAD_REQUEST, e.body_text()),
     };
     let max_lag = params.max_lag.unwrap_or(crate::raft::MAX_PROMOTE_LAG);
-    changed(group, group.promote(id, max_lag).await, id)
+    changed(&app, group, group.promote(id, max_lag).await, id)
 }
 
 /// `DELETE /v1/admin/members/{id}`: take the node out of the membership.
@@ -465,7 +477,7 @@ pub(crate) async fn remove_member(State(app): State<Arc<App>>, Path(id): Path<St
         Ok(id) => id,
         Err(response) => return response,
     };
-    changed(group, group.remove_member(id).await, id)
+    changed(&app, group, group.remove_member(id).await, id)
 }
 
 /// `POST /v1/admin/transfer-leader`: hand leadership to a voter, the one in
@@ -493,7 +505,7 @@ pub(crate) async fn transfer_leader(
             members: group.members(),
         })
         .into_response(),
-        Err(refused) => answer(refused, params.to.unwrap_or(0)),
+        Err(refused) => answer(&app, refused, params.to.unwrap_or(0)),
     }
 }
 
@@ -506,18 +518,18 @@ pub(crate) async fn checkpoint(State(app): State<Arc<App>>) -> Response {
     };
     match group.checkpoint().await {
         Ok(done) => Json(done).into_response(),
-        Err(refused) => answer(refused, 0),
+        Err(refused) => answer(&app, refused, 0),
     }
 }
 
 /// The answer to a change: the membership as the node now has it.
-fn changed(group: &Group, made: Result<bool, Refused>, id: u64) -> Response {
+fn changed(app: &App, group: &Group, made: Result<bool, Refused>, id: u64) -> Response {
     match made {
         Ok(changed) => Json(Changed {
             changed,
             members: group.members(),
         })
         .into_response(),
-        Err(refused) => answer(refused, id),
+        Err(refused) => answer(app, refused, id),
     }
 }
