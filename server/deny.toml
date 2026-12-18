@@ -1,0 +1,64 @@
+# cargo-deny for the server, a workspace of its own. ../deny.toml has the
+# library's, and says how to accept what a check fails on; the same rules hold
+# here. CI runs this file on every push and pull request (ci.yml, job `deny`)
+# and its advisories again every night (nightly.yml, job `advisories`).
+#
+#   cd server && cargo deny --locked check
+#
+# The lockfile is committed and is the one the image is built from, so the
+# check runs on it as it is (--locked): the tree it judges is the tree that
+# ships.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+# An ignore needs its reason, and an expiry, so that it is read again:
+#   { id = "RUSTSEC-0000-0000", reason = "why it does not apply, or what waits on it", expiry = "2027-01-31" },
+ignore = []
+
+[licenses]
+include-dev = true
+allow = [
+    "MIT",
+    "Apache-2.0",
+    # ring (Apache-2.0 AND ISC), rustls-webpki and untrusted.
+    "ISC",
+    # matchit (MIT AND BSD-3-Clause) and subtle.
+    "BSD-3-Clause",
+    # unicode-ident: (MIT OR Apache-2.0) AND Unicode-3.0.
+    "Unicode-3.0",
+]
+exceptions = [
+    # The Mozilla root certificates that the S3 client trusts (webpki-roots), as
+    # data. The Community Data License Agreement is permissive, and asks that its
+    # notice travel with the data; it is not a software license, so it is
+    # allowed for this crate and no other.
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# `hashtally = { path = ".." }`: the server and the library are not published,
+# so the dependency between them has no version to state.
+allow-wildcard-paths = true
+# What the server was built without (README.md, "Choosing the dependencies"):
+# TLS is rustls on ring, with no OpenSSL, no system store and no second crypto
+# provider. A dependency that brings one of these in fails here, not in a review.
+deny = [
+    { crate = "openssl", reason = "TLS is rustls on ring" },
+    { crate = "openssl-sys", reason = "TLS is rustls on ring" },
+    { crate = "native-tls", reason = "TLS is rustls on ring" },
+    { crate = "aws-lc-rs", reason = "the crypto provider is ring" },
+    { crate = "aws-lc-sys", reason = "the crypto provider is ring" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

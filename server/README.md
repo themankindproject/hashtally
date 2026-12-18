@@ -2669,3 +2669,53 @@ docker run -p 8080:8080 -v /data/catalog:/catalog:ro -v /run/hashtally:/run/hash
 The image (about 116 MB, Debian slim) runs as an unprivileged user and
 listens on 0.0.0.0:8080. A directory mounted read-only can be served in
 place; `--sync-from` needs the replica's directory writable.
+
+## Dependency and image checks
+
+CI looks at what the server is built from and at the image it ships in.
+
+- **cargo-deny**, on every push and pull request (`ci.yml`, job `deny`), for the
+  library and for the server, a workspace of its own with its own lockfile. The
+  rules are in `deny.toml` at the root and in `server/deny.toml`.
+  - *Advisories* (RustSec): any vulnerability fails, and so does a yanked
+    version, an unmaintained crate and an unsound one, in any crate of the tree.
+    `nightly.yml` runs this check again every night, since an advisory is
+    published without a commit.
+  - *Licenses*: an allow list of permissive ones (MIT, Apache-2.0 and
+    Unicode-3.0 for the library, and ISC and BSD-3-Clause besides for the
+    server), dev-dependencies included. Any other license fails until someone
+    has read it. The one exception is `webpki-roots`, the Mozilla root
+    certificates, which are data under CDLA-Permissive-2.0.
+  - *Bans*: a wildcard version fails; two versions of a crate warn; the server
+    may not pull in OpenSSL, `native-tls` or aws-lc (TLS is rustls on ring).
+  - *Sources*: crates.io only, no other registry and no git dependency.
+
+  By hand: `cargo install --locked cargo-deny`, then `cargo deny check` at the
+  root and `cargo deny --locked check` in `server/`. The server's lockfile is
+  checked as it is committed. The library's is not committed, so its check runs
+  on what Cargo resolves that day and can start to fail without a commit.
+- **Accepting what a check fails on.** A crate with a fix is updated, not
+  accepted (`cargo update -p serde_json`). Otherwise edit the config in the pull
+  request that needs it, with the reason beside the entry: an advisory in
+  `advisories.ignore` as `{ id = "RUSTSEC-0000-0000", reason = "...", expiry =
+  "2027-01-31" }` (the expiry makes it be read again), a license in
+  `licenses.allow`, or in `licenses.exceptions` for one crate, a duplicate in
+  `bans.skip`.
+- **The checker's tests** (`ci.yml`, job `checker`): `gofmt`, `go vet` and
+  `go test` in `tests/faults/checker`, on the Go version of its `go.mod`, so that
+  a checker that is wrong is found on the push that made it so and not by a
+  nightly that passes or fails for the wrong reason.
+- **The image scan**, every night (`nightly.yml`, job `image-scan`): the image of
+  [Container](#container) is built from `server/Dockerfile` (which compiles the
+  server itself) and scanned with Trivy. A HIGH or CRITICAL vulnerability that has a
+  fix fails the job; one with no fix yet does not. Trivy reads the Debian
+  packages of the base image: the binary carries no list of its crates, so the
+  crates are cargo-deny's. A fix that `debian:bookworm-slim` has not taken yet
+  fails the night until the base image is rebuilt; to accept it meanwhile, add
+  it to `server/.trivyignore.yaml` with a `statement` and an `expired_at` date.
+  By hand, on an image built as above:
+
+  ```bash
+  trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+      --ignorefile server/.trivyignore.yaml hashtally-server
+  ```

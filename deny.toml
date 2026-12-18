@@ -1,0 +1,54 @@
+# cargo-deny for the library, the workspace at the repository root. The server
+# is a workspace of its own, with its own lockfile and its own file
+# (server/deny.toml). CI runs both on every push and pull request (ci.yml, job
+# `deny`) and their advisories again every night (nightly.yml, job
+# `advisories`); server/README.md, "Dependency and image checks", says what each
+# check is for.
+#
+#   cargo deny check
+#   cargo deny --manifest-path server/Cargo.toml --locked --config server/deny.toml check
+#
+# This lockfile is not committed (the library's users resolve their own), so the
+# check runs on what Cargo resolves that day. To accept what a check fails on,
+# edit this file in the pull request that needs it, with the reason beside it:
+# an advisory goes in `advisories.ignore`, a license in `licenses.allow` (or in
+# `licenses.exceptions`, for one crate), a duplicate in `bans.skip`.
+
+[graph]
+# Every feature and every target, so that nothing a user can build is left out.
+all-features = true
+
+[advisories]
+# RustSec, fetched on every run. Any vulnerability fails the check, whatever its
+# score, and so do the three below, in any crate of the tree: the defaults warn
+# of a yanked version and look at direct dependencies only for the other two.
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+# An ignore needs its reason, and an expiry, so that it is read again:
+#   { id = "RUSTSEC-0000-0000", reason = "why it does not apply, or what waits on it", expiry = "2027-01-31" },
+ignore = []
+
+[licenses]
+# Permissive licenses only. Everything else is denied, so a license that the tree
+# has not had before stops CI until someone has read it. The dev-dependencies
+# (the examples' fingerprinter) are checked too.
+include-dev = true
+allow = [
+    "MIT",
+    "Apache-2.0",
+    # unicode-ident, under the proc macros of the examples' dependencies:
+    # (MIT OR Apache-2.0) AND Unicode-3.0, the license of its tables.
+    "Unicode-3.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+# crates.io only: no other registry and no git dependency.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
