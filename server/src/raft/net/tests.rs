@@ -534,7 +534,7 @@ impl Harness {
         first
             .node
             .raft
-            .wait(Some(Duration::from_secs(20)))
+            .wait(Some(cluster::patience(Duration::from_secs(20))))
             .metrics(|m| m.current_leader.is_some(), "a leader is elected")
             .await
             .expect("a leader");
@@ -667,7 +667,7 @@ async fn a_leader_hands_leadership_to_a_peer_that_takes_it_at_once() {
         .await
         .expect("the request is taken");
     to.raft
-        .wait(Some(Duration::from_secs(30)))
+        .wait(Some(cluster::patience(Duration::from_secs(30))))
         .metrics(
             |m| m.current_leader == Some(to.id) && m.state.is_leader(),
             "the peer leads",
@@ -738,17 +738,36 @@ async fn a_node_that_fell_behind_is_sent_a_checkpoint_over_tls_and_installs_it()
     rows.extend(r);
     let mut last = 0;
     for op in &ops {
-        last = leader
-            .raft
-            .client_write(op.clone())
-            .await
-            .expect("a write with a quorum")
-            .log_id
-            .index;
+        // A leader that a busy machine made late with a heartbeat may have lost
+        // its place: the write is sent again (its version decides), to whoever leads.
+        let started = std::time::Instant::now();
+        last = loop {
+            let node = h
+                .running
+                .values()
+                .find(|r| r.node.raft.is_leader())
+                .map(|r| r.node.clone());
+            let answer = match node {
+                Some(node) => node
+                    .raft
+                    .client_write(op.clone())
+                    .await
+                    .map_err(|e| e.to_string()),
+                None => Err("no node leads".to_owned()),
+            };
+            match answer {
+                Ok(done) => break done.log_id.index,
+                Err(e) if started.elapsed() < cluster::patience(Duration::from_secs(20)) => {
+                    eprintln!("a write with a quorum was refused, sent again: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("a write with a quorum: {e}"),
+            }
+        };
     }
     leader
         .raft
-        .wait(Some(Duration::from_secs(60)))
+        .wait(Some(cluster::patience(Duration::from_secs(60))))
         .metrics(
             |m| m.purged.is_some_and(|p| p.index > behind),
             "the leader purges what the node needs",
@@ -761,7 +780,7 @@ async fn a_node_that_fell_behind_is_sent_a_checkpoint_over_tls_and_installs_it()
     let victim_node = h.running[&victim].node.clone();
     victim_node
         .raft
-        .wait(Some(Duration::from_secs(60)))
+        .wait(Some(cluster::patience(Duration::from_secs(60))))
         .applied_index_at_least(Some(last), "the node catches up")
         .await
         .expect("it catches up");
@@ -1004,7 +1023,7 @@ async fn a_checkpoint_copy_that_is_cut_goes_on_with_the_files_that_arrived_and_r
     let (last, rows) = write_big(&leader, &mut rng, 100, 60).await;
     leader
         .raft
-        .wait(Some(Duration::from_secs(120)))
+        .wait(Some(cluster::patience(Duration::from_secs(120))))
         .metrics(
             |m| m.purged.is_some_and(|p| p.index > behind),
             "the log node 3 needs is purged",
@@ -1014,7 +1033,7 @@ async fn a_checkpoint_copy_that_is_cut_goes_on_with_the_files_that_arrived_and_r
     // Let the leader's last checkpoint settle: it is the one that is copied.
     leader
         .raft
-        .wait(Some(Duration::from_secs(120)))
+        .wait(Some(cluster::patience(Duration::from_secs(120))))
         .metrics(
             |m| m.snapshot.is_some_and(|s| s.index + 10 > last),
             "a recent checkpoint",
@@ -1051,7 +1070,14 @@ async fn a_checkpoint_copy_that_is_cut_goes_on_with_the_files_that_arrived_and_r
     let victim = h.running[&3].node.machine.clone();
     let arrived = settled_files(victim.pins_dir()).await;
     assert!(!arrived.is_empty(), "files arrived whole before the cut");
-    assert!(arrived.len() < files.len(), "and not all of them");
+    // Not all of the files the leader holds: the leader may have made a newer
+    // checkpoint since they were listed (a busy machine holds an election
+    // now and then, and each takes an entry), so it is the longer list that counts.
+    let (sent, _) = newest_pin(leader.machine.pins_dir());
+    assert!(
+        arrived.len() < files.len().max(sent.len()),
+        "and not all of them"
+    );
     let (path, len) = arrived
         .iter()
         .max_by_key(|(_, len)| *len)
@@ -1065,7 +1091,7 @@ async fn a_checkpoint_copy_that_is_cut_goes_on_with_the_files_that_arrived_and_r
     h.running[&3]
         .node
         .raft
-        .wait(Some(Duration::from_secs(120)))
+        .wait(Some(cluster::patience(Duration::from_secs(120))))
         .applied_index_at_least(Some(last), "node 3 catches up")
         .await
         .expect("node 3 catches up");
@@ -1926,16 +1952,37 @@ async fn writes_to_a_follower_while_the_leader_is_replaced_are_refused_to_be_tri
     // Something is in flight to the leader as it stops: its answer is a
     // refusal that says to try again, or the leader's own; never a loss the
     // caller is not told of.
+    // The writer goes on until the new leader is known (an election takes as
+    // long as the machine makes it), and the leader is stopped once one write
+    // has been answered, so that "some were written before" holds on a busy
+    // machine too.
     let writes = h.running[&survivors[0]].writes.clone();
-    let pending = tokio::spawn(async move {
-        let mut seen = Vec::new();
-        for n in 0..200u64 {
-            seen.push(writes.write(&upsert(1_000 + n, 1, &[(n as u32, 1)])).await);
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    let (over, answered) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let pending = tokio::spawn({
+        let (over, answered) = (over.clone(), answered.clone());
+        async move {
+            let mut seen = Vec::new();
+            for n in 0..5_000u64 {
+                if over.load(SeqCst) {
+                    break;
+                }
+                let answer = writes.write(&upsert(1_000 + n, 1, &[(n as u32, 1)])).await;
+                if answer.is_ok() {
+                    answered.fetch_add(1, SeqCst);
+                }
+                seen.push(answer);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            seen
         }
-        seen
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    eventually("a write to be answered before the leader stops", || {
+        (answered.load(SeqCst) > 0).then_some(())
+    })
+    .await;
     h.stop(leader).await;
 
     // A client that tries again gets through once another node leads.
@@ -1970,6 +2017,7 @@ async fn writes_to_a_follower_while_the_leader_is_replaced_are_refused_to_be_tri
     // What the first follower sent while it happened: every write either has
     // its answer or was refused for the client to send again; sent again, each
     // lands (ignored when it had).
+    over.store(true, SeqCst);
     let seen = pending.await.expect("the writer ends");
     assert!(seen.iter().any(Result::is_ok), "some were written before");
     for (n, answer) in seen.iter().enumerate() {
@@ -2669,7 +2717,10 @@ async fn a_transfer_hands_leadership_to_the_voter_asked_for_and_asked_again_chan
     assert_eq!(done, Handoff { to, moved: true });
     assert!(h.running[&to].node.raft.is_leader());
     assert!(!h.running[&first].node.raft.is_leader());
-    // Asked again, of the old leader and of the new one, it is an answer.
+    // Asked again, of the old leader and of the new one, it is an answer: of a
+    // node once it knows who leads (a follower hears of the new leader with its
+    // first heartbeat, which a busy machine may be late with).
+    assert_eq!(leader_of(&h, &[first, to, other]).await, to);
     for node in [first, to, other] {
         let again = h.running[&node].admin.transfer(Some(to)).await;
         assert_eq!(again.expect("an answer"), Handoff { to, moved: false });

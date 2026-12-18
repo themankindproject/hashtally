@@ -3418,6 +3418,11 @@ network and image of a run are labelled and removed when it ends or fails.
   - *processes*: `docker kill -s KILL` of the leader or a follower and a start
     again (the container's network is made again, and the faults put back), and
     `docker pause` of either.
+  - *leadership*: `POST /v1/admin/transfer-leader` hands leadership to a follower
+    under the writes and the netem, and back to the first leader 1.5 s later, each
+    sent again as the route says until a node answers 200 (the answer must name the
+    node asked for). The time of each hand-off is printed with the takeovers
+    (`hand-off`); the checker holds that no write that was answered is lost.
   - *membership*, once in a full run: a node is killed and lost with its disk,
     another node's newest checkpoint is copied out of its volume, a new node
     is seeded from it (`hashtally-server seed`), joins as a learner, is cut off
@@ -3425,7 +3430,7 @@ network and image of a run are labelled and removed when it ends or fails.
     node is removed (ticket 24's routes), all under the same writes and netem.
   A round makes one fault, holds it, lifts it, waits until every node is up and
   agrees on a leader and none is far behind, and rests a few seconds. The
-  smoke run is a fixed script (a quiet round, the leader isolated, the leader
+  smoke run is a fixed script (a quiet round, a hand-off of leadership, the leader isolated, the leader
   killed, a bridge, a follower paused, one way, a follower isolated); a full run
   is drawn from the seed (`FAULTS_SEED`), which repeats the faults and the
   workload but not the instant of anything.

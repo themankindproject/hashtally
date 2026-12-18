@@ -108,7 +108,7 @@ pub(super) async fn gone(dir: &Path) {
 pub(super) async fn applied_everywhere(nodes: &[Node], lsn: u64) {
     for node in nodes {
         node.raft
-            .wait(Some(Duration::from_secs(60)))
+            .wait(Some(super::cluster::patience(Duration::from_secs(60))))
             .applied_index_at_least(Some(lsn), format!("node {} applies {lsn}", node.id))
             .await
             .expect("the node applies it");
@@ -796,7 +796,7 @@ async fn a_node_that_fell_behind_is_sent_a_checkpoint_and_installs_it() {
     }
     leader
         .raft
-        .wait(Some(Duration::from_secs(60)))
+        .wait(Some(super::cluster::patience(Duration::from_secs(60))))
         .metrics(
             |m| m.purged.is_some_and(|purged| purged.index > behind),
             "the leader purges the log the cut off node needs",
@@ -808,7 +808,7 @@ async fn a_node_that_fell_behind_is_sent_a_checkpoint_and_installs_it() {
     net.heal(victim.id);
     victim
         .raft
-        .wait(Some(Duration::from_secs(60)))
+        .wait(Some(super::cluster::patience(Duration::from_secs(60))))
         .applied_index_at_least(Some(last), "the node catches up")
         .await
         .expect("it catches up");
@@ -940,7 +940,7 @@ async fn a_learner_seeded_from_a_checkpoint_joins_with_no_snapshot_sent() {
     leader.raft.trigger().snapshot().await.unwrap();
     leader
         .raft
-        .wait(Some(Duration::from_secs(60)))
+        .wait(Some(super::cluster::patience(Duration::from_secs(60))))
         .metrics(
             |m| m.snapshot.is_some_and(|s| s.index >= applied),
             "the leader snapshots what it applied",
@@ -982,7 +982,7 @@ async fn a_learner_seeded_from_a_checkpoint_joins_with_no_snapshot_sent() {
     let last = *answers.keys().max().unwrap();
     joiner
         .raft
-        .wait(Some(Duration::from_secs(60)))
+        .wait(Some(super::cluster::patience(Duration::from_secs(60))))
         .applied_index_at_least(Some(last), "the learner catches up")
         .await
         .expect("it catches up");
