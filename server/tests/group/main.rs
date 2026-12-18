@@ -2601,3 +2601,164 @@ fn learner_join_cost() {
     row("learner joins", &joining);
     let _ = SeqCst;
 }
+
+
+// What a failover costs: the measurements of the failover settings.
+
+/// How long the group takes to replace a leader that is gone, as the clients
+/// see it, and what a leader that hands leadership over costs. Run it on a
+/// release build:
+/// `cargo test --release --test group -- --ignored --nocapture failover_takeover`
+///
+/// Each round the leader is stopped (`TAKEOVER_MODE=kill`, SIGKILL: its
+/// sockets are closed at once; `pause`, SIGSTOP: they stay open and nothing
+/// answers) and the clock runs until a survivor says it leads, and until a
+/// write through the other survivor succeeds, tried again at once as a client
+/// that follows the retry rule does. The node is then started (or continued) and
+/// the group settles. `TAKEOVER_ROUNDS`, `TAKEOVER_HEARTBEAT`,
+/// `TAKEOVER_MIN` and `TAKEOVER_MAX` (milliseconds) set the rounds and the timers.
+#[test]
+#[ignore = "a measurement"]
+#[allow(
+    clippy::too_many_lines,
+    reason = "a measurement, read from top to bottom"
+)]
+fn failover_takeover() {
+    let env = |name: &str, default: &str| -> String {
+        std::env::var(name).unwrap_or_else(|_| default.to_owned())
+    };
+    let rounds: u32 = env("TAKEOVER_ROUNDS", "10").parse().expect("a number");
+    // A round that takes longer than this has its trace printed.
+    let slow_ms: u64 = env("TAKEOVER_TRACE_MS", "4000").parse().expect("a number");
+    let pause = env("TAKEOVER_MODE", "kill") == "pause";
+    let timers = [
+        "--heartbeat-ms".to_owned(),
+        env("TAKEOVER_HEARTBEAT", "250"),
+        "--election-min-ms".to_owned(),
+        env("TAKEOVER_MIN", "1500"),
+        "--election-max-ms".to_owned(),
+        env("TAKEOVER_MAX", "3000"),
+    ];
+    let flags: Vec<&str> = timers.iter().map(String::as_str).collect();
+    let mut group = Group::new("takeover", &[1, 2, 3], &flags);
+    let first = start_group(&mut group);
+    let mut rng = Rng(11);
+    let (_, mut last) = fill(&group, first, &mut rng, 0, 20);
+    group.applied(last);
+    let (mut leader_ms, mut write_ms) = (Vec::new(), Vec::new());
+    for round in 0..rounds {
+        let leader = group.elected();
+        let others: Vec<u64> = [1, 2, 3].into_iter().filter(|&id| id != leader).collect();
+        let via = others[round as usize % 2];
+        let stopped = Instant::now();
+        if pause {
+            group.pause(leader);
+        } else {
+            group.stop(leader);
+        }
+        // The clients' own clock: writes through `via`, tried again at once.
+        let writer = {
+            let mut client = group.client(via);
+            let mut n = 0u64;
+            thread::spawn(move || {
+                let body = row_bytes(&[(1, 1), (2, 2), (3, 3)]);
+                let mut failed = 0u32;
+                loop {
+                    n += 1;
+                    let version = 1_000_000 * u64::from(round + 1) + n;
+                    let sent = client.send(
+                        "PUT",
+                        &format!("/v1/refs/{}", uuid(&key(5_000 + (n % 50) as u32))),
+                        &[("x-version", version.to_string())],
+                        &body,
+                    );
+                    match sent {
+                        Ok(answer) if answer.status == 200 => return (stopped.elapsed(), failed),
+                        Ok(_) => failed += 1,
+                        Err(e) => panic!("a write through node {via}: {e}"),
+                    }
+                    if stopped.elapsed() > PATIENCE {
+                        panic!("no write succeeded in {PATIENCE:?}");
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        // What the survivors say of themselves, each time it changes.
+        let mut trace: Vec<String> = Vec::new();
+        let mut seen: BTreeMap<u64, (String, u64, u64)> = BTreeMap::new();
+        let mut new = None;
+        let mut elected = Duration::ZERO;
+        while !writer.is_finished() || new.is_none() {
+            for &id in &others {
+                let asked = Instant::now();
+                let status = group.status(id);
+                let took = asked.elapsed();
+                let g = &status["group"];
+                let now = (
+                    g["state"].as_str().unwrap_or("?").to_owned(),
+                    g["leader"].as_u64().unwrap_or(0),
+                    g["term"].as_u64().unwrap_or(0),
+                );
+                if took > Duration::from_millis(200) {
+                    trace.push(format!("node {id}'s status took {} ms", took.as_millis()));
+                }
+                if seen.get(&id) != Some(&now) {
+                    trace.push(format!(
+                        "{:.0} ms: node {id} is a {} of term {}, its leader {} (log {}, committed {}, applied {})",
+                        stopped.elapsed().as_secs_f64() * 1000.0,
+                        now.0,
+                        now.2,
+                        now.1,
+                        g["last_log"],
+                        g["committed"],
+                        g["applied"]
+                    ));
+                    seen.insert(id, now.clone());
+                }
+                if new.is_none() && now.0 == "leader" {
+                    new = Some(id);
+                    elected = stopped.elapsed();
+                }
+            }
+            assert!(stopped.elapsed() < PATIENCE, "no leader\n{}", group.tails());
+            thread::sleep(Duration::from_millis(5));
+        }
+        let new = new.expect("a leader");
+        let (written, refused) = writer.join().expect("the writer");
+        if written.as_millis() > u128::from(slow_ms) {
+            eprintln!("{}", trace.join("\n"));
+        }
+        eprintln!(
+            "round {round}: node {leader} gone; node {new} leads after {:.0} ms; a write through node {via} lands after {:.0} ms ({refused} refused)",
+            elected.as_secs_f64() * 1000.0,
+            written.as_secs_f64() * 1000.0
+        );
+        leader_ms.push(elected.as_secs_f64() * 1000.0);
+        write_ms.push(written.as_secs_f64() * 1000.0);
+        if pause {
+            group.resume(leader);
+        } else {
+            group.start(leader, false);
+        }
+        last = group.status(new)["group"]["last_log"].as_u64().unwrap_or(last);
+        group.applied(last);
+        // The node is a follower of the new leader before the next round.
+        group.wait("every node to follow the new leader", |g| {
+            (g.leader() == Some(new)).then_some(())
+        });
+    }
+    let line = |name: &str, mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        eprintln!(
+            "{name}: min {:.0}, median {:.0}, p90 {:.0}, max {:.0} ms over {} rounds",
+            v[0],
+            v[v.len() / 2],
+            v[(v.len() - 1) * 9 / 10],
+            v[v.len() - 1],
+            v.len()
+        );
+    };
+    line("a survivor leads", leader_ms);
+    line("a write lands", write_ms);
+}
