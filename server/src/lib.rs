@@ -59,8 +59,11 @@ mod admin_api;
 #[cfg(unix)]
 mod apply;
 pub mod archive;
+mod archive_config;
 #[cfg(unix)]
 mod checkpoint;
+#[cfg(unix)]
+mod checkpoint_archive;
 mod config;
 mod digests;
 mod http;
@@ -85,6 +88,7 @@ pub mod wal;
 mod write;
 mod write_api;
 
+pub use archive_config::{ArchiveBackend, ArchiveConfig};
 pub use config::{Config, GroupConfig, Source, USAGE};
 pub use http::routes;
 pub use log::Log;
@@ -135,6 +139,9 @@ pub struct Node {
     app: Arc<App>,
     stop: watch::Sender<bool>,
     reload: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The thread that uploads the node's checkpoints to the archive, if it has one.
+    #[cfg(unix)]
+    archiver: Mutex<Option<checkpoint_archive::Archiver>>,
 }
 
 impl Node {
@@ -154,7 +161,8 @@ impl Node {
                     raft::Group::start(&config, group, ready.clone(), metrics.clone()).await?;
                 let current = started.current();
                 let progress = Some(started.progress());
-                return Self::serving(
+                let archiver = checkpoint_archive::start_for_group(&config, &started, &metrics)?;
+                let node = Self::serving(
                     config,
                     (current, progress),
                     ready,
@@ -162,9 +170,12 @@ impl Node {
                     None,
                     Some(started),
                     None,
-                );
+                )?;
+                node.set_archiver(archiver);
+                return Ok(node);
             }
-            let (path, wal, opening) = (path.clone(), wal.clone(), config.clone());
+            let (store, path, wal, opening) =
+                (path.clone(), path.clone(), wal.clone(), config.clone());
             let counting = metrics.clone();
             let opened = tokio::task::spawn_blocking(move || {
                 recover::open(&opening, &path, &wal, &counting)
@@ -192,7 +203,8 @@ impl Node {
                 metrics.clone(),
             )
             .map_err(|e| format!("write threads: {e}"))?;
-            return Self::serving(
+            let archiver = checkpoint_archive::start_for_store(&config, &store, &metrics)?;
+            let node = Self::serving(
                 config,
                 (current, progress),
                 ready,
@@ -200,7 +212,9 @@ impl Node {
                 Some(writes),
                 None,
                 None,
-            );
+            )?;
+            node.set_archiver(archiver);
+            return Ok(node);
         }
         #[cfg(not(unix))]
         if matches!(config.source, Source::Store { .. }) {
@@ -289,7 +303,18 @@ impl Node {
             app,
             stop,
             reload: Mutex::new(reload),
+            #[cfg(unix)]
+            archiver: Mutex::new(None),
         })
+    }
+
+    /// Give the node the thread that archives its checkpoints.
+    #[cfg(unix)]
+    fn set_archiver(&self, archiver: Option<checkpoint_archive::Archiver>) {
+        *self
+            .archiver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = archiver;
     }
 
     /// The routes, for `axum::serve` or a test.
@@ -315,6 +340,19 @@ impl Node {
         let reload = self.reload.lock().map(|mut r| r.take()).unwrap_or_default();
         if let Some(reload) = reload {
             let _ = reload.await;
+        }
+        // The upload of a checkpoint is dropped: its objects are whole or
+        // absent, and the next start sends the rest.
+        #[cfg(unix)]
+        {
+            let archiver = self
+                .archiver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(archiver) = archiver {
+                let _ = tokio::task::spawn_blocking(move || archiver.stop()).await;
+            }
         }
         // A node of a group leaves it as it stops: the peer port closes,
         // openraft shuts down and the state machine makes a last checkpoint.

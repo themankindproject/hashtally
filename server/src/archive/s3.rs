@@ -36,7 +36,7 @@ use tokio::task::JoinSet;
 pub use credentials::Credentials;
 
 use super::files::{TempFile, part_path};
-use super::{Archive, Error, ObjectInfo, Stored, check_key, check_prefix};
+use super::{Archive, Error, ObjectInfo, Pace, Stored, check_key, check_prefix};
 use crate::log::chain;
 use http::{Client, ReqBody, client, read_small};
 use sigv4::{Canonical, Signer, UNSIGNED_PAYLOAD};
@@ -109,6 +109,11 @@ pub struct S3Config {
     /// The times a request that failed in a way that can pass is sent
     /// again. Default 4.
     pub retries: u32,
+    /// The bytes a second that every upload of this archive is held to, all of
+    /// them together (the file is read as fast as the socket is let take it),
+    /// so that sending a node's checkpoint does not take its network from its
+    /// searches. 0 for no limit. Downloads are not held. Default 0.
+    pub upload_rate: u64,
 }
 
 impl S3Config {
@@ -123,6 +128,7 @@ impl S3Config {
             part_size: DEFAULT_PART,
             parallel_parts: DEFAULT_PARALLEL,
             retries: DEFAULT_RETRIES,
+            upload_rate: 0,
         }
     }
 }
@@ -145,6 +151,8 @@ struct Inner {
     part_size: u64,
     parallel: usize,
     retries: u32,
+    /// The rate uploads are held to, if any.
+    pace: Option<Arc<Pace>>,
 }
 
 /// Where requests go.
@@ -189,6 +197,7 @@ impl S3Archive {
             part_size,
             parallel_parts,
             retries,
+            upload_rate,
         } = config;
         let bad = |why: &str| Error::Config(why.to_owned());
         let name_ok = |s: &str| {
@@ -256,6 +265,7 @@ impl S3Archive {
                 part_size,
                 parallel: parallel_parts,
                 retries,
+                pace: Pace::new(upload_rate).map(Arc::new),
             }),
         })
     }
@@ -467,7 +477,9 @@ impl Inner {
         let body = match &call.payload {
             Payload::None => ReqBody::Empty,
             Payload::Bytes(bytes) => ReqBody::Whole(bytes.clone()),
-            Payload::File { path, offset, len } => ReqBody::file(path, *offset, *len),
+            Payload::File { path, offset, len } => {
+                ReqBody::file(path, *offset, *len, self.pace.clone())
+            }
         };
         request
             .header("authorization", authorization)

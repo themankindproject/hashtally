@@ -233,6 +233,12 @@ impl Group {
         })
     }
 
+    /// What archiving this node's checkpoints asks of it (see
+    /// [`checkpoint_archive`](crate::checkpoint_archive)).
+    pub(crate) fn archive_host(&self) -> std::io::Result<super::archive::GroupHost> {
+        super::archive::GroupHost::new(self.raft.clone(), self.machine.clone(), self.node)
+    }
+
     /// The catalog searches read, which the state machine replaces as it
     /// applies entries.
     pub(crate) fn current(&self) -> Arc<ArcSwap<Loaded>> {

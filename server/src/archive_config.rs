@@ -1,0 +1,286 @@
+//! Where the archive is, and how a node archives its checkpoints into it:
+//! the options `--archive-*`.
+//!
+//! The log archiver and the archived checkpoints share one archive: the
+//! options that say where it is are the same, and each part adds its own.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::archive::{AnyArchive, DirArchive, S3Archive, S3Config};
+use crate::config::parse;
+
+/// How long after the newest archived checkpoint the next is taken.
+pub const DEFAULT_CHECKPOINT_EVERY: Duration = Duration::from_mins(15);
+
+/// The bytes a second archived checkpoints are uploaded at: 64 MiB. The
+/// first upload of a design-size catalog (8.65 GB) then takes about two and
+/// a half minutes.
+pub const DEFAULT_CHECKPOINT_RATE: u64 = 64 << 20;
+
+/// Where the archive is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArchiveBackend {
+    /// A directory: for tests, and for adopters without S3.
+    Dir(PathBuf),
+    /// An S3 bucket, or a server that speaks its protocol.
+    S3 {
+        /// The bucket.
+        bucket: String,
+        /// The region requests are signed for.
+        region: String,
+        /// The base URL of an S3-compatible server; none for AWS.
+        endpoint: Option<String>,
+        /// A prefix for every key, to share a bucket; empty for none.
+        prefix: String,
+    },
+}
+
+impl ArchiveBackend {
+    /// Open the archive, with its uploads held to `upload_rate` bytes a
+    /// second (0 for no limit). The credentials of S3 are looked for when the
+    /// first request is made.
+    ///
+    /// # Errors
+    ///
+    /// A directory that cannot be made, or a bucket, region, endpoint or
+    /// prefix S3 cannot use.
+    pub fn open(&self, upload_rate: u64) -> Result<AnyArchive, String> {
+        match self {
+            Self::Dir(path) => DirArchive::open(path)
+                .map(|archive| archive.with_upload_rate(upload_rate).into())
+                .map_err(|e| e.to_string()),
+            Self::S3 {
+                bucket,
+                region,
+                endpoint,
+                prefix,
+            } => {
+                let mut config = S3Config::new(bucket.clone());
+                config.region.clone_from(region);
+                config.endpoint.clone_from(endpoint);
+                config.prefix.clone_from(prefix);
+                config.upload_rate = upload_rate;
+                S3Archive::new(config)
+                    .map(Into::into)
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    /// Whether the options make an archive that can be opened, without
+    /// touching it: the checks an S3 configuration has.
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Dir(path) if path.as_os_str().is_empty() => Err("--archive-dir is empty".into()),
+            Self::Dir(_) => Ok(()),
+            Self::S3 { .. } => self.open(0).map(drop),
+        }
+    }
+}
+
+/// The archive a node is given, and what it archives of its own into it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveConfig {
+    /// Where the archive is.
+    pub backend: ArchiveBackend,
+    /// A node uploads its checkpoint once this long has passed since the
+    /// newest checkpoint in the archive was written, by any node (see
+    /// `archive::checkpoints` and the README's "Archived checkpoints"). Zero
+    /// turns archiving checkpoints off. Default 15 minutes.
+    pub checkpoint_every: Duration,
+    /// The bytes a second the files of a checkpoint are uploaded at, so that
+    /// searches and writes on the node that uploads do not wait for its disk
+    /// or network; 0 for no limit. Default 64 MiB.
+    pub checkpoint_rate: u64,
+}
+
+impl ArchiveConfig {
+    /// The archive at `backend`, with the defaults.
+    #[must_use]
+    pub fn new(backend: ArchiveBackend) -> Self {
+        Self {
+            backend,
+            checkpoint_every: DEFAULT_CHECKPOINT_EVERY,
+            checkpoint_rate: DEFAULT_CHECKPOINT_RATE,
+        }
+    }
+}
+
+/// The archive options a file or a command line gives, before they are put
+/// together and checked.
+#[derive(Debug, Default)]
+pub(crate) struct ArchiveParts {
+    pub(crate) dir: Option<PathBuf>,
+    pub(crate) bucket: Option<String>,
+    pub(crate) region: Option<String>,
+    pub(crate) endpoint: Option<String>,
+    pub(crate) prefix: Option<String>,
+    pub(crate) checkpoint_every: Option<Duration>,
+    pub(crate) checkpoint_rate: Option<u64>,
+}
+
+impl ArchiveParts {
+    /// Take the archive flag `flag`, with its value from `value`; false for a
+    /// flag that is not one of the archive's.
+    pub(crate) fn flag(
+        &mut self,
+        flag: &str,
+        value: &mut impl FnMut() -> Result<String, String>,
+    ) -> Result<bool, String> {
+        match flag {
+            "--archive-dir" => self.dir = Some(PathBuf::from(value()?)),
+            "--archive-s3-bucket" => self.bucket = Some(value()?),
+            "--archive-s3-region" => self.region = Some(value()?),
+            "--archive-s3-endpoint" => self.endpoint = Some(value()?),
+            "--archive-s3-prefix" => self.prefix = Some(value()?),
+            "--archive-checkpoint-ms" => {
+                self.checkpoint_every = Some(Duration::from_millis(parse(flag, &value()?)?));
+            }
+            "--archive-checkpoint-rate" => self.checkpoint_rate = Some(parse(flag, &value()?)?),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// What `self`, the file's, says as `flags` change it: each option the
+    /// flags give replaces the file's.
+    pub(crate) fn over(self, flags: Self) -> Self {
+        Self {
+            dir: flags.dir.or(self.dir),
+            bucket: flags.bucket.or(self.bucket),
+            region: flags.region.or(self.region),
+            endpoint: flags.endpoint.or(self.endpoint),
+            prefix: flags.prefix.or(self.prefix),
+            checkpoint_every: flags.checkpoint_every.or(self.checkpoint_every),
+            checkpoint_rate: flags.checkpoint_rate.or(self.checkpoint_rate),
+        }
+    }
+
+    /// The archive, `None` when nothing names one; an error when something
+    /// does and it is not whole or contradicts itself.
+    pub(crate) fn finish(self) -> Result<Option<ArchiveConfig>, String> {
+        let Self {
+            dir,
+            bucket,
+            region,
+            endpoint,
+            prefix,
+            checkpoint_every,
+            checkpoint_rate,
+        } = self;
+        let s3_tuned = region.is_some() || endpoint.is_some() || prefix.is_some();
+        let backend = match (dir, bucket) {
+            (Some(_), Some(_)) => {
+                return Err("--archive-dir and --archive-s3-bucket exclude each other".into());
+            }
+            (Some(path), None) => {
+                if s3_tuned {
+                    return Err(
+                        "--archive-s3-region, -endpoint and -prefix go with --archive-s3-bucket"
+                            .into(),
+                    );
+                }
+                ArchiveBackend::Dir(path)
+            }
+            (None, Some(bucket)) => ArchiveBackend::S3 {
+                bucket,
+                region: region.unwrap_or_else(|| "us-east-1".to_owned()),
+                endpoint,
+                prefix: prefix.unwrap_or_default(),
+            },
+            (None, None) => {
+                return if s3_tuned || checkpoint_every.is_some() || checkpoint_rate.is_some() {
+                    Err("an archive option is set without an archive: give --archive-dir or --archive-s3-bucket".into())
+                } else {
+                    Ok(None)
+                };
+            }
+        };
+        backend.check()?;
+        let mut config = ArchiveConfig::new(backend);
+        if let Some(every) = checkpoint_every {
+            config.checkpoint_every = every;
+        }
+        if let Some(rate) = checkpoint_rate {
+            config.checkpoint_rate = rate;
+        }
+        Ok(Some(config))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+
+    fn args(line: &str) -> Result<Option<Config>, String> {
+        Config::from_args(line.split_whitespace().map(String::from))
+    }
+
+    const STORE: &str = "--store /s --wal /w";
+
+    #[test]
+    fn no_archive_option_is_no_archive() {
+        assert_eq!(args(STORE).unwrap().unwrap().archive, None);
+    }
+
+    #[test]
+    fn a_directory_archive_has_the_defaults() {
+        let config = args(&format!("{STORE} --archive-dir /a")).unwrap().unwrap();
+        assert_eq!(
+            config.archive,
+            Some(ArchiveConfig {
+                backend: ArchiveBackend::Dir("/a".into()),
+                checkpoint_every: Duration::from_mins(15),
+                checkpoint_rate: 64 << 20,
+            })
+        );
+    }
+
+    #[test]
+    fn an_s3_archive_and_its_checkpoint_options() {
+        let line = format!(
+            "{STORE} --archive-s3-bucket my-bucket --archive-s3-endpoint http://127.0.0.1:9000 \
+             --archive-s3-prefix prod --archive-checkpoint-ms 60000 --archive-checkpoint-rate 0"
+        );
+        let archive = args(&line).unwrap().unwrap().archive.unwrap();
+        assert_eq!(
+            archive.backend,
+            ArchiveBackend::S3 {
+                bucket: "my-bucket".into(),
+                region: "us-east-1".into(),
+                endpoint: Some("http://127.0.0.1:9000".into()),
+                prefix: "prod".into(),
+            }
+        );
+        assert_eq!(archive.checkpoint_every, Duration::from_mins(1));
+        assert_eq!(archive.checkpoint_rate, 0, "0 is no limit");
+    }
+
+    #[test]
+    fn options_that_do_not_make_an_archive_are_refused() {
+        for (line, wanted) in [
+            (
+                "--archive-dir /a --archive-s3-bucket b",
+                "exclude each other",
+            ),
+            (
+                "--archive-dir /a --archive-s3-region eu-west-1",
+                "go with --archive-s3-bucket",
+            ),
+            ("--archive-checkpoint-ms 1000", "without an archive"),
+            ("--archive-s3-prefix p", "without an archive"),
+            ("--archive-s3-bucket B", "bucket"),
+            (
+                "--archive-checkpoint-rate x --archive-dir /a",
+                "cannot read",
+            ),
+        ] {
+            let e = args(&format!("{STORE} {line}")).unwrap_err();
+            assert!(e.contains(wanted), "{line}: {e}");
+        }
+        let e = args("--dir /d --archive-dir /a").unwrap_err();
+        assert!(e.contains("--store"), "{e}");
+    }
+}

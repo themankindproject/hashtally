@@ -10,6 +10,7 @@ use std::time::Duration;
 use hashtally::SearchOptions;
 use serde::Deserialize;
 
+use crate::archive_config::{ArchiveConfig, ArchiveParts};
 use crate::log::Log;
 use crate::ops;
 use crate::preset::{Presets, Settings};
@@ -145,6 +146,9 @@ pub struct Config {
     /// The group this node is a member of, over `--store`: replication by
     /// raft, with the peer port. `None` for a node that leads its own log.
     pub group: Option<GroupConfig>,
+    /// The archive the node's checkpoints are uploaded to, and how; `None`
+    /// for a node that archives nothing.
+    pub archive: Option<ArchiveConfig>,
 }
 
 /// What a node of a replicated group is told besides what a single node is:
@@ -277,6 +281,7 @@ impl Config {
             slow_search: Duration::from_millis(250),
             log: Log::stdout(),
             group: None,
+            archive: None,
         }
     }
 
@@ -302,14 +307,16 @@ impl Config {
         let mut config = Self::new(Source::Snapshot(PathBuf::new()));
         let mut from_file = Sources::default();
         let mut group_file = GroupParts::default();
+        let mut archive_file = ArchiveParts::default();
         if let Some(path) = config_flag(&args)? {
             let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            (from_file, group_file) = config
+            (from_file, group_file, archive_file) = config
                 .apply_file(&text)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
         let mut flags = Sources::default();
         let mut group_flags = GroupParts::default();
+        let mut archive_flags = ArchiveParts::default();
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -352,7 +359,9 @@ impl Config {
                 "--slow-search-ms" => config.slow_search = millis(&flag, &value()?)?,
                 "--default-preset" => config.presets.set_default(&value()?)?,
                 other => {
-                    if !group_flags.flag(other, &mut value)? {
+                    if !group_flags.flag(other, &mut value)?
+                        && !archive_flags.flag(other, &mut value)?
+                    {
                         return Err(format!("unknown argument {other}"));
                     }
                 }
@@ -372,6 +381,12 @@ impl Config {
         if config.group.is_some() && !matches!(config.source, Source::Store { .. }) {
             return Err("a group (--node-id, --peer, ...) needs --store and --wal".into());
         }
+        config.archive = archive_file.over(archive_flags).finish()?;
+        if config.archive.is_some() && !matches!(config.source, Source::Store { .. }) {
+            return Err(
+                "an archive (--archive-dir, --archive-s3-bucket) needs --store and --wal".into(),
+            );
+        }
         if config.search_threads == 0 || config.io_threads == 0 {
             return Err("thread counts must be at least 1".into());
         }
@@ -385,7 +400,7 @@ impl Config {
     /// it names. Every problem in the presets is reported at once; a
     /// problem in the syntax, an unknown key or a value of the wrong type
     /// stops at the first.
-    fn apply_file(&mut self, text: &str) -> Result<(Sources, GroupParts), String> {
+    fn apply_file(&mut self, text: &str) -> Result<(Sources, GroupParts, ArchiveParts), String> {
         let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
         set(&mut self.listen, file.listen);
         set(&mut self.verify, file.verify);
@@ -463,6 +478,15 @@ impl Config {
                     copy_rate: file.copy_rate,
                     log_keep: file.raft_log_keep,
                     log_keep_for: file.raft_log_keep_ms.map(Duration::from_millis),
+                },
+                ArchiveParts {
+                    dir: file.archive_dir,
+                    bucket: file.archive_s3_bucket,
+                    region: file.archive_s3_region,
+                    endpoint: file.archive_s3_endpoint,
+                    prefix: file.archive_s3_prefix,
+                    checkpoint_every: file.archive_checkpoint_ms.map(Duration::from_millis),
+                    checkpoint_rate: file.archive_checkpoint_rate,
                 },
             ))
         } else {
@@ -576,6 +600,13 @@ struct File {
     copy_rate: Option<u64>,
     raft_log_keep: Option<u64>,
     raft_log_keep_ms: Option<u64>,
+    archive_dir: Option<PathBuf>,
+    archive_s3_bucket: Option<String>,
+    archive_s3_region: Option<String>,
+    archive_s3_endpoint: Option<String>,
+    archive_s3_prefix: Option<String>,
+    archive_checkpoint_ms: Option<u64>,
+    archive_checkpoint_rate: Option<u64>,
     #[serde(default)]
     presets: BTreeMap<String, Settings>,
 }
@@ -907,6 +938,23 @@ group (replication over --store and --wal; the peer port is mutual TLS)
   --raft-log-keep-ms N  how long the log is kept past the checkpoint that covers it, so that a
                         peer that was away less long catches up from the log, not from a copy of
                         a checkpoint; 0 purges up to the newest checkpoint (3600000)
+
+archive (where --store's checkpoints are kept; see \"Archived checkpoints\" in the README)
+  --archive-dir DIR     keep the archive in the directory DIR
+  --archive-s3-bucket B keep the archive in the S3 bucket B instead (the credentials are looked for
+                        as the AWS SDKs do: the environment, the shared file, the instance role)
+  --archive-s3-region R the region requests are signed for (us-east-1)
+  --archive-s3-endpoint URL
+                        an S3-compatible server's base URL, with the bucket in the path (AWS)
+  --archive-s3-prefix P keep every key under P, to share a bucket (none)
+  --archive-checkpoint-ms N
+                        upload this node's checkpoint once N ms have passed since the newest
+                        archived checkpoint, whoever wrote it: a follower of a group does; the
+                        leader only when no follower has; a node with no group does. 0 for never
+                        (900000)
+  --archive-checkpoint-rate N
+                        bytes a second the files of a checkpoint are uploaded at, 0 for no limit
+                        (67108864)
 
 search
   --default-preset NAME the preset of searches that name none (default)

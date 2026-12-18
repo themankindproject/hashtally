@@ -4,6 +4,7 @@
 use std::io::{self, SeekFrom};
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -17,6 +18,8 @@ use hyper_util::rt::TokioExecutor;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::mpsc;
+
+use crate::archive::Pace;
 
 /// How long to wait for a connection: a host that does not answer.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -67,17 +70,18 @@ pub(super) enum ReqBody {
 
 impl ReqBody {
     /// The `len` bytes of `path` from `offset`, read by a task that stays at
-    /// most [`CHUNKS_AHEAD`] chunks ahead of the request. A file that turns
+    /// most [`CHUNKS_AHEAD`] chunks ahead of the request and, with a `pace`,
+    /// reads each chunk only when its turn at the rate comes. A file that turns
     /// out shorter fails the request, and a request that ends stops the
     /// task. Must run inside a Tokio runtime.
-    pub(super) fn file(path: &Path, offset: u64, len: u64) -> Self {
+    pub(super) fn file(path: &Path, offset: u64, len: u64, pace: Option<Arc<Pace>>) -> Self {
         if len == 0 {
             return Self::Empty;
         }
         let (tx, chunks) = mpsc::channel(CHUNKS_AHEAD);
         let path = path.to_owned();
         tokio::spawn(async move {
-            if let Err(e) = read_range(&path, offset, len, &tx).await {
+            if let Err(e) = read_range(&path, offset, len, &tx, pace.as_deref()).await {
                 let _ = tx.send(Err(e)).await;
             }
         });
@@ -90,6 +94,7 @@ async fn read_range(
     offset: u64,
     len: u64,
     tx: &mpsc::Sender<io::Result<Bytes>>,
+    pace: Option<&Pace>,
 ) -> io::Result<()> {
     let mut file = File::open(path).await?;
     if offset > 0 {
@@ -98,6 +103,9 @@ async fn read_range(
     let mut left = len;
     while left > 0 {
         let n = usize::try_from(left).map_or(CHUNK, |l| l.min(CHUNK));
+        if let Some(pace) = pace {
+            tokio::time::sleep(pace.take(n as u64)).await;
+        }
         let mut chunk = vec![0; n];
         file.read_exact(&mut chunk).await?;
         left -= n as u64;

@@ -150,6 +150,9 @@ pub(crate) struct Metrics {
     pub(crate) sync_errors: AtomicU64,
     /// What the write path does, on a node that writes.
     pub(crate) writes: WriteMetrics,
+    /// What archiving the node's checkpoints does, on a node that has an archive.
+    #[cfg(unix)]
+    pub(crate) checkpoint_archive: crate::checkpoint_archive::Stats,
 }
 
 /// The write path's latencies and counts.
@@ -459,6 +462,8 @@ impl Metrics {
             );
         }
         self.writes.render(&mut out);
+        #[cfg(unix)]
+        self.checkpoint_archive.render(&mut out);
         let queued = self.queued.load(Relaxed) as f64;
         let queue = (
             "hashtally_queued_searches",

@@ -49,6 +49,8 @@ target/release/hashtally-server --store /data/catalog --wal /data/wal \
 | `--allow-keyless` | off | serve references that have no key, with `"key": null` |
 | `--checkpoint-ms` | 300000 | with `--store`: checkpoint this long after the last checkpoint began |
 | `--checkpoint-entries` | 30000 | with `--store`: checkpoint after this many operations |
+| `--archive-dir`, `--archive-s3-bucket` | none | with `--store`: archive checkpoints to a directory or an S3 bucket (see "Archived checkpoints") |
+| `--archive-checkpoint-ms` | 900000 | with an archive: at least this long between archived checkpoints; 0 is off |
 | `--wal-segment-bytes` | 67108864 | with `--store`: close a log segment once the next batch would pass this; the log drops whole segments, so small ones are for tests |
 
 ## Configuration file
@@ -606,8 +608,9 @@ name them. It stores *objects*, whole files under string keys, behind the
 trait `Archive`, with two backends that pass the same tests: `S3Archive`
 (a bucket, in us-east-1 in production) and `DirArchive` (a directory, for
 tests and for adopters without S3). `AnyArchive` is either, chosen at start.
-Nothing reads the archive yet: the archiver, the archived checkpoints, the
-collector and restore build on it.
+The checkpoints a node archives are under `checkpoints/` (see [Archived
+checkpoints](#archived-checkpoints)); the shipped log, the collector and
+restore build on the same archive.
 
 | Method | |
 |---|---|
@@ -658,6 +661,7 @@ let archive = S3Archive::new(config)?;
 | `part_size` | 32 MiB | the part size, and the size above which an upload is multipart |
 | `parallel_parts` | 4 | parts of one upload in flight |
 | `retries` | 4 | resends of a request that failed in a way that can pass |
+| `upload_rate` | 0 | bytes a second the files of uploads are sent at, all together, at the most (a pace shared by every upload of the archive); 0 for no limit. `DirArchive::with_upload_rate` is the same for a directory |
 
 On AWS the bucket is in the host (`BUCKET.s3.REGION.amazonaws.com`, over HTTPS
 with the bundled root certificates), the layout AWS asks for new buckets.
@@ -843,6 +847,256 @@ a second, a checkpoint every 2,000 writes, two runs:
 
 A first version that froze whenever no write was queued flushed nearly full
 buffers: 61–64 ms freezes, and a search p99.9 of 31 ms against 3.7 ms.
+
+## Archived checkpoints
+
+A node with an archive (`--archive-dir`, or `--archive-s3-bucket`; both need
+`--store`) uploads its checkpoints to it, so that a node that lost its disks,
+or a group that lost every node, can start from one (see
+[Archive](#archive) for the backends). The checkpoint is the one the node
+makes anyway (see [Checkpoints and recovery](#checkpoints-and-recovery)): its
+catalog directory, which the node pins (hard links) for the upload, so that
+the upload reads what no merge, checkpoint or write changes and nothing waits
+for it. A node with no group, and a group of one, archive their own; in a
+group one node at a time archives, and it is a follower.
+
+| Option | Default | |
+|---|---|---|
+| `--archive-dir` | none | a directory to archive to (tests, a shared volume) |
+| `--archive-s3-bucket` | none | an S3 bucket to archive to; `--archive-s3-region` (us-east-1), `--archive-s3-endpoint` (AWS) and `--archive-s3-prefix` (none) go with it; credentials as for the archive (the environment, the credentials file, the instance role) |
+| `--archive-checkpoint-ms` | 900000 | 15 minutes: the least time between two archived checkpoints; 0 turns archiving checkpoints off |
+| `--archive-checkpoint-rate` | 67108864 | bytes a second an upload may send, at the most; 0 for no limit |
+
+In the configuration file they are `archive_dir`, `archive_s3_bucket`,
+`archive_s3_region`, `archive_s3_endpoint`, `archive_s3_prefix`,
+`archive_checkpoint_ms` and `archive_checkpoint_rate`.
+
+### Layout
+
+Everything is under `checkpoints/` (the shipped log has `log/`):
+
+```text
+checkpoints/files/<name>.<bytes>.<tail>
+    a segment or key file as the node's directory has it: <name> is its name
+    there (seg-0000002a.afs, keys-00000005.afk), <bytes> its length in decimal
+    and <tail> the last 32 bytes of it in hex (the checksums that close the
+    file). Never replaced.
+checkpoints/manifests/<sha256>
+    a MANIFEST, byte for byte, named by the SHA-256 of its bytes. Never replaced.
+checkpoints/points/<index>-<term>.json
+    the description of a checkpoint: the object that makes it exist.
+    <index> and <term> are the log position it is as of, each 20 decimal digits,
+    so that a listing is in log order. Written once, last.
+```
+
+A checkpoint exists when its description does. The description is JSON
+(`Description` in `hashtally_server::archive::checkpoints`; `format` 1):
+the `position` (`term`, `node`, `index`), whether it is a `group` checkpoint
+and its `membership` (the group's voters and learners as of the checkpoint,
+which a node restored from it is started with), `taken_ms` and `archived_ms`
+(Unix milliseconds), the uploading `node` (absent without a group), the
+manifest's `store_id`, `generation` and counts (`references`,
+`live_references`, `segments`, `postings`), the `manifest`
+(`key`, `bytes`, `sha256`) and every `files` entry (`name`, `key`, `bytes`).
+**A restore** lists `checkpoints/points/`, takes the newest description at or
+before its target, downloads the keys it names into an empty directory (the
+manifest last, after the length and SHA-256 it records are checked), and
+opens that directory: `archive::checkpoints::fetch` does it, and
+`hashtally::verify::dir` verifies the result. Never read a file or a manifest
+by a key of your own making.
+
+**Names by content.** The nodes of a group hold one catalog in different
+files, since each merges and flushes on its own, and a node that is replaced
+starts counting file numbers again: a name made of the node and the number
+would be taken twice by two different files. So a file's key says what the
+file is: its name, its length and its closing checksums (the identity the
+library's own copy, `replica::sync`, uses), costing 32 bytes read, not a pass
+over the file. An object there is the file; nodes that were seeded from one
+checkpoint and have not merged a file away share its object.
+
+**Incremental by construction.** An upload asks, for each file the manifest
+names, whether the object is there (a `HEAD`, whatever the file's size) and
+sends the ones that are not, then the manifest, then the description. The
+second checkpoint of a store sends the segments flushed or merged since the
+first, the manifest and a description of 1 to 2 KB; a checkpoint the archive
+has sends nothing but the question (`kept_bytes` in the log line and the
+metrics say how much was already there). What a merge rewrites is sent again:
+a store small enough that every checkpoint merges all its segments into
+one sends the whole of it every time, and a large store, which merges in
+tiers and leaves its big segments alone, sends the small ones.
+
+**Crash-safe.** Every object is whole or absent, and the description is
+last: a crash or a refused request leaves objects that are what they are
+named for and no description, and the next try sends what is missing (tested
+by stopping an upload at each of its puts). What a crash leaves are objects no
+description names.
+
+**Create-only.** Nothing under `checkpoints/` is ever replaced: every object
+is written with a create-only write (`put_if_absent`: `If-None-Match: *` on S3,
+a link that fails if the name exists in the directory), and a file object
+whose length is not the one in its name is an error, not something to
+overwrite.
+
+### Which node uploads, and when
+
+No node is elected, none asks another and nothing is locked: each node decides
+from what it sees, and an upload that two nodes make at once is harmless.
+
+- **The clock is the archive's.** A node uploads once the interval (15
+  minutes) has passed since the newest description in the archive was written,
+  by any node, and only a checkpoint newer than it. A group archives one
+  checkpoint in an interval however many nodes try; a node that lags has
+  nothing newer to send; a node that restarts uploads nothing that is there. A
+  system that takes no writes archives nothing new.
+- **A follower, by rank.** The nodes that do not lead (learners included) are
+  ranked by id, and rank *r* waits an interval and *r* tenths of it more: the
+  lowest id that is up and has a newer checkpoint goes first, and the others
+  see its description appear and wait again. The leader serves the writes, so
+  it waits longest (half an interval more), and goes only when no follower did:
+  every follower is down or behind.
+- **No group, or a group of one,** has no follower and uploads its own
+  checkpoint every interval. During an election a node uploads nothing.
+- The waits count from the later of the interval's end and the moment the node
+  first saw a checkpoint newer than the archive's, so that an idle system, whose
+  nodes make their checkpoints together hours after the last upload, does not
+  send every node at once.
+- **Nothing archived yet:** the interval is counted from the node's start, and
+  the waits for rank and leader apply, so a new group's first checkpoint is its
+  first follower's, a tenth of an interval after the first checkpoint exists.
+
+**Two nodes that both think they upload** (a leader change, a node added or
+removed, a partition): both can send at once. Their files are named by content:
+a file both have is one object with one set of bytes, so the two writes are
+the same bytes and whichever came second is refused (412) or, on a server that
+does not enforce `If-None-Match`, replaces the object with the same bytes; the
+files they do not share are different objects; their manifests are named by hash,
+so they are different objects too. The description is first writer wins: for one
+position the second `put_if_absent` is refused and that upload reports
+`committed: false` (`checkpoint_archived` says so), leaving its objects, which
+no description names, to the collector. For two positions both succeed: two
+checkpoints. Nothing is overwritten with other bytes, and every description that
+exists names objects that exist. `tests/checkpoints.rs` (a directory archive,
+racing on several threads, with a probe between the upload and the archive
+that makes the two interleave), `tests/archived_checkpoints.rs` (a stateful S3
+server that refuses a conditional write of an existing object and counts any
+write that replaced an object with other bytes) and `raft/archive_tests.rs` (a
+group of three: the first follower uploads, its archiver stopped the next in
+line takes over, the leader cut off the group goes on, and never two
+descriptions within an interval) test it. The cost of a change of node is bytes,
+not correctness: a node that takes over sends the files it has that the archive
+lacks, which for a node that never uploaded is most of its catalog.
+
+**The known cost: an upload that outlasts a stagger.** A node waits for the
+description of the one ahead of it, not for its progress: if the first
+follower's upload takes longer than 90 seconds (the stagger), the next in line
+starts its own, and the leader after five staggers. For the upload of a catalog
+that is large against the rate (the first one of a group: 64 MiB a second sends
+5.6 GB in 90 seconds) that is up to three uploads of nearly the same checkpoint
+in parallel, each paced to the rate, of which one makes the description and the
+others' objects are left for the collector. Later uploads, which send what was
+merged since, are short. Not done, as nothing needs it for correctness: a
+progress marker that an uploader refreshes and that the others wait for (small
+create-only objects under `checkpoints/uploads/`), which would make the wait
+the upload's, not a fixed time.
+
+### What an upload costs the node
+
+It runs on a thread of its own at the priority of the merge threads (nice 19,
+on `--write-cpus` when given), reads a pin, and is paced to
+`--archive-checkpoint-rate` (default 64 MiB a second) by a leaky bucket that
+the S3 backend applies as it reads each 256 KiB chunk for the socket and the
+directory backend as it copies. A search or a write waits for nothing it does:
+the pin is a set of hard links, which a merge or the next checkpoint of the
+node does not touch, and the node deletes them after the upload (or at the
+next start, after a crash). The disk space is the files the node already holds,
+and a description (a few KB) in `archive-work/`, a directory inside the store's
+that the node empties at every start and that the store's own recovery and
+sweeps leave alone (a group node's pin is its snapshot's, in `pins/`).
+
+Measured on the laptop (8 threads, shared with other jobs at a load of 11 to 13),
+release build, two search threads, a store of 154 MB (40,000 references of 600
+rows), 100 searches a second of 200-row clips through the router, a node with no
+archive and a node that uploads the whole store (153 MB to a new directory
+archive, at the default rate: 2.5 s) taking turns for 10 rounds, a round being
+8 s of searches (about 800, of which about 250 are in the upload). Each figure
+is the median over the rounds of the round's figure, with the rounds' range in
+brackets, in microseconds:
+
+| | no archive | during the upload | after it (the same node) |
+|---|---|---|---|
+| search p50 | 550 [512 to 574] | 587 [545 to 673] | 550 [508 to 649] |
+| search p90 | 709 [654 to 780] | 805 [721 to 917] | 723 [637 to 883] |
+| search p99 | 899 [841 to 1,933] | 1,143 [878 to 1,648] | 912 [815 to 1,343] |
+| search max | 2,492 [1,250 to 45,522] | 2,362 [904 to 4,356] | 3,382 [1,032 to 5,632] |
+
+An upload at the default rate costs the searches about 40 µs at p50 (7 %) and
+250 µs at p99 while it runs, and nothing after it (the third column is the
+control for the machine's drift). A first run, on a busier machine (another job
+writing with syncs, a five-core Python job), had no archive p99 from 933 to
+10,043 µs between rounds, a spread larger than the effect, and two rounds
+whose upload ran at 13 MB/s for the whole window, the disk being shared: what
+an upload costs depends on what else the disk is doing, which is why the rate
+is a limit and the thread is at the lowest priority. Not measured: a different
+rate (the default is half of what a gp3 volume gives at its base, so that the
+log's syncs on the same volume are not starved; `--archive-checkpoint-rate 0`
+removes the limit), a store the size of the real one, and S3 (its cost is
+the socket's, in the same 256 KiB chunks). The search and write paths are not
+touched: the only change on them is one field in the metrics, which renders
+nothing when no archive is configured. `cargo test --release --test
+archive_latency -- --ignored --nocapture` (see its header for the knobs)
+repeats it.
+
+### Seen from outside
+
+The log has `checkpoint_archived` (`lsn`, `committed`, `role`, `files`,
+`uploaded_files`, `uploaded_bytes`, `kept_files`, `kept_bytes`, `ms`) and, when
+an attempt fails, `checkpoint_archive_failed` at the error level with the
+cause (the next attempt is after 2, 4, 8 and so on times the tick, at most 5
+minutes). Metrics, present when an archive is configured:
+
+| Metric | Type | What |
+|---|---|---|
+| `hashtally_archive_checkpoints_total` | counter | checkpoints this node archived |
+| `hashtally_archive_checkpoint_errors_total` | counter | uploads, and looks at the archive, that failed |
+| `hashtally_archive_clock_skew_errors_total` | counter | requests S3 refused because the clocks differ (see below) |
+| `hashtally_archive_clock_skewed` | gauge | 1 while the last request was refused for the clock |
+| `hashtally_archive_checkpoint_uploaded_bytes_total` | counter | bytes sent: files the archive lacked, manifests, descriptions |
+| `hashtally_archive_checkpoint_kept_bytes_total` | counter | bytes of files the archive already had |
+| `hashtally_archive_checkpoint_uploading` | gauge | 1 during an upload |
+| `hashtally_archive_checkpoint_last_success_timestamp_seconds`, `..._last_upload_milliseconds`, `..._last_lsn` | gauge | this node's last archived checkpoint: when, how long, at what position |
+| `hashtally_archive_checkpoint_newest_timestamp_seconds`, `..._newest_lsn` | gauge | the newest checkpoint in the archive, by any node, as this node last saw it |
+
+Alert on the archive, not on one node: the newest checkpoint is older than 30
+minutes (`time() - hashtally_archive_checkpoint_newest_timestamp_seconds`, on
+any node of the group) means no node has archived for two intervals. A system
+that is not written to makes no new checkpoint: the alert should also read
+`hashtally_applied_lsn` minus `hashtally_archive_checkpoint_newest_lsn`.
+
+**A node whose clock is wrong.** S3 refuses a request signed more than 15
+minutes away from its own clock (`RequestTimeTooSkewed`, a 403, which is not
+retried). That is a log line at the error level with `"cause":"clock_skew"`
+and a hint (check time synchronization; chrony or the cloud provider's time
+service), `hashtally_archive_clock_skew_errors_total` going up and
+`hashtally_archive_clock_skewed` at 1 until a request passes. It is found by
+the list that every attempt starts with: a refused `HEAD` has no body to name
+the cause, so an error from `head` alone reads as a plain 403. Within the 15
+minutes the skew is not an error, and it only moves the node's idea of when
+the interval is over by as much (the archive's modified times are the
+archive's, the node's wait is on its own clock).
+
+### Rules for the collector and for restore
+
+- The collector deletes an object under `files/` or `manifests/` only when no
+  description names it and it has been unnamed for long (hours): an upload that
+  finds an object there keeps it and names it in a description it writes
+  later, so an object's own age says nothing, and a collector must note when
+  it first saw an object unnamed (two passes, a grace of hours), never guess
+  keys, and never delete the newest checkpoint. A description lists every
+  key (`Description::keys`).
+- A checkpoint that was not written last (a loser's objects) has no
+  description: its objects are the collector's, after the grace.
+- Restore reads `checkpoints/points/`, and what it needs is in the description.
+  A group checkpoint's `membership` is what a restored node is started with.
 
 ## Write-ahead log
 

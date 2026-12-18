@@ -454,6 +454,14 @@ impl StateMachine {
         self.shared.inner.pins.dir()
     }
 
+    /// The newest pin, the snapshot of the node, and what it is as of: the
+    /// archive of checkpoints uploads from it and holds the handle until it
+    /// is done, so that it stays however many checkpoints the node makes
+    /// meanwhile.
+    pub(crate) fn newest_pin(&self) -> Option<(SnapshotMeta, Arc<Pinned>)> {
+        self.shared.inner.pins.current()
+    }
+
     /// The catalog searches read: replaced, never changed, as entries are
     /// applied. The node that runs a group serves its searches from it.
     pub(crate) fn current(&self) -> &Arc<ArcSwap<Loaded>> {
