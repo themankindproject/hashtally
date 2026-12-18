@@ -10,6 +10,7 @@
 //! directory is verified.
 
 #![cfg(unix)]
+#![allow(clippy::float_cmp, reason = "gauges that hold whole numbers")]
 #![allow(
     clippy::too_many_lines,
     reason = "each test walks one story start to end"
@@ -109,6 +110,9 @@ fn node_config(dir: &TempDir, archive: &Path) -> Config {
         checkpoint_every: CHECKPOINT,
         checkpoint_rate: 0,
         log_every: SHIP,
+        // Chunks of a few writes, however fast the disk is, so that a chunk lies
+        // between two checkpoints (a checkpoint is every 20 writes).
+        log_bytes: 2_048,
         ..ArchiveConfig::new(ArchiveBackend::Dir(archive.to_owned()))
     });
     config
@@ -390,6 +394,24 @@ async fn restore_into(
         node_id: None,
         vote_term: None,
     });
+    restore::run(&config).await
+}
+
+/// As `restore_into`, with retention read at `now`.
+async fn restore_into_at(
+    archive: &Path,
+    target: Target,
+    out: &Path,
+    now: SystemTime,
+) -> Result<restore::Summary, Error> {
+    let mut config = Restore::new(ArchiveBackend::Dir(archive.to_owned()), target);
+    config.node = Some(NodeDirs {
+        store: out.join("store"),
+        wal: out.join("wal"),
+        node_id: None,
+        vote_term: None,
+    });
+    config.now = Some(now);
     restore::run(&config).await
 }
 
@@ -702,6 +724,46 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
     assert!(matches!(error, Error::BeforeOldest { .. }), "{error}");
     nothing_left(&out);
 
+    // The archive's retention. Read twenty days on, with the defaults, every
+    // checkpoint is older than the window: the newest is the anchor, the log is
+    // kept from it, and what is below it is not restorable (the collector would
+    // have deleted it; a restore does not start from what it would delete, and
+    // does not read a log that may be gone), a time before the window least of
+    // all.
+    let newest = points.last().unwrap().index;
+    let later = SystemTime::now() + Duration::from_hours(20 * 24);
+    let error = restore_into_at(&fixture.archive, Target::Position(newest - 1), &out, later)
+        .await
+        .expect_err("below the only kept checkpoint");
+    assert!(
+        matches!(error, Error::BeforeOldest { oldest, .. } if oldest == newest),
+        "{error}"
+    );
+    let error = restore_into_at(
+        &fixture.archive,
+        Target::Time(earliest + GRAIN),
+        &out,
+        later,
+    )
+    .await
+    .expect_err("before the window");
+    assert!(matches!(error, Error::Outside(_)), "{error}");
+    assert!(error.to_string().contains("window opens"), "{error}");
+    for target in [
+        Target::Position(newest),
+        Target::Position((newest + 1).min(last)),
+        Target::Latest,
+    ] {
+        let summary = restore_into_at(&fixture.archive, target, &out, later)
+            .await
+            .expect("from the kept checkpoint on");
+        let position = summary.restored.unwrap().position.index;
+        assert_eq!(held(&out.join("store")), model_at(written, position));
+        std::fs::remove_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+    }
+    nothing_left(&out);
+
     // A target past the end: a position, and a time after the newest object.
     let error = restore_into(&fixture.archive, Target::Position(last + 1), &out)
         .await
@@ -928,7 +990,7 @@ async fn a_node_that_is_lost_is_restored_by_the_command_and_continues_its_archiv
     );
     let (code, lines, _) = command(&["--help"]);
     assert_eq!(code, Some(0));
-    assert!(lines.is_empty());
+    assert_eq!(lines, Vec::<serde_json::Value>::new());
     // A restore to a position the archive cannot give is exit code 1, and says why.
     let (code, _, stderr) = command(&[
         "--archive-dir",
@@ -948,7 +1010,7 @@ async fn a_node_that_is_lost_is_restored_by_the_command_and_continues_its_archiv
     assert_eq!(code, Some(0), "{stderr}");
     let planned = event(&lines, "restore_planned");
     assert_eq!(planned["position"], last);
-    assert!(planned["chunks"].as_u64().unwrap() >= 1);
+    assert!(planned["checkpoint"].as_u64().unwrap() <= last);
     assert!(!store.exists() && !wal.exists());
 
     // The latest point.
@@ -1061,7 +1123,9 @@ fn restore_cost() {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            body.extend_from_slice(&((state >> 16) as u32).to_le_bytes());
+            // 4M distinct hashes, shared by the references as a real catalog's are:
+            // 4 to 6 bytes a row, as the 2-billion-row catalog's 8.65 GB is.
+            body.extend_from_slice(&(((state >> 16) as u32) % (1 << 22)).to_le_bytes());
             body.extend_from_slice(&(i * 30).to_le_bytes());
         }
         body
@@ -1131,7 +1195,11 @@ fn restore_cost() {
         vec![
             "--archive-dir".into(),
             archive.display().to_string(),
-            "--latest".into(),
+            // The node's stop took a last checkpoint at the end, which would leave
+            // nothing to replay: the target is just before it, so that a restore
+            // starts from the checkpoint at `refs` and replays the tail.
+            "--at-position".into(),
+            (refs + tail - 1).to_string(),
             "--store".into(),
             out.join("store").display().to_string(),
             "--wal".into(),
@@ -1220,7 +1288,7 @@ fn restore_cost() {
         let _ = std::fs::remove_dir_all(&out);
     }
     let mean = totals.iter().sum::<f64>() / totals.len() as f64;
-    let spread = totals.iter().cloned().fold(f64::MIN, f64::max)
-        - totals.iter().cloned().fold(f64::MAX, f64::min);
+    let spread = totals.iter().copied().fold(f64::MIN, f64::max)
+        - totals.iter().copied().fold(f64::MAX, f64::min);
     eprintln!("wall time over {runs} runs: mean {mean:.2} s, spread {spread:.2} s");
 }

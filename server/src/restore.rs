@@ -70,8 +70,13 @@
 //! Each has its own message, and none leaves anything behind:
 //!
 //! - **no archived checkpoint** (nothing to start from);
-//! - **a target before the oldest checkpoint**: the archive's window (14 days
-//!   of PITR, with its dailies and monthlies before that) begins there;
+//! - **a target before the oldest checkpoint** the archive keeps: its window
+//!   (14 days of PITR, with its dailies and monthlies before that) begins there;
+//! - **a target outside what the archive keeps**: below the position its log is
+//!   kept from, where only the kept checkpoints' own positions are promised
+//!   (`archive::retention::plan`; `Kept::checkpoint_for` picks the checkpoint, so a
+//!   restore never starts from one that retention dropped and the collector has not
+//!   yet deleted), and a time before the window;
 //! - **a target past the archive's end**: a position above both the end of the log
 //!   and the newest checkpoint, or a time after the newest object the archive
 //!   holds, which can say nothing of what came after (ask for `--latest`);
@@ -121,6 +126,7 @@ use tokio::sync::mpsc;
 
 use crate::apply::Applier;
 use crate::archive::checkpoints;
+use crate::archive::retention::Policy;
 use crate::archive::{self, Archive};
 use crate::checkpoint;
 use crate::log::Log;
@@ -168,6 +174,10 @@ pub enum Error {
         /// For a time: when the newest object of the archive was written.
         end_time: Option<SystemTime>,
     },
+    /// The target is outside what the archive's retention keeps: below the
+    /// position its log is kept from, where only the kept checkpoints' own
+    /// positions can be restored, or a time before its window.
+    Outside(String),
     /// No chunk holds a position the restore needs.
     Gap {
         /// The first position nothing holds.
@@ -243,7 +253,7 @@ impl fmt::Display for Target {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Usage(why) | Self::Replay(why) => f.write_str(why),
+            Self::Usage(why) | Self::Replay(why) | Self::Outside(why) => f.write_str(why),
             Self::NoCheckpoint => f.write_str(
                 "the archive holds no archived checkpoint, so there is nothing to start a restore \
                  from (is this the archive, bucket and prefix the group wrote to?)",
@@ -255,14 +265,14 @@ impl fmt::Display for Error {
             } => match earliest {
                 None => write!(
                     f,
-                    "{target} is before the oldest archived checkpoint, at position {oldest}: the \
-                     archive keeps nothing older (ask for position {oldest} or later)"
+                    "{target} is before the oldest checkpoint the archive keeps, at position \
+                     {oldest}: nothing older can be restored (ask for position {oldest} or later)"
                 ),
                 Some(earliest) => write!(
                     f,
-                    "{target} is before the oldest point the archive can restore to: its oldest \
-                     checkpoint is at position {oldest}, and the archive's clock says nothing of \
-                     times before {} (ask for a later time)",
+                    "{target} is before the oldest point the archive can restore to: the oldest \
+                     checkpoint it keeps is at position {oldest}, and the archive's clock says \
+                     nothing of times before {} (ask for a later time)",
                     time::format(*earliest)
                 ),
             },
@@ -386,6 +396,13 @@ pub struct Config {
     pub parallel: usize,
     /// Say what would be restored and stop: nothing is downloaded or made.
     pub plan_only: bool,
+    /// What the archive keeps, as the group that wrote it set its retention
+    /// (`--archive-keep-log-days` and the other two): a restore starts only from
+    /// a checkpoint that policy keeps, and refuses a target outside it. The
+    /// defaults of a node.
+    pub retention: Policy,
+    /// The moment retention is read at; none for this host's clock now.
+    pub now: Option<SystemTime>,
     /// Where progress is told, as lines of JSON.
     pub log: Log,
 }
@@ -404,6 +421,8 @@ impl Config {
             scratch: None,
             parallel: DEFAULT_PARALLEL,
             plan_only: false,
+            retention: Policy::DEFAULT,
+            now: None,
             log: Log::off(),
         }
     }
@@ -512,7 +531,15 @@ pub async fn restore<A: Archive>(archive: &A, config: &Config) -> Result<Summary
 
     let scratch = Made::new(&scratch_path(config))?;
     let planning = Instant::now();
-    let plan = plan::plan(archive, config.target, scratch.path()).await?;
+    let now = config.now.unwrap_or_else(SystemTime::now);
+    let plan = plan::plan(
+        archive,
+        config.target,
+        scratch.path(),
+        &config.retention,
+        now,
+    )
+    .await?;
     timings.plan = planning.elapsed();
     log_plan(log, &plan, timings.plan);
     if config.plan_only {

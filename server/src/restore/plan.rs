@@ -44,6 +44,15 @@
 //! its modified times (a plain `cp`, a bucket restored from a backup) cannot
 //! be restored to a time, and says nothing is wrong: restore it by position.
 //!
+//! # What it may target
+//!
+//! The archive's retention (see [`retention`]) decides which checkpoints a
+//! restore starts from and how far back it may go: `Kept::checkpoint_for` names
+//! the checkpoint for a position (none below the log floor but at a kept
+//! checkpoint's own position), and a time before the window is refused, since
+//! the log that would say what the archive held then is gone. Retention is read
+//! at this host's clock (`now`), put no earlier than the newest checkpoint.
+//!
 //! No format changes. A later release that stamps its log or its chunks
 //! would write those stamps only after the upgrade's `finalize`, and a restore
 //! would read both (see the upgrade rules of the specification).
@@ -52,10 +61,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use super::Error;
+use super::{Error, time};
 use crate::archive::Archive;
 use crate::archive::checkpoints::{self, Description, Point};
 use crate::archive::log::{self, Chunk};
+use crate::archive::retention::{self, Kept, Policy};
 
 /// The coarsest a time the archive gives an object can be: S3 states a time
 /// to the second, rounded down. An object counts as written before T only if
@@ -129,45 +139,85 @@ async fn list_chunks<A: Archive>(archive: &A, from: u64) -> Result<Vec<Listed>, 
         .collect())
 }
 
-/// The newest checkpoint at or before `position` (not before the first).
-fn base(points: &[Point], position: u64) -> &Point {
-    let at = points.partition_point(|p| p.index <= position);
-    &points[at.saturating_sub(1)]
+/// How the archive's retention (see [`retention`]) reads for a restore:
+/// the checkpoints it keeps, from which a restore starts, and the moment it
+/// is read at.
+fn kept_by(points: &[Point], policy: &Policy, now: SystemTime) -> Kept {
+    // The clock is this host's, which S3 holds to a quarter of an hour of its
+    // own (it refuses a request from further off), and the margin the archive
+    // keeps beyond its window is an hour. A host that is behind the archive's
+    // newest checkpoint is put at it.
+    let newest = points.iter().map(|p| p.modified).max().unwrap_or(now);
+    retention::plan(points, now.max(newest), policy, |_| true)
 }
 
-/// Plan a restore to `target` from `archive`. `scratch` is a directory that
-/// exists, for the description of the checkpoint chosen.
+/// Plan a restore to `target` from `archive`, as the archive's retention
+/// `policy` stands at `now`. `scratch` is a directory that exists, for the
+/// description of the checkpoint chosen.
 ///
 /// # Errors
 ///
 /// What the archive refuses to restore: no checkpoint at all, a target before
-/// the oldest checkpoint or past the end of the archive, a gap in the log, a
-/// history that differs; and the archive's own failures.
-pub async fn plan<A: Archive>(archive: &A, target: Target, scratch: &Path) -> Result<Plan, Error> {
+/// the oldest checkpoint, outside what retention keeps, or past the end of the
+/// archive, a gap in the log, a history that differs; and the archive's own
+/// failures.
+pub async fn plan<A: Archive>(
+    archive: &A,
+    target: Target,
+    scratch: &Path,
+    policy: &Policy,
+    now: SystemTime,
+) -> Result<Plan, Error> {
     let points = checkpoints::list(archive, None).await?;
-    let (Some(oldest), Some(newest)) = (points.first(), points.last()) else {
+    if points.is_empty() {
+        return Err(Error::NoCheckpoint);
+    }
+    // A restore starts from a checkpoint the archive keeps: one that retention
+    // dropped may be listed for another grace yet, and the log after it is gone.
+    let kept = kept_by(&points, policy, now);
+    let (Some(oldest), Some(newest)) = (kept.checkpoints().first(), kept.checkpoints().last())
+    else {
         return Err(Error::NoCheckpoint);
     };
+    let (oldest_index, newest_index) = (oldest.index, newest.index);
     if let Target::Position(n) = target
-        && n < oldest.index
+        && n < oldest_index
     {
         return Err(Error::BeforeOldest {
             target,
-            oldest: oldest.index,
+            oldest: oldest_index,
             earliest: None,
         });
+    }
+    if let Target::Time(at) = target
+        && kept.log_floor().is_some()
+        && at < kept.window_start()
+    {
+        return Err(Error::Outside(format!(
+            "{}: the archive's window opens at {} (it keeps {} days of the log), and before that \
+             only the positions of the checkpoints it keeps can be restored, which a time cannot \
+             name: ask for --at-position (the kept checkpoints are at {})",
+            time::format(at),
+            time::format(kept.window_start()),
+            policy.window.as_secs() / 86_400,
+            kept_list(&kept),
+        )));
     }
     // What of the log is needed to tell: after the oldest checkpoint for a
     // time, which any position may answer to; after the one the target
     // starts from otherwise.
     let listing_from = match target {
-        Target::Latest => newest.index,
-        Target::Position(n) => base(&points, n).index,
-        Target::Time(_) => oldest.index,
+        Target::Latest => newest_index,
+        Target::Position(n) => {
+            kept.checkpoint_for(n)
+                .ok_or_else(|| outside(&kept, n, policy))?
+                .index
+        }
+        Target::Time(_) => oldest_index,
     };
     let listed = list_chunks(archive, listing_from).await?;
     let log_end = listed.iter().map(|l| l.chunk.last).max();
-    let archive_end = log_end.map_or(newest.index, |end| end.max(newest.index));
+    let archive_end = log_end.map_or(newest_index, |end| end.max(newest_index));
 
     let (position, held_at) = match target {
         Target::Latest => (archive_end, None),
@@ -180,31 +230,25 @@ pub async fn plan<A: Archive>(archive: &A, target: Target, scratch: &Path) -> Re
         }
         Target::Position(n) => (n, None),
         Target::Time(at) => {
-            let (position, held_at) = at_time(at, &points, &listed)?;
+            let kept_points: Vec<Point> = points
+                .iter()
+                .filter(|p| kept.keeps(&p.key))
+                .cloned()
+                .collect();
+            let (position, held_at) = at_time(at, &kept_points, &listed)?;
             (position, Some(held_at))
         }
     };
 
-    let point = base(&points, position).clone();
-    // Two checkpoints at one position are of two histories: one of them is not
-    // this group's.
-    let terms: Vec<u64> = points
+    let keep = kept
+        .checkpoint_for(position)
+        .ok_or_else(|| outside(&kept, position, policy))?;
+    let point = points
         .iter()
-        .filter(|p| p.index == point.index)
-        .map(|p| p.term)
-        .collect();
-    if terms.len() > 1 {
-        return Err(Error::Diverged(format!(
-            "the archive holds checkpoints at position {} from different histories (terms {}): \
-             it was written by two groups, and nothing says which this restore is of",
-            point.index,
-            terms
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(" and ")
-        )));
-    }
+        .find(|p| p.key == keep.key)
+        .cloned()
+        .ok_or(Error::NoCheckpoint)?;
+    one_history(&points, &point)?;
 
     let (chunks, from, log_bytes) = if position == point.index {
         (Vec::new(), position, 0)
@@ -223,6 +267,74 @@ pub async fn plan<A: Archive>(archive: &A, target: Target, scratch: &Path) -> Re
         log_bytes,
         from,
     })
+}
+
+/// Two checkpoints at one position are of two histories: one of them is not
+/// this group's.
+fn one_history(points: &[Point], point: &Point) -> Result<(), Error> {
+    let terms: Vec<u64> = points
+        .iter()
+        .filter(|p| p.index == point.index)
+        .map(|p| p.term)
+        .collect();
+    if terms.len() > 1 {
+        return Err(Error::Diverged(format!(
+            "the archive holds checkpoints at position {} from different histories (terms {}): \
+             it was written by two groups, and nothing says which this restore is of",
+            point.index,
+            terms
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(" and ")
+        )));
+    }
+    Ok(())
+}
+
+/// The positions of the checkpoints the archive keeps, for a message.
+fn kept_list(kept: &Kept) -> String {
+    let mut list: Vec<String> = kept
+        .checkpoints()
+        .iter()
+        .take(8)
+        .map(|k| k.index.to_string())
+        .collect();
+    if kept.checkpoints().len() > list.len() {
+        list.push("...".into());
+    }
+    list.join(", ")
+}
+
+/// Why `position` is outside what the archive keeps: below the position the log
+/// is kept from, where only the kept checkpoints' own positions can be restored.
+fn outside(kept: &Kept, position: u64, policy: &Policy) -> Error {
+    let below = kept
+        .checkpoints()
+        .iter()
+        .rev()
+        .find(|k| k.index < position)
+        .map(|k| k.index);
+    let above = kept
+        .checkpoints()
+        .iter()
+        .find(|k| k.index > position)
+        .map(|k| k.index);
+    let near: Vec<String> = [below, above]
+        .into_iter()
+        .flatten()
+        .map(|n| n.to_string())
+        .collect();
+    Error::Outside(format!(
+        "position {position} is outside what the archive keeps: its log is kept from position {} \
+         (the {} days of the window and what precedes the checkpoint it starts from), and below \
+         that only the positions of the checkpoints it keeps can be restored (the nearest are {}): \
+         ask for one of those, or for a position from {} on",
+        kept.log_floor().unwrap_or(0),
+        policy.window.as_secs() / 86_400,
+        near.join(" and "),
+        kept.log_floor().unwrap_or(0),
+    ))
 }
 
 /// The position the archive held at `at` and the time it first did, from the
@@ -331,9 +443,11 @@ mod tests {
 
     /// An archive in memory with the time of each object chosen by the test:
     /// the archive's clock is what the plan reads.
+    type Objects = BTreeMap<String, (Vec<u8>, SystemTime)>;
+
     #[derive(Clone, Default)]
     struct Timed {
-        objects: Arc<Mutex<BTreeMap<String, (Vec<u8>, SystemTime)>>>,
+        objects: Arc<Mutex<Objects>>,
     }
 
     impl Timed {
@@ -345,6 +459,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::unused_async_trait_impl, reason = "an archive in memory")]
     impl Archive for Timed {
         async fn put(&self, key: &str, path: &Path) -> Result<(), ArchiveError> {
             self.put_at(key, &fs::read(path).unwrap(), 0);
@@ -475,8 +590,12 @@ mod tests {
     }
 
     async fn planned(archive: &Timed, target: Target) -> Result<Plan, Error> {
+        planned_at(archive, target, at(250)).await
+    }
+
+    async fn planned_at(archive: &Timed, target: Target, now: SystemTime) -> Result<Plan, Error> {
         let dir = Dir::new();
-        plan(archive, target, &dir.0).await
+        plan(archive, target, &dir.0, &Policy::DEFAULT, now).await
     }
 
     fn wanted(plan: &Plan) -> Vec<(u64, u64)> {
@@ -674,5 +793,85 @@ mod tests {
         assert!(matches!(e, Error::Diverged(_)), "{e}");
         assert!(e.to_string().contains("terms 1 and 2"), "{e}");
         planned(&archive, Target::Position(150)).await.unwrap();
+    }
+
+    const DAY: u64 = 86_400;
+
+    /// Checkpoints at 100 (day 0), 180 and 200 (day 1: the last of the day is
+    /// kept, so 180 is a ghost), and 300 (day 20); the log whole in chunks of 50
+    /// from 51, one every five days.
+    fn long() -> Timed {
+        let archive = Timed::default();
+        for (index, secs) in [(100, 0), (180, DAY + 3600), (200, DAY), (300, 20 * DAY)] {
+            checkpoint(&archive, index, secs);
+        }
+        for n in 0..=5u64 {
+            let (first, last) = (51 + n * 50, 100 + n * 50);
+            chunk(&archive, first, last, last as u32, n * 5 * DAY);
+        }
+        archive
+    }
+
+    #[tokio::test]
+    async fn retention_limits_what_a_restore_may_target_to_what_the_archive_keeps() {
+        let archive = long();
+        // Day 25: the window opens at day 11, so 300 is in it, 200 is its anchor
+        // (the log is kept from 200), 100 is the last of its day and so is 200,
+        // and 180 is neither: a description that is listed and nothing more.
+        let now = at(25 * DAY);
+        let ask = |target| planned_at(&archive, target, now);
+
+        // From the anchor on, every position, from the newest kept checkpoint
+        // at or before it, and the latest point.
+        let plan = ask(Target::Position(250)).await.unwrap();
+        assert_eq!((plan.point.index, plan.position), (200, 250));
+        // The chunk with the checkpoint's own record, and the one after it.
+        assert_eq!(plan.chunks.len(), 2);
+        let plan = ask(Target::Position(200)).await.unwrap();
+        assert_eq!((plan.point.index, plan.chunks.len()), (200, 0));
+        let plan = ask(Target::Latest).await.unwrap();
+        assert_eq!((plan.point.index, plan.position), (300, 350));
+
+        // Below it, the kept checkpoints' own positions and nothing near them.
+        let plan = ask(Target::Position(100)).await.unwrap();
+        assert_eq!((plan.point.index, plan.chunks.len()), (100, 0));
+        for position in [101, 150, 190, 199] {
+            let error = ask(Target::Position(position)).await.expect_err("outside");
+            assert!(matches!(error, Error::Outside(_)), "{error}");
+            let message = error.to_string();
+            assert!(
+                message.contains(&position.to_string()) && message.contains("from position 200"),
+                "{message}"
+            );
+        }
+        // 180 is listed and is not kept: it is not a place to start from.
+        let error = ask(Target::Position(180)).await.expect_err("a ghost");
+        assert!(matches!(error, Error::Outside(_)), "{error}");
+        assert!(error.to_string().contains("100 and 200"), "{error}");
+        let error = ask(Target::Position(99)).await.expect_err("before");
+        assert!(
+            matches!(error, Error::BeforeOldest { oldest: 100, .. }),
+            "{error}"
+        );
+
+        // A time is promised in the window only; before it, a position names
+        // what is kept.
+        let error = ask(Target::Time(at(2 * DAY)))
+            .await
+            .expect_err("before the window");
+        assert!(matches!(error, Error::Outside(_)), "{error}");
+        assert!(error.to_string().contains("window opens"), "{error}");
+        let plan = ask(Target::Time(at(16 * DAY))).await.unwrap();
+        assert_eq!((plan.point.index, plan.position), (200, 250));
+        // A policy that keeps a longer window keeps what a shorter one let go.
+        let dir = Dir::new();
+        let policy = Policy {
+            window: Duration::from_secs(30 * DAY),
+            ..Policy::DEFAULT
+        };
+        let longer = super::plan(&archive, Target::Position(150), &dir.0, &policy, now)
+            .await
+            .unwrap();
+        assert_eq!(longer.point.index, 100);
     }
 }

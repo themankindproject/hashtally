@@ -41,6 +41,10 @@ OUTPUT (at least one; --plan needs none):
                                'hashtally-server seed' on each node. Its output says the --vote-term
 
 options:
+  --archive-keep-log-days N, --archive-keep-daily-days N, --archive-keep-monthly-months N
+                               what the group that wrote the archive keeps (14, 35 and 12 unless it
+                               was given others): a restore starts only from a checkpoint that policy
+                               keeps, and refuses a target outside it
   --member ID=ADDR             a group whose nodes have other addresses than before: member ID's peer
                                address in the membership the nodes start with is ADDR (once for each
                                node that moved; the others keep theirs)
@@ -94,7 +98,10 @@ impl Config {
                 | "--archive-s3-bucket"
                 | "--archive-s3-region"
                 | "--archive-s3-endpoint"
-                | "--archive-s3-prefix" => {
+                | "--archive-s3-prefix"
+                | "--archive-keep-log-days"
+                | "--archive-keep-daily-days"
+                | "--archive-keep-monthly-months" => {
                     archive.flag(&flag, &mut value)?;
                 }
                 "--latest" => set_target(Target::Latest)?,
@@ -124,10 +131,10 @@ impl Config {
                 other => return Err(format!("unknown option {other:?}")),
             }
         }
-        let backend = archive
+        let archive = archive
             .finish()?
-            .ok_or("restore needs --archive-dir or --archive-s3-bucket")?
-            .backend;
+            .ok_or("restore needs --archive-dir or --archive-s3-bucket")?;
+        let (backend, retention) = (archive.backend, archive.retention);
         let target = target.ok_or("restore needs --latest, --at-position or --at-time")?;
         let node = match (store, wal) {
             (Some(store), Some(wal)) => Some(NodeDirs {
@@ -155,6 +162,7 @@ impl Config {
         config.scratch = scratch;
         config.parallel = parallel;
         config.plan_only = plan_only;
+        config.retention = retention;
         config.log = Log::stdout();
         Ok(Some(config))
     }

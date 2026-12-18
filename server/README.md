@@ -1866,6 +1866,7 @@ hashtally-server restore --archive-s3-bucket B --latest --checkpoint /data/resto
 | `--store DIR --wal DIR` | make a node's directories. A single node's archive is restored into `--store` and gets a log that starts after the position; a group's is seeded as `seed` does, which needs `--node-id N` |
 | `--checkpoint DIR` | make a group's checkpoint in DIR (new or empty) for `hashtally-server seed` on each node |
 | `--node-id N`, `--vote-term T` | for a group's node: the id it runs as, and the term of its vote (default: one above the highest term of the checkpoint and the log up to the position, which every node computes alike) |
+| `--archive-keep-log-days`, `--archive-keep-daily-days`, `--archive-keep-monthly-months` | what the group that wrote the archive keeps, if it was not given the defaults (14, 35, 12): see "What it may target" |
 | `--member ID=ADDR` | for a group on other addresses than before: member ID's peer address in the membership the nodes start with (once for each node that moved) |
 | `--plan` | say what would be restored and stop |
 | `--scratch DIR`, `--parallel N` | where log chunks are downloaded, one at a time (default: beside the output); files of the checkpoint downloaded at once (8) |
@@ -1879,8 +1880,18 @@ behind: the directories it made are removed (an empty one that was there stays, 
 
 1. **Plan.** Two listings (the checkpoints, and the chunks of the log after the oldest
    checkpoint the target needs) and one description: the target becomes a log position, the
-   checkpoint is the newest at or before it, the chunks are the ones that cover the positions
-   after it. `--plan` stops here.
+   checkpoint is the one the archive's retention names for it (`Kept::checkpoint_for`: the newest
+   *kept* checkpoint at or before it), the chunks are the ones that cover the positions after
+   it. `--plan` stops here.
+
+   **What it may target** is what [Retention and the collector](#retention-and-the-collector)
+   promises, read with `archive::retention::plan` over the listing of the checkpoints, at this
+   host's clock now (S3 refuses a request from a clock more than a quarter of an hour off, and the
+   archive keeps an hour beyond its window): every position from the log floor (the anchor's)
+   on, and below it only the positions of the kept checkpoints. A checkpoint that retention has
+   dropped may stay listed for a grace (6 h, a ghost) and the log after it may be gone: a restore
+   never starts from one. The options above must say what the group set (the defaults of a node
+   otherwise): a restore reads a longer window as shorter if it is not told.
 2. **Download** the checkpoint's files into the new directory, in parallel; each is checked
    against the length the description gives, the manifest against its SHA-256 and the
    description.
@@ -1935,7 +1946,8 @@ Each has its own message, and none leaves anything behind:
 | Refused | When |
 |---|---|
 | no checkpoint | the archive holds none: there is nothing to start from |
-| a target before the oldest checkpoint | the archive's window begins there; the message names both positions (a time: the earliest time that has a position) |
+| a target before the oldest checkpoint | the oldest the archive *keeps*: its window, and the daily and monthly checkpoints, begin there; the message names both positions (a time: the earliest time that has a position) |
+| a target outside what the archive keeps | a position below the log floor that is not a kept checkpoint's own (the message names the floor and the nearest kept positions), and a time before the window (older than that only positions are promised: ask for one) |
 | a target past the end | a position above both the end of the log and the newest checkpoint; a time after the newest object, which can say nothing of what came after: ask for `--latest` |
 | a gap in the log | no chunk holds a position the restore needs; the message names the first missing one and how far the archive does reach from that checkpoint (`--at-position` below it restores) |
 | a diverged history | two checkpoints at one position with different terms, two chunks that end at one position with different last records (the checksum in their keys), a log whose record at the checkpoint's position is not the one the checkpoint names, or terms that go back |

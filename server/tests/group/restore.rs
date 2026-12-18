@@ -330,7 +330,7 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
     stage("round one written");
     group.applied(written.last().unwrap().lsn);
     group.wait("the first archived checkpoint", |_| {
-        (points(&archive_dir).len() >= 1).then_some(())
+        (!points(&archive_dir).is_empty()).then_some(())
     });
     stage("a checkpoint is archived; the first leader is killed");
     group.stop(first);
@@ -612,11 +612,11 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
     let mut more = Writer::new(77);
     more.versions = writer.versions.clone();
     more.live = writer.live.clone();
-    let writes = round(&again, leader, &mut more, 12);
-    let end_now = writes.iter().map(|w| w.lsn).max().unwrap();
+    let later = round(&again, leader, &mut more, 12);
+    let end_now = later.iter().map(|w| w.lsn).max().unwrap();
     assert!(end_now > log_end, "positions go on after the restored one");
     again.applied(end_now);
-    let all: Vec<Written> = written.iter().chain(&writes).cloned().collect();
+    let all: Vec<Written> = written.iter().chain(&later).cloned().collect();
     for id in [1, 2, 3] {
         assert_eq!(held_by(&again, id), model_at(&all, end_now), "node {id}");
     }
