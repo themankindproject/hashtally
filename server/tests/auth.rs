@@ -271,6 +271,82 @@ async fn every_route_takes_the_role_it_is_given_and_no_other() {
     node.stop().await;
 }
 
+/// The whole of `/v1/admin` is for the admin role, routes there are and routes
+/// there are not yet (the admin routes of later tickets: a new row of the
+/// table that forgot its role, or a path nobody wrote): a caller with any other
+/// token, or none, is refused before a word is said of whether the path exists,
+/// and the admin's own token finds out that it does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_path_under_admin_is_for_the_admin_and_nobody_else() {
+    let scratch = TempDir::new("admin-default");
+    let node = start(&scratch, credentials().token_source()).await;
+    let router = node.router();
+    let token = |role| bearer(credentials().token(role, 0));
+    let paths = [
+        "/v1/admin",
+        "/v1/admin/",
+        "/v1/admin/transfer-leader",
+        "/v1/admin/checkpoint",
+        "/v1/admin/compact",
+        "/v1/admin/members/7/nope",
+        "/v1/admin/digests/more",
+        "/v1/admin/%2e%2e/search",
+    ];
+    for path in paths {
+        for method in ["GET", "POST", "PUT", "DELETE"] {
+            // No token, one that is no one's, and a token of every other role.
+            let mut refused: Vec<(&str, Option<String>, StatusCode)> = vec![
+                ("no token", None, StatusCode::UNAUTHORIZED),
+                (
+                    "an unknown token",
+                    Some(bearer("u7Gd0TZq9WmB3xLhYp2NcVfK8sRjEa41")),
+                    StatusCode::UNAUTHORIZED,
+                ),
+            ];
+            for role in [Role::Search, Role::Write, Role::Metrics] {
+                refused.push((role.name(), Some(token(role)), StatusCode::FORBIDDEN));
+            }
+            for (who, authorization, status) in refused {
+                let answer = send(&router, request(method, path, authorization.as_deref())).await;
+                let what = format!("{method} {path} with {who}");
+                assert_eq!(answer.status, status, "{what}");
+                let message = answer.error();
+                assert!(
+                    !message.contains("no such path") && !message.contains("does not take"),
+                    "{what} learns whether the path is there: {message}"
+                );
+            }
+            // The admin's token is let through to the 404 or the 405 that any
+            // path of the server would get.
+            let answer = send(&router, request(method, path, Some(&token(Role::Admin)))).await;
+            assert!(
+                [StatusCode::NOT_FOUND, StatusCode::METHOD_NOT_ALLOWED].contains(&answer.status),
+                "{method} {path} with the admin token: {}",
+                answer.status
+            );
+        }
+    }
+    // A method a real admin route does not take is refused the same way.
+    for method in ["POST", "DELETE"] {
+        let answer = send(&router, request(method, "/v1/admin/digests", None)).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{method}");
+    }
+    // Not under it: no token is asked for a path that is not a route, and the
+    // names that only begin like it are not it.
+    for path in [
+        "/v1/administrator",
+        "/v1/adminx/y",
+        "/v2/admin/x",
+        "/admin",
+        "/V1/admin/x",
+    ] {
+        let answer = send(&router, request("GET", path, None)).await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(answer.error(), "no such path");
+    }
+    node.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_right_token_does_what_the_route_does() {
     let scratch = TempDir::new("does");

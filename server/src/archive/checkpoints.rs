@@ -338,10 +338,13 @@ pub struct Description {
 
 impl Description {
     /// The bytes of the objects the checkpoint is made of: its files and its
-    /// manifest.
+    /// manifest. A description read from an archive says what it likes, so the
+    /// sum stops at the largest number rather than wrapping or panicking.
     #[must_use]
     pub fn total_bytes(&self) -> u64 {
-        self.files.iter().map(|f| f.bytes).sum::<u64>() + self.manifest.bytes
+        self.files
+            .iter()
+            .fold(self.manifest.bytes, |all, f| all.saturating_add(f.bytes))
     }
 
     /// Every key the description names: its files, then its manifest. What a
@@ -962,4 +965,47 @@ pub async fn fetch<A: Archive>(
         files: description.files.len(),
         bytes: bytes + manifest_len,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A description as the archive holds it, with the lengths `file` and
+    /// `manifest`.
+    fn text(file: &str, manifest: &str) -> String {
+        format!(
+            r#"{{"format":1,"position":{{"term":3,"node":1,"index":40}},"group":false,
+"taken_ms":1765350000000,"archived_ms":1765350060000,"node":1,
+"store_id":"e41a3d9069bef36a9affcf49c22d8d36","generation":1,"references":3,
+"live_references":3,"segments":1,"postings":60,
+"manifest":{{"key":"checkpoints/manifests/abc","bytes":{manifest},"sha256":"{}"}},
+"files":[{{"name":"seg-00000000.afs","key":"checkpoints/files/seg-00000000.afs","bytes":{file}}},
+{{"name":"seg-00000001.afs","key":"checkpoints/files/seg-00000001.afs","bytes":{file}}}]}}"#,
+            "0".repeat(64)
+        )
+    }
+
+    fn read(file: &str, manifest: &str) -> Description {
+        let key = point_key(Position {
+            term: 3,
+            node: 1,
+            index: 40,
+        });
+        Description::from_bytes(&key, text(file, manifest).as_bytes()).expect("a description")
+    }
+
+    #[test]
+    fn the_total_of_lengths_that_the_archive_gives_is_the_sum_or_the_largest_number() {
+        assert_eq!(read("1000", "24").total_bytes(), 2024);
+        // Found by the checkpoint fuzz target: lengths that do not fit
+        // together in a `u64` were an overflow, a panic where overflow checks are
+        // on and a wrong total where they are not.
+        let huge = u64::MAX.to_string();
+        assert_eq!(read(&huge, "1").total_bytes(), u64::MAX);
+        assert_eq!(read("1", &huge).total_bytes(), u64::MAX);
+        assert_eq!(read(&huge, &huge).total_bytes(), u64::MAX);
+        let half = (u64::MAX / 2 + 1).to_string();
+        assert_eq!(read(&half, "0").total_bytes(), u64::MAX);
+    }
 }

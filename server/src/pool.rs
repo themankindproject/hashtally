@@ -120,6 +120,27 @@ impl Pool {
     }
 }
 
+/// Search `catalog` for the rows of `body`: `(hash, time)` pairs, each two
+/// little-endian `u32`s (the handler has let only whole pairs through; a
+/// trailing part of one is ignored).
+pub(crate) fn run_query(
+    catalog: &hashtally::Catalog,
+    body: &[u8],
+    max_times: Option<usize>,
+    options: &SearchOptions,
+    scratch: &mut Scratch,
+) -> Result<Vec<Candidate>, SearchError> {
+    let (pairs, _) = body.as_chunks::<8>();
+    let pairs = pairs.iter().map(|&[a, b, c, d, e, f, g, h]| {
+        (
+            u32::from_le_bytes([a, b, c, d]),
+            u32::from_le_bytes([e, f, g, h]),
+        )
+    });
+    let query = Query::from_pairs(pairs, max_times);
+    catalog.search(&query, options, scratch)
+}
+
 struct Worker {
     rx: Arc<Mutex<Receiver<Job>>>,
     stopping: Arc<AtomicBool>,
@@ -173,16 +194,7 @@ impl Worker {
         let loaded = self.current.load_full();
         let started = Instant::now();
         let searched = catch_unwind(AssertUnwindSafe(|| {
-            // The handler let only whole pairs through.
-            let (pairs, _) = body.as_chunks::<8>();
-            let pairs = pairs.iter().map(|&[a, b, c, d, e, f, g, h]| {
-                (
-                    u32::from_le_bytes([a, b, c, d]),
-                    u32::from_le_bytes([e, f, g, h]),
-                )
-            });
-            let query = Query::from_pairs(pairs, max_times);
-            loaded.catalog.search(&query, options, scratch)
+            run_query(&loaded.catalog, body, max_times, options, scratch)
         }));
         let took = started.elapsed();
         self.metrics.search.observe(took);

@@ -24,11 +24,13 @@
 //!
 //! **Handshakes** run on tasks of their own, so that a caller that is slow at
 //! it holds up nobody else's, each for 5 s at most and 512 at a time; past that
-//! a connection is closed unanswered and counted.
+//! a connection is closed unanswered and counted. So is a connection that
+//! would be more than `--max-connections` in all: a connection holds one of
+//! those permits from its accept to its close, and what it may do while it has
+//! it is [`crate::serve`]'s.
 
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,7 +43,7 @@ use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
@@ -56,6 +58,14 @@ const MAX_HANDSHAKES: usize = 512;
 
 /// Finished connections waiting for the server to take them.
 const BACKLOG: usize = 128;
+
+/// A connection that finished its handshake, and the place it holds among the
+/// node's connections until it is dropped.
+#[derive(Debug)]
+pub(crate) struct Accepted {
+    pub(crate) io: TlsStream<TcpStream>,
+    pub(crate) permit: OwnedSemaphorePermit,
+}
 
 /// The crypto provider of both ports: TLS 1.3's two AEAD suites, AES-128-GCM
 /// first (every node is of one build, and it is the suite that runs fastest on
@@ -190,17 +200,22 @@ impl ClientTls {
     }
 
     /// Take connections from `tcp`, hand each its handshake and give the ones that
-    /// finish to whoever serves the returned listener. Counts go to `auth`'s
+    /// finish to whoever serves the returned listener, at most `max_connections`
+    /// of them at once (handshakes under way included). Counts go to `auth`'s
     /// statistics.
-    pub(crate) fn listen(&self, tcp: TcpListener, auth: Arc<Auth>) -> io::Result<Listener> {
-        let local = tcp.local_addr()?;
+    pub(crate) fn listen(
+        &self,
+        tcp: TcpListener,
+        auth: Arc<Auth>,
+        max_connections: usize,
+    ) -> Listener {
         let (send, incoming) = mpsc::channel(BACKLOG);
-        let accepting = tokio::spawn(accept_loop(tcp, self.acceptor.clone(), send, auth));
-        Ok(Listener {
-            local,
+        let room = Arc::new(Semaphore::new(max_connections.max(1)));
+        let accepting = tokio::spawn(accept_loop(tcp, self.acceptor.clone(), send, auth, room));
+        Listener {
             incoming,
             accepting,
-        })
+        }
     }
 }
 
@@ -212,12 +227,12 @@ fn read_files(cert: &Path, key: &Path) -> Result<Vec<Vec<u8>>, String> {
         .collect()
 }
 
-/// A listener of TLS connections, as `axum::serve` takes it: every one it gives
-/// is through its handshake.
+/// A listener of TLS connections: every one it gives is through its handshake.
+/// It does not say who the caller is: no one reads an address, and none is
+/// kept.
 #[derive(Debug)]
 pub(crate) struct Listener {
-    local: SocketAddr,
-    incoming: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    incoming: mpsc::Receiver<Accepted>,
     accepting: JoinHandle<()>,
 }
 
@@ -227,21 +242,11 @@ impl Drop for Listener {
     }
 }
 
-impl axum::serve::Listener for Listener {
-    type Io = TlsStream<TcpStream>;
-    /// The caller's address: no one reads it, and no line of the log names it.
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        match self.incoming.recv().await {
-            Some(accepted) => accepted,
-            // The accepting task ended: nothing more will come.
-            None => std::future::pending().await,
-        }
-    }
-
-    fn local_addr(&self) -> io::Result<Self::Addr> {
-        Ok(self.local)
+impl Listener {
+    /// The next connection to be through its handshake; `None` once the
+    /// accepting task has ended, after which none will come.
+    pub(crate) async fn accept(&mut self) -> Option<Accepted> {
+        self.incoming.recv().await
     }
 }
 
@@ -250,8 +255,9 @@ impl axum::serve::Listener for Listener {
 async fn accept_loop(
     tcp: TcpListener,
     acceptor: TlsAcceptor,
-    send: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
+    send: mpsc::Sender<Accepted>,
     auth: Arc<Auth>,
+    connections: Arc<Semaphore>,
 ) {
     let room = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     loop {
@@ -259,8 +265,8 @@ async fn accept_loop(
             () = send.closed() => return,
             accepted = tcp.accept() => accepted,
         };
-        let (stream, peer) = match accepted {
-            Ok(accepted) => accepted,
+        let stream = match accepted {
+            Ok((stream, _)) => stream,
             Err(e) => {
                 use io::ErrorKind::{ConnectionAborted, ConnectionReset};
                 // A connection that was gone before it was taken is nothing;
@@ -271,7 +277,13 @@ async fn accept_loop(
                 continue;
             }
         };
-        let Ok(permit) = room.clone().try_acquire_owned() else {
+        // The place among the connections, which the connection keeps to its
+        // end; and the place among the handshakes, which it gives back at the
+        // end of its own.
+        let (Ok(place), Ok(permit)) = (
+            connections.clone().try_acquire_owned(),
+            room.clone().try_acquire_owned(),
+        ) else {
             auth.stats.handshake(Handshake::Shed);
             continue;
         };
@@ -282,9 +294,9 @@ async fn accept_loop(
             let handshake = tokio::time::timeout(HANDSHAKE, acceptor.accept(stream)).await;
             drop(permit);
             match handshake {
-                Ok(Ok(tls)) => {
+                Ok(Ok(io)) => {
                     auth.stats.handshake(Handshake::Done);
-                    let _ = send.send((tls, peer)).await;
+                    let _ = send.send(Accepted { io, permit: place }).await;
                 }
                 Ok(Err(e)) => auth.handshake_failed(Handshake::Failed, &e),
                 Err(_) => auth.handshake_failed(

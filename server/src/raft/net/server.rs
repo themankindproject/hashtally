@@ -70,11 +70,11 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>, mut stopped: watch::
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((tcp, from)) => {
+                Ok((tcp, _)) => {
                     let Ok(permit) = permits.clone().try_acquire_owned() else {
                         shared.net.log.warn(
                             "peer_connection_refused",
-                            &[("from", from.to_string().as_str().into()), ("reason", "too many connections".into())],
+                            &[("reason", "too many connections".into())],
                         );
                         continue;
                     };
@@ -83,9 +83,11 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>, mut stopped: watch::
                     connections.spawn(async move {
                         let _permit = permit;
                         if let Err(e) = connection(&shared, tcp, stopped).await {
+                            // Not where it came from: no line names an address,
+                            // and the error names the node that said it was one.
                             shared.net.log.warn(
                                 "peer_connection_failed",
-                                &[("from", from.to_string().as_str().into()), ("error", e.to_string().as_str().into())],
+                                &[("error", e.to_string().as_str().into())],
                             );
                         }
                     });

@@ -176,6 +176,23 @@ pub struct Config {
     /// for a change, to take it into use without a restart: 5 s. A `SIGHUP`
     /// looks at once. Zero for never (only the signal does).
     pub credentials_poll: Duration,
+    /// How long the head of a request may take to arrive, and how long a
+    /// connection is kept with no request on it: 30 s. A caller that is slower
+    /// is cut off (see `crate::serve`).
+    pub header_timeout: Duration,
+    /// How long a request's body may take, from the arrival of its head to its
+    /// last byte: 30 s. A request that is slower is answered 408.
+    pub body_timeout: Duration,
+    /// How long an answer may wait to be taken by the caller with no byte of it
+    /// going: 60 s. A caller that reads slower is cut off.
+    pub write_timeout: Duration,
+    /// The most connections of the client port at once, handshakes under way
+    /// included: 1024. One more is closed unanswered.
+    pub max_connections: usize,
+    /// The bytes of request bodies that may be in flight at once, counted by
+    /// the length each says it has: 256 MiB. A request that would pass it is
+    /// answered 503 before its body is read.
+    pub max_inflight_bytes: usize,
 }
 
 /// What a node of a replicated group is told besides what a single node is:
@@ -313,6 +330,11 @@ impl Config {
             tls_key: None,
             tokens: None,
             credentials_poll: Duration::from_secs(5),
+            header_timeout: Duration::from_secs(30),
+            body_timeout: Duration::from_secs(30),
+            write_timeout: Duration::from_secs(60),
+            max_connections: 1024,
+            max_inflight_bytes: 256 << 20,
         }
     }
 
@@ -393,6 +415,11 @@ impl Config {
                 "--tls-key" => config.tls_key = Some(PathBuf::from(value()?)),
                 "--tokens" => config.tokens = Some(TokenSource::File(PathBuf::from(value()?))),
                 "--credentials-poll-ms" => config.credentials_poll = millis(&flag, &value()?)?,
+                "--header-timeout-ms" => config.header_timeout = millis(&flag, &value()?)?,
+                "--body-timeout-ms" => config.body_timeout = millis(&flag, &value()?)?,
+                "--write-timeout-ms" => config.write_timeout = millis(&flag, &value()?)?,
+                "--max-connections" => config.max_connections = parse(&flag, &value()?)?,
+                "--max-inflight-bytes" => config.max_inflight_bytes = parse(&flag, &value()?)?,
                 other => {
                     if !group_flags.flag(other, &mut value)?
                         && !archive_flags.flag(other, &mut value)?
@@ -439,6 +466,20 @@ impl Config {
         if self.max_rows == 0 || self.max_write_body == 0 {
             return Err("--max-rows and --max-write-body must be at least 1".into());
         }
+        // A clock is added to the time of a request: one that is years long is
+        // a panic of an overflow there, and no use to anyone.
+        let day = Duration::from_hours(24);
+        for clock in [self.header_timeout, self.body_timeout, self.write_timeout] {
+            if clock.is_zero() || clock > day {
+                return Err(
+                    "--header-timeout-ms, --body-timeout-ms and --write-timeout-ms must be from 1 to 86400000 (a day)"
+                        .into(),
+                );
+            }
+        }
+        if self.max_connections == 0 || self.max_inflight_bytes == 0 {
+            return Err("--max-connections and --max-inflight-bytes must be at least 1".into());
+        }
         Ok(())
     }
 
@@ -464,6 +505,17 @@ impl Config {
             &mut self.credentials_poll,
             poll_ms.map(Duration::from_millis),
         );
+    }
+
+    /// Take the clocks and limits on the client port's callers, where the
+    /// configuration file names them.
+    fn apply_caller_limits(&mut self, file: &File) {
+        let millis = |ms: Option<u64>| ms.map(Duration::from_millis);
+        set(&mut self.header_timeout, millis(file.header_timeout_ms));
+        set(&mut self.body_timeout, millis(file.body_timeout_ms));
+        set(&mut self.write_timeout, millis(file.write_timeout_ms));
+        set(&mut self.max_connections, file.max_connections);
+        set(&mut self.max_inflight_bytes, file.max_inflight_bytes);
     }
 
     /// Set what the configuration file `text` names, and return the source
@@ -512,6 +564,7 @@ impl Config {
             &mut self.slow_search,
             file.slow_search_ms.map(Duration::from_millis),
         );
+        self.apply_caller_limits(&file);
         self.apply_credentials(
             file.tls_cert,
             file.tls_key,
@@ -671,6 +724,11 @@ struct File {
     tls_key: Option<PathBuf>,
     tokens: Option<PathBuf>,
     credentials_poll_ms: Option<u64>,
+    header_timeout_ms: Option<u64>,
+    body_timeout_ms: Option<u64>,
+    write_timeout_ms: Option<u64>,
+    max_connections: Option<usize>,
+    max_inflight_bytes: Option<usize>,
     default_preset: Option<String>,
     node_id: Option<u64>,
     peer_listen: Option<SocketAddr>,
@@ -1018,6 +1076,16 @@ security (there is no plaintext port and no route open to anyone with the addres
   --credentials-poll-ms N
                         look at the tokens and the certificate files for a change every N ms and
                         take a new one into use; SIGHUP looks at once; 0 for the signal only (5000)
+  --header-timeout-ms N the head of a request must arrive within N ms of the connection waiting
+                        for it, which is also how long a connection with no request is kept (30000)
+  --body-timeout-ms N   a request's body must arrive within N ms of its head, or the answer is 408
+                        (30000)
+  --write-timeout-ms N  a caller that takes no byte of its answer for N ms is cut off (60000)
+  --max-connections N   connections of the client port at once, handshakes included; one more is
+                        closed unanswered (1024)
+  --max-inflight-bytes N
+                        bytes of request bodies being read at once, by the length each declares; a
+                        request past it is a 503 before its body is read (268435456)
 
 group (replication over --store and --wal; the peer port is mutual TLS)
   --node-id N           this node's id, a number that never changes, one in the group
@@ -1181,6 +1249,72 @@ mod tests {
         ] {
             assert!(args(line).is_err(), "{line:?}");
         }
+    }
+
+    /// The clocks and limits that keep a slow or greedy caller from holding the
+    /// node: what they are unless said, the flag, the file, and what is refused.
+    #[test]
+    fn the_clocks_and_limits_on_callers_are_set_by_flags_and_by_the_file() {
+        let config = args("--dir /c").unwrap().unwrap();
+        assert_eq!(config.header_timeout, Duration::from_secs(30));
+        assert_eq!(config.body_timeout, Duration::from_secs(30));
+        assert_eq!(config.write_timeout, Duration::from_secs(60));
+        assert_eq!(config.max_connections, 1024);
+        assert_eq!(config.max_inflight_bytes, 256 << 20);
+        let config = args(
+            "--dir /c --header-timeout-ms 5 --body-timeout-ms 6 --write-timeout-ms 7 --max-connections 8 --max-inflight-bytes 9",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (
+                config.header_timeout,
+                config.body_timeout,
+                config.write_timeout,
+                config.max_connections,
+                config.max_inflight_bytes
+            ),
+            (
+                Duration::from_millis(5),
+                Duration::from_millis(6),
+                Duration::from_millis(7),
+                8,
+                9
+            )
+        );
+        let file = TempFile::new(
+            "dir = \"/c\"\nheader_timeout_ms = 11\nbody_timeout_ms = 12\nwrite_timeout_ms = 13\nmax_connections = 14\nmax_inflight_bytes = 15\n",
+        );
+        let config = args(&format!("--body-timeout-ms 99 {}", file.arg()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.header_timeout, Duration::from_millis(11));
+        assert_eq!(
+            config.body_timeout,
+            Duration::from_millis(99),
+            "a flag wins"
+        );
+        assert_eq!(config.write_timeout, Duration::from_millis(13));
+        assert_eq!(
+            (config.max_connections, config.max_inflight_bytes),
+            (14, 15)
+        );
+        // Zero would be a clock that is over before it starts, or no room at all.
+        for flag in [
+            "--header-timeout-ms 0",
+            "--body-timeout-ms 0",
+            "--write-timeout-ms 0",
+            "--body-timeout-ms 86400001",
+            "--header-timeout-ms 18446744073709551615",
+            "--max-connections 0",
+            "--max-inflight-bytes 0",
+            "--max-connections many",
+            "--body-timeout-ms soon",
+        ] {
+            assert!(args(&format!("--dir /c {flag}")).is_err(), "{flag}");
+        }
+        let file = TempFile::new("dir = \"/c\"\nmax_connections = 0\n");
+        assert!(args(&file.arg()).is_err());
     }
 
     #[test]

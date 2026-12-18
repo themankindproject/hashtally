@@ -148,6 +148,9 @@ pub(crate) struct Metrics {
     pub(crate) reloads: AtomicU64,
     pub(crate) reload_errors: AtomicU64,
     pub(crate) sync_errors: AtomicU64,
+    /// Requests that were refused for want of room to read their bodies, before
+    /// they were read (see `crate::serve`).
+    pub(crate) busy: AtomicU64,
     /// What the write path does, on a node that writes.
     pub(crate) writes: WriteMetrics,
     /// What archiving the node's checkpoints does, on a node that has an archive.
@@ -440,6 +443,11 @@ impl Metrics {
                 "hashtally_min_lsn_timeouts_total",
                 "Of those, searches whose deadline passed before the node reached the position.",
                 &self.lsn_timeouts,
+            ),
+            (
+                "hashtally_requests_busy_total",
+                "Requests with a body that were answered 503 at once, because the bodies being read held the room there is for them.",
+                &self.busy,
             ),
             (
                 "hashtally_reloads_total",

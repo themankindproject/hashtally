@@ -136,7 +136,7 @@ fn list(dir: &Path) -> io::Result<(Vec<u8>, Vec<Entry>)> {
     Ok((manifest, files))
 }
 
-struct Offer {
+pub(crate) struct Offer {
     meta: SnapshotMeta,
     manifest: Bytes,
     files: Vec<Entry>,
@@ -163,7 +163,7 @@ fn encode_offer(meta: &SnapshotMeta, manifest: &[u8], files: &[Entry]) -> io::Re
     Ok(out)
 }
 
-fn decode_offer(body: Bytes) -> io::Result<Offer> {
+pub(crate) fn decode_offer(body: Bytes) -> io::Result<Offer> {
     let mut reader = Reader::new(body);
     let n = reader.u32()? as usize;
     let meta = serde_json::from_slice(reader.slice(n)?).map_err(invalid)?;

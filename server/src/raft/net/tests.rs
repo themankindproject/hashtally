@@ -323,6 +323,8 @@ struct Harness {
     spare: BTreeMap<u64, TcpListener>,
     files: BTreeMap<u64, certs::Files>,
     running: BTreeMap<u64, Running>,
+    /// Where the nodes log: nowhere, unless a test says.
+    log: Log,
 }
 
 struct Running {
@@ -367,6 +369,7 @@ impl Harness {
             spare,
             files: BTreeMap::new(),
             running: BTreeMap::new(),
+            log: Log::off(),
         }
     }
 
@@ -387,7 +390,7 @@ impl Harness {
             tls,
             options: self.options.clone(),
             stats: Stats::default(),
-            log: Log::off(),
+            log: self.log.clone(),
         })
     }
 
@@ -1201,6 +1204,95 @@ async fn only_a_peer_with_a_certificate_of_the_groups_authority_gets_a_connectio
         .await
         .expect("a member connects after all of it");
     h.stop_all().await;
+}
+
+/// A buffer the log writes to, and the test reads.
+#[derive(Clone, Default)]
+struct Written(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Written {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(
+            &self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_owned()
+    }
+}
+
+/// A connection that fails, to the peer port, is logged without where it came
+/// from: no line of the log names an address of a peer or of whoever dialed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_peer_connection_is_logged_without_an_address() {
+    let written = Written::default();
+    let mut h = Harness::new(
+        "port-log",
+        &[1],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.log = Log::to(written.clone());
+    h.start_all().await;
+    let addr = h.listen[&1];
+
+    // Not TLS at all, and a hello that is not one: two failures.
+    let mut plain = TcpStream::connect(addr).await.expect("a connection");
+    plain
+        .write_all(
+            b"GET / HTTP/1.1
+host: peer
+
+",
+        )
+        .await
+        .expect("written");
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), plain.read_to_end(&mut rest)).await;
+    let dir = h.dir.path().join("others");
+    let member = h.authority.write(&dir, "member", &["hashtally-peer"]);
+    let dialing = dialer(&member.ca, &member.cert, &member.key, "hashtally-peer");
+    let mut stream = raw(&dialing, addr).await.expect("a member's handshake");
+    wire::Out::with_body(wire::kind::VOTE, b"{}")
+        .write(&mut stream)
+        .await
+        .expect("written");
+    let _ = answer(&mut stream).await;
+
+    let by = std::time::Instant::now() + Duration::from_secs(10);
+    while written.text().matches("peer_connection_failed").count() < 2 {
+        assert!(std::time::Instant::now() < by, "{}", written.text());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    h.stop_all().await;
+    let text = written.text();
+    assert!(text.contains("peer_connection_failed"), "{text}");
+    for line in text.lines() {
+        // The node says where it listens, once: its own address.
+        if line.contains("\"peer_listening\"") {
+            continue;
+        }
+        assert!(
+            !line.contains("127.0.0.1") && !line.contains("::1") && !line.contains("\"from\""),
+            "{line}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

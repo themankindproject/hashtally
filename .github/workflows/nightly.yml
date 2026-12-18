@@ -20,6 +20,12 @@ name: Nightly
 # `image-scan`: the image of server/Dockerfile, built and scanned with Trivy
 # for vulnerabilities that have a fix (server/README.md, "Dependency and image
 # checks").
+#
+# `server-fuzz`: the fuzz targets of server/fuzz, one runner each and a time
+# box of five minutes each (the parsers of bytes that callers, peers and the
+# archive supply; server/README.md, "Fuzzing and review"). ci.yml runs the
+# library's targets on every push; these take longer to build and are worth
+# more with time, so they run here.
 on:
   schedule:
     - cron: "30 2 * * *"
@@ -250,6 +256,63 @@ jobs:
           arguments: ${{ matrix.arguments }}
           command-arguments: advisories
           rust-version: stable
+
+  # Each target of server/fuzz for five minutes on its own runner, from the seed
+  # corpus in the repository (the corpus found in the run is not kept: the
+  # seeds are the real formats, and a crash is the only thing to keep). The
+  # server's lockfile is copied in so that the fuzzers build the versions the
+  # server ships, and the sanitizer needs the glibc target, as the library's
+  # job in ci.yml does. -rss_limit_mb and -max_len keep a runner from running
+  # out of memory on an input that asks for it.
+  server-fuzz:
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: batch
+          - target: write
+          - target: search
+            dict: search.dict
+          - target: peer_frames
+          - target: peer_hello
+          - target: s3_xml
+          - target: checkpoint
+            dict: json.dict
+          - target: tokens
+            dict: tokens.dict
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server/fuzz
+      - name: Fuzz
+        working-directory: server/fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+          DICT: ${{ matrix.dict }}
+        run: |
+          cp ../Cargo.lock Cargo.lock
+          mkdir -p "$RUNNER_TEMP/corpus/$TARGET"
+          args=(-max_total_time=300 -timeout=10 -rss_limit_mb=2048 -max_len=262144)
+          if [ -n "$DICT" ]; then args+=("-dict=dict/$DICT"); fi
+          cargo fuzz run -O --target x86_64-unknown-linux-gnu "$TARGET" \
+            "$RUNNER_TEMP/corpus/$TARGET" "corpus/$TARGET" -- "${args[@]}"
+      # The input that crashed it, to run again with
+      # `cargo fuzz run TARGET FILE` from server/fuzz.
+      - name: Keep the crash
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-fuzz-${{ matrix.target }}
+          path: server/fuzz/artifacts
+          retention-days: 30
 
   # The image of server/Dockerfile, built the way a release builds it (the
   # Dockerfile compiles the server itself, from the repository root, so the job

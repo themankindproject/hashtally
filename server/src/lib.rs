@@ -71,6 +71,9 @@ mod checkpoint_archive;
 mod collector;
 mod config;
 mod digests;
+#[cfg(unix)]
+#[doc(hidden)]
+pub mod fuzzing;
 mod http;
 pub mod import;
 mod limits;
@@ -85,6 +88,7 @@ pub mod raft;
 #[cfg(unix)]
 mod recover;
 mod refs;
+mod serve;
 mod source;
 mod tls;
 mod uuid;
@@ -136,6 +140,12 @@ pub(crate) struct App {
     /// a node with no archive.
     #[cfg(unix)]
     pub(crate) archived: Option<Arc<archiver::Archived>>,
+    /// The bytes of writes a node of a group has in flight, bounded by
+    /// `--write-queue` as a node that leads its own log bounds its queue: the
+    /// group has no queue of its own for a request that waits for its entries
+    /// to commit. `None` for a node that is not in a group.
+    #[cfg(unix)]
+    pub(crate) group_queue: Option<Arc<write::Budget>>,
 }
 
 impl App {
@@ -326,6 +336,8 @@ impl Node {
         reload: Option<Arc<ArcSwap<Loaded>>>,
     ) -> Result<Self, String> {
         let auth = Arc::new(Auth::new(&config)?);
+        #[cfg(unix)]
+        let write_queue = config.write_queue;
         let pool = Pool::start(
             config.search_threads,
             config.queue,
@@ -368,6 +380,8 @@ impl Node {
             ready,
             digesting: AtomicBool::new(false),
             #[cfg(unix)]
+            group_queue: group.is_some().then(|| write::Budget::new(write_queue)),
+            #[cfg(unix)]
             writes,
             #[cfg(unix)]
             group,
@@ -405,9 +419,16 @@ impl Node {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = collector;
     }
 
-    /// The routes, for `axum::serve` or a test.
+    /// The routes, to drive in a process (a test): the clock on the bodies of
+    /// requests is a layer of the router. A connection of the node serves
+    /// [`Node::routes`] and puts the clock on itself.
     pub fn router(&self) -> Router {
         http::router(self.app.clone())
+    }
+
+    /// The routes, without the clock on the bodies of requests.
+    pub(crate) fn routes(&self) -> Router {
+        http::app_routes(self.app.clone())
     }
 
     /// Look at the tokens file again and put what it holds in force if it
@@ -637,13 +658,14 @@ pub async fn serve_on(
     tls: &ClientTls,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
-    let listener = tls
-        .listen(listener, node.app.auth.clone())
-        .map_err(|e| e.to_string())?;
-    axum::serve(listener, node.router())
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|e| e.to_string())
+    let config = &node.app.config;
+    let listener = tls.listen(listener, node.app.auth.clone(), config.max_connections);
+    let limits = serve::Limits {
+        header: config.header_timeout,
+        body: config.body_timeout,
+        write: config.write_timeout,
+    };
+    serve::run(listener, node.routes(), limits, shutdown).await
 }
 
 /// The task that takes new tokens and a new certificate into use: it looks at

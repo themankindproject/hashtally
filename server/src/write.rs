@@ -97,12 +97,20 @@ pub(crate) type Answer = Result<Vec<Outcome>, Failure>;
 /// Bytes of batches that are queued or in the path, bounded: a request is
 /// refused rather than queued past it.
 #[derive(Debug)]
-struct Budget {
+pub(crate) struct Budget {
     used: AtomicUsize,
     limit: usize,
 }
 
 impl Budget {
+    /// A budget of `limit` bytes.
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            used: AtomicUsize::new(0),
+            limit,
+        })
+    }
+
     /// Whether no batch is queued or in the path.
     fn is_idle(&self) -> bool {
         self.used.load(Relaxed) == 0
@@ -110,7 +118,7 @@ impl Budget {
 
     /// Take `bytes`, if the queue has room; the first batch is always taken,
     /// so that a batch larger than the budget is not refused for ever.
-    fn take(self: &Arc<Self>, bytes: usize) -> Option<Admission> {
+    pub(crate) fn take(self: &Arc<Self>, bytes: usize) -> Option<Admission> {
         let mut used = self.used.load(Relaxed);
         loop {
             if used != 0 && used.saturating_add(bytes) > self.limit {
@@ -134,7 +142,7 @@ impl Budget {
 /// Bytes taken from the budget, given back when the batch is answered or
 /// dropped.
 #[derive(Debug)]
-struct Admission {
+pub(crate) struct Admission {
     budget: Arc<Budget>,
     bytes: usize,
 }
@@ -282,7 +290,6 @@ mod pipeline {
     use std::collections::VecDeque;
     use std::io;
     use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
     use std::sync::{Arc, Mutex};
@@ -360,10 +367,7 @@ mod pipeline {
             } = settings;
             let extent = wal.extent();
             let wal = Arc::new(wal);
-            let budget = Arc::new(Budget {
-                used: AtomicUsize::new(0),
-                limit: queue,
-            });
+            let budget = Budget::new(queue);
             let cpus: Arc<[usize]> = cpus.into();
             let fatal = Arc::new(Fatal {
                 failed: AtomicBool::new(false),

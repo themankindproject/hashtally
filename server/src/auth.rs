@@ -632,7 +632,7 @@ impl Auth {
 
     /// Whether the request, by its headers, may use a route of `needed`. The
     /// refusal is the answer to send.
-    fn authorize(&self, needed: Role, headers: &HeaderMap) -> Result<(), Response> {
+    pub(crate) fn authorize(&self, needed: Role, headers: &HeaderMap) -> Result<(), Response> {
         let mut values = headers.get_all(header::AUTHORIZATION).iter();
         let Some(value) = values.next() else {
             return Err(self.deny(Denied::Missing, needed, None));

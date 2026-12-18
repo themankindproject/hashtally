@@ -52,6 +52,9 @@ target/release/hashtally-server --store /data/catalog --wal /data/wal $TLS \
 | `--queue` | 8 per thread | searches that may wait; past that, 503 at once |
 | `--config` | none | a TOML file of options and presets (below) |
 | `--deadline-ms` | 1000 | longest a search may take, arrival to answer |
+| `--header-timeout-ms`, `--body-timeout-ms`, `--write-timeout-ms` | 30000, 30000, 60000 | how long a caller has for the head of a request (also how long an idle connection is kept), for its body, and between two bytes of an answer that it does not take: see "Slow and greedy callers" |
+| `--max-connections` | 1024 | connections open at once, handshakes included; one more is closed at once |
+| `--max-inflight-bytes` | 268435456 | request bodies being read, together, by the length they say; past that, 503 before the body is read |
 | `--min-floor` | 2 | lowest vote floor any search runs with |
 | `--max-votes` | 2^26 | per-search memory cap (`SearchOptions::max_votes`) |
 | `--poll-ms` | 2000 | how often the source is checked for a new catalog |
@@ -376,9 +379,48 @@ port*); this section is about the client port.
 | `--tls-cert FILE`, `--tls-key FILE` | the PEM files of the certificate the client port serves (the chain, the node's own first) and its private key |
 | `--tokens FILE` | the tokens, below |
 | `--credentials-poll-ms N` | how often the three files are looked at for a change, 5000; 0 looks when the node gets `SIGHUP` only |
+| `--header-timeout-ms N`, `--body-timeout-ms N`, `--write-timeout-ms N` | the clocks on a connection, 30000, 30000 and 60000 (below) |
+| `--max-connections N`, `--max-inflight-bytes N` | the most connections, 1024, and the most bytes of request bodies being read at once, 268435456 (below) |
 
-In the configuration file they are `tls_cert`, `tls_key`, `tokens` and
-`credentials_poll_ms`.
+In the configuration file they are `tls_cert`, `tls_key`, `tokens`,
+`credentials_poll_ms`, `header_timeout_ms`, `body_timeout_ms`, `write_timeout_ms`,
+`max_connections` and `max_inflight_bytes`.
+
+### Who reaches what
+
+A node has two ports, and what is reachable on each is the whole of the threat
+model:
+
+| Port | Who is meant to reach it | What it gives, to whom |
+|---|---|---|
+| the client port (`--listen`), TLS 1.3, no client certificate | the services that search and write, a scraper, an operator: anywhere that can be reached by a caller that holds a token; keep it in the private subnets of the deployment | `GET /healthz`, `GET /readyz` and `GET /status` to anyone who can connect; everything else to the holder of a token of the role the route takes |
+| the peer port (`--peer-listen`), mutual TLS | the other nodes of the group, and nothing else: a firewall or a security group of the group's own nodes | a certificate of the group's authority and the group's name, then the replication, the votes, a checkpoint and the writes that a follower forwards to the leader: a peer is trusted with the whole of the data |
+
+A caller that reaches the client port without a token can connect, keep a
+connection for as long as the clocks below allow, and read the three open routes. It
+is refused with 401 on every other route, and on any path under `/v1/admin/`
+whether a route is there or not (a path elsewhere that is no route is a 404 to
+anyone, and the admin's token is told 404 or 405 for one under `/v1/admin/` that
+is not), and before any of its body is read or kept. The `/status` of a
+node in a group names the members and the address of its peer port: that is
+what an operator wants to see and it is open by design, so the port that
+serves it is not for the internet.
+
+What each role can do (the four are in *Tokens*):
+
+| Role | Routes | Can do |
+|---|---|---|
+| `search` | `POST /v1/search`, `GET /v1/refs/{key}` | read: find which references a sample resembles; fetch a reference's rows |
+| `write` | `PUT /v1/refs/{key}`, `DELETE /v1/refs/{key}`, `POST /v1/refs:batch` | change the catalog: add, replace, remove references; no reads of rows |
+| `metrics` | `GET /metrics` | read counters and gauges: the sizes of the catalog and the counts of the refusals; no data |
+| `admin` | `GET /v1/admin/digests` and everything else under `/v1/admin/` (the group's members now; the routes that later releases add are the admin's by that prefix) | read the digests of every reference, and change the group's membership: a caller with it can add a node that holds all the data, or take a node out |
+
+One token has one role, and a role is not more than its routes: the admin's
+token is refused on `POST /v1/search` (403) as the search token is on the
+digests. That the route table and the prefix agree is checked at build: a
+test fails for a row under `/v1/admin/` that says another role, and for a
+fourth route that takes no token; the router overrules such a row anyway, so
+a route that is added under the prefix and forgets its role is the admin's.
 
 ### TLS
 
@@ -398,6 +440,7 @@ for: a caller shows a token, and the mutual TLS is the peer port's. A handshake
 that has not finished in 5 s is closed, and no more than 512 are under way at
 once (a connection past that is closed at once), so connections that begin a
 handshake and stop hold up no request that is being served (the tests hold forty).
+After it, the clocks of *Slow and greedy callers* below are on the connection.
 
 ### Tokens
 
@@ -509,7 +552,12 @@ again, which is a limit of this release.
 ### What it logs and counts
 
 A line about a caller names its role and never its token, its address or anything
-else it sent. `denied` (a request refused, warn) is written at most once a second,
+else it sent (the client port's lines, and the peer port's: a refused or failed
+peer connection is a line with its reason and no address). The addresses that do
+appear are the group's own: a member's, from the configuration or from a change of
+the membership, in the lines about it and in the log's account of a write that
+could not reach the leader; a caller is answered in words of this node's, never
+with those. `denied` (a request refused, warn) is written at most once a second,
 with the count of the refusals since the last that were not (`also`), so a client
 that retries a wrong token a thousand times a second cannot fill the log or hide
 what is in it; `tls_handshake_failed` is limited the same way. `credentials_reloaded`
@@ -522,11 +570,101 @@ and `credentials_reload_failed` are in the table of events (see Logs). In `/metr
 | `hashtally_auth_token_requests_total{role,slot}` | requests that presented each token since the file was taken |
 | `hashtally_credentials_reloads_total{what,outcome}` | reloads of the `tokens` and the `certificate`, `ok` or `failed` |
 | `hashtally_credentials_loaded_timestamp_seconds{what}` | when each was taken: a renewal that never arrived is a timestamp that stops |
-| `hashtally_tls_handshakes_total{outcome}` | handshakes: `ok`, `failed`, `timeout`, `shed` (past the 512) |
+| `hashtally_tls_handshakes_total{outcome}` | handshakes: `ok`, `failed`, `timeout`, `shed` (past the 512 under way, or past `--max-connections` open) |
+| `hashtally_requests_busy_total` | requests answered 503 before their body was read, because the bodies being read had no more room (`--max-inflight-bytes`) |
 
 Alert on a failed reload, which means a rotation that did not happen, and on
 `unknown` refusals that climb, which are a caller with a token the node has not got (a
 rotation that left one behind) or someone guessing.
+
+### Slow and greedy callers
+
+A caller that connects and says little, or says a great deal, holds what the node
+gives it for as long as it likes unless something ends it. Each of these has a bound,
+and each bound is a number in the configuration, not one of whoever calls:
+
+| What the caller does | What the node does |
+|---|---|
+| opens connections and stops in the handshake | closes at 5 s; at most 512 at once |
+| opens connections and keeps them | at most `--max-connections` (1024) open, handshakes included; one more is closed at once and counted as `shed` in `hashtally_tls_handshakes_total` |
+| sends the head of a request slowly, or not at all (slowloris) | `--header-timeout-ms` (30 s) for the whole head, from when the connection starts to wait for it: one clock, not one for each byte, so a byte every few seconds gains nothing; the same clock ends a connection that is idle between requests; a head over 64 KiB is refused and the connection closed |
+| sends a body slowly, or stops | `--body-timeout-ms` (30 s) from the head to the last byte; the answer is 408 and the connection is closed |
+| sends a body that is over the limit, or says it is | 413: for a body that says it is too long, at once, before a byte is read; for one that does not say (chunked), at the limit: `--max-body` (8 MiB) for a search, `--max-write-body` (16 MiB) for a write, 4 KiB for a change of the membership; a reference of more than `--max-rows` (1,000,000) rows is 413 whether it comes in a `PUT` or in a batch, and a row count in a batch that is more than the rest of the body holds is refused without being believed |
+| sends many bodies at once | `--max-inflight-bytes` (256 MiB) in all, counted by the length each says (the route's limit for one that does not): a request that would pass it is answered 503 with `retry-after: 1` before its body is read, and counted in `hashtally_requests_busy_total`; the room is given back when the request is answered or dropped. A caller without a token is refused before it is counted |
+| asks for more searches than the node can run | the queue of `--queue` searches is bounded: 503 and `retry-after` at once, as before |
+| writes faster than the node can log | the write queue of `--write-queue` (64 MiB) is bounded for a node of a group as for one that is not: 503 and `retry-after` at once |
+| does not read its answer | `--write-timeout-ms` (60 s) with no byte of it taken ends the connection |
+| keeps a connection open as the node is told to stop | the node waits for the requests that are being answered, and for no longer than its drain; a caller that has stopped sending is ended by the body clock, and the process exits |
+
+So the memory that callers can make a node hold in request bodies is the smaller
+of `--max-connections` times the biggest body and `--max-inflight-bytes`, and the
+connections are at most `--max-connections`, whatever the callers do. What the
+bounds were measured to do is in *What it costs*.
+
+The connection cap bounds memory; it does not share the connections out. A caller
+that holds all of them (with a token or without) leaves no room for another, a
+health probe included, until it lets go or the head clock ends its idle ones.
+Against a caller of that kind the cap is a backstop: put the client port behind a
+network control that limits connections for each source address.
+
+### Checked where
+
+| Input | Where | What is checked |
+|---|---|---|
+| the TLS handshake | `tls.rs` | TLS 1.3 only; the time and the number of handshakes; the certificate is the node's |
+| the head of a request | `serve.rs` (hyper) | the clock and the size of the head; HTTP/1.1 only; keep-alive for an idle time |
+| the token | `auth.rs`, in front of every route | the role the route's row takes (`/v1/admin/` forced to admin), the token against the role's two, a constant-time comparison of SHA-256 hashes; refusals are counted and logged one a second |
+| the body | `serve.rs`, `http.rs` | the room (`admit`), the length (`DefaultBodyLimit` and the declared length), the clock (`Timed`, put on the body by `clock`) |
+| a search's body and query | `pool.rs`, `http.rs` | rows are 8 bytes each (400 otherwise); parameters are known names with numbers in range (400 or 422); `x-deadline-ms` is a number and is cut to `--deadline-ms`; `x-min-lsn` waits no longer than the deadline |
+| a write's body, `x-version`, key | `write_api.rs`, `ops.rs` | rows are 8 bytes each and at most `--max-rows`; a batch's records are walked with every length checked against what is left of the body before it is trusted; the key is 16 bytes of a UUID; the version is a number |
+| what a write answers | `write_api.rs` | a write that fails is answered with a sentence of this node's (`the write failed (see the log)`), never an I/O error, a path or the address of a peer; the details go to the node's log |
+| a frame of the peer port | `raft/net/wire.rs` | 64 MiB at most, and not reserved before the head is read; every count in a frame is checked against the bytes the frame has; the hello names a protocol this build speaks; 64 connections at most |
+| the S3 service's answers | `archive/s3/xml.rs`, `s3.rs` | the XML is read with no recursion and no expansion of anything but the five entities and character references; a key that a listing returns is checked as a key (no `..`, no leading `/`) before it is used |
+| an archived checkpoint's description and manifest | `archive/checkpoints.rs` | the format, the key it is stored under against the position it says, the names of its files against the names a catalog directory has, the lengths and the hash of each object when it is fetched; the total of the lengths stops at the largest number |
+| the tokens file | `auth.rs` | UTF-8, a role and a token a line, 32 to 256 characters of the bearer alphabet, two to a role |
+
+### Fuzzing and review
+
+Each parser of bytes that a caller or the archive supplies has a fuzz target in
+[`fuzz/`](fuzz) (its own workspace, like the library's): the body of a batch and of
+a single write with its headers, the body and the query of a search, the frames
+and the hello of the peer port, the S3 service's XML, an archived checkpoint's
+description and its manifest, and the tokens file. `cargo +nightly fuzz run batch "$(mktemp -d)" corpus/batch`
+from `server/fuzz` runs one (its first directory keeps what the run finds, so that the seeds stay the small ones that are committed); the corpora are small seeds made from real inputs
+(`cargo run --bin seeds -- corpus` makes them again) and a time-boxed run of every target is in the
+nightly workflow. Each target checks what must hold of what it accepts (an
+accepted batch encodes to what it parsed from, an accepted token is in the file
+for its role), not only that it does not crash.
+
+What the fuzzers found, and the review of the routes, the limits and the logs
+found, was fixed with a test each:
+
+- the client port had no clock after the handshake (`axum::serve` sets no timer, so
+  hyper's head timeout is not applied) and no limit on connections: a slow head, a
+  slow body and an idle connection could be held for ever, and so could the memory
+  of a body; both are bounded now (*Slow and greedy callers*);
+- a path under `/v1/admin/` that no route handled was a 404 to any caller, which
+  tells the holder of no token that the path is there or not, and a route added there
+  without a role would have been open: the prefix is the admin's now, in the router
+  and in a test of the table;
+- a write on a node of a group was held in the queue by the node's memory only: it takes
+  its bytes from the write queue as the writes of a single node do;
+- the sum of the lengths of an archived checkpoint's files overflowed when a
+  description said lengths that are not possible (found by the `checkpoint` target);
+- a write that failed answered with the text of the I/O error or of the peer it could not
+  reach, which includes addresses and paths: it says what happened in words of
+  this node's, and the log has the error;
+- an S3 answer of nothing but `&` (a listing page may be 16 MiB) took time that grows with the
+  square of its length to decode, because each `&` looked for its `;` to the end of the
+  text; it looks for one entity's length at most;
+- the peer port's log lines named the address of whoever connected: they do not.
+
+What is left: `/status` is open and names the peer
+address of a node, which the operator who wants to hide it does with the network;
+a batch is limited by its bytes and by `--max-rows` for each reference, not by the
+number of its records (about 578,000 removals fit in 16 MiB, each a short walk in the
+log); and a token is a bearer secret: anyone who is given the `search` token can search as
+fast as the node answers, and the only limit is the node's own queue.
 
 ### What it costs
 
@@ -542,6 +680,9 @@ reading; the ranges are the spread):
 | a new connection | with its first request, 0.53 to 0.78 ms plain and 4.8 to 5.7 ms over TLS (client and server in one process, one handshake in 4.3 to 5.1 ms of its own, 6.2 to 7.0 ms at the 99th percentile): reuse connections, as the Python client does |
 | the write path, 4,000 writes of 2,000 rows, 4 at a time (`examples/writeload.rs`, plain HTTP to the node before, TLS and a token now, a run of each in turn) | 6 runs before, 5 now (others were halved by other jobs' use of the disk, before and after alike): 432 to 580 writes a second before and 385 to 606 now, at about 2.6 ms of the node's CPU for each write before and after (1,036 and 1,061 CPU-ticks of 10 ms for a run, noise 5%); peak memory 580 to 640 MB both |
 | searches at 300 a second for 10 s alongside | 3 runs now, 2 before: p50 2.1 to 2.3 ms both, p99 3.4 to 3.7 ms before, 3.7 to 4.3 ms now; 0.67 to 0.81 ms of the node's CPU for each search before, 0.74 to 0.77 ms now. The slowest requests (p99.9 5 ms before, 21 to 39 ms now, maximum 5 to 8 ms before and 25 to 48 ms now) are probably the connections the client opens as its requests overlap, each with its handshake of about 5 ms on a busy machine (not checked one by one); the two legs on one open connection above show no such tail |
+| the clocks and the room for bodies, on small searches (400 rows, TLS, 4 search threads, 16 and 64 connections) | two nodes at once on separate cores, each with its own load generator, the build before and the build now in turn, 24 pairs on a machine at a load of 11 to 21: the median of the ratio (now over before) is 0.97 at 16 connections and 1.00 at 64, with pairs from 0.91 to 1.22; two copies of the build before, as a pair, differ by 5 to 8% in a single pair, so the cost, if it is more than 0, is under 3%. (A first version, with a lock for the room and a timer for each request, was 11 to 20% slower in this test: the room is now one atomic add and the clocks are lazy, one timer for each connection, set only when a request waits.) Writes of 2,000 rows and bulk `PUT`s of 100,000 rows were the same before and now (runs one after the other) |
+| callers that send more than the node can hold: 128 connections, each sending 2 MiB search bodies, 2 search threads, queue of 16, a store of 1,000 references of 2,000 rows | the node's peak memory was 492 to 534 MB before (159 MB at start) and 239 to 247 MB with `--max-inflight-bytes 33554432`: the requests that find no room are answered 503 before their body is read (114 answered 200, 118 in the other run, against 939 and 452 before, as callers whose connection was closed by a 503 connect again). With the defaults and 400 connections: 1.04 to 1.06 GB before, 474 to 511 MB now. For searches that are a few KB, so that the CPU is what is short (1 search thread, 512 connections), before and now are the same: 25.3 to 26.3 thousand a second, p99 45 to 48 ms, 234 to 241 MB |
+| a flood of connections: 600 callers against `--max-connections 256` | the node's memory stays at 168 MB (189 MB before, with no cap) and its CPU under half of that before (1,181 ticks of 10 ms against 2,712); the callers past the cap get the end of the connection in the handshake |
 | the binary | 15.3 MB before, 15.6 MB now (rustls was in it for the peer port and S3) |
 
 ### On your machine, and in tests

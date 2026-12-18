@@ -461,6 +461,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "hashtally",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-rustls",
