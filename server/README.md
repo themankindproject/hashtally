@@ -3164,7 +3164,28 @@ the `disk_full` (warn) and `disk_free` (info) events name the path and the perce
 `hashtally_disk_total_bytes`, `..._free_bytes` and `..._used_ratio` (each with the `path` label:
 `store`, `wal`) are the gauges the 80% alert is made from; `hashtally_disk_full` is 1 while the node
 refuses writes and `hashtally_disk_writes_refused_total` counts them. The cost of the check on a write
-is one relaxed load of a flag (measured below).
+is one relaxed load of a flag, and a write through a follower pays 62 ns for being
+let go when its leader is replaced (a clone of the watch that carries the node's
+state, a future that waits on it, a `select`: 60.0 to 62.0 ns over 7 rounds of 5 million
+calls, against the 30 to 70 us of the hop it is added to: 0.1 %;
+`what_letting_a_forwarded_write_go_costs`). Writes and searches, a build without
+the change against one with it, on a laptop and one client on a kept connection
+(`write_and_search_latency`, `GROUP_SERVER` names the binary, 1,000 requests of each
+kind, the two builds alternating over 5 pairs of runs, release builds, medians of
+the five p50s, with the range of them):
+
+| | before | after |
+|---|---|---|
+| a write at the leader of three, p50 | 1.92 ms [1.89 to 3.01] | 1.94 ms [1.92 to 3.00] |
+| a write at a follower, p50 | 1.99 ms [1.95 to 19.0] | 1.98 ms [1.96 to 1.98] |
+| a search at a follower, p50 | 145 us [141 to 146] | 144 us [141 to 147] |
+| a write at a single node, p50 | 1.35 ms [0.98 to 14.5] | 1.07 ms [0.99 to 16.5] |
+| a search at a single node, p50 | 144 us [142 to 200] | 141 us [139 to 154] |
+
+The medians are equal. What the ranges show is the disk and not the code: a write waits
+for a sync, and on a laptop that other work shares the sync takes 15 to 40 ms now
+and then, for either build (the ranges are runs that met such a sync; the others
+are within 2 % of each other); searches use no disk and keep within 3 %.
 
 **`POST /v1/admin/checkpoint`** makes this node's checkpoint now, if none covers what it has
 applied, and answers when it is made: `changed`, `node`, `snapshot` and `applied` (log positions).
@@ -3505,7 +3526,9 @@ network and image of a run are labelled and removed when it ends or fails.
   replaced), `FAULTS_NETEM=0` (no netem), `FAULTS_WRITE_PACE_MIN_MS` and
   `_MAX_MS` (15 and 60), `FAULTS_READ_PACE_MIN_MS` and `_MAX_MS` (10 and 40),
   `FAULTS_TAKEOVER_S` (25: how long the others have to elect a leader after
-  the leader is isolated, killed or paused), `FAULTS_DIR` (where a run keeps its
+  the leader is isolated, killed or paused), `FAULTS_NODE_FLAGS` (more options for
+  every node, as one string: `--election-min-ms 1500 --election-max-ms 3000` runs
+  the earlier build's timers), `FAULTS_DIR` (where a run keeps its
   history; the default is cargo's scratch directory), `FAULTS_KEEP` (keep it
   when the run is clean), `FAULTS_SERVER`, `FAULTS_CHECKER` (a prebuilt checker).
   A run that finds an anomaly says where its history is; the checker reads it
@@ -3513,9 +3536,18 @@ network and image of a run are labelled and removed when it ends or fails.
 - **What it must cover.** The test fails unless every fault of the schedule was
   made, answers were got from every node, the leader was isolated and its writes
   were answered 503 and none 200, a new leader took over in time (a takeover is
-  measured and printed: about 5 to 7 s with a 250 ms heartbeat and a 1.5 to
-  3 s election, under netem on every node), the node that was replaced was
-  replaced, and every node was read at rest.
+  measured and printed: 2.1 to 3.7 s with the defaults, a 250 ms heartbeat and
+  an election of 750 to 1,500 ms, under netem on every node; 4.7 to 6.3 s with
+  the earlier 1.5 to 3 s), the node that was replaced was replaced, and every
+  node was read at rest. The others must also have answered a write during an
+  isolation of the leader of 8 s or more, but only if the takeover left them 3 s
+  or more of it: a run whose takeover took most of the isolation prints a note
+  that it asked nothing (the nightly of Dec 21 failed this way, with no anomaly in
+  72,884 operations: a takeover of 7.95 s, under the earlier timers and a heavy
+  netem draw, left a second of a 9 s cut, and the others answered 503 in it).
+  The isolation of the leader now lasts as long as the takeover took and 4 s
+  more (as many seconds times how slow the machine is) when that is longer than
+  its draw of 8 to 14 s, so that the others always have the time.
 - **A busy machine.** What is about the clock gets time, and what is about safety
   does not. The group's own formation says how slow the machine is (a few
   seconds is normal), and the takeover and start-up limits are given that many
@@ -3549,7 +3581,23 @@ network and image of a run are labelled and removed when it ends or fails.
   node replacement takes 9 to 40 s from a copy of a checkpoint to a promoted
   learner (the longer when the disk was busy with other work). The two mutants: the
   smoke script finds 150 anomalies in the first and 1,900 in the second, in about
-  2 minutes each.
+  2 minutes each. With the leadership fault added and the election of 750 to 1,500 ms,
+  two runs of 600 s from the same seed, one with the earlier timers
+  (`FAULTS_NODE_FLAGS`), no anomaly in 85,000 and 92,800 operations, and the same
+  schedule (11 isolations of the leader, 7 kills, 6 pauses of the leader, 3 hand-offs
+  of leadership and back, a node replaced), gave these takeovers, in ms:
+
+  | Leaders lost (24) | min | median | p90 | max |
+  |---|---|---|---|---|
+  | election 1,500 to 3,000 ms (earlier) | 4,713 | 5,292 | 5,950 | 6,338 |
+  | election 750 to 1,500 ms | 2,149 | 2,727 | 3,093 | 3,724 |
+
+  (isolated, killed and paused leaders together: the isolated 4,731 to 6,338 and
+  2,258 to 3,278, the killed 4,742 to 5,950 and 2,149 to 3,030, the paused 4,713 to 5,952
+  and 2,478 to 3,724). The hand-offs, six in each run, took a median 191 ms (33 to 569)
+  and 141 ms (59 to 710) from the request to the answer of the new leader, under the
+  same netem. The nightly's 1,200 s that failed on coverage had takeovers of 4.6 to
+  8.1 s with the earlier timers.
 - **Limits.** The workload is small (hundreds of operations a second): it
   looks for ordering bugs, not throughput; the model is one register for each key,
   so that nothing is said of the order of writes to two keys beyond their log
