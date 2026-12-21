@@ -48,12 +48,12 @@ fn runtime() -> tokio::runtime::Runtime {
         .expect("a runtime")
 }
 
-fn archive(dir: &Path) -> DirArchive {
+pub(super) fn archive(dir: &Path) -> DirArchive {
     DirArchive::open(dir).expect("the archive opens")
 }
 
 /// The archived checkpoints, oldest first.
-fn points(dir: &Path) -> Vec<Point> {
+pub(super) fn points(dir: &Path) -> Vec<Point> {
     runtime().block_on(async {
         checkpoints::list(&archive(dir), None)
             .await
@@ -74,7 +74,7 @@ fn chunks(dir: &Path) -> Vec<(Chunk, SystemTime)> {
     })
 }
 
-fn end(dir: &Path) -> Option<u64> {
+pub(super) fn end(dir: &Path) -> Option<u64> {
     chunks(dir).iter().map(|(c, _)| c.last).max()
 }
 
@@ -93,15 +93,15 @@ enum Op {
 }
 
 #[derive(Clone, Debug)]
-struct Written {
+pub(super) struct Written {
     op: Op,
-    lsn: u64,
+    pub(super) lsn: u64,
     sent: SystemTime,
     acked: SystemTime,
 }
 
 /// What the writer knows of each key.
-struct Writer {
+pub(super) struct Writer {
     rng: Rng,
     versions: Vec<u64>,
     live: Vec<bool>,
@@ -110,7 +110,7 @@ struct Writer {
 const KEYS: u32 = 40;
 
 impl Writer {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         Self {
             rng: Rng(seed),
             versions: vec![0; KEYS as usize],
@@ -175,7 +175,7 @@ fn send(group: &Group, id: u64, op: &Op) -> u64 {
 }
 
 /// `count` writes through node `id`, a few milliseconds apart.
-fn round(group: &Group, id: u64, writer: &mut Writer, count: usize) -> Vec<Written> {
+pub(super) fn round(group: &Group, id: u64, writer: &mut Writer, count: usize) -> Vec<Written> {
     (0..count)
         .map(|_| {
             let op = writer.next();
@@ -193,10 +193,10 @@ fn round(group: &Group, id: u64, writer: &mut Writer, count: usize) -> Vec<Writt
         .collect()
 }
 
-type Digest = ([u8; 16], u64, u64, u64);
+pub(super) type Digest = ([u8; 16], u64, u64, u64);
 
 /// What the group holds after position `position`, by the writes alone.
-fn model_at(written: &[Written], position: u64) -> Vec<Digest> {
+pub(super) fn model_at(written: &[Written], position: u64) -> Vec<Digest> {
     let mut held: BTreeMap<u32, (u64, Vec<(u32, u32)>)> = BTreeMap::new();
     let mut ordered: Vec<&Written> = written.iter().filter(|w| w.lsn <= position).collect();
     ordered.sort_by_key(|w| w.lsn);

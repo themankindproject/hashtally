@@ -41,6 +41,9 @@ target/release/hashtally-server --store /data/catalog --wal /data/wal $TLS \
     --peer-ca ca.pem --peer-cert node1.pem --peer-key node1-key.pem
 # The directories of a node or a group, made from the archive (see "Restore"):
 target/release/hashtally-server restore --archive-dir /mnt/archive --latest --store /data/catalog --wal /data/wal
+# The archive restored and held to a live node, as a check (see "Restore drill"):
+target/release/hashtally-server drill --archive-dir /mnt/archive --follower https://node-b:8080 --ca ca.pem \
+    --admin-token-file admin-token --search-token-file search-token --scratch /data/drill
 ```
 
 `--help` lists every option. The ones that matter in production:
@@ -1868,6 +1871,7 @@ hashtally-server restore --archive-s3-bucket B --latest --checkpoint /data/resto
 | `--node-id N`, `--vote-term T` | for a group's node: the id it runs as, and the term of its vote (default: one above the highest term of the checkpoint and the log up to the position, which every node computes alike) |
 | `--archive-keep-log-days`, `--archive-keep-daily-days`, `--archive-keep-monthly-months` | what the group that wrote the archive keeps, if it was not given the defaults (14, 35, 12): see "What it may target" |
 | `--member ID=ADDR` | for a group on other addresses than before: member ID's peer address in the membership the nodes start with (once for each node that moved) |
+| `--from-checkpoint N` | start from the kept checkpoint at position N, not the newest one at or before the target (the log is read from N, so the restore takes longer): the same position restored from two checkpoints must be one catalog, which [the drill](#restore-drill) checks. Refused when no kept checkpoint is at N, when N is after the target, and when the log after N is no longer kept (only a checkpoint's own position can be had from a checkpoint below the log's floor) |
 | `--plan` | say what would be restored and stop |
 | `--scratch DIR`, `--parallel N` | where log chunks are downloaded, one at a time (default: beside the output); files of the checkpoint downloaded at once (8) |
 
@@ -2114,7 +2118,195 @@ begins after the restored position. `archived_checkpoints` runs the command agai
 server.
 
 `restore_cost` (`cargo test --release --test restore -- --ignored --nocapture restore_cost`) is
-the measurement.
+the measurement. With `RESTORE_DRILL=1` it also runs [the drill](#restore-drill) on its archive and
+prints its times, and `RESTORE_LIMIT_SECONDS` fails it when a restore takes longer.
+
+## Restore drill
+
+`hashtally-server drill` is the specification's weekly check that the archive restores. It
+restores the latest point of the archive and one random point of its window, with the restore
+command's own code, holds each restore to five conditions, and prints one line of JSON, the
+verdict, with the timings. An operator runs it by hand; [a weekly job](#the-weekly-job)
+runs it on a group of three processes; a job on staging runs it against the real archive and a
+follower (the runbooks say what to do with a failed one). Unix only.
+
+```bash
+hashtally-server drill --archive-s3-bucket B --archive-s3-prefix P --edges \
+    --follower https://node-b:8080 --ca ca.pem \
+    --admin-token-file /run/hashtally/drill-admin --search-token-file /run/hashtally/drill-search \
+    --scratch /data/drill
+```
+
+| Option | |
+|---|---|
+| `--archive-dir DIR`, `--archive-s3-bucket B` (and the other `--archive-s3-*`), `--archive-keep-log-days`, `--archive-keep-daily-days`, `--archive-keep-monthly-months` | where the archive is, and what the group that wrote it keeps (as for [restore](#restore)): the window the random point is drawn from is what that retention keeps |
+| `--follower URL`, `--ca FILE`, `--admin-token-file FILE`, `--search-token-file FILE` | the live node the latest point is compared with: its address (HTTPS only, TLS 1.3, as the node serves; a follower, which has a catalog of its own), the authority that issued its certificate (default: the public roots), and files that hold a token of the admin role (the digests) and one of the search role. A token is the first word of its file and is never printed or logged |
+| `--scratch DIR` | where the restored catalogs are made: room for two at once. The drill makes a directory of its own in it and removes it, whatever the verdict (`--keep` leaves it) |
+| `--edges` | also restore the oldest position of the window and the newest checkpoint that only the daily rule keeps and the newest that only the monthly rule keeps: what [the collector](#retention-and-the-collector) must keep |
+| `--seed N`, `--position N` | the seed of the random point and of the searches (default: the clock; the verdict says it), or the random point itself |
+| `--searches N` | fixed searches to compare (50) |
+| `--max-restore-seconds N` | what a restore may take (1800: the promise of the specification) |
+| `--patience-seconds N`, `--attempts N` | how long to wait for the live node to reach the restored position (60), and how many times the latest point is restored again when the node went beyond it (3) |
+| `--config FILE`, `--preset NAME` | the live node's configuration file, for its presets and floors (what it says of its source, group, archive and credentials is not used), and the preset every search names: so that a search means the same on both sides |
+| `--threads N`, `--follower-threads N` | threads of the digest passes and of the searches (one per core), and of the live node's digest pass (1: it takes them from the node's searches) |
+
+It prints lines of JSON on standard error (`drill_started`, `drill_restore_started`, each restore's `restore_*` events,
+`drill_restore_finished`, `drill_finished`) and the verdict, one line, on standard output. **Exit code** 0: every condition of every restore held.
+1: one did not, or the drill could not do what it was asked (the verdict's `failures` say which,
+each as one sentence an alert can carry). 2: a command line it cannot read. The verdict carries
+`pass`, the seed, the archive's end, checkpoints and log floor, the live node's state, and for each
+restore its target, position, checkpoint, chunks and records, references and postings, its time by
+phase (`restore_ms`, `phases`), how long a node took to serve it (`serve_ms`), how long the comparison took
+(`compare_ms`), the process's `peak_rss_mib`, the digests' and the searches' reports, and the six
+`checks` (`restore`, `verifier`, `position`, `digests`, `searches`, `time`: `pass`, `fail` or `skipped`, each with what it
+saw). From a group of three, run by the weekly job (cut to two restores and the first of their
+fields):
+
+```json
+{"event":"drill","pass":true,"seed":5,"total_ms":1247,"limit_seconds":120,
+ "archive":{"end":3601,"checkpoints":12,"oldest_checkpoint":1141,"newest_checkpoint":3581,"log_floor":2241,"group":true},
+ "follower":{"url":"https://127.0.0.1:33759","state":"follower"},
+ "restores":[
+  {"name":"latest","target":"the latest point","compared_with":"follower","position":3601,"checkpoint":3581,
+   "chunks":2,"operations":20,"live_references":35,"postings":18214,"restore_ms":21,
+   "phases":{"plan":2,"download":7,"verify":0,"open":0,"replay":2,"save":5,"verify_result":0},
+   "serve_ms":1,"compare_ms":11,"peak_rss_mib":14,
+   "digests":{"lines":35,"other_lines":35,"differing":0,"only_here":0,"only_there":0,"sha256":"1043ede4…"},
+   "searches":{"run":50,"equal":50,"differing":0,"moved":0,"with_candidates":40,"clips":40,"found_source":40},
+   "checks":{"restore":{"status":"pass","detail":"from the checkpoint at position 3581, 20 records of 2 chunks"},
+             "verifier":{"status":"pass","detail":"7 files, 304048 bytes, no fault"},
+             "position":{"status":"pass","detail":"the restore ended at position 3601, the target is 3601"},
+             "digests":{"status":"pass","detail":"35 lines equal, at position 3601, SHA-256 1043ede4…"},
+             "searches":{"status":"pass","detail":"50 of 50 searches equal, 40 with candidates, 40 of 40 clips found their reference"},
+             "time":{"status":"pass","detail":"0.0 s against 120 s"}}},
+  {"name":"random","target":"position 3339","compared_with":"older_checkpoint","position":3339,"checkpoint":3081, …}],
+ "failures":[]}
+```
+
+### The five conditions
+
+Each restore is made by the restore command's own code (`restore::restore`) into a directory of the
+drill's own, and then:
+
+| Condition | How it is held |
+|---|---|
+| **The directory verifier is clean** | `hashtally::verify::dir` is run by the drill on the directory it was given, whatever the restore verified on its way (it verifies twice): every checksum and structural check, no fault |
+| **The position equals the target** | the log position the restore ended at is the position asked for, or the end of the archive for the latest point |
+| **The reference digests equal** | the restored catalog is served by a node of the drill's process, read only, over the directory, with ephemeral tokens and no port; it and the live node stream `/v1/admin/digests`, and the two streams are merged by key and every line (key, version, distinct rows, checksum) is compared. The report counts the lines that differ and the keys on one side only, keeps the first few, and gives the SHA-256 of the restored side's lines, which a model of the writes reproduces |
+| **Fifty fixed searches give the same results** | the searches are cut from the restored catalog's own references (four in five: a clip of 500 rows of a reference, with its times shifted) and from noise (one in five), by a pass over its postings that the seed fixes; each is sent to both sides with the same preset, and the answers are compared by candidate (key, votes, best bin, noise statistics: not the id a node gave the reference), status included. How many clips found their reference is reported, and is not a condition |
+| **The restore takes under 30 minutes** | the restore command's own time, its plan to its last verification, against `--max-restore-seconds`. What a node took to start serving the result is reported beside it, not in it |
+
+A drill that could not run a condition says so: the condition is `fail` when the live node could not be
+reached, when it did not reach the position, or when the restore failed, and `skipped` only where it
+is not asked (the edges' digests, the second route of the random point). A verdict passes when no
+condition failed and the restores asked for were made.
+
+### The random point
+
+The live node holds the latest state, not the state of last Tuesday, so the latest point is compared with it and
+**the random point is compared with itself, restored twice**: from the newest checkpoint at or before it
+(the route a restore takes) and from the one before that (`--from-checkpoint`), which replays a longer log
+through another checkpoint. The two catalogs must have the same digests and answer the same fifty searches, which they
+do only if the checkpoints, the log and the way it is applied are all of one history: a chunk lost, a checkpoint
+that is not what the log made, or an operation applied differently in a restore from a replay each shows as a
+difference. The point is a log position drawn uniformly from the window the archive promises, from its second checkpoint (so that
+an older one exists) to its end; `--seed` draws it again from the same archive, and the verdict says the seed and the
+position. A window with one checkpoint has no second route: the random point is restored and held to the verifier, the
+position and the time, its digests' SHA-256 is reported, and its comparison is `skipped`. (The
+fifty random points that equal a model of the writes are those of [the restore's tests](#tests), which the
+drill does not repeat: it needs no model.)
+
+`--edges` restores the positions that the collector must keep restorable, each held to the verifier, the
+position and the time, with the SHA-256 of its digests in the verdict (they have nothing live to be compared with):
+the oldest position of the window (the log floor, or the first checkpoint while the whole log is kept), and the
+newest checkpoint that only the daily rule keeps and the newest that only the monthly rule keeps, outside the
+window and not the one the window's log starts from. A group's test of the collector (`tests/group/drill.rs`) shows the
+restores equal the model.
+
+### A node that takes writes
+
+The comparison needs the live node to be still: at the restored position, and there for the whole digest
+pass and the fifty searches (about a minute at the design size). The node's position is the `lsn` of a one-row
+search; the drill waits for it to reach the restored position (`--patience-seconds`), looks again after the digest pass,
+and counts an answer to a search of any other position as `moved`, never as equal or different. A node that went beyond
+the position is a latest point that is no longer the latest: the restore is made again, up to `--attempts`, and then the
+condition fails by saying that the node takes writes. This is right on a staging group whose writers are paused or rare
+and wrong on one under load. Digests that carry the position
+they are of would let the comparison be made at the node's own position and are not done.
+
+### Cost
+
+The restore's, and beside it: a pass of the verifier over the result; a node's start over the result (0.15 to 0.2 s here, a
+read-only open); the digest pass on each side (the live node's takes the node's threads, `--follower-threads`); a pass over the postings to derive
+the searches; the searches. Disk: the restored catalog, and a second at once for the random point (the drill removes what it
+made). Memory: a restore's, and a node's mappings and the digest sums (20 bytes a reference) beside it.
+
+Measured with `restore_cost` (`RESTORE_DRILL=1`: after the restores of that benchmark, the drill is run on its archive against a
+node that starts from the store of the node that made it), 4,000 references of 4,150 rows (20.75 M postings) and 1,000
+records more, on the laptop others share, 4 threads, a release build (thin LTO, 16 codegen units):
+
+| Restore | Position, from a checkpoint at | Chunks | Restore | Of it: replay / save | Serve | Compare | Peak resident |
+|---|---|---|---|---|---|---|---|
+| latest, to the live node | 5,000, from 4,000 | 3 | 1,721 ms | 675 / 407 ms | 204 ms | 966 ms (derive, digests, 50 searches) | 999 MiB |
+| random, to itself restored from 2,000 | 4,191, from 4,000 | 2 | 1,015 ms | 32 / 339 ms | 150 ms | 147 ms | 858 MiB |
+| the same, from 2,000 | 4,191, from 2,000 | 11 | 2,954 ms | 1,832 / 611 ms | 163 ms | | 1,519 MiB |
+| oldest of the window (edge) | 2,000, from 2,000 | 0 | 494 ms | 0 / 19 ms | 135 ms | 66 ms (digests of its own) | 744 MiB |
+
+The drill took 10.1 s in all, against 6.2 s of restores, 0.65 s of serving and 1.2 s of comparisons: the other 2.1 s is the verifier it runs over each
+result, the removal of what it made, and the listings. The comparison is 8 ns a posting for a catalog's own digests (the edge) and about 46 ns a posting with
+the derivation, the live node's digest pass (on one thread) and the searches. The `peak_rss_mib` of the benchmark's rows is the
+benchmark process's, which holds what its node left (about 250 MiB); the command's own are the lower numbers.
+
+**What this is at the design size** is extrapolated, not measured: a restore of 1.5 to 5 minutes ([Cost](#cost-2)), three of them in a drill with an edge
+(the random point's second route replays one more checkpoint interval of log, which is the longer), the verifier over each (10 to 50 s
+at 0.35 to 2 GiB/s), and a comparison of about 1.5 minutes at 46 ns a posting over 2 billion postings: **about 10 to 30
+minutes for a drill with its edges, each restore against the limit of 30**, and 17 GB of scratch. The drill's limit is a restore's, not the drill's.
+A drill that takes the time of three restores is a job, not a check to run on a push.
+
+### The weekly job
+
+`.github/workflows/restore-drill.yml` runs on Mondays and by hand. It runs `tests/group/drill.rs` in release (the
+deployed profile) on a runner: three server processes with TLS, tokens and an archive to a directory write for a few
+minutes; the archive's objects are then aged and the collector runs; and `hashtally-server drill`
+restores the latest, a random point, the oldest position of the window and the newest daily checkpoint, against a follower,
+with the SHA-256 of every restore's digests equal to the model of the writes. A copy of the archive that lacks a file of its newest checkpoint
+is then drilled, and must fail with `latest.restore`. The job's summary is the verdict's table, and the verdict is kept as an
+artifact; a second step measures the restore and the drill at a larger catalog (`restore_cost`) and fails if a restore takes
+longer than `RESTORE_LIMIT_SECONDS` (300 s there).
+
+**What is scaled**, and by how much, since a runner cannot hold a catalog of 2 billion rows for 14 days:
+
+| | In the job | In the design |
+|---|---|---|
+| writes | 3 stretches of 10 rounds of 300 upserts and removals of 40 references (most of 24 to 63 rows, four of 4,150), through the leader | 100 upserts a second into 481,316 references of 4,150 rows |
+| the window | the archive's objects have their modified times set back 20 days (first stretch) and 15 (second) in the middle of the run, so that the daily rule alone keeps the first stretch's last checkpoint, and the collector runs every 300 ms with a grace of 100 ms | 14 days of log, 35 days of daily checkpoints, 12 months of monthly, a pass every hour with a grace of six |
+| checkpoints and log | a checkpoint every 20 entries, archived each second, the log shipped every 300 ms | every 30,000 entries or 15 minutes, archived every 15 minutes; the log every 10 s |
+| the limit | 120 s a restore | 1,800 s |
+| the archive | a directory | S3 (the drill takes a bucket; it was tried against the fake server only) |
+| catalog size | about 40 references, 20 thousand postings | 2 billion postings |
+
+`DRILL_ROUNDS`, `DRILL_WRITES` and `DRILL_SEED` set the writes (`cargo test --test group -- the_drill_passes` with the defaults, 2 rounds of
+30, takes 12 s; 6 rounds of 200, 96 s, was run with the numbers above: 12 checkpoints archived, the log floor at 2,241 of 3,601, every restore equal to the model, the drill's own time 1.2 s).
+A failed run's logs are in its output (the nodes' lines are printed with the panic); its verdict is the artifact.
+
+### Tests
+
+`tests/restore.rs` (the drill against a live node process started over a copy of a fixture's store and log, with TLS and tokens, and a
+fixture archive of a node that took writes through a model):
+
+- the latest point equals the model (its digests' SHA-256 is the model's, whatever the live node says), the random point's two routes equal each other
+  and the model, the edges equal the model, and the live node's answers equal; the archive is unchanged, the scratch directory empty, the command exits 0 with one
+  line of JSON;
+- **it fails when it should**, each with the condition and the words that name it: a chunk of the log with a byte changed
+  (`latest.restore`: "record fails its checksum at position …", exit 1); an archive with no checkpoint (`archive: … no archived checkpoint`); an object a checkpoint names that is not
+  in the archive (`latest.restore`: `no object "checkpoints/files/…"`); a live node that holds another catalog at the same position (`latest.digests`: "keys differ", with the
+  searches failing too); a live node that takes writes ("takes writes … beyond", the latest point restored again, and the one report); a restore slower than the limit (the limit set to 0: `time` fails on every restore);
+- the live node's presets (`--config`, `--preset`) are used on the restored side too, and without them the two sides answer differently and the drill says so.
+
+`tests/group/drill.rs`: the weekly job's test, above, and the same drill on a damaged copy of the archive failing. Unit tests: the digest merge
+and the search comparison with fake sides (a line that differs, a key on one side, a node that moved, a response that ends in the middle of a
+line, an answer that is retried), the command line (no token in an error), and `--from-checkpoint` in the plan (a base that is no kept checkpoint,
+one after the target, one below the log's floor).
 
 ## Write-ahead log
 

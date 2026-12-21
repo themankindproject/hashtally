@@ -462,6 +462,40 @@ impl Config {
         Ok(Some(config))
     }
 
+    /// A configuration for a node of this process that only reads the catalog
+    /// directory `dir`, with what the configuration file `file` of another node
+    /// says of searches (its presets, floors and limits): whatever the file says of
+    /// that node's source, its group, its archive and its credentials is left out.
+    /// The restore drill serves a restored catalog this way, so that a search means
+    /// the same on both sides.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read, parsed or validated.
+    pub(crate) fn serving(
+        dir: &std::path::Path,
+        file: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
+        let mut config = Self::new(Source::Dir {
+            path: dir.to_owned(),
+            sync_from: None,
+        });
+        if let Some(path) = file {
+            let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            // The parts of the file that are about another node are read for their
+            // errors and dropped.
+            config
+                .apply_file(&text)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        config.group = None;
+        config.archive = None;
+        config.tls_cert = None;
+        config.tls_key = None;
+        config.tokens = None;
+        Ok(config)
+    }
+
     /// The options that contradict each other or cannot work, once the file
     /// and the flags are both in.
     fn check(&self) -> Result<(), String> {

@@ -74,6 +74,8 @@ mod digests;
 #[cfg(unix)]
 mod disk;
 #[cfg(unix)]
+pub mod drill;
+#[cfg(unix)]
 #[doc(hidden)]
 pub mod fuzzing;
 mod http;

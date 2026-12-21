@@ -15,6 +15,9 @@ fn main() -> ExitCode {
     if args.next_if(|first| first == "restore").is_some() {
         return run_restore(args);
     }
+    if args.next_if(|first| first == "drill").is_some() {
+        return run_drill(args);
+    }
     let config = match Config::from_args(args) {
         Ok(Some(config)) => config,
         Ok(None) => {
@@ -124,6 +127,57 @@ fn run_restore(args: impl Iterator<Item = String>) -> ExitCode {
 #[cfg(not(unix))]
 fn run_restore(_args: impl Iterator<Item = String>) -> ExitCode {
     eprintln!("hashtally-server restore: a restore needs a Unix host");
+    ExitCode::FAILURE
+}
+
+/// `hashtally-server drill`: the weekly restore drill, with one line of JSON
+/// for its verdict. Exit code 0 when every condition held, 1 when one did not,
+/// 2 for a command line it cannot read.
+#[cfg(unix)]
+fn run_drill(args: impl Iterator<Item = String>) -> ExitCode {
+    use hashtally_server::drill;
+
+    let config = match drill::Config::from_args(args) {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            print!("{}", drill::USAGE);
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("hashtally-server drill: {e}\n\n{}", drill::USAGE);
+            return ExitCode::from(2);
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_name("drill")
+        .enable_all()
+        .build();
+    let runtime = match runtime {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("hashtally-server drill: runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let verdict = runtime.block_on(drill::run(&config));
+    match serde_json::to_string(&verdict) {
+        Ok(line) => println!("{line}"),
+        Err(e) => {
+            eprintln!("hashtally-server drill: the verdict: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if verdict.pass {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(not(unix))]
+fn run_drill(_args: impl Iterator<Item = String>) -> ExitCode {
+    eprintln!("hashtally-server drill: a drill needs a Unix host");
     ExitCode::FAILURE
 }
 

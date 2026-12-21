@@ -29,13 +29,17 @@ use hashtally::{CatalogStore, ReferenceDigests, verify};
 use hashtally_server::archive::checkpoints;
 use hashtally_server::archive::log::Chunk;
 use hashtally_server::archive::{Archive, DirArchive};
+use hashtally_server::drill::{self, FollowerConfig, Secret};
 use hashtally_server::restore::{self, Config as Restore, Error, GRAIN, NodeDirs, Target};
-use hashtally_server::{ArchiveBackend, ArchiveConfig, Config, Log, Node, Source};
+use hashtally_server::{ArchiveBackend, ArchiveConfig, Config, Log, Node, Role, Source};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 #[path = "group/certs.rs"]
 mod certs;
+#[allow(dead_code, reason = "the harness's client, of which this uses a part")]
+#[path = "crash/client.rs"]
+mod client;
 #[path = "group/credentials.rs"]
 mod credentials;
 #[allow(dead_code, reason = "the harness's model, of which this uses a part")]
@@ -1097,6 +1101,551 @@ async fn a_node_that_is_lost_is_restored_by_the_command_and_continues_its_archiv
     );
 }
 
+// ------------------------------------------------------------------- the drill
+
+/// A node of this test's own, in a process: it serves a copy of a fixture's
+/// store and log, over TLS, with this process's credentials, and has no archive,
+/// so what it holds is what the fixture's node held when it stopped. It is what
+/// the drill holds a restore to.
+struct Live {
+    child: std::process::Child,
+    addr: std::net::SocketAddr,
+    ca: PathBuf,
+}
+
+impl Live {
+    fn start(fixture: &Fixture, name: &str) -> Self {
+        Self::start_with(fixture, name, &[])
+    }
+
+    fn start_with(fixture: &Fixture, name: &str, extra: &[&str]) -> Self {
+        let (store, wal) = (
+            fixture.dir.path(&format!("{name}-store")),
+            fixture.dir.path(&format!("{name}-wal")),
+        );
+        copy_archive(&fixture.dir.path("store"), &store);
+        copy_archive(&fixture.dir.path("wal"), &wal);
+        let creds = fixture.dir.path(&format!("{name}-creds"));
+        let mut child = Command::new(BINARY)
+            .args([
+                "--store",
+                store.to_str().unwrap(),
+                "--wal",
+                wal.to_str().unwrap(),
+            ])
+            .args(["--listen", "127.0.0.1:0", "--search-threads", "2"])
+            .args(credentials::credentials().flags(&creds))
+            .args(extra)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .expect("the node");
+        let stdout = child.stdout.take().unwrap();
+        let (send, listening) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line)
+                    && event["event"] == "listening"
+                    && let Some(addr) = event["addr"].as_str().and_then(|a| a.parse().ok())
+                {
+                    let _ = send.send(addr);
+                }
+            }
+        });
+        let addr = listening
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the node listens");
+        let ca = creds.join("ca.pem");
+        std::fs::write(&ca, credentials::credentials().ca_pem()).unwrap();
+        Self { child, addr, ca }
+    }
+
+    fn url(&self) -> String {
+        format!("https://{}", self.addr)
+    }
+
+    /// Write one more reference through the node: its position moves on.
+    fn write_one(&self, n: usize) {
+        let mut client =
+            client::Client::connect(self.addr, Duration::from_secs(30)).expect("a connection");
+        let key = uuid(&key_of(n));
+        let path = format!("/v1/refs/{key}");
+        let bearer = credentials::bearer_for("PUT", &path).unwrap();
+        let rows: Vec<(u32, u32)> = (0..40u32).map(|i| (i * 977 + 5, i * 3)).collect();
+        let answer = client
+            .send(
+                "PUT",
+                &path,
+                &[("authorization", bearer), ("x-version", "9999".to_owned())],
+                &row_bytes(&rows),
+            )
+            .expect("an answer");
+        assert_eq!(
+            answer.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&answer.body)
+        );
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn token_file(dir: &TempDir, name: &str, role: Role) -> PathBuf {
+    let path = dir.path(name);
+    std::fs::write(&path, credentials::credentials().token(role, 0)).unwrap();
+    path
+}
+
+/// A drill of `archive` against `live`, restoring inside the fixture's scratch.
+fn drill_config(fixture: &Fixture, archive: &Path, live: &Live) -> drill::Config {
+    let scratch = fixture.dir.path("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut config = drill::Config::new(
+        ArchiveBackend::Dir(archive.to_owned()),
+        FollowerConfig {
+            url: live.url(),
+            ca: Some(live.ca.clone()),
+            admin_token: Secret(credentials::credentials().token(Role::Admin, 0).to_owned()),
+            search_token: Secret(credentials::credentials().token(Role::Search, 0).to_owned()),
+        },
+        scratch,
+    );
+    config.seed = 3;
+    config.threads = 2;
+    config.patience = Duration::from_secs(10);
+    config.attempts = 2;
+    config
+}
+
+/// The digest lines of a model's catalog, hashed as the drill hashes them.
+fn model_sha256(digests: &[([u8; 16], u64, u64, u64)]) -> String {
+    let mut sorted = digests.to_vec();
+    sorted.sort_unstable();
+    let mut text = String::new();
+    for (key, version, rows, checksum) in sorted {
+        writeln!(
+            text,
+            r#"{{"key":"{}","version":{version},"rows":{rows},"checksum":"{checksum}"}}"#,
+            uuid(&key)
+        )
+        .unwrap();
+    }
+    ring::digest::digest(&ring::digest::SHA256, text.as_bytes())
+        .as_ref()
+        .iter()
+        .fold(String::new(), |mut out, b| {
+            write!(out, "{b:02x}").unwrap();
+            out
+        })
+}
+
+/// A copy of the fixture's archive without its newest checkpoint, so that the latest
+/// point is a checkpoint and a tail of the log (a real archive always has one: the
+/// log is shipped every ten seconds and a checkpoint every fifteen minutes).
+async fn tailed(fixture: &Fixture, name: &str) -> PathBuf {
+    let copy = fixture.dir.path(name);
+    copy_archive(&fixture.archive, &copy);
+    let archive = DirArchive::open(&copy).unwrap();
+    let points = checkpoints::list(&archive, None).await.unwrap();
+    std::fs::remove_file(copy.join(&points.last().unwrap().key)).unwrap();
+    copy
+}
+
+fn drilled(verdict: &drill::Verdict) -> String {
+    serde_json::to_string_pretty(verdict).unwrap()
+}
+
+fn restore_named<'a>(verdict: &'a drill::Verdict, name: &str) -> &'a drill::Restore {
+    verdict
+        .restores
+        .iter()
+        .find(|r| r.name == name)
+        .unwrap_or_else(|| panic!("no restore {name}: {}", drilled(verdict)))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_drill_holds_the_latest_point_to_a_live_node_and_a_random_point_to_itself_and_both_to_the_model()
+ {
+    let fixture = fixture("drill", 5, 6, 11).await;
+    let written = &fixture.written;
+    let last = written.last().unwrap().lsn;
+    let live = Live::start(&fixture, "live");
+    let archived = tailed(&fixture, "archive-tail").await;
+    let before = listing(&archived).await;
+    let mut config = drill_config(&fixture, &archived, &live);
+    config.edges = true;
+    let verdict = drill::run(&config).await;
+    assert!(verdict.pass, "{}", drilled(&verdict));
+    assert!(verdict.failures.is_empty(), "{}", drilled(&verdict));
+    assert_eq!(verdict.seed, 3);
+
+    // The latest point: the end of the archive, the live node's own digests and
+    // searches, and the model's.
+    let latest = restore_named(&verdict, "latest");
+    assert_eq!(latest.position, Some(last), "{}", drilled(&verdict));
+    assert_eq!(latest.compared_with, Some("follower"));
+    assert!(
+        latest.chunks > 0 && latest.operations > Some(0),
+        "a tail of the log was replayed: {latest:?}"
+    );
+    let digests = latest.digests.as_ref().expect("digests");
+    assert!(digests.equal() && digests.lines > 0, "{digests:?}");
+    assert_eq!(digests.sha256, model_sha256(&model_at(written, last)));
+    let searches = latest.searches.as_ref().expect("searches");
+    assert_eq!((searches.run, searches.equal), (50, 50), "{searches:?}");
+    assert!(
+        searches.with_candidates > 0 && searches.found_source > 0,
+        "{searches:?}"
+    );
+    assert!(latest.restore_ms.is_some() && latest.serve_ms.is_some() && latest.phases.is_some());
+    assert!(latest.peak_rss_mib.is_none_or(|mib| mib > 0));
+    for restore in &verdict.restores {
+        assert_eq!(
+            restore.checks.verifier.status,
+            drill::Status::Pass,
+            "{}",
+            drilled(&verdict)
+        );
+        assert_eq!(restore.checks.position.status, drill::Status::Pass);
+        assert_eq!(restore.checks.time.status, drill::Status::Pass);
+        assert_eq!(restore.checks.restore.status, drill::Status::Pass);
+    }
+
+    // The random point: restored from two checkpoints, which agree, and agree
+    // with the model; the second starts from an older checkpoint.
+    let random = restore_named(&verdict, "random");
+    let older = restore_named(&verdict, "random_older_base");
+    let position = random.position.expect("a position");
+    assert_eq!(older.position, Some(position));
+    assert!(older.checkpoint < random.checkpoint, "{random:?} {older:?}");
+    assert!(older.chunks >= random.chunks);
+    assert_eq!(random.compared_with, Some("older_checkpoint"));
+    assert_eq!(random.checks.digests.status, drill::Status::Pass);
+    assert_eq!(random.checks.searches.status, drill::Status::Pass);
+    assert_eq!(
+        random.digests.as_ref().unwrap().sha256,
+        model_sha256(&model_at(written, position))
+    );
+
+    // What the collector must keep: the oldest position of the window, equal to
+    // the model. (Every checkpoint of this archive is in the window, so none is
+    // kept by the daily or the monthly rule alone.)
+    let archive = DirArchive::open(&archived).unwrap();
+    let points = checkpoints::list(&archive, None).await.unwrap();
+    let oldest = restore_named(&verdict, "oldest_of_window");
+    assert_eq!(oldest.position, Some(points[0].index));
+    assert_eq!(
+        oldest.digests.as_ref().unwrap().sha256,
+        model_sha256(&model_at(written, points[0].index))
+    );
+    assert!(!verdict.restores.iter().any(|r| r.name == "newest_daily"));
+
+    // The archive is as it was, and what the drill made is gone.
+    assert_eq!(listing(&archived).await, before);
+    nothing_left(&fixture.dir.path("scratch"));
+
+    // The command: one line of JSON on standard output, progress on standard
+    // error, exit code 0; the position can be named.
+    let scratch = fixture.dir.path("scratch");
+    let (admin, search) = (
+        token_file(&fixture.dir, "admin", Role::Admin),
+        token_file(&fixture.dir, "search", Role::Search),
+    );
+    let output = Command::new(BINARY)
+        .arg("drill")
+        .args(["--archive-dir", archived.to_str().unwrap()])
+        .args(["--follower", &live.url(), "--ca", live.ca.to_str().unwrap()])
+        .args(["--admin-token-file", admin.to_str().unwrap()])
+        .args(["--search-token-file", search.to_str().unwrap()])
+        .args(["--scratch", scratch.to_str().unwrap()])
+        .args([
+            "--position",
+            &(points[1].index + 2).to_string(),
+            "--searches",
+            "12",
+            "--threads",
+            "2",
+        ])
+        .output()
+        .expect("the command runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let json: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON object");
+    assert_eq!(json["pass"], true, "{json}");
+    assert_eq!(json["event"], "drill");
+    assert_eq!(json["restores"][1]["position"], points[1].index + 2);
+    assert_eq!(json["restores"][0]["searches"]["run"], 12);
+    assert!(
+        stderr.contains("drill_started") && stderr.contains("restore_planned"),
+        "{stderr}"
+    );
+    nothing_left(&scratch);
+
+    // The restore command takes the checkpoint to start from, and says what it
+    // would do; a position no kept checkpoint is at is refused by name.
+    let (code, lines, stderr) = command(&[
+        "--archive-dir",
+        archived.to_str().unwrap(),
+        "--at-position",
+        &(points[2].index + 1).to_string(),
+        "--from-checkpoint",
+        &points[0].index.to_string(),
+        "--plan",
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        event(&lines, "restore_planned")["checkpoint"],
+        points[0].index
+    );
+    let (code, _, stderr) = command(&[
+        "--archive-dir",
+        archived.to_str().unwrap(),
+        "--latest",
+        "--from-checkpoint",
+        &(points[0].index + 1).to_string(),
+        "--plan",
+    ]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("keeps no checkpoint at that position"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_drill_searches_with_the_live_nodes_presets_when_it_is_given_its_file() {
+    let fixture = fixture("drill-presets", 4, 6, 15).await;
+    // A node with presets of its own: a floor of two votes and what a candidate
+    // reports, none of which a node without the file has. Its file also says
+    // what the drill must leave out: a source, a group and an archive.
+    let file = fixture.dir.path("node.toml");
+    std::fs::write(
+        &file,
+        "default_preset = \"strict\"\nmin_floor = 2\n\n[presets.strict]\nmin_total_votes = 2\nsecond_peak = true\nnear_bins = 3\n\n\
+         [presets.loose]\nmin_total_votes = 2\n",
+    )
+    .unwrap();
+    let live = Live::start_with(&fixture, "live", &["--config", file.to_str().unwrap()]);
+    let archived = tailed(&fixture, "archive-tail").await;
+
+    let mut config = drill_config(&fixture, &archived, &live);
+    config.node_config = Some(file.clone());
+    config.preset = Some("strict".into());
+    let verdict = drill::run(&config).await;
+    assert!(verdict.pass, "{}", drilled(&verdict));
+    let searches = restore_named(&verdict, "latest").searches.as_ref().unwrap();
+    assert_eq!((searches.run, searches.equal), (50, 50), "{searches:?}");
+    assert!(searches.with_candidates > 0);
+
+    // Without the file the restored side does not know the preset, and the two
+    // sides do not answer alike: the drill says so rather than passing.
+    let mut config = drill_config(&fixture, &archived, &live);
+    config.preset = Some("strict".into());
+    let verdict = drill::run(&config).await;
+    assert!(!verdict.pass, "{}", drilled(&verdict));
+    let latest = restore_named(&verdict, "latest");
+    assert_eq!(
+        latest.checks.searches.status,
+        drill::Status::Fail,
+        "{}",
+        drilled(&verdict)
+    );
+    assert_eq!(latest.checks.digests.status, drill::Status::Pass);
+    nothing_left(&fixture.dir.path("scratch"));
+}
+
+/// The last chunk of the log of the archive at `archive`.
+async fn last_chunk(archive: &Path) -> PathBuf {
+    let listed = DirArchive::open(archive)
+        .unwrap()
+        .list("log/", None)
+        .await
+        .unwrap();
+    let newest = listed
+        .into_iter()
+        .filter_map(|o| Some((Chunk::parse(&o.key)?.last, o.key)))
+        .max()
+        .unwrap();
+    archive.join(newest.1)
+}
+
+fn failure_named<'a>(verdict: &'a drill::Verdict, prefix: &str) -> &'a str {
+    verdict
+        .failures
+        .iter()
+        .find(|f| f.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no failure {prefix}: {}", drilled(verdict)))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_drill_fails_on_a_damaged_chunk_a_missing_checkpoint_a_digest_that_differs_a_node_that_moved_and_a_slow_restore()
+ {
+    let fixture = fixture("drill-fails", 5, 6, 11).await;
+    let live = Live::start(&fixture, "live");
+    let scratch = fixture.dir.path("scratch");
+
+    // A damaged chunk: one flipped byte in the last chunk of the log, which the
+    // latest point reads. The restore names it, and the drill fails, by exit code
+    // too.
+    let damaged = tailed(&fixture, "damaged").await;
+    let chunk = last_chunk(&damaged).await;
+    let mut bytes = std::fs::read(&chunk).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x40;
+    std::fs::write(&chunk, bytes).unwrap();
+    let verdict = drill::run(&drill_config(&fixture, &damaged, &live)).await;
+    assert!(!verdict.pass, "{}", drilled(&verdict));
+    let failure = failure_named(&verdict, "latest.restore: ");
+    eprintln!("{failure}");
+    assert!(
+        failure.contains("chunk") || failure.contains("checksum") || failure.contains("damaged"),
+        "{failure}"
+    );
+    nothing_left(&scratch);
+    let (admin, search) = (
+        token_file(&fixture.dir, "admin", Role::Admin),
+        token_file(&fixture.dir, "search", Role::Search),
+    );
+    let output = Command::new(BINARY)
+        .arg("drill")
+        .args(["--archive-dir", damaged.to_str().unwrap()])
+        .args(["--follower", &live.url(), "--ca", live.ca.to_str().unwrap()])
+        .args(["--admin-token-file", admin.to_str().unwrap()])
+        .args(["--search-token-file", search.to_str().unwrap()])
+        .args(["--scratch", scratch.to_str().unwrap(), "--threads", "2"])
+        .output()
+        .expect("the command runs");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("a verdict even when it failed");
+    assert_eq!(json["pass"], false);
+    assert!(
+        json["failures"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("latest.restore: "),
+        "{json}"
+    );
+
+    // A missing checkpoint, twice over: every description gone (nothing to start
+    // from), and one object that the newest checkpoint names gone.
+    let bare = fixture.dir.path("bare");
+    copy_archive(&fixture.archive, &bare);
+    std::fs::remove_dir_all(bare.join("checkpoints").join("points")).unwrap();
+    let verdict = drill::run(&drill_config(&fixture, &bare, &live)).await;
+    assert!(
+        !verdict.pass && verdict.restores.is_empty(),
+        "{}",
+        drilled(&verdict)
+    );
+    assert!(
+        failure_named(&verdict, "archive: ").contains("no archived checkpoint"),
+        "{}",
+        drilled(&verdict)
+    );
+
+    let holed = tailed(&fixture, "holed").await;
+    let archive = DirArchive::open(&holed).unwrap();
+    let points = checkpoints::list(&archive, None).await.unwrap();
+    let described = std::fs::read(holed.join(&points.last().unwrap().key)).unwrap();
+    let description: serde_json::Value = serde_json::from_slice(&described).unwrap();
+    let object = description["files"][0]["key"]
+        .as_str()
+        .expect("a file of the checkpoint")
+        .to_owned();
+    std::fs::remove_file(holed.join(&object)).unwrap();
+    let verdict = drill::run(&drill_config(&fixture, &holed, &live)).await;
+    assert!(!verdict.pass, "{}", drilled(&verdict));
+    let failure = failure_named(&verdict, "latest.restore: ");
+    eprintln!("{failure}");
+    assert_eq!(
+        restore_named(&verdict, "latest").checks.digests.status,
+        drill::Status::Skipped
+    );
+
+    // A digest that differs: the live node holds another catalog at the same
+    // position. The comparison counts the lines that differ, and the searches.
+    let other = self::fixture("drill-other", 5, 6, 12).await;
+    let different = Live::start(&other, "live");
+    let verdict = drill::run(&drill_config(&fixture, &fixture.archive, &different)).await;
+    assert!(!verdict.pass, "{}", drilled(&verdict));
+    let latest = restore_named(&verdict, "latest");
+    assert_eq!(
+        latest.checks.digests.status,
+        drill::Status::Fail,
+        "{}",
+        drilled(&verdict)
+    );
+    assert!(latest.digests.as_ref().unwrap().differing > 0);
+    assert_eq!(
+        latest.checks.searches.status,
+        drill::Status::Fail,
+        "{}",
+        drilled(&verdict)
+    );
+    assert!(failure_named(&verdict, "latest.digests: ").contains("keys differ"));
+    // The restore itself, and the random point, are fine.
+    assert_eq!(latest.checks.verifier.status, drill::Status::Pass);
+    assert_eq!(
+        restore_named(&verdict, "random").failures(),
+        Vec::<String>::new()
+    );
+
+    // A live node that took a write since: the restore is of an older position,
+    // and cannot be compared; it is made again, and the verdict says why.
+    live.write_one(3);
+    let verdict = drill::run(&drill_config(&fixture, &fixture.archive, &live)).await;
+    assert!(!verdict.pass, "{}", drilled(&verdict));
+    let failure = failure_named(&verdict, "latest.digests: ");
+    assert!(
+        failure.contains("takes writes") && failure.contains("beyond"),
+        "{failure}"
+    );
+    assert_eq!(
+        verdict
+            .restores
+            .iter()
+            .filter(|r| r.name == "latest")
+            .count(),
+        1,
+        "the restores that were beaten by a write are not verdicts"
+    );
+
+    // A restore that takes longer than the limit.
+    let quick = Live::start(&fixture, "quick");
+    let mut config = drill_config(&fixture, &fixture.archive, &quick);
+    config.max_restore = Duration::ZERO;
+    let verdict = drill::run(&config).await;
+    assert!(!verdict.pass, "{}", drilled(&verdict));
+    for name in ["latest", "random", "random_older_base"] {
+        assert_eq!(
+            restore_named(&verdict, name).checks.time.status,
+            drill::Status::Fail,
+            "{name}"
+        );
+        failure_named(&verdict, &format!("{name}.time: "));
+    }
+    nothing_left(&scratch);
+}
+
 // ------------------------------------------------------------- measurement
 
 /// What a process holds, in KiB, from its `/proc/<pid>/status`.
@@ -1163,6 +1712,9 @@ fn restore_cost() {
     // heap for each distinct hash of each segment, so the memory of the node that makes
     // the archive, and of a restore, follows this and not the postings alone.
     let hashes = env("RESTORE_HASHES", 1 << 22) as u64;
+    // `RESTORE_DRILL=1`: the drill is run on the archive too, against a node that
+    // holds the same catalog, and its times are reported.
+    let drilling = std::env::var("RESTORE_DRILL").is_ok();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -1190,7 +1742,12 @@ fn restore_cost() {
     };
     let made = runtime.block_on(async {
         let mut config = node_config(&dir, &archive);
-        config.checkpoint_entries = refs as u64;
+        // The drill needs a second checkpoint to start a random point from.
+        config.checkpoint_entries = if drilling {
+            (refs / 2).max(1) as u64
+        } else {
+            refs as u64
+        };
         config.checkpoint_every = Duration::ZERO;
         config.max_write_body = 16 << 20;
         config.archive = Some(ArchiveConfig {
@@ -1207,7 +1764,18 @@ fn restore_cost() {
         );
         let started = Instant::now();
         let mut written = 0usize;
+        let mut halfway = !drilling;
         while written < refs + tail {
+            // A drill starts a random point from the checkpoint before the newest,
+            // so the archive holds one of the first half.
+            if !halfway && written >= refs / 2 {
+                until!(
+                    "the archive holds the first half's checkpoint",
+                    metric(&router, "hashtally_archive_checkpoint_last_lsn").await
+                        >= (refs / 2) as f64
+                );
+                halfway = true;
+            }
             // The checkpoint is of the first `refs` writes: the archive takes it
             // before any of the tail is written, so that the restore has a tail to
             // replay however fast the node writes.
@@ -1273,9 +1841,12 @@ fn restore_cost() {
                 .success()
         );
     }
-    // The node's store and log are not needed again.
-    let _ = std::fs::remove_dir_all(dir.path("store"));
-    let _ = std::fs::remove_dir_all(dir.path("wal"));
+    // The node's store and log are not needed again, unless a drill is to be run
+    // against a node that starts from them.
+    if !drilling {
+        let _ = std::fs::remove_dir_all(dir.path("store"));
+        let _ = std::fs::remove_dir_all(dir.path("wal"));
+    }
 
     let args = |out: &Path| -> Vec<String> {
         vec![
@@ -1396,4 +1967,59 @@ fn restore_cost() {
     let spread = totals.iter().copied().fold(f64::MIN, f64::max)
         - totals.iter().copied().fold(f64::MAX, f64::min);
     eprintln!("wall time over {runs} runs: mean {mean:.2} s, spread {spread:.2} s");
+    // What a restore may take (the specification's promise is 30 minutes, for a
+    // catalog of 2 billion rows; a job that measures a smaller one sets less).
+    let limit = env("RESTORE_LIMIT_SECONDS", 1_800) as f64;
+    for (run, total) in totals.iter().enumerate() {
+        assert!(
+            *total < limit,
+            "run {run} took {total:.1} s against a limit of {limit} s"
+        );
+    }
+    eprintln!("every run took less than the limit of {limit} s");
+    if drilling {
+        drill_cost(&runtime, dir, archive);
+    }
+}
+
+/// The drill, run once on the archive the benchmark made, against a node that
+/// starts from the store and the log of the node that made it: what it costs,
+/// restore by restore and beyond the restores.
+fn drill_cost(runtime: &tokio::runtime::Runtime, dir: TempDir, archive: PathBuf) {
+    let fixture = Fixture {
+        dir,
+        archive,
+        written: Vec::new(),
+        writers: Vec::new(),
+    };
+    let archive = fixture.archive.clone();
+    let live = Live::start(&fixture, "live");
+    let mut config = drill_config(&fixture, &archive, &live);
+    config.threads = 4;
+    config.edges = true;
+    config.patience = Duration::from_secs(120);
+    let verdict = runtime.block_on(drill::run(&config));
+    for restore in &verdict.restores {
+        let digests = restore.digests.as_ref();
+        eprintln!(
+            "drill {}: position {:?} from {:?} ({} chunks), restore {:?} ms {:?}, serve {:?} ms, compare {:?} ms, peak RSS {:?} MiB, {:?} references, {:?} postings, {} digest lines, checks: {}",
+            restore.name,
+            restore.position,
+            restore.checkpoint,
+            restore.chunks,
+            restore.restore_ms,
+            restore.phases,
+            restore.serve_ms,
+            restore.compare_ms,
+            restore.peak_rss_mib,
+            restore.live_references,
+            restore.postings,
+            digests.map_or(0, |d| d.lines),
+            serde_json::to_string(&restore.checks).unwrap(),
+        );
+    }
+    eprintln!(
+        "drill: pass {}, total {} ms against a limit of {} s; failures {:?}",
+        verdict.pass, verdict.total_ms, verdict.limit_seconds, verdict.failures
+    );
 }

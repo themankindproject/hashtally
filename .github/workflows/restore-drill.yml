@@ -1,0 +1,123 @@
+name: Restore drill
+
+# Once a week and by hand: the specification's restore drill, end to end
+# (server/README.md, "Restore drill"). Three server processes form a group
+# that writes for a while and archives to a directory; the archive ages and
+# the collector trims it; then `hashtally-server drill` restores the latest
+# point and a random point of the window (and the oldest position of the window
+# and the newest daily checkpoint, which the collector must keep), holds them to
+# the verifier, the target position, a follower's reference digests, fifty fixed
+# searches and the time limit, and the test holds every restore to a model of
+# the writes. A copy of the archive that lacks a file of its newest checkpoint
+# must then fail the drill. This is server/tests/group/drill.rs; the same
+# command is what an operator runs against staging.
+#
+# What is scaled down, because a runner cannot hold a catalog of 2 billion rows
+# for a window of 14 days (the same list is in the README):
+#   - the writes: `rounds` x `writes` (3,000 a stretch by default, three
+#     stretches) upserts at rising versions and removals of forty references,
+#     through the leader of the group, where the design is 100 a second for days
+#     into 481,316 references of 4,150 rows;
+#   - the window: the collector's 14 days, 35 days and 12 months are passed by
+#     setting the modified time of the archive's objects back by 20 and 15 days
+#     in the middle of the run (the archive's clock is its objects' times), and
+#     the collector runs every 300 ms with a grace of 100 ms, where a node's
+#     are an hour and six hours;
+#   - the checkpoints and the log: a checkpoint every 20 entries, archived
+#     every second, and the log shipped every 300 ms, where a node's are every
+#     30,000 entries and 15 minutes, and 10 s;
+#   - the time limit: 120 s a restore, where the promise is 30 minutes. The
+#     restore of a catalog of the design size is measured by `restore_cost`
+#     below at a smaller size, and carried to the design size in the README;
+#   - the archive is a directory, not S3 (S3 is tried against a fake server in
+#     the tests; the drill's command takes a bucket as well).
+on:
+  schedule:
+    - cron: "40 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "Seed of the writes and of the random point (default: the run's id)"
+        required: false
+      rounds:
+        description: "Rounds of writes in each of three stretches, each ended by an archived checkpoint"
+        default: "10"
+      writes:
+        description: "Writes in a round"
+        default: "300"
+      restore_references:
+        description: "References of the restore_cost archive (4,150 rows each)"
+        default: "8000"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  restore-drill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: server
+    env:
+      DRILL_SEED: ${{ inputs.seed || github.run_id }}
+      DRILL_ROUNDS: ${{ inputs.rounds || '10' }}
+      DRILL_WRITES: ${{ inputs.writes || '300' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      # The release profile as it is deployed (fat LTO): the binary under
+      # test, nodes and drill both, is the real one.
+      - run: cargo build --release --locked --bin hashtally-server
+      - name: The drill, on a group of three
+        env:
+          DRILL_VERDICT: ${{ runner.temp }}/verdict.json
+        run: cargo test --release --locked --test group -- --nocapture the_drill_passes
+      # What the drill reported, in the run's summary: each restore's position,
+      # time and conditions.
+      - name: Summary
+        if: always()
+        env:
+          VERDICT: ${{ runner.temp }}/verdict.json
+        run: |
+          if [ -s "$VERDICT" ]; then
+            {
+              echo "### Restore drill"
+              echo
+              echo "pass: $(jq -r .pass "$VERDICT"), seed $(jq -r .seed "$VERDICT"), $(jq -r '.total_ms / 1000' "$VERDICT") s in all, limit $(jq -r .limit_seconds "$VERDICT") s a restore"
+              echo
+              echo "| restore | position | from | restore ms | compare ms | peak RSS MiB | verifier | digests | searches | time |"
+              echo "|---|---|---|---|---|---|---|---|---|---|"
+              jq -r '.restores[] | "| \(.name) | \(.position) | \(.checkpoint) | \(.restore_ms) | \(.compare_ms) | \(.peak_rss_mib) | \(.checks.verifier.status) | \(.checks.digests.status) | \(.checks.searches.status) | \(.checks.time.status) |"' "$VERDICT"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      # The time of a restore and the drill's own cost at a larger catalog than
+      # the group's: a node writes an archive of references of 4,150 rows, the
+      # restore command restores it three times, and the drill runs on it. The
+      # restore must take less than the limit the drill is given (`RESTORE_LIMIT_SECONDS`;
+      # the promise is 1,800 s for the design size, which the README carries these
+      # numbers to).
+      - name: Restore time and the drill's cost, measured
+        env:
+          RESTORE_REFS: ${{ inputs.restore_references || '8000' }}
+          RESTORE_TAIL: "2000"
+          RESTORE_RUNS: "3"
+          RESTORE_DRILL: "1"
+          RESTORE_LIMIT_SECONDS: "300"
+        run: cargo test --release --locked --test restore -- --ignored --nocapture restore_cost
+      # The verdict of a failed or passing run, for whoever looks at it.
+      - name: Keep the verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: restore-drill-verdict
+          path: ${{ runner.temp }}/verdict.json
+          if-no-files-found: ignore
+          retention-days: 30
