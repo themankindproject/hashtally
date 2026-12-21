@@ -114,6 +114,10 @@ pub fn profile(rng: &mut Rng) -> Netem {
     }
 }
 
+/// How long the others have to answer a write after a leader that was cut off
+/// has been replaced, before the cut is lifted.
+const WRITE_AFTER_TAKEOVER: Duration = Duration::from_secs(4);
+
 /// What a run of the schedule did.
 #[derive(Debug, Default)]
 pub struct Done {
@@ -384,8 +388,17 @@ impl Scenario<'_> {
         let start = history.now();
         let began = Instant::now();
         let mut detail = format!("{}; ", fault.name());
+        let mut hold = hold;
         if fault == Fault::IsolateLeader {
+            let before = self.done.takeovers_ms.len();
             detail += &self.takeover(victim, leader.term, began, "isolated leader");
+            // The others are given time to answer writes once a leader is
+            // there: a takeover that took most of the hold (a vote lost to the
+            // netem, a machine that is late) is followed by as much as it
+            // takes, so that the cut is never over before they could.
+            if let Some(&(_, took)) = self.done.takeovers_ms.get(before) {
+                hold = hold.max(Duration::from_millis(took) + self.patience(WRITE_AFTER_TAKEOVER));
+            }
             // The old leader, as it sees itself in the cut.
             if let Some(old) = self.cluster.views(&[victim]).first() {
                 let _ = write!(

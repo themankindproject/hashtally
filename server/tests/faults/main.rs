@@ -291,7 +291,11 @@ pub fn run(s: &Settings) -> Result<Outcome, String> {
         binary: s.binary.clone(),
         dir: s.dir.clone(),
         run: format!("{}-{}", std::process::id(), s.name),
-        flags: Vec::new(),
+        // `FAULTS_NODE_FLAGS`: more options for every node, as one string (the
+        // timers of an earlier build, to measure it as this one is).
+        flags: std::env::var("FAULTS_NODE_FLAGS")
+            .map(|v| v.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default(),
         memory: "512m".into(),
     };
     let members = [1u64, 2, 3];
@@ -493,6 +497,56 @@ fn failed(message: &str, cluster: &Cluster, members: &[u64], dir: &Path) -> Stri
     format!("{message} (logs and history in {})", dir.display())
 }
 
+/// How much of an isolation of the leader must be left after the takeover
+/// before the others are asked to have answered a write in it: the new leader
+/// takes none until a quorum has answered it, and a writer that was refused
+/// sends again after a pause.
+const WRITE_WINDOW_S: f64 = 3.0;
+
+/// How long a takeover took, in milliseconds, from the detail of the
+/// isolation it was made in (`... node 1 took over in 7952 ms (term 70) ...`).
+fn takeover_ms(detail: &str) -> Option<f64> {
+    detail
+        .split("took over in ")
+        .nth(1)?
+        .split(' ')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// What the long isolations of the leader say of the others: the ones that
+/// answered no write although the takeover left them `WRITE_WINDOW_S` or more
+/// (a finding: the group was not serving), and a note for each where it left
+/// less (the run says so and asks nothing: nothing was found, and nothing
+/// could have been). A run with no takeover is failed by the history's own
+/// problem for it, and is asked nothing more.
+fn isolation_progress(isolations: &[Value]) -> (Vec<String>, Vec<String>) {
+    let (mut gaps, mut notes) = (Vec::new(), Vec::new());
+    for i in isolations {
+        let seconds = i["seconds"].as_f64().unwrap_or(0.0);
+        let detail = i["detail"].as_str().unwrap_or("");
+        let answered = i["answered_elsewhere"].as_u64().unwrap_or(0);
+        if seconds < 8.0 || !detail.starts_with("isolate leader") || answered > 0 {
+            continue;
+        }
+        let Some(took) = takeover_ms(detail) else {
+            continue;
+        };
+        let left = seconds - took / 1000.0;
+        if left >= WRITE_WINDOW_S {
+            gaps.push(format!(
+                "the others answered no write in the {left:.1} s that were left of a {seconds:.0} s isolation of the leader after a takeover of {took:.0} ms: {i}"
+            ));
+        } else {
+            notes.push(format!(
+                "note: a takeover of {took:.0} ms left {left:.1} s of a {seconds:.0} s isolation of the leader, too little to ask the others for a write (they answered none)"
+            ));
+        }
+    }
+    (gaps, notes)
+}
+
 /// What a run covered; what it did not is listed. A run that found nothing
 /// because it did nothing is not a pass.
 fn coverage(s: &Settings, report: &Value, done: &schedule::Done) -> Vec<String> {
@@ -560,18 +614,10 @@ fn coverage(s: &Settings, report: &Value, done: &schedule::Done) -> Vec<String> 
         &mut missing,
     );
     if let Some(isolations) = stats["isolations"].as_array() {
-        for i in isolations {
-            let long = i["seconds"].as_f64().unwrap_or(0.0) >= 8.0;
-            let leader = i["detail"]
-                .as_str()
-                .unwrap_or("")
-                .starts_with("isolate leader");
-            if long && leader && n(&i["answered_elsewhere"]) == 0 {
-                missing.push(format!(
-                    "the others answered no write during a {:.0} s isolation of the leader: {i}",
-                    i["seconds"].as_f64().unwrap_or(0.0)
-                ));
-            }
+        let (gaps, notes) = isolation_progress(isolations);
+        missing.extend(gaps);
+        for note in notes {
+            eprintln!("{note}");
         }
     }
     if s.replace {
@@ -745,4 +791,48 @@ fn mutant_that_ignores_min_lsn_is_caught() {
         run(&s),
         &["stale-read", "not-linearizable", "read-misses-write"],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn isolation(seconds: f64, detail: &str, answered: u64) -> Value {
+        json!({"node": 1, "detail": detail, "seconds": seconds, "answered_elsewhere": answered})
+    }
+
+    #[test]
+    fn the_others_are_asked_for_a_write_only_when_the_takeover_left_time() {
+        let said = |ms: u64| {
+            format!(
+                "isolate leader; node 2 took over in {ms} ms (term 70); the old leader says leader (term 68)"
+            )
+        };
+        // The nightly that failed: 7,952 ms of 9 s, and no write answered by the
+        // others in the second left: a note, not a finding.
+        let (gaps, notes) = isolation_progress(&[isolation(9.0, &said(7_952), 0)]);
+        assert!(gaps.is_empty(), "{gaps:?}");
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0].contains("7952 ms") && notes[0].contains("1.0 s"),
+            "{notes:?}"
+        );
+        // A takeover that left a good deal of the time, and no write: a finding.
+        let (gaps, notes) = isolation_progress(&[isolation(9.0, &said(2_800), 0)]);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!(notes.is_empty(), "{notes:?}");
+        // Writes answered, a short isolation, an isolation of a follower and a
+        // run with no takeover ask nothing.
+        let (gaps, notes) = isolation_progress(&[
+            isolation(9.0, &said(2_800), 5),
+            isolation(6.0, &said(2_800), 0),
+            isolation(10.0, "isolate follower; ", 0),
+            isolation(10.0, "isolate leader; no takeover", 0),
+        ]);
+        assert!(gaps.is_empty() && notes.is_empty(), "{gaps:?} {notes:?}");
+        assert_eq!(takeover_ms(&said(2_800)), Some(2_800.0));
+        assert_eq!(takeover_ms("isolate leader; no takeover"), None);
+    }
 }
