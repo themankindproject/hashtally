@@ -16,6 +16,7 @@
     reason = "each test walks one story start to end"
 )]
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -66,6 +67,8 @@ const HOT: usize = 2;
 /// How often the archive ships the log, and how often it takes a checkpoint.
 const SHIP: Duration = Duration::from_millis(60);
 const CHECKPOINT: Duration = Duration::from_millis(250);
+/// The least a round of writes of the fixture takes.
+const ROUND: Duration = Duration::from_millis(450);
 
 /// A directory removed at the end of the test.
 struct TempDir(PathBuf);
@@ -324,15 +327,25 @@ async fn fixture(name: &str, rounds: usize, per_writer: usize, seed: u64) -> Fix
     );
     let mut writers: Vec<Writer> = (0..WRITERS).map(|id| Writer::new(id, seed)).collect();
     let mut written: Vec<Written> = Vec::new();
-    for round in 1..=rounds {
+    let mut archived = 0.0;
+    for _ in 1..=rounds {
+        let round = Instant::now();
         let after = written.last().map_or(0, |w| w.lsn);
         let (taken, more) = write(&router, writers, per_writer, after).await;
         writers = taken;
         written.extend(more);
+        // A checkpoint of this round: one that is past the last round's.
         until!(
             "the archive to take a checkpoint",
-            metric(&router, "hashtally_archive_checkpoints_total").await >= round as f64
+            metric(&router, "hashtally_archive_checkpoint_last_lsn").await > archived
         );
+        archived = metric(&router, "hashtally_archive_checkpoint_last_lsn").await;
+        // The rounds lie along the archive's own clock, which is what a time is
+        // looked up in: a fast disk would put them all in one second, and a time
+        // between two of them would not exist.
+        if let Some(rest) = ROUND.checked_sub(round.elapsed()) {
+            tokio::time::sleep(rest).await;
+        }
     }
     let last = written.last().expect("writes").lsn;
     until!(
@@ -898,16 +911,19 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
     // is found, and nothing is restored from it.
     let damaged = fixture.dir.path("damaged");
     copy_archive(&fixture.archive, &damaged);
-    let chunk_key = listed
+    // The chunk that holds the position after the oldest checkpoint's, however many
+    // records the archive's chunks came to hold.
+    let (chunk_key, chunk_last) = listed
         .iter()
-        .find(|o| Chunk::parse(&o.key).is_some_and(|c| c.first > oldest && c.last <= oldest + 12))
-        .map(|o| o.key.clone())
+        .filter_map(|o| Some((o.key.clone(), Chunk::parse(&o.key)?.last)))
+        .filter(|(_, last)| *last > oldest)
+        .min_by_key(|(_, last)| *last)
         .expect("a chunk just after the oldest checkpoint");
     let mut bytes = std::fs::read(damaged.join(&chunk_key)).unwrap();
     let at = bytes.len() / 2;
     bytes[at] ^= 0x40;
     std::fs::write(damaged.join(&chunk_key), bytes).unwrap();
-    let error = restore_into(&damaged, Target::Position(oldest + 12), &out)
+    let error = restore_into(&damaged, Target::Position(chunk_last), &out)
         .await
         .expect_err("a damaged chunk");
     assert!(
@@ -1315,12 +1331,13 @@ fn restore_cost() {
                 mapped = mapped.max(m.file);
                 if started.elapsed() >= next_mark {
                     next_mark += Duration::from_secs(2);
-                    timeline.push_str(&format!(
+                    let _ = write!(
+                        timeline,
                         " {}s:{}/{}",
                         started.elapsed().as_secs(),
                         m.anon / 1024,
                         m.file / 1024
-                    ));
+                    );
                 }
             }
             if let Some(status) = child.try_wait().expect("a wait") {
