@@ -139,7 +139,7 @@ use crate::wal::{Entry, LogId, Wal};
 use crate::{ArchiveBackend, archive::log};
 
 pub use cli::USAGE;
-pub use plan::{GRAIN, Plan, Target, plan};
+pub use plan::{GRAIN, Plan, Target, plan, plan_from};
 
 /// The most files of a checkpoint downloaded at once unless told otherwise.
 pub const DEFAULT_PARALLEL: usize = 8;
@@ -396,6 +396,11 @@ pub struct Config {
     pub parallel: usize,
     /// Say what would be restored and stop: nothing is downloaded or made.
     pub plan_only: bool,
+    /// Start from the kept checkpoint at this log position instead of the newest
+    /// one at or before the target (the restore drill restores one position from
+    /// two checkpoints and compares them). Refused when no kept checkpoint is at
+    /// the position, it is after the target, or the log after it is not kept.
+    pub from_checkpoint: Option<u64>,
     /// What the archive keeps, as the group that wrote it set its retention
     /// (`--archive-keep-log-days` and the other two): a restore starts only from
     /// a checkpoint that policy keeps, and refuses a target outside it. The
@@ -421,6 +426,7 @@ impl Config {
             scratch: None,
             parallel: DEFAULT_PARALLEL,
             plan_only: false,
+            from_checkpoint: None,
             retention: Policy::DEFAULT,
             now: None,
             log: Log::off(),
@@ -532,9 +538,10 @@ pub async fn restore<A: Archive>(archive: &A, config: &Config) -> Result<Summary
     let scratch = Made::new(&scratch_path(config))?;
     let planning = Instant::now();
     let now = config.now.unwrap_or_else(SystemTime::now);
-    let plan = plan::plan(
+    let plan = plan::plan_from(
         archive,
         config.target,
+        config.from_checkpoint,
         scratch.path(),
         &config.retention,
         now,

@@ -65,7 +65,7 @@ use super::{Error, time};
 use crate::archive::Archive;
 use crate::archive::checkpoints::{self, Description, Point};
 use crate::archive::log::{self, Chunk};
-use crate::archive::retention::{self, Kept, Policy};
+use crate::archive::retention::{self, Keep, Kept, Policy};
 
 /// The coarsest a time the archive gives an object can be: S3 states a time
 /// to the second, rounded down. An object counts as written before T only if
@@ -168,6 +168,27 @@ pub async fn plan<A: Archive>(
     policy: &Policy,
     now: SystemTime,
 ) -> Result<Plan, Error> {
+    plan_from(archive, target, None, scratch, policy, now).await
+}
+
+/// Plan a restore as [`plan`] does, starting from the kept checkpoint at log
+/// position `base` instead of the newest one at or before the target. Two
+/// restores of one position from two checkpoints must give the same catalog, and
+/// the restore drill holds them to it (see [`crate::drill`]).
+///
+/// # Errors
+///
+/// As [`plan`], and a `base` that no kept checkpoint is at, that is after the
+/// position, or that is below the log floor (the log from it is gone) while the
+/// position is not its own.
+pub async fn plan_from<A: Archive>(
+    archive: &A,
+    target: Target,
+    base: Option<u64>,
+    scratch: &Path,
+    policy: &Policy,
+    now: SystemTime,
+) -> Result<Plan, Error> {
     let points = checkpoints::list(archive, None).await?;
     if points.is_empty() {
         return Err(Error::NoCheckpoint);
@@ -206,14 +227,16 @@ pub async fn plan<A: Archive>(
     // What of the log is needed to tell: after the oldest checkpoint for a
     // time, which any position may answer to; after the one the target
     // starts from otherwise.
-    let listing_from = match target {
-        Target::Latest => newest_index,
-        Target::Position(n) => {
+    let based = base_of(&kept, base)?;
+    let listing_from = match (target, based) {
+        (Target::Time(_), _) => oldest_index,
+        (_, Some(based)) => based.index,
+        (Target::Latest, None) => newest_index,
+        (Target::Position(n), None) => {
             kept.checkpoint_for(n)
                 .ok_or_else(|| outside(&kept, n, policy))?
                 .index
         }
-        Target::Time(_) => oldest_index,
     };
     let listed = list_chunks(archive, listing_from).await?;
     let log_end = listed.iter().map(|l| l.chunk.last).max();
@@ -240,9 +263,7 @@ pub async fn plan<A: Archive>(
         }
     };
 
-    let keep = kept
-        .checkpoint_for(position)
-        .ok_or_else(|| outside(&kept, position, policy))?;
+    let keep = start_of(&kept, based, position, policy)?;
     let point = points
         .iter()
         .find(|p| p.key == keep.key)
@@ -267,6 +288,55 @@ pub async fn plan<A: Archive>(
         log_bytes,
         from,
     })
+}
+
+/// The kept checkpoint a restore was told to start from, if it was told.
+fn base_of(kept: &Kept, base: Option<u64>) -> Result<Option<&Keep>, Error> {
+    base.map(|n| {
+        kept.checkpoints()
+            .iter()
+            .find(|k| k.index == n)
+            .ok_or_else(|| {
+                Error::Usage(format!(
+                    "--from-checkpoint {n}: the archive keeps no checkpoint at that position (it \
+                     keeps {})",
+                    kept_list(kept)
+                ))
+            })
+    })
+    .transpose()
+}
+
+/// The checkpoint a restore to `position` starts from: the one it was told to,
+/// if that can be, else the newest kept at or before the position.
+fn start_of<'k>(
+    kept: &'k Kept,
+    based: Option<&'k Keep>,
+    position: u64,
+    policy: &Policy,
+) -> Result<&'k Keep, Error> {
+    let Some(based) = based else {
+        return kept
+            .checkpoint_for(position)
+            .ok_or_else(|| outside(kept, position, policy));
+    };
+    if based.index > position {
+        return Err(Error::Usage(format!(
+            "--from-checkpoint {}: the checkpoint is after the target, position {position}",
+            based.index
+        )));
+    }
+    if let Some(floor) = kept.log_floor()
+        && based.index < floor
+        && position != based.index
+    {
+        return Err(Error::Usage(format!(
+            "--from-checkpoint {}: the log after a checkpoint below position {floor} is not kept, \
+             so only a restore of that checkpoint's own position can start from it",
+            based.index
+        )));
+    }
+    Ok(based)
 }
 
 /// Two checkpoints at one position are of two histories: one of them is not
@@ -873,5 +943,150 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(longer.point.index, 100);
+    }
+
+    async fn planned_from(
+        archive: &Timed,
+        target: Target,
+        base: Option<u64>,
+        policy: &Policy,
+        now: SystemTime,
+    ) -> Result<Plan, Error> {
+        let dir = Dir::new();
+        plan_from(archive, target, base, &dir.0, policy, now).await
+    }
+
+    #[tokio::test]
+    async fn a_restore_may_start_from_an_older_kept_checkpoint_and_reads_the_log_from_it() {
+        let archive = window();
+        let now = at(250);
+        for (target, base, chunks) in [
+            // The checkpoint at 100 for position 233: the chunks 51 to 250.
+            (
+                Target::Position(233),
+                100,
+                vec![(51, 100), (101, 150), (151, 200), (201, 250)],
+            ),
+            (Target::Position(233), 200, vec![(151, 200), (201, 250)]),
+            (
+                Target::Position(300),
+                100,
+                (51..=300).step_by(50).map(|f| (f, f + 49)).collect(),
+            ),
+            (
+                Target::Latest,
+                200,
+                vec![(151, 200), (201, 250), (251, 300), (301, 350), (351, 400)],
+            ),
+        ] {
+            let plan = planned_from(&archive, target, Some(base), &Policy::DEFAULT, now)
+                .await
+                .unwrap();
+            assert_eq!(plan.point.index, base, "{target:?}");
+            assert_eq!(wanted(&plan), chunks, "{target:?} from {base}");
+            let default = planned(&archive, target).await.unwrap();
+            assert_eq!(plan.position, default.position, "the same position");
+            assert!(plan.chunks.len() >= default.chunks.len());
+        }
+        // A base that is the checkpoint the default would choose changes nothing.
+        let same = planned_from(
+            &archive,
+            Target::Position(233),
+            Some(200),
+            &Policy::DEFAULT,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            same.point.index,
+            planned(&archive, Target::Position(233))
+                .await
+                .unwrap()
+                .point
+                .index
+        );
+        // A time is resolved to a position first, and then read from the base.
+        let time = planned_from(
+            &archive,
+            Target::Time(at(120)),
+            Some(100),
+            &Policy::DEFAULT,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(time.point.index, 100);
+    }
+
+    #[tokio::test]
+    async fn a_base_that_is_no_kept_checkpoint_or_is_after_the_target_is_refused_by_name() {
+        let archive = window();
+        let now = at(250);
+        let e = planned_from(
+            &archive,
+            Target::Position(233),
+            Some(150),
+            &Policy::DEFAULT,
+            now,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, Error::Usage(_)), "{e}");
+        let text = e.to_string();
+        assert!(
+            text.contains("--from-checkpoint 150")
+                && text.contains("keeps no checkpoint")
+                && text.contains("100, 200, 300"),
+            "{text}"
+        );
+        let e = planned_from(
+            &archive,
+            Target::Position(233),
+            Some(300),
+            &Policy::DEFAULT,
+            now,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, Error::Usage(_)), "{e}");
+        assert!(e.to_string().contains("after the target"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_base_below_the_log_floor_serves_only_its_own_position() {
+        // Checkpoints on three days; the window is an hour, so the log is kept
+        // from the checkpoint at 200 and the one at 100 is kept as its day's last.
+        let archive = Timed::default();
+        for (index, secs) in [(100, 10), (200, 100_000), (300, 200_000)] {
+            checkpoint(&archive, index, secs);
+        }
+        chunk(&archive, 151, 250, 250, 100_010);
+        chunk(&archive, 251, 350, 350, 200_010);
+        let policy = Policy {
+            window: Duration::from_hours(1),
+            margin: Duration::ZERO,
+            ..Policy::DEFAULT
+        };
+        let now = at(200_100);
+        let kept = planned_from(&archive, Target::Position(250), None, &policy, now)
+            .await
+            .unwrap();
+        assert_eq!(kept.point.index, 200);
+        let e = planned_from(&archive, Target::Position(250), Some(100), &policy, now)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::Usage(_)), "{e}");
+        assert!(
+            e.to_string().contains("--from-checkpoint 100")
+                && e.to_string().contains("below position 200"),
+            "{e}"
+        );
+        // Its own position needs no log, so it can be had from it.
+        let own = planned_from(&archive, Target::Position(100), Some(100), &policy, now)
+            .await
+            .unwrap();
+        assert_eq!((own.point.index, own.position), (100, 100));
+        assert_eq!(own.chunks.len(), 0);
     }
 }

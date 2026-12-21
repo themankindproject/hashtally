@@ -50,6 +50,10 @@ options:
                                node that moved; the others keep theirs)
   --plan                       say what would be restored (the checkpoint, the chunks, the bytes) and
                                stop: nothing is downloaded or made
+  --from-checkpoint N          start from the kept checkpoint at log position N, not the newest one at or
+                               before the target: the same position restored from two checkpoints must
+                               give one catalog (the restore drill checks it). Refused when the archive
+                               keeps no checkpoint at N, N is after the target, or the log after N is gone
   --scratch DIR                where chunks of the log are downloaded, one at a time (default: beside
                                the output)
   --parallel N                 files of the checkpoint downloaded at once (8)
@@ -88,6 +92,7 @@ impl Config {
         let (mut node_id, mut vote_term) = (None, None);
         let mut members: BTreeMap<u64, String> = BTreeMap::new();
         let (mut scratch, mut parallel, mut plan_only) = (None, DEFAULT_PARALLEL, false);
+        let mut from_checkpoint = None;
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -126,6 +131,7 @@ impl Config {
                     }
                 }
                 "--plan" => plan_only = true,
+                "--from-checkpoint" => from_checkpoint = Some(parse(&flag, &value()?)?),
                 "--scratch" => scratch = Some(PathBuf::from(value()?)),
                 "--parallel" => parallel = parse(&flag, &value()?)?,
                 other => return Err(format!("unknown option {other:?}")),
@@ -162,6 +168,7 @@ impl Config {
         config.scratch = scratch;
         config.parallel = parallel;
         config.plan_only = plan_only;
+        config.from_checkpoint = from_checkpoint;
         config.retention = retention;
         config.log = Log::stdout();
         Ok(Some(config))
@@ -201,6 +208,7 @@ mod tests {
         assert_eq!(config.members.len(), 2);
         assert_eq!(config.members[&1], "10.0.0.1:7000");
         assert_eq!((config.parallel, config.plan_only), (4, false));
+        assert_eq!(config.from_checkpoint, None);
         assert_eq!(config.scratch, Some("/t".into()));
 
         let config =
@@ -213,6 +221,11 @@ mod tests {
         ));
         assert_eq!(config.target, Target::Latest);
         assert_eq!(config.checkpoint, Some("/c".into()));
+
+        let config = args("--archive-dir /a --at-position 9 --from-checkpoint 4 --plan")
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.from_checkpoint, Some(4));
 
         let config = args("--archive-dir /a --at-time 2023-11-14T22:13:20.5Z --plan")
             .unwrap()
@@ -263,6 +276,10 @@ mod tests {
             (
                 "--archive-dir /a --latest --plan --parallel 0",
                 "at least 1",
+            ),
+            (
+                "--archive-dir /a --latest --plan --from-checkpoint x",
+                "cannot read",
             ),
             ("--archive-dir /a --latest --plan --nope", "unknown option"),
             ("--archive-dir /a --latest --plan --store", "needs a value"),
