@@ -1118,7 +1118,15 @@ fn memory_of(status: &str) -> Option<Memory> {
 ///
 /// `RESTORE_REFS` references of 4,150 rows are checkpointed and archived,
 /// `RESTORE_TAIL` more are written after that checkpoint (the log a restore
-/// replays), `RESTORE_RUNS` restores are timed. The archive is a directory on the
+/// replays), `RESTORE_RUNS` restores are timed, and the rows' hashes are drawn from
+/// `RESTORE_HASHES` values (4 M: a real catalog's postings share its hashes). `RESTORE_KEEP`
+/// names a directory the archive is copied to, to restore from by hand.
+///
+/// The node that makes the archive lives in this process and is the larger part of its memory:
+/// it peaks at 0.86 GiB for 5,000 references, 1.5 GiB for 18,000 and 1.9 GiB for 31,000 (the
+/// restore is a process of its own, measured by its `/proc` file), so the sizes the README
+/// reports fit a 4 GiB limit; `RESTORE_HASHES=4294967296` (every hash distinct) takes 1.7 times
+/// the memory for the same postings. The archive is a directory on the
 /// same disk, its files warm in the page cache: the download is a local copy, so
 /// what it says is the cost of the restore's own work, not of a network.
 #[test]
@@ -1135,6 +1143,10 @@ fn restore_cost() {
         env("RESTORE_TAIL", 1_000),
         env("RESTORE_RUNS", 3),
     );
+    // The values the rows' hashes are drawn from: the library keeps about 24 bytes of
+    // heap for each distinct hash of each segment, so the memory of the node that makes
+    // the archive, and of a restore, follows this and not the postings alone.
+    let hashes = env("RESTORE_HASHES", 1 << 22) as u64;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -1153,7 +1165,9 @@ fn restore_cost() {
             state ^= state << 17;
             // 4M distinct hashes, shared by the references as a real catalog's are:
             // 4 to 6 bytes a row, as the 2-billion-row catalog's 8.65 GB is.
-            body.extend_from_slice(&(((state >> 16) as u32) % (1 << 22)).to_le_bytes());
+            body.extend_from_slice(
+                &((u64::from((state >> 16) as u32) % hashes) as u32).to_le_bytes(),
+            );
             body.extend_from_slice(&(i * 30).to_le_bytes());
         }
         body

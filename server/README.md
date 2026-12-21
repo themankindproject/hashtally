@@ -1872,7 +1872,8 @@ hashtally-server restore --archive-s3-bucket B --latest --checkpoint /data/resto
 | `--scratch DIR`, `--parallel N` | where log chunks are downloaded, one at a time (default: beside the output); files of the checkpoint downloaded at once (8) |
 
 It prints lines of JSON (`restore_planned`, `restore_downloaded`, `restore_replayed`,
-`restore_saved`, `restore_seeded`, `restored`, each with its milliseconds). Exit code 2 is a
+`restore_saved`, `restore_seeded`, `restored`, each with its milliseconds and, from `/proc`, what the
+process holds: `rss_mib`, its heap `anon_mib` and `peak_rss_mib`). Exit code 2 is a
 command line it cannot read, 1 a restore that did not happen. A restore that fails leaves nothing
 behind: the directories it made are removed (an empty one that was there stays, empty).
 
@@ -1992,7 +1993,99 @@ committed before it was written; a checkpoint's description says the same of its
 
 ### Cost
 
-@@COST@@
+What it costs is measured by `restore_cost` on a build with optimizations (a node writes
+the archive to a directory; the command then restores it; the numbers are the command's own
+lines, the memory is read from `/proc` 10 ms apart). The archive is a directory on the
+same disk with its files in the page cache, so the download is a local copy that waits for the
+disk to take it (`get` syncs each file), not a network, and the machine is a laptop (8 threads)
+that other jobs share. Each row is one run on a quiet disk.
+
+| Archive (references of 4,150 rows) | Plan | Download | Verify | Open | Replay (of it, applying) | Save | Verify | Total |
+|---|---|---|---|---|---|---|---|---|
+| 16,000, then 2,000 more: checkpoint 356 MiB, 75 MiB of log, result 415 MiB | 17 ms | 416 ms | 206 ms | 253 ms | 1,089 ms (1,088) | 822 ms | 190 ms | 3.0 s |
+| 16,000, then 15,000 more: checkpoint 361 MiB, 480 MiB of log in 42 chunks, result 674 MiB | 3 ms | 419 ms | 215 ms | 250 ms | 9,412 ms (8,879) | 5,374 ms | 287 ms | 16.0 s |
+
+- **Applying** is 0.54 to 0.9 ms a record over the runs (14,999 records in 8.5 and 8.9 s; 1,999
+  in 1.1 to 1.7 s), including the merges, which run inline. A node's writer needs 1.15 to
+  1.2 ms for the same record: it also commits, syncs and publishes to searches. The log's
+  download (2.1 s for 480 MiB) is done while the records are applied.
+- **Verify** reads the checkpoint through a mapping at 1.1 to 2.3 GiB a second with its files
+  in the cache; **open** takes 0.16 to 0.3 s for 138 to 361 MiB (it copies the keys and the
+  directory of every segment to the heap).
+- **Save** writes what the replay changed (154 MB of a 415 MiB result, 674 MiB of a 674 MiB
+  one) and syncs it.
+- **Noise.** The CPU phases agree within about 10 % from run to run. The phases that wait for
+  the disk do not: the same download of 360 MiB took 0.4 s and 24.6 s, and the same save 1 s
+  to 33 s, as other jobs wrote to the disk (the runs in between: 12 to 25 s). A run of the
+  slowest kind took 35 s in all where the quiet one took 16 s. The totals above are the quiet
+  ones, and a total on a busy disk is the disk's.
+
+**Memory.** The log is never held: the chunks are downloaded one at a time (16 MiB at the most)
+into files, read one at a time, and the channel to the replay holds one more; the checkpoint's
+files are downloaded to the disk and read through mappings. What the process holds is what the
+library holds for a catalog: the keys and the directory of every segment (24 bytes for each
+distinct hash of each segment: what a node serving the same catalog holds), the segments a merge
+made below the spill threshold (64 M postings) that are not saved yet, and the pieces of a merge
+in flight. The postings of the checkpoint stay in the mapped files, which the kernel can drop.
+Measured (peak of `VmHWM`, of it `RssAnon`, the heap; the restored catalog's size on disk):
+
+| Restore | Result | Peak resident | Of it heap |
+|---|---|---|---|
+| 8,000 references of the checkpoint, no log | 237 MiB | 439 MiB | 312 MiB |
+| 16,000 references, no log | 356 MiB | 397 MiB | 258 MiB |
+| 8,000, then 2,000 records (77 MiB of log) | 242 MiB | 1,364 to 1,453 MiB | 1,044 to 1,119 MiB |
+| 16,000, then 2,000 records (75 MiB of log) | 415 MiB | 1,141 to 1,163 MiB | 913 to 931 MiB |
+| 16,000, then 15,000 records (480 MiB of log) | 674 MiB | 2,059 to 2,181 MiB | 1,501 to 1,621 MiB |
+
+The peak is the open's directory (258 to 312 MiB here) and the tail's segments and the merges
+that build them, which are in memory until a merge reaches the spill threshold; so it follows
+the tail replayed until then (62 M postings of it, the last row) and the catalog's directory,
+and does not follow the log's bytes or the archive's: a catalog twice the size (242 to 415 MiB)
+had a lower peak (1.39 to 1.16 GiB). A restore wants the memory of a node that serves the
+catalog, and about 1.3 GiB of heap more while it replays a tail of up to a spill's size (every
+merge past it goes to a file, which holds 13 bytes a distinct hash). Two things measured and not
+done: a lower spill threshold for the replay (8 M postings; 8,000 references and 2,000 records)
+took the heap after the replay from 650 to 497 MiB and its peak from 847 to 743 MiB, at the
+price of more merges written to files, which a tail of hundreds of millions of postings would
+feel; and the allocator keeps
+what a restore freed (`MALLOC_MMAP_THRESHOLD_=131072` in the environment lowered the heap's peak
+by 20 %, from 1,054 to 835 MiB, and what is left at the end from 311 MiB to 30), which the
+process could only change with unsafe code and so leaves to the deployment.
+
+**Why the benchmark once went past 4 GB.** It was the node that makes the archive, in the
+benchmark's process, and not the restore: the first version gave every row a random 32-bit
+hash, so that every posting was a distinct hash, and 25,000 references (104 M postings) took
+the node past 4 GB (the kernel stopped the test at 4.1 GB). A real catalog's postings share
+their hashes (136 postings a hash), and the benchmark now draws them from 4 M values
+(`RESTORE_HASHES`): the node peaks at 856 MiB for 4,000 references and 1,000 more, 1,384 to 1,542 MiB for
+8,000 and 16,000 with 2,000 more, and 1,889 MiB for 16,000 with 15,000 more. With every hash distinct again (4,000 and
+1,000) it peaks at 1,463 MiB, and a restore of it at 1,399 MiB (807 with 4 M values): 24 bytes
+of heap a distinct hash in each segment, as the library documents, is the difference.
+
+**At the design size** (2 billion rows: 481,316 references of 4,150 rows, a catalog of 8.65 GB,
+100 upserts a second, a checkpoint at least every 15 minutes, so a tail of up to 90,000
+records and about 2.8 GiB of log at the 33 KiB a record the benchmark's records are):
+**nothing here was measured at that size**; these are the measured rates carried over, with
+each assumption named.
+
+| Phase | Rate it is taken at | Time |
+|---|---|---|
+| Download of the checkpoint | 8 files at once; 100 to 400 MB/s in all from S3 in the same region (the instance's network); the largest file alone is one stream of 50 to 100 MB/s | 35 to 90 s (the largest file, if it is 4 GB, takes 40 to 80 s alone) |
+| Download of the log | 180 chunks of 16 MiB, one at a time, 50 to 100 MB/s each, while the last is applied | hidden behind the replay |
+| Verify, twice | 8.65 GB at 0.35 to 2 GiB/s (a cold NVMe volume to a warm one) | 10 to 50 s |
+| Open | 0.25 s for 361 MiB, in proportion to the distinct hashes | about 6 s |
+| Replay | 90,000 records at 0.54 to 0.9 ms measured, 1.2 ms as the writer's | 50 to 110 s |
+| Save | the tail's 2.6 GB written and synced at 130 to 800 MiB/s (measured: 674 MiB in 0.8 to 5.4 s) | 4 to 20 s |
+| Listing | a latest or position restore: a few requests; a time: 120,000 keys at 1,000 a request | under 1 s; 10 to 30 s |
+
+That is **about 1.5 to 5 minutes against the 30 the promise gives**, and three times the slowest
+of it still fits (the sums of the rows: 105 s and 276 s). What would change it: the tail's merges past the spill threshold at hundreds of
+millions of postings (measured to 62 M), where a merge goes to a file and its cost is not in
+the rates above; a catalog file of several GB downloaded as one stream (not parallel within a
+file yet: the first thing to do if the download is the long part); and a disk that is busy, as
+the noise above shows. The S3 backend was tried only against the fake server (the restore
+command in `archived_checkpoints`): no S3 time was measured, and the download rows are
+assumptions about the network, not about this code.
 
 ### Tests
 
