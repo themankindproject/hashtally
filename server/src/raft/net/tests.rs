@@ -2276,6 +2276,11 @@ async fn a_node_is_added_as_a_learner_promoted_and_removed_one_change_at_a_time(
     ));
     assert!(admin.remove(5).await.expect("removed"));
     assert!(!admin.remove(5).await.expect("removed already"));
+    // Those changes were committed without waiting for the learner.
+    eventually("the learner to catch up again", || {
+        learner(&h).filter(|m| m.lag == Some(0))
+    })
+    .await;
     assert!(admin.promote(4, 0).await.expect("promoted"));
     assert!(!admin.promote(4, 0).await.expect("promoted already"));
     let view = admin.members();
@@ -3111,7 +3116,12 @@ async fn a_leader_whose_disk_is_at_the_line_refuses_writes_its_own_and_its_follo
     h.initialize().await;
     let leader = leader_of(&h, &[1, 2, 3]).await;
     let follower = others(leader)[0];
-    made_eventually(&h.running[&leader].writes, &upsert(1, 1, &[(1, 1), (2, 2)])).await;
+    // Through both: a follower knows its leader a moment before it knows the
+    // members, and refuses to forward to one that is not among them.
+    for through in [leader, follower] {
+        let batch = upsert(1, 1, &[(1, 1), (2, 2)]);
+        made_eventually(&h.running[&through].writes, &batch).await;
+    }
 
     h.fill(leader, 97);
     for through in [leader, follower] {
