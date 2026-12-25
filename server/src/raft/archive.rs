@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use openraft::ServerState;
 use openraft::type_config::async_runtime::WatchReceiver;
 
+use super::admin::leader_in;
+use super::contact::Contact;
 use super::{Raft, StateMachine};
 use crate::checkpoint_archive::{Held, Host, Role, work_dir};
 
@@ -18,6 +20,8 @@ pub(crate) struct GroupHost {
     raft: Raft,
     machine: StateMachine,
     node: u64,
+    /// Tells a leader that is there from one that has gone.
+    contact: Contact,
     work: PathBuf,
 }
 
@@ -31,7 +35,12 @@ impl std::fmt::Debug for GroupHost {
 
 impl GroupHost {
     /// The host of the node `node` whose state machine is `machine`.
-    pub(crate) fn new(raft: Raft, machine: StateMachine, node: u64) -> io::Result<Self> {
+    pub(crate) fn new(
+        raft: Raft,
+        machine: StateMachine,
+        node: u64,
+        contact: Contact,
+    ) -> io::Result<Self> {
         let dir = machine
             .pins_dir()
             .parent()
@@ -41,6 +50,7 @@ impl GroupHost {
             raft,
             machine,
             node,
+            contact,
         })
     }
 }
@@ -84,7 +94,13 @@ impl Host for GroupHost {
             .voter_ids()
             .chain(membership.non_write_voter_ids())
             .collect();
-        role_of(self.node, metrics.state, metrics.current_leader, &members)
+        let leader = leader_in(&metrics, self.contact);
+        if leader.is_none() && metrics.current_leader.is_some() {
+            // Its leader has gone and no other is elected: it does as a node
+            // that stands for election.
+            return Role::Idle;
+        }
+        role_of(self.node, metrics.state, leader, &members)
     }
 
     fn scratch(&self) -> &Path {

@@ -10,6 +10,7 @@ use hashtally::{CatalogStore, verify};
 
 use super::archive::GroupHost;
 use super::cluster::*;
+use super::contact::Contact;
 use super::machine_tests::{applied_everywhere, write};
 use super::tests::TempDir;
 use crate::archive::checkpoints::{self, Description, Point};
@@ -49,7 +50,13 @@ fn live(lsns: &[u64], index: u64) -> usize {
 
 fn archiver(archive: &MemArchive, node: &Node) -> (Archiver, Arc<Metrics>) {
     let metrics = Arc::new(Metrics::default());
-    let host = GroupHost::new(node.raft.clone(), node.machine.clone(), node.id).expect("a host");
+    let host = GroupHost::new(
+        node.raft.clone(),
+        node.machine.clone(),
+        node.id,
+        Contact::new(patience(Duration::from_secs(10))),
+    )
+    .expect("a host");
     let archiver = checkpoint_archive::start_staggered(
         archive.clone(),
         host,

@@ -292,6 +292,8 @@ pub(super) fn raft_config(snapshot_every: u64, keep: u64) -> Arc<RaftConfig> {
             snapshot_policy: SnapshotPolicy::LogsSinceLast(snapshot_every),
             max_in_snapshot_log_to_keep: keep,
             purge_batch_size: 8,
+            // As a node runs (see `group`).
+            enable_pre_vote: Some(true),
             ..RaftConfig::default()
         }
         .validate()

@@ -28,6 +28,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use super::admin::{self, Admin, Checkpointed, Handoff, Refused, Replica, Roster, changing};
+use super::contact::Contact;
 use super::failure;
 use super::net::server::{MAX_FORWARDS, Server, Shared};
 use super::net::{Net, Options, client::Factory, tls::Tls};
@@ -89,6 +90,8 @@ pub(crate) struct Group {
     upkeep: Mutex<Option<JoinHandle<()>>>,
     counters: Arc<Counters>,
     peer_addr: SocketAddr,
+    /// Tells a leader that is there from one that has gone.
+    contact: Contact,
     node: u64,
 }
 
@@ -117,6 +120,10 @@ fn raft_config(config: &Config, group: &GroupConfig) -> Result<Arc<openraft::Con
         // openraft purges nothing: the node does, by the clock (see
         // `upkeep`).
         max_in_snapshot_log_to_keep: u64::MAX,
+        // A follower that was cut off or paused asks whether it could win
+        // before it stands: without that it comes back with a higher term and
+        // deposes a leader that is well.
+        enable_pre_vote: Some(true),
         ..openraft::Config::default()
     }
     .validate()
@@ -217,8 +224,9 @@ impl Group {
                 Err(e) => return Err(format!("initializing the group: {e}")),
             }
         }
+        let contact = Contact::new(group.election_max);
         let writes = Arc::new(
-            Writes::new(group.node_id, &raft, net.clone()).with_disk(metrics.disk.clone()),
+            Writes::new(group.node_id, &raft, net.clone(), contact).with_disk(metrics.disk.clone()),
         );
         let admin = Admin::new(group.node_id, &raft, config.log.clone())
             .timed(group.election_min, group.election_max);
@@ -248,6 +256,7 @@ impl Group {
             upkeep: Mutex::new(Some(upkeep)),
             counters,
             peer_addr,
+            contact,
             node: group.node_id,
         })
     }
@@ -255,7 +264,12 @@ impl Group {
     /// What archiving this node's checkpoints asks of it (see
     /// [`checkpoint_archive`](crate::checkpoint_archive)).
     pub(crate) fn archive_host(&self) -> std::io::Result<super::archive::GroupHost> {
-        super::archive::GroupHost::new(self.raft.clone(), self.machine.clone(), self.node)
+        super::archive::GroupHost::new(
+            self.raft.clone(),
+            self.machine.clone(),
+            self.node,
+            self.contact,
+        )
     }
 
     /// The catalog searches read, which the state machine replaces as it
@@ -345,7 +359,7 @@ impl Group {
                 ServerState::Learner => "learner",
                 ServerState::Shutdown => "shutdown",
             },
-            leader: metrics.current_leader,
+            leader: admin::leader_in(&metrics, self.contact),
             term: metrics.current_term,
             last_log: metrics.last_log_index,
             applied: metrics.last_applied.map(|id| id.index),
@@ -384,7 +398,7 @@ impl Group {
             (
                 "hashtally_raft_current_leader",
                 "The node this node takes to lead, 0 for none.",
-                metrics.current_leader.map_or(0.0, |id| id as f64),
+                admin::leader_in(&metrics, self.contact).map_or(0.0, |id| id as f64),
             ),
             (
                 "hashtally_raft_term",

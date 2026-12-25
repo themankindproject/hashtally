@@ -41,6 +41,7 @@ use crate::log::Log;
 use crate::ops::{Batch, BatchBuilder, MAX_ROWS};
 use crate::raft::admin::{Admin, Handoff, Refused};
 use crate::raft::cluster::{self, Node, Rng};
+use crate::raft::contact::Contact;
 use crate::raft::machine_tests::{
     applied_everywhere, assert_equal, clips, random_ops, seed, write, write_all,
 };
@@ -457,13 +458,16 @@ impl Harness {
             disk: disk.clone(),
         });
         let server = Server::start(listener, shared);
-        let writes = Arc::new(Writes::new(id, &raft, net.clone()).with_disk(disk.clone()));
         let (min, max) = (
             Duration::from_millis(self.config.election_timeout_min),
             Duration::from_millis(self.config.election_timeout_max),
         );
-        // A hand-off waits as long as the test machine may need: six of the
-        // longest elections, not two.
+        // A hand-off, and a node that hears nothing from its leader, wait as
+        // long as the test machine may need: six of the longest elections, not
+        // two.
+        let writes = Arc::new(
+            Writes::new(id, &raft, net.clone(), Contact::new(max * 3)).with_disk(disk.clone()),
+        );
         let admin = Arc::new(Admin::new(id, &raft, Log::off()).timed(min, max * 3));
         let node = Node {
             id,

@@ -26,13 +26,14 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use openraft::ServerState;
 use openraft::errors::{ClientWriteError, RaftError};
 use openraft::metrics::RaftServerMetrics;
 use openraft::raft::WriteOption;
 use openraft::type_config::alias::WatchReceiverOf;
 use openraft::type_config::async_runtime::WatchReceiver;
+use openraft::{Instant as _, ServerState};
 
+use super::contact::Contact;
 use super::net::Net;
 use super::net::forward::{Forwarder, Members};
 use super::{Applied, Operation, Raft, TypeConfig};
@@ -195,6 +196,8 @@ pub(crate) struct Writes {
     /// The node's state, vote and membership: it changes with the leader and
     /// not with every entry.
     status: WatchReceiverOf<TypeConfig, RaftServerMetrics<TypeConfig>>,
+    /// Tells a leader that is there from one that has gone.
+    contact: Contact,
     forwarder: Forwarder,
     /// The node's disks: this node refuses what it would append while one is
     /// at the line.
@@ -232,11 +235,12 @@ impl Members for Writes {
 }
 
 impl Writes {
-    pub(crate) fn new(node: u64, raft: &Raft, net: Arc<Net>) -> Self {
+    pub(crate) fn new(node: u64, raft: &Raft, net: Arc<Net>, contact: Contact) -> Self {
         Self {
             node,
             raft: raft.clone(),
             status: raft.server_metrics(),
+            contact,
             forwarder: Forwarder::new(net),
             disk: Arc::default(),
         }
@@ -252,7 +256,7 @@ impl Writes {
     /// publishes, which takes microseconds at most.
     fn route(&self) -> Route {
         let status = self.status.borrow_watched();
-        match (status.state, status.current_leader) {
+        match (status.state, self.leader_in(&status)) {
             (ServerState::Leader, _) => Route::Here,
             (ServerState::Shutdown, _) => Route::Nowhere,
             (_, Some(leader)) if leader != self.node => Route::Forward(leader),
@@ -262,7 +266,13 @@ impl Writes {
 
     /// The leader this node knows of.
     pub(crate) fn leader(&self) -> Option<u64> {
-        self.status.borrow_watched().current_leader
+        self.leader_in(&self.status.borrow_watched())
+    }
+
+    fn leader_in(&self, status: &RaftServerMetrics<TypeConfig>) -> Option<u64> {
+        let silence = status.last_leader_contact.map(|at| at.elapsed());
+        self.contact
+            .leader(self.node, status.current_leader, silence)
     }
 
     /// Let go of the connection to a leader that is no longer one, or that
@@ -293,13 +303,16 @@ impl Writes {
             return None;
         }
         let moved = async {
-            while status.changed().await.is_ok() {
-                if self.leader() != Some(leader) {
-                    return;
+            loop {
+                // Every contact with the leader is a change, and a leader that
+                // falls silent makes none.
+                match tokio::time::timeout(self.contact.patience(), status.changed()).await {
+                    // The node has stopped: there is no change to wait for.
+                    Ok(Err(_)) => std::future::pending::<()>().await,
+                    Ok(Ok(())) | Err(_) if self.leader() != Some(leader) => return,
+                    Ok(Ok(())) | Err(_) => {}
                 }
             }
-            // The node has stopped: there is no change to wait for.
-            std::future::pending::<()>().await;
         };
         tokio::select! {
             answer = self.forward(leader, batch) => Some(answer),

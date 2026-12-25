@@ -977,6 +977,9 @@ fn writes_during_an_election_get_503_and_succeed_when_sent_again() {
     }
     assert!(seen_unreachable, "the dead leader is found out");
     assert!(seen_no_leader, "and then no leader is known");
+    // Nor does the node say that the dead one leads.
+    assert_eq!(group.status(survivor)["group"]["leader"], Value::Null);
+    assert_eq!(group.counter(survivor, "hashtally_raft_current_leader"), 0);
 
     // The others are back: a quorum elects, and the write that was refused
     // goes through when sent again, as does one that landed (ignored).
@@ -2936,6 +2939,35 @@ fn the_transfer_route_hands_leadership_over_by_the_conventions_of_the_membership
     assert_eq!(
         group.counter(first, "hashtally_raft_leader_transfers_total"),
         1
+    );
+}
+
+/// A follower that was paused for longer than an election takes comes back to
+/// the leader it had: it asks whether it could win before it stands, and does
+/// not depose a leader the others hear.
+#[test]
+fn a_follower_that_was_paused_does_not_depose_the_leader() {
+    let mut group = Group::new("paused-follower", &[1, 2, 3], &MANUAL);
+    start_group(&mut group);
+    let term = |group: &Group, id: u64| group.status(id)["group"]["term"].as_u64();
+    // A machine that stalls elects for reasons of its own: one round in which
+    // nothing changes shows that the pause does not change it.
+    let kept = (0..3).any(|_| {
+        let leader = group.elected();
+        let before = term(&group, leader);
+        let paused = if leader == 1 { 2 } else { 1 };
+        group.pause(paused);
+        // More than its lease on the leader and the longest draw after it.
+        thread::sleep(Duration::from_secs(5));
+        group.resume(paused);
+        // Time to stand, and to be elected.
+        thread::sleep(Duration::from_secs(3));
+        group.elected() == leader && term(&group, leader) == before
+    });
+    assert!(
+        kept,
+        "the leader was deposed in every round\n{}",
+        group.tails()
     );
 }
 

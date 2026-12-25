@@ -2793,9 +2793,10 @@ landed. Searches are served by every node from the catalog its apply path publis
 The routing is a read of openraft's server metrics (a watch channel; nothing is
 asked of the raft core): a node that leads appends, a follower or learner whose
 committed vote names another node forwards to it, and the others answer 503 at once
-(an uninitialized group, or one that has just lost its leader: a follower of a dead
-leader goes on naming it until its election timeout, and its forwards fail as
-unreachable, which is also a 503). A leader that cannot take the write at the moment (it
+(an uninitialized group, or one that has lost its leader: a follower of a dead
+leader goes on naming it until it has heard nothing from it for two of its longest
+election timeouts, and its forwards fail as unreachable, which is also a 503; from then
+on it knows no leader, and `/status` and `hashtally_raft_current_leader` say so). A leader that cannot take the write at the moment (it
 is handing leadership over, or a quorum has not answered it for a lease, as in the first
 second after an election) refuses it; when it names the leader to go to the node tries
 that one, once, and any other refusal is a 503. `LogEntryDiscarded`
@@ -2906,7 +2907,7 @@ same digests and answers the same searches, a node that was killed while the lea
 wrote past its log is sent a checkpoint and installs it (one installed, counted on the
 leader and the node), the leader is killed and the other two elect and take writes while
 the old leader comes back and catches up, and all three stop on SIGTERM (exit 0) and
-start again; with two of three stopped the one left answers every write for 3 s with 503
+start again; with two of three stopped the one left answers every write with 503
 and a `retry-after` (first as the leader it cannot reach, then as a node that knows none),
 and when they are back the same write goes through and, sent again, is ignored; a node
 of one with a clock of 1.5 s and a log kept 12 s is checkpointed by the clock alone and
@@ -3266,6 +3267,16 @@ clients a retry but no write. `--election-min-ms 500 --election-max-ms 1000` tak
 refuses to start with a heartbeat that is not under the minimum or a minimum that is not under the
 maximum; keep the minimum at three heartbeats or more, as a shorter one stands for election
 against a leader that is a few late heartbeats away.
+
+**A follower that comes back.** A follower that was cut off or paused for longer than that
+finds its lease on the leader run out. It asks the others whether it could win before it stands
+(raft's pre-vote), and while they hear the leader they say no, so it follows on in the same term.
+Before the node did so it stood at once, in a higher term, and deposed a leader that was well.
+Measured with three release processes on a laptop, 50 writes a second to the leader and a
+follower paused for 6 s, three rounds each: 42 to 70 of 1,000 writes were refused and the term rose
+by two without the question, none was refused and the term stayed with it. A node that has lost the
+majority does not stand either: it says that it knows no leader once it has heard nothing from the
+last one for two `--election-max-ms`, and answers writes with 503.
 
 The group test `failover_takeover` (`cargo test --test group -- --ignored --nocapture
 failover_takeover`; `TAKEOVER_MODE=kill|pause`, `TAKEOVER_ROUNDS`, `TAKEOVER_HEARTBEAT`,

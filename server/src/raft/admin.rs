@@ -83,6 +83,7 @@ use openraft::{ChangeMembers, Instant as _, Precondition, ServerState};
 use serde::Serialize;
 use tokio::sync::Mutex;
 
+use super::contact::Contact;
 use super::{LogId, Raft, TypeConfig};
 use crate::auth::Role;
 use crate::log::Log;
@@ -247,7 +248,7 @@ struct View {
 }
 
 impl View {
-    fn of(metrics: &RaftMetrics<TypeConfig>) -> Self {
+    fn of(metrics: &RaftMetrics<TypeConfig>, contact: Contact) -> Self {
         let stored = &metrics.membership_config;
         let membership = stored.membership();
         Self {
@@ -258,7 +259,7 @@ impl View {
                     .map(|(&id, at)| (id, at.as_ref().map(|at| at.elapsed())))
                     .collect()
             }),
-            leader: metrics.current_leader,
+            leader: leader_in(metrics, contact),
             leading: metrics.state == ServerState::Leader,
             log_id: *stored.log_id(),
             committed: metrics.committed_membership_config.log_id() == stored.log_id(),
@@ -395,6 +396,12 @@ pub(crate) fn replicas(metrics: &RaftMetrics<TypeConfig>) -> Option<Vec<Replica>
     )
 }
 
+/// The leader of the group as the node whose `metrics` these are knows it.
+pub(crate) fn leader_in(metrics: &RaftMetrics<TypeConfig>, contact: Contact) -> Option<u64> {
+    let silence = metrics.last_leader_contact.map(|at| at.elapsed());
+    contact.leader(metrics.id, metrics.current_leader, silence)
+}
+
 /// Whether a membership change is under way: the entry that holds the
 /// membership in effect is not committed, or the membership is a joint one.
 pub(crate) fn changing(metrics: &RaftMetrics<TypeConfig>) -> bool {
@@ -420,6 +427,8 @@ pub(crate) struct Admin {
     reach: Duration,
     /// How long a hand-off waits for the voter to lead.
     transfer_wait: Duration,
+    /// Tells a leader that is there from one that has gone.
+    contact: Contact,
     log: Log,
 }
 
@@ -447,6 +456,7 @@ impl Admin {
             transfers: AtomicU64::new(0),
             reach: REACH,
             transfer_wait: TRANSFER_WAIT,
+            contact: Contact::new(TRANSFER_WAIT / 2),
             log,
         }
     }
@@ -458,6 +468,7 @@ impl Admin {
     pub(crate) fn timed(mut self, election_min: Duration, election_max: Duration) -> Self {
         self.reach = election_min;
         self.transfer_wait = election_max * 2;
+        self.contact = Contact::new(election_max);
         self
     }
 
@@ -480,7 +491,7 @@ impl Admin {
     fn view(&self) -> View {
         let metrics = self.raft.metrics();
         let metrics = metrics.borrow_watched();
-        View::of(&metrics)
+        View::of(&metrics, self.contact)
     }
 
     /// The membership as this node knows it, with each member's place in the
