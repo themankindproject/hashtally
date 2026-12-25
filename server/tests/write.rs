@@ -918,6 +918,28 @@ async fn checkpoints_drop_the_log_and_a_crash_replays_only_what_follows() {
     node.stop().await;
 }
 
+/// References too large for a cheap flush of what one leaves in the write
+/// buffer, written with no pause between them, do not put a checkpoint off: it
+/// begins when one of them fills the buffer.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_references_written_without_a_pause_are_checkpointed() {
+    let scratch = TempDir::new("large-checkpoint");
+    let mut config = writer(&scratch.0);
+    config.checkpoint_entries = 3;
+    config.checkpoint_every = Duration::ZERO;
+    config.buffer_postings = 30_000;
+    let node = Node::start(config).await.expect("a node");
+    let router = node.router();
+    let mut written = 0;
+    while metric(&router, "hashtally_checkpoints_total").await == 0 {
+        assert!(written < 1_000, "no checkpoint after {written} writes");
+        let large: Vec<(u32, u32)> = (0..8_000).map(|i| (written * 97 + i, i)).collect();
+        put(&router, written, 1, &large).await;
+        written += 1;
+    }
+    node.stop().await;
+}
+
 /// A store whose log does not go on from its checkpoint is not started: a
 /// log that was lost, and one that starts past the checkpoint.
 #[tokio::test(flavor = "multi_thread")]

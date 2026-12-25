@@ -305,7 +305,7 @@ mod pipeline {
     };
     use crate::apply::{Applier, Status};
     use crate::archiver::Archived;
-    use crate::checkpoint::{CHEAP_FLUSH, QUIET, Schedule};
+    use crate::checkpoint::{Lull, Queue, Schedule};
     use crate::log::{Log, chain};
     use crate::metrics::Metrics;
     use crate::ops::Batch;
@@ -418,7 +418,7 @@ mod pipeline {
                     schedule,
                     jobs: to_checkpoint,
                     flight: None,
-                    last_batch: Instant::now(),
+                    lull: Lull::new(Instant::now()),
                 };
                 thread::Builder::new().name("apply".into()).spawn(move || {
                     priority::enter(priority::WRITE, &cpus);
@@ -552,7 +552,7 @@ mod pipeline {
         let mut held: VecDeque<(Appended, Instant, bool)> = VecDeque::new();
         loop {
             // Without work, the thread wakes when a checkpoint falls due.
-            let step = match checkpoints.deadline(&applier) {
+            let step = match checkpoints.deadline(&applier, budget) {
                 Some(at) => {
                     match steps.recv_timeout(at.saturating_duration_since(Instant::now())) {
                         Ok(step) => Some(step),
@@ -595,7 +595,7 @@ mod pipeline {
                 let (appended, came, _) = held.pop_front().expect("a batch waits");
                 fatal.metrics.writes.hold.observe(came.elapsed());
                 stopped = answer(&mut applier, appended, stopped, merges, fatal);
-                checkpoints.applied();
+                checkpoints.applied(&applier);
             }
             // The batch that came last, if it waits, was not counted yet.
             if let Some((_, _, counted)) = held.back_mut()
@@ -605,7 +605,7 @@ mod pipeline {
                 fatal.metrics.writes.held.fetch_add(1, Relaxed);
             }
             if !fatal.is_set() {
-                checkpoints.maybe_begin(&mut applier, budget.is_idle(), merges, fatal);
+                checkpoints.maybe_begin(&mut applier, budget, merges, fatal);
             }
         }
     }
@@ -643,8 +643,8 @@ mod pipeline {
         jobs: Sender<CheckpointJob>,
         /// The checkpoint being written, if one is.
         flight: Option<Flight>,
-        /// When the last batch was applied, or the thread started.
-        last_batch: Instant,
+        /// Tells when a freeze holds up no write.
+        lull: Lull,
     }
 
     /// A checkpoint being written.
@@ -658,39 +658,41 @@ mod pipeline {
 
     impl Checkpoints {
         /// When the apply thread, with no other work, must wake to begin a
-        /// checkpoint: when one is due, and with more in the write buffer
-        /// than a cheap flush, not before the quiet after the last batch.
-        fn deadline(&self, applier: &Applier) -> Option<Instant> {
+        /// checkpoint: when one is due and its flush holds up no write (see
+        /// [`Lull::begins_at`]). `None` while none is, or one is written.
+        fn deadline(&self, applier: &Applier, budget: &Budget) -> Option<Instant> {
             if self.flight.is_some() {
                 return None;
             }
             let due = self.schedule.due_at(applier.applied())?;
-            Some(if applier.buffered() <= CHEAP_FLUSH {
-                due
+            let queue = if budget.is_idle() {
+                Queue::Empty
             } else {
-                due.max(self.last_batch + QUIET)
-            })
+                Queue::Waiting
+            };
+            Some(self.lull.begins_at(due, applier.buffered(), queue))
         }
 
         /// A batch was applied.
-        fn applied(&mut self) {
-            self.last_batch = Instant::now();
+        fn applied(&mut self, applier: &Applier) {
+            let now = Instant::now();
+            self.schedule.applied(applier.applied(), now);
+            self.lull.applied(applier.buffered(), now);
         }
 
-        /// Begin a checkpoint, if one is due and the flush of the write
-        /// buffer its freeze begins with holds up no write: the buffer holds
-        /// little, or no write waits (`idle`) and none has come for a while.
+        /// Begin a checkpoint, if its time has come (see
+        /// [`Checkpoints::deadline`]).
         fn maybe_begin(
             &mut self,
             applier: &mut Applier,
-            idle: bool,
+            budget: &Budget,
             merges: &Sender<StoreMerge>,
             fatal: &Fatal,
         ) {
-            let now = Instant::now();
-            let cheap = applier.buffered() <= CHEAP_FLUSH
-                || (idle && now.duration_since(self.last_batch) >= QUIET);
-            if self.flight.is_some() || !cheap || !self.schedule.due(applier.applied(), now) {
+            if self
+                .deadline(applier, budget)
+                .is_none_or(|at| Instant::now() < at)
+            {
                 return;
             }
             if let Some(checkpoint) = self.freeze(applier, fatal) {

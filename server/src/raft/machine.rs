@@ -148,7 +148,7 @@ use super::log::{from_wal, to_wal};
 use super::pins::{self, Pins, SnapshotMeta, StoredMembership, storage_error};
 use super::types::{Applied, Entry, LogId, TypeConfig};
 use crate::apply::{Applier, ApplyError, Status};
-use crate::checkpoint::{self, CHEAP_FLUSH, QUIET};
+use crate::checkpoint::{self, Lull, Queue};
 use crate::config::Config;
 use crate::metrics::Metrics;
 use crate::priority;
@@ -229,7 +229,11 @@ impl Shared {
     /// entry applied, and pin it.
     async fn checkpoint(&self, force: bool) -> io::Result<Snapshot> {
         let (reply, answer) = oneshot::channel();
-        self.send(Step::Checkpoint(Request { force, reply }))?;
+        self.send(Step::Checkpoint(Request {
+            force,
+            since: Instant::now(),
+            reply,
+        }))?;
         answer.await.map_err(|_| stopped())?
     }
 }
@@ -577,6 +581,8 @@ struct Request {
     /// Whether it must be taken now, not when the flush of the write buffer
     /// holds up no write.
     force: bool,
+    /// When it was made: the checkpoint is due since then.
+    since: Instant,
     reply: Reply,
 }
 
@@ -677,7 +683,8 @@ struct Machine {
     answers: Vec<(ApplyResponder<TypeConfig>, Applied)>,
     checkpoints: Sender<CheckpointJob>,
     merges: Sender<(u64, StoreMerge)>,
-    last_batch: Instant,
+    /// Tells when a freeze holds up no write.
+    lull: Lull,
     failed: Option<String>,
     closing: Option<bool>,
     inner: Arc<Inner>,
@@ -734,7 +741,7 @@ fn start(
         answers: Vec::new(),
         checkpoints,
         merges,
-        last_batch: Instant::now(),
+        lull: Lull::new(Instant::now()),
         failed: None,
         closing: None,
         inner: inner.clone(),
@@ -823,13 +830,23 @@ impl Machine {
     }
 
     /// When the thread, with no other work, must wake to begin a checkpoint
-    /// that was asked for and is waiting for a quiet moment.
+    /// that was asked for: now if it is forced, or else when its flush holds up
+    /// no write (see [`Lull::begins_at`]). `None` while none is asked for, or
+    /// one is under way.
     fn deadline(&self) -> Option<Instant> {
-        (!self.waiting.is_empty()
-            && self.flight.is_none()
-            && self.pinning == 0
-            && self.failed.is_none())
-        .then(|| self.last_batch + QUIET)
+        if self.flight.is_some() || self.pinning > 0 || self.failed.is_some() {
+            return None;
+        }
+        let since = self.waiting.iter().map(|r| r.since).min()?;
+        if self.waiting.iter().any(|r| r.force) {
+            return Some(since);
+        }
+        // Entries that wait here wait for a merge, not for this thread: a
+        // freeze holds none of them up.
+        Some(
+            self.lull
+                .begins_at(since, self.applier.buffered(), Queue::Empty),
+        )
     }
 
     /// Apply up to [CHUNK] entries of the call in front, publish, and answer.
@@ -884,7 +901,7 @@ impl Machine {
         }
         self.sync_state();
         if taken > 0 {
-            self.last_batch = Instant::now();
+            self.lull.applied(self.applier.buffered(), Instant::now());
             self.inner.metrics.writes.apply.observe(started.elapsed());
         }
         self.hand_over();
@@ -943,13 +960,9 @@ impl Machine {
     /// Begin a checkpoint for the requests waiting, if one is wanted and none
     /// is under way.
     fn maybe_begin(&mut self) {
-        if self.waiting.is_empty()
-            || self.flight.is_some()
-            || self.pinning > 0
-            || self.failed.is_some()
-        {
+        let Some(begins_at) = self.deadline() else {
             return;
-        }
+        };
         let applied = self.applier.position().map(|p| p.index);
         if applied == self.on_disk {
             // The store on disk is the checkpoint of what is applied: the pin
@@ -975,9 +988,7 @@ impl Machine {
             }
             return;
         }
-        let forced = self.waiting.iter().any(|r| r.force);
-        let cheap = self.applier.buffered() <= CHEAP_FLUSH || self.last_batch.elapsed() >= QUIET;
-        if !forced && !cheap {
+        if Instant::now() < begins_at {
             return;
         }
         let waiters = self.waiting.drain(..).map(|r| r.reply).collect();
@@ -1197,7 +1208,7 @@ impl Machine {
         // The checkpoint thread removes the old store's directory after the
         // pins it was asked to make from it.
         let _ = self.checkpoints.send(CheckpointJob::Remove(old));
-        self.last_batch = Instant::now();
+        self.lull = Lull::new(Instant::now());
         self.inner.config.log.info(
             "snapshot_swapped",
             &[

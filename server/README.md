@@ -1377,8 +1377,11 @@ starts again without a replay.
   directory sync); a thread of its own, at the lowest priority, writes the
   files in between while writes go on. A freeze flushes the write buffer
   first, about 135 ns a buffered posting, so a checkpoint that is due starts
-  only when the buffer holds at most 6,144 postings (right after a write's own
-  flush) or after a second without writes.
+  where that holds up no write: right after a write's own flush, while the buffer
+  holds at most 6,144 postings, or after a second without writes. When none of
+  these comes within 30 s (small writes that never pause), it starts anyway, and the
+  writes behind it wait for that one flush, at most as long as for the flush of a full
+  buffer.
 - **Start.** The node opens the store at its checkpoint's position and replays
   only the log after it. It refuses to start when the log does not go on from
   that position: a log that was lost, that starts past it, or whose record at
