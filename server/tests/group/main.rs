@@ -2165,15 +2165,16 @@ fn a_group_restored_from_one_checkpoint_starts_from_a_seeded_vote_term() {
     let mut clips = vec![clip];
     group.assert_equal(&clips);
     let before = group.digests(leader);
-    let term = group.status(leader)["group"]["term"]
-        .as_u64()
-        .expect("a term");
 
     // The group is stopped as it is stopped to be moved: every node's last
     // checkpoint holds all it applied. One is kept, and every directory goes.
-    for id in [1, 2, 3] {
+    // A leader hands leadership over as it stops, in a term above its own: the
+    // last node to go has seen them all, and has no one to hand it to.
+    for id in [1, 2] {
         group.shut_down(id);
     }
+    let term = group.status(3)["group"]["term"].as_u64().expect("a term");
+    group.shut_down(3);
     let checkpoint = group.dir.0.join("checkpoint");
     group.copy_pin(1, &checkpoint);
     for id in [1, 2, 3] {
@@ -2940,6 +2941,38 @@ fn the_transfer_route_hands_leadership_over_by_the_conventions_of_the_membership
         group.counter(first, "hashtally_raft_leader_transfers_total"),
         1
     );
+}
+
+/// A leader that is told to stop hands leadership over before it goes: the
+/// others have a leader when it has gone, and need not wait out its lease.
+#[test]
+fn a_leader_told_to_stop_hands_leadership_over_first() {
+    let mut group = Group::new("stop-leader", &[1, 2, 3], &MANUAL);
+    let first = start_group(&mut group);
+    let mut rng = Rng(23);
+    let (clip, last) = fill(&group, first, &mut rng, 0, 20);
+    group.applied(last);
+
+    let mut stopped = group.procs.remove(&first).expect("a running node");
+    let status = stopped.terminate();
+    // Its output is read to the end.
+    stopped.kill();
+    let log = stopped.tail(usize::MAX);
+    assert!(status.success(), "{status}:\n{log}");
+    let handed: Value = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|event| event["event"] == "leadership_transferred")
+        .unwrap_or_else(|| panic!("no hand-off:\n{log}"));
+    assert_eq!(handed["role"], "node", "no one asked for it: {handed}");
+    assert_eq!(handed["from"], first);
+    assert_eq!(group.elected(), handed["to"].as_u64().expect("a node"));
+
+    group.start(first, false);
+    let leader = group.elected();
+    let last = every_node_takes_writes(&group, leader, first);
+    group.applied(last);
+    group.assert_equal(&[clip]);
 }
 
 /// A follower that was paused for longer than an election takes comes back to

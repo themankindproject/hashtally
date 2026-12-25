@@ -906,6 +906,8 @@ and `event`, then the fields of the event:
 | `listening` | info | the listener is bound | `addr` (the address bound), `server_version`, `open_files` (the limit on open files: the server raises its soft limit to the hard one at start, Linux only; every connection takes one) |
 | `draining` | info | a signal arrived | `drain_ms` |
 | `stopped` | info | the last search is answered | |
+| `leadership_transferred` | info | this node led a group and another node leads now | `role` (`admin` for the transfer route and the removal of the leader, `node` for a leader that stops), `from`, `to`, `took_ms` |
+| `leadership_not_transferred` | warn | a leader that stops found no voter to lead in its place: it stops all the same, and the others elect when its lease has run out | `from`, `error` |
 | `slow_search` | warn | a search took `slow_search_ms` or longer, arrival to answer | `preset`, `rows`, `outcome` (as in `/metrics`), `status`, `request_us`, `search_us` (on its thread; 0 if it never ran), `candidates`, `role` (`search`, the role of the token that asked) |
 | `reload_failed` | error | a new catalog could not be loaded; the one served stays | `kept_version`, `error` |
 | `sync_failed` / `sync_recovered` | error / info | the first failed `--sync-from` sync, and the first good one after it | `error` |
@@ -978,7 +980,9 @@ that fails is logged and counted, and the catalog served stays.
   `/healthz`. They take no token but, like every route, are TLS: an ALB health check
   over HTTPS does not verify the node's certificate, and a probe that does is given
   the authority. Set `--drain-ms` a little longer than your load balancer
-  takes to notice an unready node, so a rolling restart drops no searches.
+  takes to notice an unready node, so a rolling restart drops no searches. A node that
+  leads a group hands leadership over as it stops (see *Failover*): allow it
+  `--election-max-ms` more before the container is killed.
 - Write the certificate, its key and the tokens file from SSM to a tmpfs the node's
   user alone reads, pass their paths, and signal the node (`SIGHUP`, or let
   `--credentials-poll-ms` find the change) after a rotation: see Security. Scrape
@@ -3277,6 +3281,15 @@ follower paused for 6 s, three rounds each: 42 to 70 of 1,000 writes were refuse
 by two without the question, none was refused and the term stayed with it. A node that has lost the
 majority does not stand either: it says that it knows no leader once it has heard nothing from the
 last one for two `--election-max-ms`, and answers writes with 503.
+
+**Stopping the leader.** A leader told to stop (SIGTERM) ends the requests in flight, ships what is
+left of its log to the archive, and hands leadership over as the route below does before it goes, so
+that the others do not wait out its lease. It gives up after `--election-max-ms` when no voter can take
+over (`leadership_not_transferred`), and stops all the same. Measured as above with the writes sent
+through a follower, three rounds each: 115 to 139 of 750 writes were refused (2.3 to 2.8 s) when
+the leader just stopped; none is now, and the slowest write took 9 to 127 ms. Each hand-off is a new
+term, so a group stopped one node after another ends in a higher one than it ran in: `seed` refuses a
+`--vote-term` that is too low, and `restore` works it out.
 
 The group test `failover_takeover` (`cargo test --test group -- --ignored --nocapture
 failover_takeover`; `TAKEOVER_MODE=kill|pause`, `TAKEOVER_ROUNDS`, `TAKEOVER_HEARTBEAT`,

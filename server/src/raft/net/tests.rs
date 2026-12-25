@@ -2806,6 +2806,51 @@ async fn a_transfer_without_a_name_picks_a_voter_that_answers_and_one_that_is_do
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_steps_down_to_a_voter_that_can_lead_and_does_not_wait_long_for_one() {
+    let mut h = Harness::new(
+        "step-down",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let first = leader_of(&h, &[1, 2, 3]).await;
+    made_eventually(&h.running[&first].writes, &upsert(1, 1, &[(1, 1), (2, 2)])).await;
+    // A node that does not lead has nothing to hand over.
+    let follower = others(first)[0];
+    h.running[&follower].admin.step_down().await;
+    assert!(h.running[&first].node.raft.is_leader());
+
+    // A change that is under way is let finish.
+    let admin = h.running[&first].admin.clone();
+    let held = admin.hold();
+    let stepping = tokio::spawn({
+        let admin = admin.clone();
+        async move { admin.step_down().await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!stepping.is_finished(), "a change is under way");
+    drop(held);
+    stepping.await.expect("it steps down");
+    assert_eq!(admin.transfers(), 1);
+    let next = leader_of(&h, &[1, 2, 3]).await;
+    assert_ne!(next, first);
+
+    // The last to stop has no one to hand to, and goes on with its stop.
+    for id in others(next) {
+        h.stop(id).await;
+    }
+    let last = h.running[&next].admin.clone();
+    tokio::time::timeout(cluster::patience(Duration::from_secs(10)), last.step_down())
+        .await
+        .expect("it gives up");
+    assert_eq!(last.transfers(), 0);
+    h.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_transfer_under_write_load_loses_no_acknowledged_write_and_the_writes_wait_a_moment() {
     let mut rng = Rng(seed());
     let mut h = Harness::new(

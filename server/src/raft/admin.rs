@@ -55,6 +55,10 @@
 //! within an election timeout, or is far behind, is refused as the successor
 //! before anything is asked of it.
 //!
+//! **Stopping the leader** ([`Admin::step_down`]) hands leadership off first
+//! too, when a voter can take it: the others would otherwise wait out the
+//! lease of a leader that has gone, and refuse writes meanwhile.
+//!
 //! **Removing the leader** hands leadership off first, to the most caught up
 //! voter of those that remain, and then answers that the node it asked is the
 //! leader ([`Refused::HandedOff`]): the removal is made by the new leader, and
@@ -609,7 +613,7 @@ impl Admin {
                 .await?;
             if id == self.node {
                 let to = self.hearing(|now| now.successor(None, self.reach)).await?;
-                self.hand_to(to).await?;
+                self.hand_to(to, Some(Role::Admin)).await?;
                 return Err(Refused::HandedOff(to));
             }
             (
@@ -630,6 +634,12 @@ impl Admin {
     /// is nearest this node's log of those that answer, and answer when it
     /// leads. Nothing changes if `to` leads already.
     pub(crate) async fn transfer(&self, to: Option<u64>) -> Result<Handoff, Refused> {
+        self.hand_over(to, Some(Role::Admin)).await
+    }
+
+    /// [`Admin::transfer`], asked for by a caller of the role `asked`, or by
+    /// the node itself.
+    async fn hand_over(&self, to: Option<u64>, asked: Option<Role>) -> Result<Handoff, Refused> {
         let _busy = self.busy.try_lock().map_err(|_| Refused::InProgress)?;
         // Asked again, at the node that took over, or of one that has said it
         // leads: nothing to do, which is an answer.
@@ -640,8 +650,40 @@ impl Admin {
         }
         self.settled()?;
         let to = self.hearing(|now| now.successor(to, self.reach)).await?;
-        self.hand_to(to).await?;
+        self.hand_to(to, asked).await?;
         Ok(Handoff { to, moved: true })
+    }
+
+    /// Hand leadership over before this node stops, if it leads and another
+    /// voter can take it, so that the group goes on without waiting for this
+    /// node's lease to run out. A change that is under way is let finish
+    /// first. Gives up after the longest election timeout: the others are
+    /// about as fast without it from then on.
+    pub(crate) async fn step_down(&self) {
+        let view = self.view();
+        if !view.leading || view.voters.iter().all(|&id| id == self.node) {
+            return;
+        }
+        let handing = async {
+            loop {
+                match self.hand_over(None, None).await {
+                    Err(Refused::InProgress | Refused::Joint) => {
+                        tokio::time::sleep(RETRIGGER).await;
+                    }
+                    other => break other,
+                }
+            }
+        };
+        let error = match tokio::time::timeout(self.transfer_wait / 2, handing).await {
+            // Another node leads: this one has nothing to hand over.
+            Ok(Ok(_) | Err(Refused::NotLeader(_))) => return,
+            Ok(Err(refused)) => format!("{refused:?}"),
+            Err(_) => "no voter took over in time".to_owned(),
+        };
+        self.log.warn(
+            "leadership_not_transferred",
+            &[("from", self.node.into()), ("error", error.as_str().into())],
+        );
     }
 
     /// `check` against what this node sees now, until it passes or `reach` has
@@ -677,7 +719,7 @@ impl Admin {
     /// when this node's metrics say so; the answer waits for the first entry of
     /// its term to commit, as far as this node sees it, so that what is sent
     /// to it next finds a leader that takes writes.
-    async fn hand_to(&self, to: u64) -> Result<(), Refused> {
+    async fn hand_to(&self, to: u64, asked: Option<Role>) -> Result<(), Refused> {
         let began = Instant::now();
         // The first ask's window: the shortest an election timeout is.
         let window = self.reach;
@@ -720,7 +762,7 @@ impl Admin {
                 self.log.info(
                     "leadership_transferred",
                     &[
-                        ("role", Role::Admin.name().into()),
+                        ("role", asked.map_or("node", Role::name).into()),
                         ("from", self.node.into()),
                         ("to", to.into()),
                         ("took_ms", (began.elapsed().as_millis() as u64).into()),

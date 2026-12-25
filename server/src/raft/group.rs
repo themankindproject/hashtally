@@ -340,6 +340,11 @@ impl Group {
         self.admin.transfer(to).await
     }
 
+    /// Hand leadership over before a stop: see [`Admin::step_down`].
+    pub(crate) async fn step_down(&self) {
+        self.admin.step_down().await;
+    }
+
     /// Checkpoint this node now: see [`Admin::checkpoint`].
     pub(crate) async fn checkpoint(&self) -> Result<Checkpointed, Refused> {
         self.admin.checkpoint(admin::CHECKPOINT_WAIT).await
@@ -492,7 +497,7 @@ impl Group {
         );
         let _ = writeln!(
             out,
-            "# HELP hashtally_raft_leader_transfers_total Hand-offs of leadership this node made as the leader and saw taken: the transfer-leader route, and the removal of the leader.\n# TYPE hashtally_raft_leader_transfers_total counter\nhashtally_raft_leader_transfers_total {}",
+            "# HELP hashtally_raft_leader_transfers_total Hand-offs of leadership this node made as the leader and saw taken: the transfer-leader route, the removal of the leader, and its stop.\n# TYPE hashtally_raft_leader_transfers_total counter\nhashtally_raft_leader_transfers_total {}",
             self.admin.transfers()
         );
         // On the leader: how far each peer has matched its log, learners

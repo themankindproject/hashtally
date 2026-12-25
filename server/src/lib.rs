@@ -480,6 +480,11 @@ impl Node {
         if let Some(archiver) = &self.log_archiver {
             archiver.stop().await;
         }
+        // Only then: the next leader ships what is written from here on.
+        #[cfg(unix)]
+        if let Some(group) = &self.app.group {
+            group.step_down().await;
+        }
         // A pass of the collector is dropped: what it deleted is deleted, and the
         // next pass, here or on another node, finishes.
         #[cfg(unix)]
