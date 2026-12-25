@@ -39,6 +39,16 @@ follows [Semantic Versioning](https://semver.org/).
   prefetch calls `_mm_prefetch`, a safe function from 1.93 on, so the
   `simd` feature keeps its single `unsafe` block.
 
+### Fixed
+
+- A save or a checkpoint of a `CatalogStore` no longer removes the segment
+  file of a merge taken with `take_merge` that is still running, or that has
+  run and is not installed yet. The merge failed with a file that was not
+  found, or `install_merge` answered `Ok(true)` and every save after it
+  failed with `StorageError::SyncFailed`. Only merges that go to a file were
+  affected (of 67 million postings or more, unless `set_spill_postings` says
+  otherwise), in a store with a merge limit (`set_merge_limit`).
+
 ## [0.3.0] - 2026-12-14
 
 Not on crates.io: the crate was deleted from crates.io on 2026-12-14 and
