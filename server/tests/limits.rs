@@ -391,6 +391,39 @@ async fn bodies_that_would_pass_the_room_are_a_503_before_they_are_read() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_search_for_more_memory_than_one_may_have_is_a_422() {
+    let scratch = TempDir::new("search-memory");
+    let node = start(&scratch, |c| c.search_memory = 10_000).await;
+    let router = node.router();
+    let search = |n| {
+        Request::post("/v1/search")
+            .body(Body::from(body(&rows(n))))
+            .unwrap()
+    };
+    // The rows of the one reference, which survives: 200 runs to read.
+    let answer = send(&router, search(200)).await;
+    assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let message = answer.error();
+    assert!(message.contains("bytes of memory"), "{message}");
+    // A search that needs little goes on being answered.
+    let answer = send(&router, search(20)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    let metrics = send(
+        &router,
+        Request::get("/metrics").body(Body::empty()).unwrap(),
+    )
+    .await;
+    let text = String::from_utf8(metrics.body).unwrap();
+    for line in [
+        "hashtally_search_memory_refusals_total 1",
+        "hashtally_searches_total{outcome=\"failed\"} 1",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line} in\n{text}");
+    }
+    node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_query_that_asks_for_everything_is_answered_not_a_failure_of_the_search() {
     // The options a request sets itself are numbers, taken from the query
     // string: a number at the end of its range is a search, or a refusal, but

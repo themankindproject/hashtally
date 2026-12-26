@@ -635,6 +635,32 @@ fn answered(answer: Result<Result<Reply, RecvError>, Elapsed>, second_peak: bool
             )
         },
         Ok(Ok(Reply {
+            answer: Answer::Busy,
+            took,
+        })) => Answered {
+            search: took,
+            ..ended(
+                Outcome::Rejected,
+                unavailable("the memory for searches is in use"),
+            )
+        },
+        Ok(Ok(Reply {
+            answer: Answer::TooLarge { bytes, most },
+            took,
+        })) => Answered {
+            search: took,
+            ..ended(
+                Outcome::Failed,
+                error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!(
+                        "the search needs {bytes} bytes of memory, more than the {most} that one \
+                         search may have: raise its vote floor or send fewer rows"
+                    ),
+                ),
+            )
+        },
+        Ok(Ok(Reply {
             answer: Answer::Expired,
             ..
         }))
@@ -1088,6 +1114,24 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A search refused for the memory others hold is one to send again; one
+    /// that needs more than a search may have is not.
+    #[test]
+    fn a_search_without_memory_is_a_503_or_a_422_by_whether_to_try_again() {
+        let answer = |answer| {
+            let took = Duration::ZERO;
+            answered(Ok(Ok(Reply { answer, took })), false)
+        };
+        let busy = answer(Answer::Busy);
+        assert!(matches!(busy.outcome, Outcome::Rejected));
+        assert_eq!(busy.response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.response.headers()[header::RETRY_AFTER], "1");
+        let large = answer(Answer::TooLarge { bytes: 9, most: 8 });
+        assert!(matches!(large.outcome, Outcome::Failed));
+        assert_eq!(large.response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!large.response.headers().contains_key(header::RETRY_AFTER));
+    }
 
     /// Every route under `/v1/admin` takes the admin role, in its row as well
     /// as in the router (`role_of`): a new row that forgets its role is found

@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 use crate::archive_config::{ArchiveConfig, ArchiveParts};
 use crate::auth::Tokens;
+use crate::limits;
 use crate::log::Log;
 use crate::ops;
 use crate::preset::{Presets, Settings};
@@ -93,6 +94,11 @@ pub struct Config {
     pub min_floor: u32,
     /// `SearchOptions::max_votes` of every search.
     pub max_votes: usize,
+    /// The bytes that the searches of the node may hold together for the
+    /// votes they count: a search that would pass it is refused with 503, and
+    /// one that could never fit with 422. A quarter of the memory the process
+    /// may use, unless it is set.
+    pub search_memory: usize,
     /// The largest search body accepted, in bytes.
     pub max_body: usize,
     /// The largest body of a write accepted, in bytes: 16 MiB.
@@ -147,7 +153,8 @@ pub struct Config {
     /// take what they ask for whatever this is.
     pub merge_threads: usize,
     /// A search thread gives back the buffers of its scratch when they hold
-    /// more than this many bytes beyond its counters after a search.
+    /// more than this many bytes beyond its counters after a search, or more
+    /// than its part of half of `search_memory`.
     pub scratch_limit: usize,
     /// How long the server keeps answering after a shutdown signal, while
     /// it reports itself not ready, so that load balancers stop sending.
@@ -321,6 +328,7 @@ impl Config {
             deadline: Duration::from_secs(1),
             min_floor: 2,
             max_votes: SearchOptions::default().max_votes,
+            search_memory: limits::memory().map_or(1 << 30, |bytes| bytes / 4),
             max_body: 8 << 20,
             max_write_body: ops::MAX_BODY,
             max_rows: ops::MAX_ROWS,
@@ -407,6 +415,7 @@ impl Config {
                 "--deadline-ms" => config.deadline = millis(&flag, &value()?)?,
                 "--min-floor" => config.min_floor = parse(&flag, &value()?)?,
                 "--max-votes" => config.max_votes = parse(&flag, &value()?)?,
+                "--search-memory" => config.search_memory = parse(&flag, &value()?)?,
                 "--max-body" => config.max_body = parse(&flag, &value()?)?,
                 "--max-write-body" => config.max_write_body = parse(&flag, &value()?)?,
                 "--max-rows" => config.max_rows = parse(&flag, &value()?)?,
@@ -514,6 +523,9 @@ impl Config {
         if self.search_threads == 0 || self.io_threads == 0 {
             return Err("thread counts must be at least 1".into());
         }
+        if self.search_memory == 0 {
+            return Err("--search-memory must be at least 1".into());
+        }
         if self.max_rows == 0 || self.max_write_body == 0 {
             return Err("--max-rows and --max-write-body must be at least 1".into());
         }
@@ -594,6 +606,7 @@ impl Config {
         );
         set(&mut self.min_floor, file.min_floor);
         set(&mut self.max_votes, file.max_votes);
+        set(&mut self.search_memory, file.search_memory);
         set(&mut self.max_body, file.max_body);
         set(&mut self.max_write_body, file.max_write_body);
         set(&mut self.max_rows, file.max_rows);
@@ -759,6 +772,7 @@ struct File {
     deadline_ms: Option<u64>,
     min_floor: Option<u32>,
     max_votes: Option<usize>,
+    search_memory: Option<usize>,
     max_body: Option<usize>,
     max_write_body: Option<usize>,
     max_rows: Option<usize>,
@@ -1216,6 +1230,8 @@ search
   --default-preset NAME the preset of searches that name none (default)
   --min-floor N         lowest vote floor a search runs with (2)
   --max-votes N         SearchOptions::max_votes (67108864)
+  --search-memory N     bytes all searches together may hold for their votes; past that, 503
+                        (a quarter of the memory the process may use)
   --scratch-limit N     bytes of scratch a search thread keeps beyond its counters (268435456)
 ";
 
@@ -1306,6 +1322,7 @@ mod tests {
             "--store /s --wal /w --snapshot /f",
             "--store /s --wal /w --sync-from /x",
             "--store /s --wal /w --max-rows 0",
+            "--dir /c --search-memory 0",
             "--store /s --wal /w --max-write-body 0",
             "--store /s --wal /w --write-queue lots",
         ] {
@@ -1323,6 +1340,12 @@ mod tests {
         assert_eq!(config.write_timeout, Duration::from_secs(60));
         assert_eq!(config.max_connections, 1024);
         assert_eq!(config.max_inflight_bytes, 256 << 20);
+        assert!(config.search_memory > 0);
+        let config = args("--dir /c --search-memory 77").unwrap().unwrap();
+        assert_eq!(config.search_memory, 77);
+        let file = TempFile::new("dir = \"/c\"\nsearch_memory = 78\n");
+        let config = args(&file.arg()).unwrap().unwrap();
+        assert_eq!(config.search_memory, 78);
         let config = args(
             "--dir /c --header-timeout-ms 5 --body-timeout-ms 6 --write-timeout-ms 7 --max-connections 8 --max-inflight-bytes 9",
         )

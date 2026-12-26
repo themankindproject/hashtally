@@ -61,7 +61,8 @@ target/release/hashtally-server drill --archive-dir /mnt/archive --follower http
 | `--max-connections` | 1024 | connections open at once, handshakes included; one more is closed at once |
 | `--max-inflight-bytes` | 268435456 | request bodies being read, together, by the length they say; past that, 503 before the body is read |
 | `--min-floor` | 2 | lowest vote floor any search runs with |
-| `--max-votes` | 2^26 | per-search memory cap (`SearchOptions::max_votes`) |
+| `--max-votes` | 2^26 | the votes one search may count (`SearchOptions::max_votes`) |
+| `--search-memory` | a quarter of the memory the process may use | bytes that all searches together may hold for the votes they count: see "Slow and greedy callers" |
 | `--poll-ms` | 2000 | how often the source is checked for a new catalog |
 | `--drain-ms` | 0 | after SIGTERM, how long to keep answering while `/readyz` says no |
 | `--verify` | off | run every check of a load instead of the trusted load |
@@ -576,6 +577,9 @@ and `credentials_reload_failed` are in the table of events (see Logs). In `/metr
 | `hashtally_credentials_reloads_total{what,outcome}` | reloads of the `tokens` and the `certificate`, `ok` or `failed` |
 | `hashtally_credentials_loaded_timestamp_seconds{what}` | when each was taken: a renewal that never arrived is a timestamp that stops |
 | `hashtally_tls_handshakes_total{outcome}` | handshakes: `ok`, `failed`, `timeout`, `shed` (past the 512 under way, or past `--max-connections` open) |
+| `hashtally_search_memory_bytes` | bytes the search threads hold of `--search-memory`, what they keep between searches included |
+| `hashtally_search_memory_refusals_total` | searches refused for want of that memory: 503 where others held it, 422 where the search asked for more than one may have |
+| `hashtally_searches_abandoned_total` | searches a thread did not run, or stopped, because their deadline had passed or their caller had gone |
 | `hashtally_requests_busy_total` | requests answered 503 before their body was read, because the bodies being read had no more room (`--max-inflight-bytes`) |
 
 Alert on a failed reload, which means a rotation that did not happen, and on
@@ -597,6 +601,8 @@ and each bound is a number in the configuration, not one of whoever calls:
 | sends a body that is over the limit, or says it is | 413: for a body that says it is too long, at once, before a byte is read; for one that does not say (chunked), at the limit: `--max-body` (8 MiB) for a search, `--max-write-body` (16 MiB) for a write, 4 KiB for a change of the membership; a reference of more than `--max-rows` (1,000,000) rows is 413 whether it comes in a `PUT` or in a batch, and a row count in a batch that is more than the rest of the body holds is refused without being believed |
 | sends many bodies at once | `--max-inflight-bytes` (256 MiB) in all, counted by the length each says (the route's limit for one that does not): a request that would pass it is answered 503 with `retry-after: 1` before its body is read, and counted in `hashtally_requests_busy_total`; the room is given back when the request is answered or dropped. A caller without a token is refused before it is counted |
 | asks for more searches than the node can run | the queue of `--queue` searches is bounded: 503 and `retry-after` at once, as before |
+| sends searches that count many votes (a large body at a low floor, which most references survive) | `--search-memory` in all, a quarter of the machine's memory or of the container's limit unless it is set: a search asks for its buffers before they grow. One that finds the memory held by others is answered 503 with `retry-after: 1`; one that asks for more than a single search may have is a 422, which says both numbers (it asks as it grows, so it can meet the 503 first while others hold the memory). Both are counted in `hashtally_search_memory_refusals_total` |
+| goes away, or lets its deadline pass, with a search queued or under way | a queued one is not run, and one under way stops when it next asks for memory (`hashtally_searches_abandoned_total`); one that asks for no more runs to its end |
 | writes faster than the node can log | the write queue of `--write-queue` (64 MiB) is bounded for a node of a group as for one that is not: 503 and `retry-after` at once |
 | does not read its answer | `--write-timeout-ms` (60 s) with no byte of it taken ends the connection |
 | keeps a connection open as the node is told to stop | the node waits for the requests that are being answered, and for no longer than its drain; a caller that has stopped sending is ended by the body clock, and the process exits |
@@ -605,6 +611,13 @@ So the memory that callers can make a node hold in request bodies is the smaller
 of `--max-connections` times the biggest body and `--max-inflight-bytes`, and the
 connections are at most `--max-connections`, whatever the callers do. What the
 bounds were measured to do is in *What it costs*.
+
+The search threads keep buffers between searches, and those count as well: each
+keeps `--scratch-limit` (256 MiB) at most, and all of them half of
+`--search-memory` at most. A single search may have what is left when every other
+thread keeps all it may, which is at least half. What the bound does not cover is
+small or fixed: 8 bytes a reference for each search thread, the query, and the
+candidates of the answer.
 
 The connection cap bounds memory; it does not share the connections out. A caller
 that holds all of them (with a token or without) leaves no room for another, a
@@ -1006,7 +1019,8 @@ that fails is logged and counted, and the catalog served stays.
   and writes answers.
 - Give the process memory for the references and directories (see the
   library's [sizing notes](../docs/SCALING.md#sizing-a-shard)) plus a
-  scratch per search thread.
+  scratch per search thread: 8 bytes a reference each, and `--search-memory`
+  for all of them.
 
 ## Archive
 

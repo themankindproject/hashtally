@@ -163,6 +163,7 @@ pub fn search_request(
                 accepted.preset.max_times,
                 &options,
                 scratch,
+                |_| true,
             ) {
                 Ok(_) => 200,
                 Err(_) => 422,

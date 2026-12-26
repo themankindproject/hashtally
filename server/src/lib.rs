@@ -352,6 +352,7 @@ impl Node {
         let pool = Pool::start(
             config.search_threads,
             config.queue,
+            config.search_memory,
             config.scratch_limit,
             &current,
             &metrics,

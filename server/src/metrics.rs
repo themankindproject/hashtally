@@ -101,9 +101,11 @@ pub(crate) enum Outcome {
     /// Refused before it was queued: a body that is not pairs, or bad
     /// parameters.
     BadRequest,
-    /// The search ran and returned an error (vote limits).
+    /// The search ran and returned an error (vote limits), or needed more
+    /// memory than one search may have.
     Failed,
-    /// The queue was full, or the node is not ready.
+    /// The queue was full, the memory for searches was in use, or the node is
+    /// not ready.
     Rejected,
     /// The deadline passed, in the queue or while waiting for the answer.
     Expired,
@@ -145,6 +147,15 @@ pub(crate) struct Metrics {
     pub(crate) lsn_wait: Histogram,
     /// Searches queued and not yet taken by a thread.
     pub(crate) queued: AtomicUsize,
+    /// Bytes the search threads hold of the memory for searches, beyond their
+    /// counters (see `crate::pool`).
+    pub(crate) search_memory: AtomicUsize,
+    /// Searches refused for want of that memory: the node's, or what one
+    /// search may have.
+    pub(crate) memory_refusals: AtomicU64,
+    /// Searches a thread did not run, or stopped, because their caller waited
+    /// no longer.
+    pub(crate) abandoned: AtomicU64,
     pub(crate) reloads: AtomicU64,
     pub(crate) reload_errors: AtomicU64,
     pub(crate) sync_errors: AtomicU64,
@@ -454,6 +465,16 @@ impl Metrics {
                 &self.busy,
             ),
             (
+                "hashtally_search_memory_refusals_total",
+                "Searches refused because the memory they needed was in use (503) or is more than one search may have (422).",
+                &self.memory_refusals,
+            ),
+            (
+                "hashtally_searches_abandoned_total",
+                "Searches a thread did not run, or stopped, because their deadline had passed or their caller had gone.",
+                &self.abandoned,
+            ),
+            (
                 "hashtally_reloads_total",
                 "Catalogs loaded and swapped in.",
                 &self.reloads,
@@ -487,7 +508,12 @@ impl Metrics {
             "Searches waiting for a thread.",
             queued,
         );
-        for (name, help, value) in gauges.iter().copied().chain([queue]) {
+        let memory = (
+            "hashtally_search_memory_bytes",
+            "Bytes the search threads hold of the memory for searches.",
+            self.search_memory.load(Relaxed) as f64,
+        );
+        for (name, help, value) in gauges.iter().copied().chain([queue, memory]) {
             let _ = writeln!(
                 out,
                 "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}"
