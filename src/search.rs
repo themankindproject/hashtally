@@ -107,7 +107,8 @@ pub struct SearchOptions {
     /// every posting is a group of its own. Exceeding it returns
     /// [`SearchError::TooManyVotes`]. Default `1 << 26` (about 0.5 GiB of
     /// votes, up to 2.5 GiB with the groups). The scratch keeps what a
-    /// search grew; [`Scratch::shrink_to_fit`] gives it back.
+    /// search grew; [`Scratch::shrink_to_fit`] gives it back. This bounds
+    /// one search: [`Catalog::search_within`] is for a bound over several.
     pub max_votes: usize,
     /// Threads one search may run on (`std`): a search that reads many
     /// postings counts them on up to this many threads, at most the
@@ -247,6 +248,7 @@ impl Candidate {
     /// (`options.near_bins`) are read off its neighbours, so they are
     /// unspecified for bins out of order.
     #[must_use]
+    #[inline(always)]
     pub fn from_bins(
         reference: u32,
         total_votes: u32,
@@ -367,6 +369,7 @@ impl Survivor<'_> {
     ///
     /// Never for a survivor this crate hands out: its bins are never empty.
     #[must_use]
+    #[inline(always)]
     pub fn candidate(&self, options: &SearchOptions) -> Candidate {
         Candidate::from_bins(self.reference, self.total_votes, self.bins, options)
             .expect("a survivor has at least one bin")
@@ -632,7 +635,9 @@ fn vote_count(survivor_totals: &[u32], options: &SearchOptions) -> Result<usize,
 /// survivors, or `None` for survivors taken without the totals pass
 /// ([`Catalog::take_all_live`]): their totals are then summed from their
 /// groups, and `options.max_votes` checked on them, before any vote is
-/// written. The counters and the survivor bits are zero again at the end.
+/// written. `allow` is asked before the groups or the votes take more memory
+/// than the scratch holds ([`Room`]). The counters and the survivor bits are
+/// zero again at the end, error or not.
 // Out of line: inlined into the search it moved the hot passes' code
 // layout and cost about 0.5% of a search's instructions.
 #[inline(never)]
@@ -642,6 +647,7 @@ fn scatter_phase(
     options: &SearchOptions,
     scratch: &mut Scratch,
     n_votes: Option<usize>,
+    allow: &mut dyn FnMut(usize) -> bool,
 ) -> Result<(), SearchError> {
     let fanout = options.fanout;
     let Scratch {
@@ -657,6 +663,30 @@ fn scatter_phase(
         dirty,
         ..
     } = scratch;
+    // The vote buffer grows by doubling, as a vector's would, but stops at
+    // what `max_votes` allows.
+    let grown = |held: usize, wanted: usize| {
+        if held >= wanted {
+            held
+        } else {
+            wanted
+                .max(held.saturating_mul(2))
+                .min(options.max_votes.max(wanted))
+        }
+    };
+    let mut room = Room {
+        query,
+        allow,
+        runs: runs.capacity() * size_of::<RunLoc>(),
+        votes: grown(votes.len(), n_votes.unwrap_or(0)),
+        most: n_votes.unwrap_or(options.max_votes),
+        dropped: 0,
+        refused: None,
+    };
+    let first = groups.capacity().max(FIRST_GROUPS);
+    room.ask(first)?;
+    groups.clear();
+    groups.reserve_exact(first);
     // The zeroed counters hold the survivor indices (plus one) while the
     // groups are found.
     *dirty = true;
@@ -672,12 +702,22 @@ fn scatter_phase(
         survivor_bits,
         index: totals,
         groups,
+        room: &mut room,
     });
     for &r in survivors.iter() {
         totals[r as usize] = 0;
         survivor_bits[(r >> 6) as usize] &= !(1u64 << (r & 63));
     }
     *dirty = false;
+    if let Some(refused) = room.refused {
+        return Err(refused);
+    }
+    if room.dropped > 0 {
+        return Err(SearchError::TooManyVotes {
+            votes: room.dropped.saturating_add(votes_of(groups, query)),
+            max: options.max_votes,
+        });
+    }
     let n_votes = if let Some(n) = n_votes {
         n
     } else {
@@ -689,7 +729,10 @@ fn scatter_phase(
             let weight = query.times(g.hash as usize).len() as u32;
             survivor_totals[g.survivor as usize] += (g.hi - g.lo) as u32 * weight;
         }
-        vote_count(survivor_totals, options)?
+        let n = vote_count(survivor_totals, options)?;
+        room.votes = grown(votes.len(), n);
+        room.ask(groups.capacity())?;
+        n
     };
     slots.clear();
     slots.push(0);
@@ -700,16 +743,12 @@ fn scatter_phase(
     }
     // The scatter writes every slot of `votes[..n_votes]` exactly once
     // (the cursors end at the slice ends), so stale contents need no zero
-    // fill; only grow when a search needs more. Growth doubles, as a
-    // vector's would, but stops at what `max_votes` allows, and goes to a
-    // fresh buffer after the old one is freed: its contents are dead, so
-    // nothing is copied and the two are never held at once.
+    // fill; only grow when a search needs more, to a fresh buffer after the
+    // old one is freed: its contents are dead, so nothing is copied and the
+    // two are never held at once.
     if votes.len() < n_votes {
-        let grown = n_votes
-            .max(votes.len().saturating_mul(2))
-            .min(options.max_votes.max(n_votes));
         *votes = Vec::new();
-        votes.resize(grown, (0, 0));
+        votes.resize(room.votes, (0, 0));
     }
     let votes = &mut votes[..n_votes];
     cursor.clear();
@@ -2217,6 +2256,81 @@ struct Group {
     hi: usize,
 }
 
+/// The votes `groups` cast, saturating.
+fn votes_of(groups: &[Group], query: &Query) -> u64 {
+    groups.iter().fold(0u64, |n, g| {
+        let weight = query.times(g.hash as usize).len() as u64;
+        n.saturating_add(((g.hi - g.lo) as u64).saturating_mul(weight))
+    })
+}
+
+/// Groups the first buffer for them has room for: 2.5 KiB.
+const FIRST_GROUPS: usize = 64;
+
+/// The memory of the histogram pass, of which the groups and the votes are
+/// all but a little: how much more it takes is asked before it takes it.
+struct Room<'a> {
+    query: &'a Query,
+    /// Asked with the bytes the runs, groups and votes would come to hold in
+    /// all.
+    allow: &'a mut dyn FnMut(usize) -> bool,
+    /// The bytes of the runs, which are located by now.
+    runs: usize,
+    /// The votes there will be room for, as far as they are known.
+    votes: usize,
+    /// The most groups a search that is let through has. Each casts a vote at
+    /// least, so more of them are past the search's votes, or past
+    /// `max_votes` where those are not counted yet.
+    most: usize,
+    /// The votes of the groups dropped once there were more than `most`: the
+    /// search is past `max_votes`, and only their number is still wanted.
+    dropped: u64,
+    /// Why the groups may not grow, once they may not.
+    refused: Option<SearchError>,
+}
+
+impl Room<'_> {
+    /// Ask to hold `groups` groups beside the rest.
+    fn ask(&mut self, groups: usize) -> Result<(), SearchError> {
+        let bytes = groups
+            .saturating_mul(size_of::<Group>())
+            .saturating_add(self.votes.saturating_mul(size_of::<Vote>()))
+            .saturating_add(self.runs);
+        if (self.allow)(bytes) {
+            Ok(())
+        } else {
+            Err(SearchError::Refused { bytes })
+        }
+    }
+
+    /// Make room in `groups`, which is full, for one more. It grows by
+    /// doubling, as a vector would, but to no more than `most` and one, and
+    /// not without asking. Where it may not grow it is emptied: the search is
+    /// refused, and what is left of its run writes over the room it has.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, groups: &mut Vec<Group>) {
+        let held = groups.len();
+        if held > self.most {
+            self.dropped = self.dropped.saturating_add(votes_of(groups, self.query));
+            groups.clear();
+            return;
+        }
+        let capacity = held
+            .saturating_mul(2)
+            .min(self.most.saturating_add(1))
+            .max(held + 1);
+        if self.refused.is_none() {
+            self.refused = self.ask(capacity).err();
+        }
+        if self.refused.is_none() {
+            groups.reserve_exact(capacity - held);
+        } else {
+            groups.clear();
+        }
+    }
+}
+
 /// First half of the histogram pass: find every survivor's group in every
 /// run, in run order then reference order (`index` then holds each
 /// survivor's index plus one, and `survivors` ascend).
@@ -2233,7 +2347,7 @@ struct Group {
 /// does. A group is no longer than the run's multiplicity, so its end is
 /// not looked for when that is one. The references are decoded through
 /// the pass's decoder and are still cached from the totals pass.
-struct FindGroups<'a> {
+struct FindGroups<'a, 'r> {
     segments: &'a [Reads<'a>],
     fanout: Option<usize>,
     runs: &'a [RunLoc],
@@ -2241,12 +2355,17 @@ struct FindGroups<'a> {
     survivor_bits: &'a [u64],
     index: &'a [u32],
     groups: &'a mut Vec<Group>,
+    room: &'a mut Room<'r>,
 }
 
-impl Pass for FindGroups<'_> {
+impl Pass for FindGroups<'_, '_> {
     type Out = ();
 
     #[inline(always)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one loop that is inlined whole, with an arm for each way to read a run"
+    )]
     fn run<D: Decoder>(self, decoder: D) {
         let Self {
             segments,
@@ -2256,6 +2375,7 @@ impl Pass for FindGroups<'_> {
             survivor_bits,
             index,
             groups,
+            room,
         } = self;
         groups.clear();
         debug_assert!(survivors.is_sorted(), "survivors ascend");
@@ -2274,9 +2394,17 @@ impl Pass for FindGroups<'_> {
             }
             let (run_lo, run_hi) = (run.lo, run.hi);
             let len = run_hi - run_lo;
-            // Groups as entries of the segment.
+            if room.refused.is_some() {
+                break;
+            }
+            // Groups as entries of the segment. A full buffer is the one
+            // branch a push has anyway, so asking for more costs the others
+            // nothing.
             let mut push = |i: usize, j: usize, survivor: u32| {
                 let end = fanout.map_or(j, |f| j.min(i.saturating_add(f)));
+                if groups.len() == groups.capacity() {
+                    room.grow(groups);
+                }
                 groups.push(Group {
                     segment: run.segment,
                     hash: run.hash,
@@ -2618,11 +2746,72 @@ impl Catalog {
         options: &SearchOptions,
         scratch: &mut Scratch,
     ) -> Result<Vec<Candidate>, SearchError> {
+        self.search_all(query, options, scratch, &mut |_| true)
+    }
+
+    /// [`Catalog::search`] that asks `allow` before it takes the memory of
+    /// its histogram, for a caller that shares its memory between searches
+    /// or wants to give one up part-way.
+    ///
+    /// Most of a search's memory is that of its survivors' votes, and how
+    /// many they are is known only once the postings are counted: next to none
+    /// for a floor that few references reach, and up to 40 bytes for each of
+    /// [`SearchOptions::max_votes`] for one that most do. `allow` is given the
+    /// bytes the buffers of `scratch` for them would come to hold, what they
+    /// hold already included, and answers whether they may. It is asked once
+    /// by a search that has survivors, before the histogram pass, and again
+    /// each time that pass finds it needs more than it asked for, never with
+    /// less; a search without survivors does not ask. The rest of a
+    /// scratch, its counters above all, is sized by the catalog and is not in
+    /// the number.
+    ///
+    /// ```
+    /// use hashtally::{Catalog, Posting, Query, Scratch, SearchError, SearchOptions, Segment};
+    ///
+    /// let rows = [Posting::new(7, 0, 10), Posting::new(8, 0, 11)];
+    /// let catalog = Catalog::from_segment(Segment::from_postings(rows.to_vec()));
+    /// let query = Query::from_pairs([(7, 0), (8, 1)], None);
+    /// let options = SearchOptions::default();
+    /// let mut scratch = Scratch::new();
+    /// let found = catalog.search_within(&query, &options, &mut scratch, |bytes| bytes < 1 << 20)?;
+    /// assert_eq!(found[0].votes, 2);
+    /// let refused = catalog.search_within(&query, &options, &mut scratch, |_| false);
+    /// assert!(matches!(refused, Err(SearchError::Refused { .. })));
+    /// # Ok::<(), SearchError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Catalog::search`], and [`SearchError::Refused`] when `allow` says
+    /// no.
+    pub fn search_within<A>(
+        &self,
+        query: &Query,
+        options: &SearchOptions,
+        scratch: &mut Scratch,
+        mut allow: A,
+    ) -> Result<Vec<Candidate>, SearchError>
+    where
+        A: FnMut(usize) -> bool,
+    {
+        self.search_all(query, options, scratch, &mut allow)
+    }
+
+    /// [`Catalog::search_within`] for any check: one copy of the search in a
+    /// program, however many checks it has.
+    fn search_all(
+        &self,
+        query: &Query,
+        options: &SearchOptions,
+        scratch: &mut Scratch,
+        allow: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<Vec<Candidate>, SearchError> {
         if let Some(k) = options.top_k {
-            return self.search_top(query, options, scratch, k);
+            return self.search_top(query, options, scratch, k, allow);
         }
         let mut out = Vec::new();
-        self.search_with(query, options, scratch, |s| out.push(s.candidate(options)))?;
+        let visit = |s: Survivor<'_>| out.push(s.candidate(options));
+        self.search_asking(query, options, scratch, visit, allow)?;
         Ok(out)
     }
 
@@ -2635,9 +2824,10 @@ impl Catalog {
         options: &SearchOptions,
         scratch: &mut Scratch,
         k: usize,
+        allow: &mut dyn FnMut(usize) -> bool,
     ) -> Result<Vec<Candidate>, SearchError> {
         let mut heap = BinaryHeap::with_capacity(k.min(1 << 10));
-        self.search_with(query, options, scratch, |s| {
+        let visit = |s: Survivor<'_>| {
             // The best bin's votes, which `Candidate::votes` will say.
             let votes = s.bins.iter().map(|b| b.votes).max().unwrap_or(0);
             let key = (Reverse(votes), s.reference);
@@ -2654,7 +2844,8 @@ impl Catalog {
                     candidate: s.candidate(options),
                 };
             }
-        })?;
+        };
+        self.search_asking(query, options, scratch, visit, allow)?;
         Ok(heap
             .into_sorted_vec()
             .into_iter()
@@ -2674,7 +2865,23 @@ impl Catalog {
         query: &Query,
         options: &SearchOptions,
         scratch: &mut Scratch,
+        visit: F,
+    ) -> Result<(), SearchError>
+    where
+        F: FnMut(Survivor<'_>),
+    {
+        self.search_asking(query, options, scratch, visit, &mut |_| true)
+    }
+
+    /// Every search: [`Catalog::search_with`] with the check of
+    /// [`Catalog::search_within`].
+    fn search_asking<F>(
+        &self,
+        query: &Query,
+        options: &SearchOptions,
+        scratch: &mut Scratch,
         mut visit: F,
+        allow: &mut dyn FnMut(usize) -> bool,
     ) -> Result<(), SearchError>
     where
         F: FnMut(Survivor<'_>),
@@ -2737,7 +2944,7 @@ impl Catalog {
         } else {
             Some(vote_count(&scratch.survivor_totals, options)?)
         };
-        scatter_phase(segments, query, options, scratch, n_votes)?;
+        scatter_phase(segments, query, options, scratch, n_votes, allow)?;
         // Whether every Δ fits the 32 bits a vote keeps of it: no time at
         // 2³¹ or past it, in the query or in a segment.
         let narrow = query.latest() < 1 << 31 && segments.iter().all(|s| s.times().bits() < 32);
@@ -3691,6 +3898,19 @@ mod tests {
         );
     }
 
+    /// Room for as many groups as a pass finds, when `allow` says yes.
+    fn open_room<'a>(query: &'a Query, allow: &'a mut dyn FnMut(usize) -> bool) -> Room<'a> {
+        Room {
+            query,
+            allow,
+            runs: 0,
+            votes: 0,
+            most: usize::MAX,
+            dropped: 0,
+            refused: None,
+        }
+    }
+
     /// The totals and the groups are the same through the scalar decoder
     /// and through whatever `simd::run` picks, and the groups are the ones
     /// a walk of every run finds: over runs of 1 to 700 postings, with and
@@ -3780,7 +4000,10 @@ mod tests {
                     }
                 }
                 let (mut scalar, mut picked) = (Vec::new(), Vec::new());
-                let pass = |groups| FindGroups {
+                let (mut yes, mut always) = (|_| true, |_| true);
+                let mut rooms = [open_room(&query, &mut yes), open_room(&query, &mut always)];
+                let [first, second] = &mut rooms;
+                let pass = |groups, room| FindGroups {
                     segments: &segments,
                     fanout,
                     runs: &runs,
@@ -3788,9 +4011,10 @@ mod tests {
                     survivor_bits: &bits,
                     index: &index,
                     groups,
+                    room,
                 };
-                pass(&mut scalar).run(Scalar);
-                simd::run(pass(&mut picked));
+                pass(&mut scalar, first).run(Scalar);
+                simd::run(pass(&mut picked, second));
                 assert_eq!(
                     scalar, want,
                     "scalar groups, fanout {fanout:?}, step {step}"
@@ -4574,6 +4798,144 @@ mod tests {
             out.push((s.reference, s.total_votes, s.bins.to_vec()));
         })?;
         Ok(out)
+    }
+
+    /// The bytes of the buffers a search asks for.
+    fn asked_for(scratch: &Scratch) -> usize {
+        scratch.runs.capacity() * size_of::<RunLoc>()
+            + scratch.groups.capacity() * size_of::<Group>()
+            + scratch.votes.len() * size_of::<Vote>()
+    }
+
+    /// A search asks for every byte its runs, groups and votes come to hold
+    /// before they hold it, and finds what it finds unasked. Refused at any
+    /// of its questions it holds no more than it was let, and leaves the
+    /// scratch clean for a search that finds the same again: with the totals
+    /// pass and without it, over references packed and coded as gaps, and
+    /// keeping every candidate or the best few.
+    #[test]
+    fn a_search_asks_before_it_takes_memory_and_can_be_refused() {
+        use crate::RefCoding;
+        let (mut asked_most, mut refusals) = (0, 0);
+        for (seed, coding) in [
+            (0xC1_0001u64, RefCoding::Packed),
+            (0xC1_0002, RefCoding::Gaps),
+        ] {
+            let mut rng = Rng(seed);
+            let refs = 1_000 + rng.below(1_000) as usize;
+            let catalog = dense_catalog_coded(&mut rng, refs, coding);
+            for round in 0..12 {
+                let pairs: Vec<(u32, u32)> = (0..=rng.below(80))
+                    .map(|_| (rng.below(14) as u32, rng.below(150) as u32))
+                    .collect();
+                let query = Query::from_pairs(pairs, Some(64));
+                let options = SearchOptions {
+                    min_total_votes: 2,
+                    min_best_votes: [0, 2, 5][rng.below(3) as usize],
+                    fanout: [Some(64), Some(3), None][rng.below(3) as usize],
+                    top_k: [None, Some(3)][rng.below(2) as usize],
+                    ..SearchOptions::default()
+                };
+                let fresh = || {
+                    let mut scratch = Scratch::new();
+                    scratch.all_live = Some(round % 2 == 0);
+                    scratch
+                };
+                let context = format!("{coding:?} round {round}, {options:?}");
+                let want = catalog
+                    .search(&query, &options, &mut fresh())
+                    .expect("a search");
+
+                let mut scratch = fresh();
+                let mut asked = Vec::new();
+                let got = catalog.search_within(&query, &options, &mut scratch, |bytes| {
+                    asked.push(bytes);
+                    true
+                });
+                assert_eq!(got.as_ref(), Ok(&want), "{context}");
+                assert!(asked.is_sorted(), "{context}: {asked:?}");
+                assert!(!asked.is_empty() || want.is_empty(), "{context}");
+                if let Some(&last) = asked.last() {
+                    let held = asked_for(&scratch);
+                    assert!(held <= last, "{context}: {held} held, {asked:?}");
+                }
+                asked_most = asked_most.max(asked.len());
+
+                for refused in 0..asked.len() {
+                    let mut scratch = fresh();
+                    let mut n = 0;
+                    let got = catalog.search_within(&query, &options, &mut scratch, |_| {
+                        n += 1;
+                        n <= refused
+                    });
+                    assert_eq!(
+                        got,
+                        Err(SearchError::Refused {
+                            bytes: asked[refused]
+                        }),
+                        "{context}: question {refused}"
+                    );
+                    let let_ = if refused == 0 {
+                        scratch.runs.capacity() * size_of::<RunLoc>()
+                    } else {
+                        asked[refused - 1]
+                    };
+                    assert!(asked_for(&scratch) <= let_, "{context}: question {refused}");
+                    assert_scratch_clean(&catalog, &scratch);
+                    let again = catalog.search(&query, &options, &mut scratch);
+                    assert_eq!(again.as_ref(), Ok(&want), "{context}: after a refusal");
+                    refusals += 1;
+                }
+            }
+        }
+        assert!(
+            asked_most > 2 && refusals > 0,
+            "{asked_most} questions, {refusals} refusals"
+        );
+    }
+
+    /// `max_votes` bounds the groups of a search that left its totals pass
+    /// out, whose votes are counted from them: it holds the groups of
+    /// `max_votes` votes and of one run at most, however many the survivors
+    /// have, and its error still says how many votes they would scatter.
+    #[test]
+    fn max_votes_bounds_the_groups_of_a_search_without_the_totals_pass() {
+        let mut rng = Rng(0xC2_0001);
+        let catalog = dense_catalog(&mut rng, 2_000);
+        let query = Query::from_pairs((0..14).map(|hash| (hash, hash)), None);
+        let mut options = SearchOptions {
+            min_total_votes: 2,
+            min_best_votes: 2,
+            fanout: None,
+            ..SearchOptions::default()
+        };
+        let mut scratch = Scratch::new();
+        scratch.all_live = Some(true);
+        catalog
+            .search(&query, &options, &mut scratch)
+            .expect("a search");
+        let all = scratch.groups.len();
+        options.max_votes = 0;
+        let Err(SearchError::TooManyVotes { votes, .. }) =
+            catalog.search(&query, &options, &mut scratch)
+        else {
+            panic!("no votes are allowed");
+        };
+        for max in [10, 500] {
+            options.max_votes = max;
+            let mut scratch = Scratch::new();
+            scratch.all_live = Some(true);
+            assert_eq!(
+                catalog.search(&query, &options, &mut scratch),
+                Err(SearchError::TooManyVotes { votes, max })
+            );
+            assert_scratch_clean(&catalog, &scratch);
+            let run = scratch.runs.iter().map(|run| run.hi - run.lo).max();
+            let most = max + run.expect("a run");
+            assert!(all > 2 * most, "{all} groups are not many beside {most}");
+            let held = scratch.groups.capacity();
+            assert!(held <= most, "{held} groups held, {most} allowed");
+        }
     }
 
     /// A search that leaves its totals pass out and takes every live
