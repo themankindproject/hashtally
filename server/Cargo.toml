@@ -91,6 +91,10 @@ mutant-ack-before-sync = []
 # position in its x-min-lsn. Never build a node that serves with either.
 mutant-ack-before-replication = []
 mutant-ignore-min-lsn = []
+# And one for the failover rounds (tests/faults/failover.rs): a node that
+# answers a vote it has not written down. Never build a node that serves with
+# it.
+mutant-forget-vote = []
 
 # Its own workspace, so the library's builds, lockfile and minimum Rust
 # version never see the server's dependencies. The fuzz targets are another one

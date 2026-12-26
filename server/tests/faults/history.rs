@@ -69,6 +69,13 @@ impl History {
         self.push(&json!({"e": "problem", "t": self.now(), "msg": message}));
     }
 
+    /// Something the service did wrong that the driver saw for itself, under the
+    /// checker's name for its kind.
+    pub fn finding(&self, kind: &str, message: &str) {
+        eprintln!("FINDING ({kind}): {message}");
+        self.push(&json!({"e": "finding", "t": self.now(), "kind": kind, "msg": message}));
+    }
+
     /// A node started, was killed, paused or resumed, or left the group.
     pub fn node(&self, node: u64, what: &str) {
         self.push(&json!({"e": "node", "t": self.now(), "node": node, "what": what}));

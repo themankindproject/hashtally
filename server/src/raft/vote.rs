@@ -32,6 +32,10 @@ fn encode(vote: &Vote) -> [u8; LEN] {
 
 /// Replace the vote file with `vote`, durably.
 pub(crate) fn write(dir: &Path, vote: &Vote) -> io::Result<()> {
+    // The mutant of the failover rounds: a vote that is answered and not kept.
+    if cfg!(feature = "mutant-forget-vote") {
+        return Ok(());
+    }
     let temp = dir.join(TEMP);
     let mut file = File::create(&temp)?;
     file.write_all(&encode(vote))?;

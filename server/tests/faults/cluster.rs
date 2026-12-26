@@ -23,21 +23,28 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use crate::certs;
 use crate::client::Client;
 use crate::credentials;
+use crate::power::{Cut, Durable, Reverted, Shim};
+use crate::rng::Rng;
 
 /// The peer port and the client port inside the containers.
 pub const PEER_PORT: u16 = 7000;
 pub const CLIENT_PORT: u16 = 8080;
+
+/// The shim's journal and the power switch of a node, beside its files.
+const JOURNAL: &str = "journal.bin";
+const SWITCH: &str = "off";
 
 /// Run `docker` with a limit on how long it may take (a daemon that is busy
 /// with someone else's build can be slow, not infinitely).
@@ -135,6 +142,18 @@ pub struct Plan {
     pub flags: Vec<String>,
     /// Memory limit of a container, as docker spells it.
     pub memory: String,
+    /// Nodes that can lose their power; `None` for nodes over volumes, which
+    /// can only be killed.
+    pub power: Option<Power>,
+}
+
+/// Nodes over directories of the host, each under the shim of the crash tests
+/// (`tests/crash/shim.c`), which says what they made durable: what they did not
+/// can be taken from them.
+#[derive(Clone, Debug, Default)]
+pub struct Power {
+    /// A disk that lies about the syncs of the files with this in their path.
+    pub lie: Option<String>,
 }
 
 #[derive(Debug)]
@@ -143,6 +162,8 @@ struct NodeState {
     volume: String,
     started: bool,
     paused: bool,
+    /// The server's process on the host, of a node that can lose its power.
+    pid: Option<u32>,
 }
 
 /// The cluster's containers and what is done to them.
@@ -156,6 +177,8 @@ pub struct Cluster {
     nodes: Mutex<BTreeMap<u64, NodeState>>,
     cuts: Mutex<BTreeSet<(u64, u64)>>,
     netem: Mutex<BTreeMap<u64, Netem>>,
+    /// What was durable of each node's files when it last lost its power.
+    durable: Mutex<BTreeMap<u64, Durable>>,
     cleaned: Mutex<bool>,
 }
 
@@ -208,6 +231,9 @@ impl Cluster {
             ],
             Duration::from_secs(600),
         )?;
+        if plan.power.is_some() {
+            Shim::build(&dir.join("shim"))?;
+        }
         // The network: a subnet nobody else has.
         let mut network = None;
         for attempt in 0..40u32 {
@@ -240,6 +266,7 @@ impl Cluster {
             nodes: Mutex::new(BTreeMap::new()),
             cuts: Mutex::new(BTreeSet::new()),
             netem: Mutex::new(BTreeMap::new()),
+            durable: Mutex::new(BTreeMap::new()),
             cleaned: Mutex::new(false),
         })
     }
@@ -346,6 +373,7 @@ impl Cluster {
                     volume,
                     started: false,
                     paused: false,
+                    pid: None,
                 },
             );
         });
@@ -359,7 +387,25 @@ impl Cluster {
         let ip = self.ip(id).to_string();
         let certs = format!("{}:/certs:ro", self.plan.dir.join("certs").display());
         let conf = format!("{}:/conf:ro", self.plan.dir.join("conf").display());
-        let data = format!("{volume}:/data");
+        let mut data = format!("{volume}:/data");
+        let mut more: Vec<String> = Vec::new();
+        if let Some(power) = &self.plan.power {
+            let host = self.node_dir(id);
+            std::fs::create_dir_all(&host).map_err(|e| e.to_string())?;
+            let owner = std::fs::metadata(&host).map_err(|e| e.to_string())?;
+            data = format!("{}:/data", host.display());
+            // As the user the driver is, who is to put the files back.
+            more.extend(["--user".into(), format!("{}:{}", owner.uid(), owner.gid())]);
+            let shim = self.plan.dir.join("shim");
+            more.extend(["-v".into(), format!("{}:/shim:ro", shim.display())]);
+            let mut env = vec![
+                "LD_PRELOAD=/shim/libhtshim.so".to_owned(),
+                format!("HTSHIM_JOURNAL=/data/{JOURNAL}"),
+                format!("HTSHIM_OFF=/data/{SWITCH}"),
+            ];
+            env.extend(power.lie.iter().map(|text| format!("HTSHIM_LIE={text}")));
+            more.extend(env.into_iter().flat_map(|e| ["-e".into(), e]));
+        }
         let mut args: Vec<String> = [
             "run",
             "-d",
@@ -389,11 +435,12 @@ impl Cluster {
             &certs,
             "-v",
             &conf,
-            &self.image,
         ]
         .iter()
         .map(ToString::to_string)
         .collect();
+        args.extend(more);
+        args.push(self.image.clone());
         args.extend(self.server_args(id, bootstrap, joining));
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         docker(&refs)?;
@@ -410,7 +457,13 @@ impl Cluster {
             tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip dport 7000 0xffff flowid 1:3 && \
             tc filter add dev eth0 protocol ip parent 1:0 prio 2 u32 match ip sport 7000 0xffff flowid 1:3 && \
             { iptables -N HT 2>/dev/null || iptables -F HT; } && \
-            { iptables -C OUTPUT -j HT 2>/dev/null || iptables -I OUTPUT 1 -j HT; }";
+            { iptables -C OUTPUT -j HT 2>/dev/null || iptables -I OUTPUT 1 -j HT; } && \
+            { iptables -C INPUT -j HT 2>/dev/null || iptables -I INPUT 1 -j HT; }";
+        if self.plan.power.is_some() {
+            let name = self.state(|n| n[&id].name.clone());
+            let pid = docker(&["inspect", "-f", "{{.State.Pid}}", &name])?;
+            self.state(|n| n.get_mut(&id).expect("a node").pid = pid.parse().ok());
+        }
         self.exec(id, SETUP)?;
         let netem = self
             .netem
@@ -438,8 +491,19 @@ impl Cluster {
     /// Run a shell command in the node's container.
     pub fn exec(&self, id: u64, script: &str) -> Result<String, String> {
         let name = self.state(|n| n[&id].name.clone());
+        // As root, whoever the server runs as, and not under its shim.
         docker_for(
-            &["exec", &name, "sh", "-c", script],
+            &[
+                "exec",
+                "-u",
+                "0",
+                "-e",
+                "LD_PRELOAD=",
+                &name,
+                "sh",
+                "-c",
+                script,
+            ],
             Duration::from_secs(60),
         )
     }
@@ -482,6 +546,33 @@ impl Cluster {
             result = result.and(self.cut_both(id, other));
         }
         result
+    }
+
+    /// Cut `id` off from every other member of `others`, both ways and at one
+    /// moment, by one command in its own network. When that was: docker may take
+    /// its time to say that the command has ended.
+    pub fn isolate_at_once(&self, id: u64, others: &[u64]) -> Result<Instant, String> {
+        let ips: Vec<String> = others
+            .iter()
+            .filter(|&&o| o != id)
+            .map(|&o| self.ip(o).to_string())
+            .collect();
+        let ips = ips.join(",");
+        let said = self.exec(
+            id,
+            &format!(
+                "iptables -A HT -d {ips} -j DROP && iptables -A HT -s {ips} -j DROP && date +%s%N"
+            ),
+        )?;
+        let nanos: u64 = said
+            .parse()
+            .map_err(|e| format!("the time of the cut, {said:?}: {e}"))?;
+        let ago = SystemTime::now()
+            .duration_since(UNIX_EPOCH + Duration::from_nanos(nanos))
+            .unwrap_or_default();
+        Instant::now()
+            .checked_sub(ago)
+            .ok_or_else(|| format!("the cut was {ago:?} ago, before the clock began"))
     }
 
     /// Lift every cut.
@@ -544,6 +635,105 @@ impl Cluster {
             s.paused = false;
         });
         Ok(())
+    }
+
+    /// Where a node that can lose its power has its files, on the host.
+    fn node_dir(&self, id: u64) -> PathBuf {
+        self.plan.dir.join(format!("data{id}"))
+    }
+
+    /// The vote a node that is down has on its disk, as (term, node); `None`
+    /// when it has none that can be read. The first 16 bytes of its vote file
+    /// (`src/raft/vote.rs`) are the two.
+    pub fn vote(&self, id: u64) -> Option<(u64, u64)> {
+        let bytes = std::fs::read(self.node_dir(id).join("wal/vote")).ok()?;
+        let (numbers, _) = bytes.as_chunks::<8>();
+        Some((
+            u64::from_le_bytes(*numbers.first()?),
+            u64::from_le_bytes(*numbers.get(1)?),
+        ))
+    }
+
+    /// Kill nodes that can lose their power, at one moment: by a signal to their
+    /// processes, since docker can take seconds to send one. With `off` their
+    /// power is cut first: from the turn of their switches nothing they do is
+    /// durable. They are to be buried ([`Cluster::bury`]) before anything else is
+    /// done with them.
+    pub fn strike(&self, ids: &[u64], off: bool) -> Result<(), String> {
+        let mut pids = Vec::new();
+        for &id in ids {
+            let pid = self
+                .state(|n| n[&id].pid)
+                .ok_or_else(|| format!("the process of node {id} is not known"))?;
+            // The number may be another program's by now, if the node has ended.
+            let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            if !String::from_utf8_lossy(&command).contains("hashtally-server") {
+                return Err(format!("process {pid} is not the server of node {id}"));
+            }
+            pids.push(pid.to_string());
+        }
+        if off {
+            for &id in ids {
+                std::fs::write(self.node_dir(id).join(SWITCH), b"")
+                    .map_err(|e| format!("turning a switch: {e}"))?;
+            }
+        }
+        let killed = Command::new("kill")
+            .arg("-KILL")
+            .args(&pids)
+            .status()
+            .map_err(|e| format!("running kill: {e}"))?;
+        if !killed.success() {
+            return Err(format!("kill of {pids:?}: {killed}"));
+        }
+        self.state(|n| {
+            for id in ids {
+                let s = n.get_mut(id).expect("a node");
+                (s.started, s.paused, s.pid) = (false, false, None);
+            }
+        });
+        Ok(())
+    }
+
+    /// Wait until docker, too, knows that nodes that were struck are dead.
+    pub fn bury(&self, ids: &[u64]) -> Result<(), String> {
+        let names: Vec<String> = self.state(|n| ids.iter().map(|id| n[id].name.clone()).collect());
+        let mut args = vec!["wait"];
+        args.extend(names.iter().map(String::as_str));
+        docker(&args).map(|_| ())
+    }
+
+    /// Take from nodes whose power was cut, and that are buried, what they had
+    /// not synced, as `cut` says. What was lost of each.
+    pub fn lose_unsynced(
+        &self,
+        ids: &[u64],
+        cut: Cut,
+        rng: &mut Rng,
+    ) -> Result<Vec<Reverted>, String> {
+        let say = |what: &str, e: std::io::Error| format!("{what}: {e}");
+        let mut lost = Vec::new();
+        for &id in ids {
+            let dir = self.node_dir(id);
+            let (store, wal, journal) = (dir.join("store"), dir.join("wal"), dir.join(JOURNAL));
+            let files = [store.as_path(), wal.as_path()];
+            // A node that was killed and not cut off kept its page cache: its
+            // journal goes on, and so does what it had not synced.
+            let mut all = self.durable.lock().unwrap_or_else(PoisonError::into_inner);
+            let durable = all.entry(id).or_default();
+            let bytes = std::fs::read(&journal).map_err(|e| say("reading a journal", e))?;
+            durable.replay(&bytes)?;
+            lost.push(
+                durable
+                    .revert(&files, cut, rng)
+                    .map_err(|e| say("putting the files back", e))?,
+            );
+            // What is there now is what the disk holds.
+            *durable = Durable::baseline(&files).map_err(|e| say("reading the files", e))?;
+            std::fs::remove_file(&journal).map_err(|e| say("ending a journal", e))?;
+            std::fs::remove_file(dir.join(SWITCH)).map_err(|e| say("turning a switch", e))?;
+        }
+        Ok(lost)
     }
 
     /// Start a node that was killed: same volume, same address, a new network
@@ -615,6 +805,7 @@ impl Cluster {
                     volume: volume.clone(),
                     started: false,
                     paused: false,
+                    pid: None,
                 },
             );
         });
@@ -689,9 +880,15 @@ impl Cluster {
     }
 
     /// Wait until `condition` holds, or `limit` passes.
-    pub fn wait<T>(
+    pub fn wait<T>(&self, limit: Duration, condition: impl FnMut(&Self) -> Option<T>) -> Option<T> {
+        self.poll(limit, Duration::from_millis(100), condition)
+    }
+
+    /// [`Cluster::wait`], looking again `every` so often.
+    pub fn poll<T>(
         &self,
         limit: Duration,
+        every: Duration,
         mut condition: impl FnMut(&Self) -> Option<T>,
     ) -> Option<T> {
         let started = Instant::now();
@@ -702,7 +899,7 @@ impl Cluster {
             if started.elapsed() > limit {
                 return None;
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(every);
         }
     }
 
