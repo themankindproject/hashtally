@@ -4841,7 +4841,7 @@ mod tests {
                     scratch.all_live = Some(round % 2 == 0);
                     scratch
                 };
-                let context = format!("{coding:?} round {round}, {options:?}");
+                let context = alloc::format!("{coding:?} round {round}, {options:?}");
                 let want = catalog
                     .search(&query, &options, &mut fresh())
                     .expect("a search");
