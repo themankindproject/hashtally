@@ -48,6 +48,7 @@ use openraft::impls::EntryPayload;
 use openraft::impls::leader_id_adv::LeaderId;
 use openraft::raft::{AppendEntriesRequest, AppendError, AppendResult, ConflictHint};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
 
 use crate::raft::{
     Answer, Applied, BLANK, Done, Entry, LogId, MEMBERSHIP, Operation, Refusal, TypeConfig, Vote,
@@ -224,7 +225,9 @@ impl Out {
         self.kind
     }
 
-    /// Write the frame as one vectored write, header included.
+    /// Write the frame as one vectored write, header included. A TLS stream may
+    /// still hold the end of it: flush once no other frame follows, or have
+    /// [`write_queue`] do both.
     pub(crate) async fn write<W: AsyncWrite + Unpin>(&mut self, writer: &mut W) -> io::Result<()> {
         let len = self.body_len();
         if len > MAX_FRAME {
@@ -242,6 +245,33 @@ impl Out {
         slices.push(IoSlice::new(&self.head[at..]));
         write_all_vectored(writer, &mut slices).await
     }
+}
+
+/// Write the frames of `queue`, in order, until it ends or an error frame has
+/// gone out.
+///
+/// A TLS stream whose connection is full keeps what it was given and says it is
+/// written; the next write sends it. So the stream is flushed whenever no frame
+/// waits: the end of one that nothing follows, as the last of a checkpoint,
+/// would stay there otherwise, and both ends would wait for each other.
+pub(crate) async fn write_queue<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    queue: &mut mpsc::Receiver<Out>,
+) -> io::Result<()> {
+    while let Some(mut frame) = queue.recv().await {
+        loop {
+            frame.write(writer).await?;
+            if frame.kind() == kind::ERROR {
+                return writer.flush().await;
+            }
+            match queue.try_recv() {
+                Ok(next) => frame = next,
+                Err(_) => break,
+            }
+        }
+        writer.flush().await?;
+    }
+    Ok(())
 }
 
 async fn write_all_vectored<W: AsyncWrite + Unpin>(

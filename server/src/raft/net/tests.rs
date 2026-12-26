@@ -1168,6 +1168,65 @@ async fn raw(
     net.tls.connector.connect(net.tls.name.clone(), tcp).await
 }
 
+/// The last frame of an exchange arrives, though the connection was full when it
+/// was written and nothing is written after it: TLS takes bytes the connection
+/// has no room for yet and says they are written, and only a flush, or the next
+/// write, sends them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_frame_arrives_whole_over_a_connection_that_was_full() {
+    /// Send `frames` from `near`, which then stays open and quiet, and check
+    /// that `far` reads all of each.
+    async fn check<N, R>(mut near: N, mut far: R, frames: &[usize])
+    where
+        N: tokio::io::AsyncWrite + Unpin + Send + 'static,
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        let (out, mut queue) = tokio::sync::mpsc::channel(4);
+        let writing =
+            tokio::spawn(async move { wire::write_queue(&mut near, &mut queue).await.is_ok() });
+        for &len in frames {
+            let mut frame = Out::new(kind::SNAPSHOT_DATA, 0);
+            frame.put_shared(&Bytes::from(vec![7u8; len]));
+            out.send(frame).await.expect("queued");
+        }
+        for &len in frames {
+            let frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut far))
+                .await
+                .unwrap_or_else(|_| panic!("the end of a frame of {len} bytes never came"))
+                .expect("a frame")
+                .expect("not the end");
+            assert_eq!(frame.body.len(), len);
+        }
+        drop(out);
+        assert!(writing.await.expect("the writer"), "it ends with its queue");
+    }
+
+    let dir = TempDir::new("fullpipe");
+    let name = "hashtally-peer";
+    let files = certs::Authority::new("authority").write(dir.path(), "a", &[name]);
+    let tls = Tls::load(&files.ca, &files.cert, &files.key, name).expect("TLS");
+    for frames in [
+        &[1 << 20][..],
+        &[100_000],
+        &[1 << 20, 1 << 20, 300_000, 100],
+    ] {
+        for dialer_writes in [true, false] {
+            // Room for less than one TLS record: full after every write.
+            let (near, far) = tokio::io::duplex(4 << 10);
+            let (near, far) = tokio::join!(
+                tls.connector.connect(tls.name.clone(), near),
+                tls.acceptor.accept(far)
+            );
+            let (near, far) = (near.expect("a client"), far.expect("a server"));
+            if dialer_writes {
+                check(near, far, frames).await;
+            } else {
+                check(far, near, frames).await;
+            }
+        }
+    }
+}
+
 /// What the other end does with the connection after `write`: it answers
 /// with a frame, or closes it. Never hangs.
 async fn answer<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Option<Frame> {

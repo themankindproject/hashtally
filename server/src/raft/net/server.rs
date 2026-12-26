@@ -200,12 +200,7 @@ async fn accepted(net: &Net, tcp: TcpStream) -> io::Result<Accepted> {
 /// Write the frames queued, in order, until the queue ends or an error frame
 /// has gone out, then close.
 async fn write_frames(mut writer: WriteHalf<Tls>, mut queue: mpsc::Receiver<Out>) {
-    while let Some(mut frame) = queue.recv().await {
-        let last = frame.kind() == kind::ERROR;
-        if frame.write(&mut writer).await.is_err() || last {
-            break;
-        }
-    }
+    let _ = wire::write_queue(&mut writer, &mut queue).await;
     let _ = writer.shutdown().await;
 }
 
