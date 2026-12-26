@@ -15,6 +15,14 @@
  *   HTSHIM_CRASH_CLASS=all|meta
  *                          which calls are crash points: all counts every
  *                          call listed below; meta counts all but fdatasync.
+ *   HTSHIM_OFF=<path>      the power switch: once a file is there, no sync,
+ *                          truncation, rename or removal happens any more;
+ *                          the thread that asks for one waits to be killed.
+ *                          Processes that are killed one after another, each
+ *                          with its switch turned at one moment, have lost
+ *                          their power at that moment.
+ *   HTSHIM_LIE=<text>      a disk that lies: a sync of a file whose path has
+ *                          the text in it answers 0 and is not journaled.
  *
  * Counted calls: fsync, fdatasync, ftruncate, ftruncate64, rename, renameat,
  * unlink and unlinkat (an unlinkat with AT_REMOVEDIR removes a directory,
@@ -76,6 +84,11 @@ static int (*real_unlinkat)(int, const char *, int);
 
 /* The journal descriptor, or -1; fixed once init has run. */
 static int journal_fd = -1;
+
+/* The power switch's path, and the text of the paths whose syncs are lies;
+ * empty for none. */
+static char off_path[512];
+static char lie_text[128];
 /* The crash point to die at, 0 for never, and whether fdatasync counts. */
 static unsigned long long crash_at;
 static int count_fdatasync = 1;
@@ -108,6 +121,25 @@ static void resolve(void *slot, const char *name) {
     memcpy(slot, &fn, sizeof fn);
 }
 
+/* A decimal number, up to the first character that is not a digit. strtoull is
+ * not used: a compiler for a newer glibc gives it a name (__isoc23_strtoull)
+ * that the glibc of a container's older system does not have. */
+static unsigned long long number(const char *text) {
+    unsigned long long n = 0;
+    for (; *text >= '0' && *text <= '9'; text++) {
+        n = 10 * n + (unsigned long long)(*text - '0');
+    }
+    return n;
+}
+
+/* A copy of an environment variable, empty if it is not set or too long. */
+static void setting(const char *name, char *to, size_t size) {
+    const char *value = getenv(name);
+    if (value != NULL && strlen(value) < size) {
+        memcpy(to, value, strlen(value) + 1);
+    }
+}
+
 static void init(void) {
     int expected = 0;
     if (!__atomic_compare_exchange_n(&init_state, &expected, 1, 0, __ATOMIC_ACQ_REL,
@@ -134,12 +166,14 @@ static void init(void) {
 
     const char *at = getenv("HTSHIM_CRASH_AT");
     if (at != NULL && *at != '\0') {
-        crash_at = strtoull(at, NULL, 10);
+        crash_at = number(at);
     }
     const char *class = getenv("HTSHIM_CRASH_CLASS");
     if (class != NULL && strcmp(class, "meta") == 0) {
         count_fdatasync = 0;
     }
+    setting("HTSHIM_OFF", off_path, sizeof off_path);
+    setting("HTSHIM_LIE", lie_text, sizeof lie_text);
     const char *journal = getenv("HTSHIM_JOURNAL");
     if (journal != NULL && *journal != '\0') {
         int fd = real_open64(journal, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
@@ -173,6 +207,37 @@ __attribute__((noreturn)) static void die(void) {
     for (;;) {
         pause();
     }
+}
+
+/* Waits to be killed if the power is off. Never called with the lock held. */
+static inline void powered(void) {
+    if (off_path[0] == '\0') {
+        return;
+    }
+    int saved = errno;
+    if (access(off_path, F_OK) == 0) {
+        for (;;) {
+            pause();
+        }
+    }
+    errno = saved;
+}
+
+/* Whether a sync of the file is a lie. */
+static int lies(int fd) {
+    if (lie_text[0] == '\0') {
+        return 0;
+    }
+    int saved = errno;
+    char link[64], path[1024];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t len = readlink(link, path, sizeof path - 1);
+    errno = saved;
+    if (len < 0) {
+        return 0;
+    }
+    path[len] = '\0';
+    return strstr(path, lie_text) != NULL;
 }
 
 /* One crash point; fdatasync_only marks the points that the meta class skips. */
@@ -217,12 +282,17 @@ static int sync_with(int fd, int (*real)(int), int fdatasync_only) {
     int before = errno;
     struct stat st;
     int regular = 0;
+    powered();
+    if (lies(fd)) {
+        return 0;
+    }
     crash_point(fdatasync_only);
     if (journal_fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
         regular = 1;
     }
     int rc = real(fd);
     int e = keep_errno(rc, before);
+    powered();
     crash_point(fdatasync_only);
     if (rc == 0 && regular) {
         /* The size before the call is what was written for sure. If another
@@ -252,6 +322,7 @@ int fdatasync(int fd) {
 
 static int truncate_with(int fd, off_t len, int (*real)(int, off_t)) {
     int before = errno;
+    powered();
     crash_point(0);
     pthread_mutex_lock(&order);
     int rc = real(fd, len);
@@ -288,6 +359,7 @@ static int unlink_with(int dirfd, const char *path, int flags, int at_variant) {
     int before = errno;
     struct stat st;
     int sole = 0;
+    powered();
     crash_point(0);
     if (journal_fd >= 0) {
         int ok = at_variant ? fstatat(dirfd, path, &st, AT_SYMLINK_NOFOLLOW) == 0
@@ -324,6 +396,7 @@ static int rename_with(int olddirfd, const char *old, int newdirfd, const char *
     int before = errno;
     struct stat replaced;
     int sole = 0;
+    powered();
     crash_point(0);
     if (journal_fd >= 0 && fstatat(newdirfd, new_, &replaced, AT_SYMLINK_NOFOLLOW) == 0 &&
         sole_regular(&replaced)) {
@@ -382,6 +455,9 @@ static int opened(int fd, int flags, int before) {
         va_start(ap, flags);                  \
         mode = va_arg(ap, mode_t);            \
         va_end(ap);                           \
+    }                                         \
+    if ((flags & O_TRUNC) != 0) {             \
+        powered();                            \
     }
 
 int open(const char *path, int flags, ...) {
