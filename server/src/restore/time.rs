@@ -88,12 +88,12 @@ pub fn parse(text: &str) -> Result<SystemTime, String> {
         ));
     }
     let number = |from: usize, to: usize| -> Result<i64, String> {
-        let digits = &text[from..to];
-        if digits.bytes().all(|c| c.is_ascii_digit()) {
-            digits.parse().map_err(|_| bad("a number is too large"))
-        } else {
-            Err(bad("a number has a character that is not a digit"))
-        }
+        // None where the cut is inside a character of more than a byte.
+        text.get(from..to)
+            .filter(|digits| digits.bytes().all(|c| c.is_ascii_digit()))
+            .ok_or_else(|| bad("a number has a character that is not a digit"))?
+            .parse()
+            .map_err(|_| bad("a number is too large"))
     };
     let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
     let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
@@ -224,6 +224,16 @@ mod tests {
             "1969-12-31T23:59:59Z",
             "2023-1x-14T22:13:20Z",
             "2023-11-14T22:13:20Zjunk",
+            // Characters of more than a byte, across each place the text is cut.
+            "é023-11-14T22:13:20Z",
+            "202é-11-14T22:13:20Z",
+            "2023-é-14T22:13:20Z",
+            "2023-11-14T22:13:0éZ",
+            "2023-11-14T22:13:éZ",
+            "2023-11-14T22:13:20é",
+            "2023-11-14T22:13:20.5é",
+            "2023-11-14T22:13:20+é:30",
+            "2023-11-14T22:13:20+05:é",
         ] {
             let e = parse(text).expect_err(text);
             assert!(e.contains("2026-12-10T12:15:00Z"), "{text}: {e}");
