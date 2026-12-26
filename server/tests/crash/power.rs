@@ -244,7 +244,7 @@ impl Durable {
         let (records, _cut_short) = journal.as_chunks::<RECORD>();
         if let Some(i) = records
             .iter()
-            .position(|record| !matches!(record[0], b'S' | b'T' | b'U'))
+            .position(|record| !matches!(record[0], b'S'..=b'U'))
         {
             return Err(format!(
                 "journal record {i} has the unknown kind {:#04x}",

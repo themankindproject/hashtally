@@ -282,6 +282,7 @@ impl Timer for ConnTimer {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
     use std::time::Instant as StdInstant;
 
     use super::*;
@@ -330,7 +331,7 @@ mod tests {
         // Many clocks of a long time, made and dropped: the timer is set for
         // the first and for no other, and none stays on the list.
         for _ in 0..1000 {
-            let mut alarm = Box::pin(shared.alarm(Instant::now() + Duration::from_secs(30)));
+            let mut alarm = pin!(shared.alarm(Instant::now() + Duration::from_secs(30)));
             let waker = Waker::noop();
             assert!(
                 alarm
@@ -383,7 +384,7 @@ mod tests {
         let shared = Shared::new();
         let woke = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let waker = Waker::from(Arc::new(Count(woke.clone())));
-        let mut alarm = Box::pin(shared.alarm(Instant::now() + Duration::from_secs(30)));
+        let mut alarm = pin!(shared.alarm(Instant::now() + Duration::from_secs(30)));
         assert!(
             alarm
                 .as_mut()

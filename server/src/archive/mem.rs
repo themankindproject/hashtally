@@ -131,7 +131,7 @@ impl Archive for MemArchive {
         // what sorts after `start_after` if that is later.
         let from = start_after
             .filter(|after| *after >= prefix)
-            .map_or_else(|| Bound::Included(prefix), Bound::Excluded);
+            .map_or(Bound::Included(prefix), Bound::Excluded);
         Ok(self
             .objects()
             .range::<str, _>((from, Bound::Unbounded))
