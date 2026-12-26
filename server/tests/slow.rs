@@ -183,12 +183,15 @@ impl Drop for Server {
 type Raw = StreamOwned<ClientConnection, TcpStream>;
 
 /// A TLS 1.3 connection to the node, the handshake done, that the test writes
-/// to as it likes. Reads give up after `timeout`.
+/// to as it likes. Reads give up after `timeout`, once the handshake is done.
 fn raw(addr: SocketAddr, timeout: Duration) -> Raw {
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).expect("a connection");
     tcp.set_nodelay(true).unwrap();
-    tcp.set_read_timeout(Some(timeout)).unwrap();
-    tcp.set_write_timeout(Some(timeout)).unwrap();
+    // The handshake takes as long as a busy machine needs: it is not what a test
+    // of a slow caller measures.
+    let patience = Some(Duration::from_secs(10));
+    tcp.set_read_timeout(patience).unwrap();
+    tcp.set_write_timeout(patience).unwrap();
     let name = ServerName::try_from(credentials::CLIENT_NAME).unwrap();
     let conn = ClientConnection::new(client::tls_config(credentials().ca_pem()), name).unwrap();
     let mut stream = StreamOwned::new(conn, tcp);
@@ -198,6 +201,8 @@ fn raw(addr: SocketAddr, timeout: Duration) -> Raw {
             .complete_io(&mut stream.sock)
             .expect("a handshake");
     }
+    stream.sock.set_read_timeout(Some(timeout)).unwrap();
+    stream.sock.set_write_timeout(Some(timeout)).unwrap();
     stream
 }
 
