@@ -193,3 +193,62 @@ jobs:
           pip install -r examples/requirements.txt
           sh examples/run-client.sh
       - run: cargo run --release --locked --example overhead -- 2000 300 50000 100 500
+
+  # cargo-deny on the library (the workspace at the root) and on the server (a
+  # workspace and a lockfile of its own): RustSec advisories (a yanked version
+  # counts), the licenses allowed, banned crates, duplicates (a warning) and
+  # wildcard versions, and crates.io as the only source. The rules, and where
+  # to accept what a check fails on, are in each workspace's deny.toml
+  # (server/README.md, "Dependency and image checks"). The action is pinned to
+  # a commit (v2.1.5, which runs cargo-deny 0.22.2), and told to use the
+  # current stable Rust, not the older one its image carries. The server's
+  # lockfile is the one the image is built from, so it is checked as it is;
+  # the library's is not committed. nightly.yml's `advisories` job runs the
+  # same matrix; change both together.
+  deny:
+    name: cargo-deny (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: library
+            manifest: Cargo.toml
+            arguments: --config deny.toml
+          - name: server
+            manifest: server/Cargo.toml
+            arguments: --locked --config server/deny.toml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: ${{ matrix.manifest }}
+          arguments: ${{ matrix.arguments }}
+          rust-version: stable
+
+  # The history checker of the network fault test (Go, server/tests/faults/
+  # checker), with the Go version of its go.mod. The fault test runs nightly
+  # (nightly.yml); a checker that is wrong would pass or fail its histories
+  # wrongly, so its own tests run on every push.
+  checker:
+    name: faults checker (go)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server/tests/faults/checker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/tests/faults/checker/go.mod
+          cache-dependency-path: server/tests/faults/checker/go.sum
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt would change:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - run: go vet ./...
+      - run: go test ./...

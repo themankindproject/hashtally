@@ -470,7 +470,7 @@ impl CatalogStore {
         let mut keep = files_of(&self.catalog);
         keep.extend_from_slice(&self.named);
         let leftovers = Leftovers {
-            files: unneeded(&self.dir, &keep),
+            files: unneeded(&self.dir, &keep, &self.merging),
             segments: done.moved.into_iter().map(|moved| moved.frozen).collect(),
         };
         let saved = Saved {

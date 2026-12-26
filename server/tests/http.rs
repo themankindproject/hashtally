@@ -17,6 +17,11 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
 
+#[path = "group/certs.rs"]
+mod certs;
+#[path = "group/credentials.rs"]
+mod credentials;
+
 /// A directory removed at the end of the test.
 struct TempDir(PathBuf);
 
@@ -123,6 +128,7 @@ fn config(source: Source) -> Config {
     config.poll = Duration::from_millis(20);
     config.search_threads = 2;
     config.log = Log::off();
+    config.tokens = Some(credentials::credentials().token_source());
     config
 }
 
@@ -150,10 +156,12 @@ fn configured(scratch: &Path, dir: &Path, file: &str) -> Config {
     config.poll = Duration::from_millis(20);
     config.search_threads = 2;
     config.log = Log::off();
+    config.tokens = Some(credentials::credentials().token_source());
     config
 }
 
 async fn call_full(router: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let request = credentials::authorized(request);
     let response = router.clone().oneshot(request).await.expect("an answer");
     let (status, headers) = (response.status(), response.headers().clone());
     let bytes = response
@@ -866,7 +874,9 @@ async fn the_default_preset_is_the_one_named() {
     let args = |extra: &[&str]| {
         let mut args = vec!["--dir".to_owned(), dir.display().to_string()];
         args.extend(extra.iter().map(|&a| a.to_owned()));
-        Config::from_args(args).unwrap().unwrap()
+        let mut config = Config::from_args(args).unwrap().unwrap();
+        config.tokens = Some(credentials::credentials().token_source());
+        config
     };
     let file = scratch.0.join("hashtally.toml");
     std::fs::write(
@@ -1417,11 +1427,11 @@ async fn one_pass_runs_at_a_time() {
     // The first answer is started and not read.
     let first = router
         .clone()
-        .oneshot(
+        .oneshot(credentials::authorized(
             Request::get("/v1/admin/digests")
                 .body(Body::empty())
                 .unwrap(),
-        )
+        ))
         .await
         .expect("an answer");
     assert_eq!(first.status(), StatusCode::OK);

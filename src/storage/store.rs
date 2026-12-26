@@ -197,6 +197,9 @@ pub struct CatalogStore {
     /// that replaces their parts leaves them on disk. Only meaningful
     /// while a checkpoint is in flight.
     pinned: Vec<u32>,
+    /// The ids of the segment files that merges taken from this store, and
+    /// not given back yet, write or have written: no save removes them.
+    merging: Vec<u32>,
     /// What this store shares with the checkpoint it has in flight.
     flight: Arc<Flight>,
     /// The directories made for this store, `dir` and the ones above it
@@ -359,6 +362,7 @@ impl CatalogStore {
             named,
             unsynced: Vec::new(),
             pinned: Vec::new(),
+            merging: Vec::new(),
             flight: Arc::default(),
             made: 0,
             spill: SPILL,
@@ -627,6 +631,7 @@ impl CatalogStore {
         let file = (merge.postings() >= self.spill).then(|| {
             let file = self.next_file;
             self.next_file += 1;
+            self.merging.push(file);
             (self.dir.clone(), file)
         });
         Some(StoreMerge {
@@ -658,7 +663,13 @@ impl CatalogStore {
             merged.discard();
             return Ok(false);
         }
-        let StoreMerged { ticket, part, .. } = merged;
+        let StoreMerged {
+            ticket, part, file, ..
+        } = merged;
+        // Back: the catalog holds its file from here on, or it is removed.
+        if let Some((_, file)) = file {
+            self.merging.retain(|&out| out != file);
+        }
         let part = match part {
             Ok(part) => part,
             Err(e) => {
@@ -1193,12 +1204,13 @@ fn files_of(catalog: &Catalog) -> Vec<u32> {
 /// A file that cannot be removed stays for the next sweep. Returns the
 /// number of files removed.
 pub(crate) fn sweep(dir: &Path, keep: &[u32]) -> usize {
-    remove_files(&unneeded(dir, keep))
+    remove_files(&unneeded(dir, keep, &[]))
 }
 
 /// The files of `dir` that [`sweep`] removes for `keep`, listed and not
-/// removed.
-pub(crate) fn unneeded(dir: &Path, keep: &[u32]) -> Vec<PathBuf> {
+/// removed, without those of the merges `merging`, which are being written or
+/// wait to be installed.
+pub(crate) fn unneeded(dir: &Path, keep: &[u32], merging: &[u32]) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -1207,8 +1219,11 @@ pub(crate) fn unneeded(dir: &Path, keep: &[u32]) -> Vec<PathBuf> {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let unneeded = match manifest::named_id(name) {
-            Some(file) => !keep.contains(&file),
-            None => manifest::is_temp(name),
+            Some(file) => !keep.contains(&file) && !merging.contains(&file),
+            None => {
+                manifest::is_temp(name)
+                    && manifest::temp_id(name).is_none_or(|file| !merging.contains(&file))
+            }
         };
         if unneeded {
             left.push(entry.path());
@@ -4247,5 +4262,67 @@ mod tests {
         store.save().expect("a save");
         assert_no_strays(&dir, &store, "a failed merge");
         assert!(store.catalog().merge_pending() || store.take_merge().is_none());
+    }
+
+    /// A save beside a merge that runs elsewhere, or that has run and waits to
+    /// be installed, leaves the merge's file alone, and the saves after the
+    /// install go through.
+    #[test]
+    fn a_save_keeps_the_file_of_a_merge_that_is_out() {
+        let mut rng = Rng(0xDEFE_0002);
+        let scratch = TempDir::new("store-merge-out");
+        let dir = scratch.0.join("store");
+        let mut store = CatalogStore::create(&dir).expect("a store");
+        store.set_spill_postings(0);
+        store.set_merge_limit(Some(400));
+        let mut inline = Catalog::new();
+        let mut out = |store: &mut CatalogStore, inline: &mut Catalog| loop {
+            let added = rows(&mut rng, 1_000);
+            store.add(added.clone()).expect("an add");
+            inline.add(added);
+            if let Some(merge) = store.take_merge() {
+                break merge;
+            }
+        };
+
+        // While it writes, as a merge that has its file open.
+        let merge = out(&mut store, &mut inline);
+        let (_, file) = merge.file.clone().expect("a file");
+        let writing = dir.join(manifest::temp_name(file));
+        std::fs::write(&writing, b"half a segment").expect("a file");
+        store.save().expect("a save beside the merge");
+        assert!(writing.exists(), "the save took the file being written");
+        std::fs::remove_file(&writing).expect("the file");
+
+        // Once it has run, and is not installed yet.
+        let merged = merge.run();
+        store.save().expect("a save beside the result");
+        assert!(dir.join(manifest::segment_name(file)).exists());
+        assert!(store.install_merge(merged).expect("an install"));
+        store.save().expect("a save of what was installed");
+        assert_no_strays(&dir, &store, "installed");
+
+        // One that is given up is not kept: its file goes, and so does the
+        // claim on it when it comes back out of date.
+        let merged = out(&mut store, &mut inline).run();
+        store.compact().expect("a compaction");
+        assert!(!store.install_merge(merged).expect("no error"));
+        assert_eq!(store.merging, Vec::<u32>::new());
+        store.save().expect("a save");
+        assert_no_strays(&dir, &store, "out of date");
+
+        drop(store);
+        let store = CatalogStore::open(&dir).expect("the store again");
+        let live = |cat: &Catalog| {
+            let mut all: Vec<Posting> = cat
+                .segments()
+                .flat_map(Segment::postings)
+                .filter(|p| cat.is_live(p.reference))
+                .collect();
+            all.sort_unstable_by_key(|p| (p.hash, p.reference, p.time));
+            all.dedup();
+            all
+        };
+        assert_eq!(live(store.catalog()), live(&inline));
     }
 }

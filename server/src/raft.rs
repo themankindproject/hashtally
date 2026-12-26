@@ -117,8 +117,15 @@
 //! Unix only, like the WAL.
 
 mod admin;
+pub(crate) mod archive;
+#[cfg(test)]
+mod archive_log_tests;
+#[cfg(test)]
+mod archive_tests;
 #[cfg(test)]
 mod cluster;
+mod contact;
+mod failure;
 mod group;
 mod log;
 mod machine;

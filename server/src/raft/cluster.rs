@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -198,17 +199,101 @@ pub(super) fn server_config(store: &Path, log: &Path) -> Config {
     config
 }
 
+/// The most that the timers and the waits of the tests are stretched.
+const MOST_SLOW: u32 = 8;
+
+/// How many times slower than at rest the machine has been found to be, in
+/// this process: 1 on a machine at rest, up to [`MOST_SLOW`]. It only grows.
+static SLOWNESS: AtomicU32 = AtomicU32::new(1);
+
+/// The factor that the waits of a test are multiplied by: the machine's, as
+/// [`raft_config`] last found it.
+pub(super) fn slowness() -> u32 {
+    SLOWNESS.load(Relaxed)
+}
+
+/// `wait` for a machine as slow as this one has been found to be.
+pub(super) fn patience(wait: Duration) -> Duration {
+    wait * slowness()
+}
+
+/// Look at how busy the machine is and raise [`slowness`] to match: a group
+/// whose election timers are a few hundred milliseconds is replaced by a
+/// scheduler that makes a node wait that long for a thread or a disk (the
+/// tests of many crates at once, load averages of 14 and more on 8 cores),
+/// and a test that asserts a stable leader then fails for reasons that are not
+/// its own. Two readings: the run queue per core (the load average; 2 or more
+/// is a machine that is oversubscribed) and the longest a short sleep and a
+/// sync of a small file took over the last moments (what a node's core waits
+/// for between two heartbeats). The factor is the larger of what each says: a
+/// machine at rest reads 1 and the tests run at full speed.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a small positive whole number of steps, at most MOST_SLOW"
+)]
+fn measure_slowness() -> u32 {
+    let cores = f64::from(
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .try_into()
+            .unwrap_or(u32::MAX),
+    );
+    let load = std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    // 4 at a load of 2 for each core, 2 at one for each, 1 at half or less.
+    let by_load = (load * 2.0 / cores).ceil().max(1.0);
+    let mut stall = Duration::ZERO;
+    for _ in 0..10 {
+        let began = std::time::Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        stall = stall.max(began.elapsed().saturating_sub(Duration::from_millis(2)));
+    }
+    let probe = std::env::temp_dir().join(format!("hashtally-slowness-{}", std::process::id()));
+    if let Ok(file) = std::fs::File::create(&probe) {
+        use std::io::Write as _;
+        let mut file = file;
+        for _ in 0..3 {
+            let began = std::time::Instant::now();
+            if file.write_all(&[0xA5; 4096]).is_ok() {
+                let _ = file.sync_data();
+            }
+            stall = stall.max(began.elapsed());
+        }
+        let _ = std::fs::remove_file(&probe);
+    }
+    // 100 ms of stall is taken as one step: a node that is held a tenth of the
+    // longest election is not an election.
+    let by_stall = (stall.as_secs_f64() / 0.1).ceil().max(1.0);
+    by_load.max(by_stall).min(f64::from(MOST_SLOW)) as u32
+}
+
 /// openraft's configuration: fast timers, a snapshot every `snapshot_every`
-/// entries, and the log kept `keep` entries behind a snapshot.
+/// entries, and the log kept `keep` entries behind a snapshot. The timers are
+/// 40 ms, and 200 to 400 ms, on a machine at rest, and as many times that as
+/// the machine is found to be slow (see [`measure_slowness`]); the waits of the
+/// tests that depend on them are stretched by the same factor ([`patience`]).
 pub(super) fn raft_config(snapshot_every: u64, keep: u64) -> Arc<RaftConfig> {
+    let measured = measure_slowness();
+    let before = SLOWNESS.fetch_max(measured, Relaxed);
+    if measured > before {
+        eprintln!(
+            "the machine is {measured} times slower than at rest: the timers and the waits of the tests are stretched by that"
+        );
+    }
+    let slow = u64::from(before.max(measured));
     Arc::new(
         RaftConfig {
-            heartbeat_interval: 40,
-            election_timeout_min: 200,
-            election_timeout_max: 400,
+            heartbeat_interval: 40 * slow,
+            election_timeout_min: 200 * slow,
+            election_timeout_max: 400 * slow,
             snapshot_policy: SnapshotPolicy::LogsSinceLast(snapshot_every),
             max_in_snapshot_log_to_keep: keep,
             purge_batch_size: 8,
+            // As a node runs (see `group`).
+            enable_pre_vote: Some(true),
             ..RaftConfig::default()
         }
         .validate()

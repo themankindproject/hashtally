@@ -1,0 +1,81 @@
+[package]
+name = "hashtally-server-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+hashtally-server = { path = ".." }
+hashtally = { path = "../..", features = ["mmap", "simd"] }
+libfuzzer-sys = "0.4"
+serde_json = "1"
+
+# Its own workspace, so the server's builds and lockfile never see it (and the
+# server's workspace lists it as excluded).
+[workspace]
+
+[[bin]]
+name = "seeds"
+path = "src/bin/seeds.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "batch"
+path = "fuzz_targets/batch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "write"
+path = "fuzz_targets/write.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "search"
+path = "fuzz_targets/search.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_frames"
+path = "fuzz_targets/peer_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_hello"
+path = "fuzz_targets/peer_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "s3_xml"
+path = "fuzz_targets/s3_xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "checkpoint"
+path = "fuzz_targets/checkpoint.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tokens"
+path = "fuzz_targets/tokens.rs"
+test = false
+doc = false
+bench = false

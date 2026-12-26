@@ -6,7 +6,22 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `Catalog::search_within(query, options, scratch, allow)`: a search that
+  asks `allow` before its histogram takes memory, with the bytes the buffers
+  would come to hold, and returns the new `SearchError::Refused { bytes }` on
+  a no. For a program that shares its memory between searches, where
+  `max_votes` bounds one, or that wants to give a search up part-way.
+  `Catalog::search` is the same search with every answer yes.
+
 ### Changed
+
+- A search that leaves its totals pass out no longer holds the groups of all
+  its survivors before it checks `max_votes`: it holds those of `max_votes`
+  votes at most. A million hashes at floors of 2 on the real catalog (499
+  million postings) passed 4 GB before they were refused, and are refused at
+  2.1 GB now. The error is the same.
 
 - With the `simd` feature on a CPU with AVX2, the totals pass and the
   directory lookups of a search are faster, and so are strict searches,
@@ -38,6 +53,16 @@ follows [Semantic Versioning](https://semver.org/).
 - The minimum Rust version is 1.93 (was 1.89): the AVX2 decoder's
   prefetch calls `_mm_prefetch`, a safe function from 1.93 on, so the
   `simd` feature keeps its single `unsafe` block.
+
+### Fixed
+
+- A save or a checkpoint of a `CatalogStore` no longer removes the segment
+  file of a merge taken with `take_merge` that is still running, or that has
+  run and is not installed yet. The merge failed with a file that was not
+  found, or `install_merge` answered `Ok(true)` and every save after it
+  failed with `StorageError::SyncFailed`. Only merges that go to a file were
+  affected (of 67 million postings or more, unless `set_spill_postings` says
+  otherwise), in a store with a merge limit (`set_merge_limit`).
 
 ## [0.3.0] - 2026-12-14
 

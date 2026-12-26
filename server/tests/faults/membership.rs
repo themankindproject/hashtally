@@ -20,7 +20,7 @@ use crate::schedule::{Scenario, addr_body, text};
 impl Scenario<'_> {
     /// Send an admin request to the group until a leader answers 200, following
     /// the leader the answers name; the answer's body.
-    fn admin(
+    pub(crate) fn admin(
         &self,
         method: &str,
         path: &str,

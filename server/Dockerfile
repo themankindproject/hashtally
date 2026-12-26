@@ -5,8 +5,15 @@
 #
 # Serve a catalog directory, or build one offline from an export:
 #
-#   docker run -p 8080:8080 -v /data/catalog:/catalog:ro hashtally-server \
-#       --listen 0.0.0.0:8080 --dir /catalog
+#   docker run -p 8080:8080 -v /data/catalog:/catalog:ro \
+#       -v /run/hashtally:/run/hashtally:ro hashtally-server \
+#       --listen 0.0.0.0:8080 --dir /catalog \
+#       --tls-cert /run/hashtally/node.pem --tls-key /run/hashtally/node-key.pem \
+#       --tokens /run/hashtally/tokens
+#
+# The node serves TLS and checks tokens; it does not start without a
+# certificate, its key and a tokens file (the files are the deployment's: the
+# README's Security section says what they hold and how they are rotated).
 #   docker run -v /data:/data hashtally-server \
 #       import --from /data/export.rowbinary --dir /data/catalog
 #

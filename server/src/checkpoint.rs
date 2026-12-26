@@ -23,12 +23,15 @@
 //! in flight. A freeze first moves the write buffer into a segment, which
 //! costs about 100 to 200 ns a buffered posting (100 to 200 ms for a buffer
 //! of a million), while the freeze itself is a tenth of a millisecond. So a
-//! checkpoint that is due begins only where the flush holds up no write: when
-//! the buffer holds at most [`CHEAP_FLUSH`] postings, which it does right
-//! after a write's own flush (the buffer then holds only the reference that
-//! filled it), or once no write has come for [`QUIET`]. Under a steady stream of writes the buffer fills and empties
-//! every few hundred upserts of 4,150 rows; when writes stop, the quiet
-//! comes.
+//! checkpoint that is due waits for a moment when the flush holds up no write
+//! ([`Lull`]): right after a write's own flush (the buffer then holds only
+//! what came with the reference that filled it, however large that is), while
+//! the buffer holds at most [`CHEAP_FLUSH`] postings, or once no write has
+//! come for [`QUIET`]. Under a steady stream of writes the buffer fills and
+//! empties every few hundred upserts of 4,150 rows; when writes stop, the
+//! quiet comes. Writes that are small and steady bring neither for hours, so
+//! after [`OVERDUE`] the checkpoint begins anyway: a log that is never
+//! dropped is worse than one flush.
 
 use std::time::{Duration, Instant};
 
@@ -62,6 +65,68 @@ pub(crate) const CHEAP_FLUSH: usize = 6144;
 /// How long without a write after which a checkpoint that is due begins
 /// whatever the write buffer holds.
 pub(crate) const QUIET: Duration = Duration::from_secs(1);
+
+/// How long a checkpoint that is due waits for a moment when its flush holds
+/// up no write. It then begins whatever the buffer holds, and costs the writes
+/// behind it at most the flush of a full buffer, which they pay once a fill
+/// anyway. At 35,000 rows a second or more, a buffer of a million postings
+/// fills within it, and the checkpoint begins at that flush.
+pub(crate) const OVERDUE: Duration = Duration::from_secs(30);
+
+/// Whether writes wait behind the apply thread as it looks for a moment to
+/// begin a checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Queue {
+    Empty,
+    Waiting,
+}
+
+/// What the apply thread knows of the writes it applied, to tell when the
+/// flush a freeze begins with holds up none.
+#[derive(Debug)]
+pub(crate) struct Lull {
+    /// When the last batch was applied, or the thread started.
+    last_batch: Instant,
+    /// Postings the write buffer held after it.
+    buffered: usize,
+    /// Whether it left fewer than there were: the buffer was full and became a
+    /// segment, and holds only what came after.
+    flushed: bool,
+}
+
+impl Lull {
+    /// For a thread that starts at `now` and has applied nothing.
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            last_batch: now,
+            buffered: 0,
+            flushed: false,
+        }
+    }
+
+    /// A batch was applied at `now` and left `buffered` postings in the write
+    /// buffer.
+    pub(crate) fn applied(&mut self, buffered: usize, now: Instant) {
+        self.flushed = buffered < self.buffered;
+        self.buffered = buffered;
+        self.last_batch = now;
+    }
+
+    /// When a checkpoint due at `due` begins, if no batch is applied before,
+    /// with `buffered` postings in the write buffer: at once where its flush
+    /// is cheap, or else after the quiet, which a write that waits is not, and
+    /// [`OVERDUE`] after it was due at the latest.
+    pub(crate) fn begins_at(&self, due: Instant, buffered: usize, queue: Queue) -> Instant {
+        if self.flushed || buffered <= CHEAP_FLUSH {
+            return due;
+        }
+        let overdue = due + OVERDUE;
+        match queue {
+            Queue::Empty => due.max(self.last_batch + QUIET).min(overdue),
+            Queue::Waiting => overdue,
+        }
+    }
+}
 
 /// The metadata of a checkpoint at `position`, the log id of the last
 /// operation applied to the store it saves. Little-endian.
@@ -172,6 +237,8 @@ pub(crate) struct Schedule {
     from: u64,
     /// When it began, or when the node started.
     began: Instant,
+    /// When the operations applied since were seen to reach `entries`.
+    reached: Option<Instant>,
     /// After a checkpoint failed: none begins before this.
     not_before: Option<Instant>,
 }
@@ -185,6 +252,7 @@ impl Schedule {
             entries: (entries > 0).then_some(entries),
             from,
             began: Instant::now(),
+            reached: None,
             not_before: None,
         }
     }
@@ -195,30 +263,39 @@ impl Schedule {
         applied > self.from
     }
 
+    /// Whether the operations up to `applied` that the last checkpoint does
+    /// not hold are as many as make one due.
+    fn enough(&self, applied: u64) -> bool {
+        self.entries
+            .is_some_and(|n| applied.saturating_sub(self.from) >= n)
+    }
+
+    /// The log was applied up to `applied` at `now`.
+    pub(crate) fn applied(&mut self, applied: u64, now: Instant) {
+        if self.reached.is_none() && self.enough(applied) {
+            self.reached = Some(now);
+        }
+    }
+
     /// When a checkpoint is due for a store that has applied the log up to
     /// `applied`, if no more is applied: `None` while none would be.
     pub(crate) fn due_at(&self, applied: u64) -> Option<Instant> {
         if !self.behind(applied) {
             return None;
         }
-        let at = if self.entries.is_some_and(|n| applied - self.from >= n) {
-            self.began
-        } else {
-            self.began + self.every?
-        };
+        let by_entries = self
+            .enough(applied)
+            .then(|| self.reached.unwrap_or(self.began));
+        let by_time = self.every.map(|every| self.began + every);
+        let at = by_entries.into_iter().chain(by_time).min()?;
         Some(self.not_before.map_or(at, |not_before| at.max(not_before)))
-    }
-
-    /// Whether a checkpoint is due at `now` for a store that has applied
-    /// the log up to `applied`.
-    pub(crate) fn due(&self, applied: u64, now: Instant) -> bool {
-        self.due_at(applied).is_some_and(|at| now >= at)
     }
 
     /// A checkpoint began at `now` at log position `at`; the position the
     /// one before it began at, for [`Schedule::failed`].
     pub(crate) fn begin(&mut self, at: u64, now: Instant) -> u64 {
         self.began = now;
+        self.reached = None;
         self.not_before = None;
         std::mem::replace(&mut self.from, at)
     }
@@ -300,12 +377,12 @@ mod tests {
     fn a_checkpoint_is_due_by_entries_or_time_and_only_when_behind() {
         let mut schedule = Schedule::new(Duration::from_secs(60), 10, 5);
         let now = now_of(&schedule);
-        assert!(!schedule.due(5, now), "nothing applied since");
-        assert!(!schedule.due(14, now));
-        assert!(schedule.due(15, now), "ten operations");
+        assert!(!due(&schedule, 5, now), "nothing applied since");
+        assert!(!due(&schedule, 14, now));
+        assert!(due(&schedule, 15, now), "ten operations");
         let later = now + Duration::from_secs(61);
-        assert!(schedule.due(6, later), "a minute and one operation");
-        assert!(!schedule.due(5, later), "a minute and nothing new");
+        assert!(due(&schedule, 6, later), "a minute and one operation");
+        assert!(!due(&schedule, 5, later), "a minute and nothing new");
         assert_eq!(schedule.due_at(5), None);
         assert_eq!(
             schedule.due_at(6),
@@ -315,10 +392,10 @@ mod tests {
 
         let before = schedule.begin(15, now);
         assert_eq!(before, 5);
-        assert!(!schedule.due(16, now));
+        assert!(!due(&schedule, 16, now));
         schedule.failed(before, now);
-        assert!(!schedule.due(30, now), "held off after a failure");
-        assert!(schedule.due(30, now + RETRY));
+        assert!(!due(&schedule, 30, now), "held off after a failure");
+        assert!(due(&schedule, 30, now + RETRY));
         assert!(schedule.due_at(30).is_some_and(|at| at >= now + RETRY));
     }
 
@@ -326,9 +403,85 @@ mod tests {
     fn zero_turns_a_trigger_off() {
         let now = Instant::now();
         let schedule = Schedule::new(Duration::ZERO, 0, 0);
-        assert!(!schedule.due(1_000_000, now + Duration::from_secs(1 << 20)));
+        assert!(!due(
+            &schedule,
+            1_000_000,
+            now + Duration::from_secs(1 << 20)
+        ));
         assert_eq!(schedule.due_at(1), None);
         assert!(schedule.behind(1));
+    }
+
+    #[test]
+    fn a_checkpoint_due_by_entries_is_due_since_they_were_reached() {
+        let mut schedule = Schedule::new(Duration::from_secs(60), 10, 0);
+        let began = now_of(&schedule);
+        let at = |s: u64| began + Duration::from_secs(s);
+        schedule.applied(9, at(20));
+        assert_eq!(schedule.due_at(9), Some(at(60)), "by the clock");
+        schedule.applied(10, at(25));
+        schedule.applied(11, at(26));
+        assert_eq!(schedule.due_at(11), Some(at(25)), "the first to reach ten");
+        // The clock came first: more operations do not put it off.
+        let mut schedule = Schedule::new(Duration::from_secs(60), 10, 0);
+        let began = now_of(&schedule);
+        schedule.applied(10, began + Duration::from_secs(70));
+        assert_eq!(schedule.due_at(10), Some(began + Duration::from_secs(60)));
+        // The next one counts anew.
+        schedule.begin(10, began + Duration::from_secs(80));
+        assert_eq!(schedule.due_at(11), Some(began + Duration::from_secs(140)));
+    }
+
+    #[test]
+    fn a_checkpoint_begins_where_its_flush_holds_up_no_write() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut lull = Lull::new(start);
+        // References of 8,000 rows, two a second: the buffer never holds as
+        // little as a cheap flush, and no quiet comes.
+        let due = at(1_200);
+        lull.applied(8_000, at(500));
+        lull.applied(16_000, at(1_000));
+        let begins = |lull: &Lull, buffered| lull.begins_at(due, buffered, Queue::Empty);
+        assert_eq!(begins(&lull, 16_000), at(2_000), "the quiet, if it comes");
+        assert_eq!(
+            lull.begins_at(due, 16_000, Queue::Waiting),
+            due + OVERDUE,
+            "a write waits: it is not quiet"
+        );
+        // The reference that fills the buffer leaves only itself in it.
+        lull.applied(8_000, at(1_500));
+        assert_eq!(begins(&lull, 8_000), due);
+        assert_eq!(lull.begins_at(due, 8_000, Queue::Waiting), due);
+        lull.applied(16_000, at(2_000));
+        assert_eq!(begins(&lull, 16_000), at(3_000), "and the next adds to it");
+        // Little in the buffer is cheap whatever came before.
+        assert_eq!(begins(&lull, CHEAP_FLUSH), due);
+    }
+
+    #[test]
+    fn a_checkpoint_does_not_wait_for_ever() {
+        let start = Instant::now();
+        let mut lull = Lull::new(start);
+        // Small writes, never a second apart, that do not fill the buffer.
+        let mut now = start;
+        let mut buffered = 100_000;
+        let begun = loop {
+            now += Duration::from_millis(900);
+            buffered += 10;
+            lull.applied(buffered, now);
+            if now >= lull.begins_at(start, buffered, Queue::Empty) {
+                break now;
+            }
+            assert!(now < start + OVERDUE * 2, "it never begins");
+        };
+        assert!(begun >= start + OVERDUE);
+    }
+
+    /// Whether a checkpoint is due at `now` for a store that has applied the
+    /// log up to `applied`.
+    fn due(schedule: &Schedule, applied: u64, now: Instant) -> bool {
+        schedule.due_at(applied).is_some_and(|at| now >= at)
     }
 
     /// When the schedule's clock started.

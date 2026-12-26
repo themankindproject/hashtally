@@ -3,7 +3,13 @@
 //! One line per event on the sink (the process's standard output, which the
 //! container's log driver ships): `ts` (UTC, milliseconds), `level` (`info`,
 //! `warn` or `error`), `event` (a fixed name), then the fields of the
-//! event. Lines are written whole under one lock, so they never mix.
+//! event. Lines are written whole, so they never mix.
+//!
+//! A node's threads do not write the lines themselves ([`Log::queued`]): the
+//! standard output is a pipe to the log driver, and one that is behind or stuck
+//! fills it, after which a write waits for as long as that lasts. The lines go
+//! to a queue in memory that a thread of its own writes, and a line the queue has
+//! no room for is lost and counted, in `/metrics` and in the log.
 //!
 //! A line holds only what the server itself knows: numbers, fixed words,
 //! names from its own configuration, and the errors of its own operations
@@ -13,8 +19,14 @@
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The most bytes of lines that wait to be written: about 5,000 lines, more
+/// than an hour of a node's usual log. The queue and the lines being written are
+/// two buffers of it at most, which grow only when the reader is behind.
+const QUEUE_BYTES: usize = 1 << 20;
 
 /// How serious an event is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,17 +104,150 @@ impl From<Option<u64>> for Value<'_> {
 /// A field: its name, a fixed word of the code, and its value.
 pub(crate) type Field<'a> = (&'static str, Value<'a>);
 
-/// Where lines go, and the buffer one is built in, kept between lines so
-/// that logging allocates nothing once it has grown to the longest line.
-struct Sink {
+/// Where lines go.
+enum Sink {
+    /// To `out`, by the thread that logs, under the lock.
+    Direct(Mutex<Direct>),
+    /// To the queue of a thread that writes them.
+    Queued(Queued),
+}
+
+/// An output, and the buffer a line is built in, kept between lines so that
+/// logging allocates nothing once it has grown to the longest line.
+struct Direct {
     out: Box<dyn Write + Send>,
     line: Vec<u8>,
+}
+
+/// The logging end of a queue: the thread that writes ends with it, once
+/// everything is written.
+struct Queued(Arc<Queue>);
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.0.lock().closed = true;
+        self.0.filled.notify_one();
+    }
+}
+
+/// Lines on their way to a thread that writes them.
+#[derive(Default)]
+struct Queue {
+    waiting: Mutex<Waiting>,
+    /// There is something to write, or the queue is closed.
+    filled: Condvar,
+    /// Everything is written.
+    emptied: Condvar,
+    /// Lines lost since the start.
+    lost: AtomicU64,
+}
+
+#[derive(Default)]
+struct Waiting {
+    /// Whole lines, in order, at most [`QUEUE_BYTES`].
+    lines: Vec<u8>,
+    /// How many were lost after the last of `lines`.
+    lost: u64,
+    /// The thread is writing lines it took.
+    writing: bool,
+    closed: bool,
+}
+
+impl Queue {
+    fn lock(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queue the line of an event, or lose it: never waits for the output.
+    fn push(&self, level: Level, event: &str, fields: &[Field<'_>]) {
+        let mut waiting = self.lock();
+        let idle = waiting.lines.is_empty() && waiting.lost == 0;
+        // Once a line was lost the ones after it are too, until the thread has
+        // taken the queue, so that the gap is in one place.
+        let mut queued = waiting.lost == 0;
+        if queued {
+            let end = waiting.lines.len();
+            write_line(&mut waiting.lines, SystemTime::now(), level, event, fields);
+            if waiting.lines.len() > QUEUE_BYTES {
+                waiting.lines.truncate(end);
+                queued = false;
+            }
+        }
+        if !queued {
+            waiting.lost += 1;
+            self.lost.fetch_add(1, Relaxed);
+        }
+        drop(waiting);
+        // The thread sleeps only when there is nothing to write.
+        if idle {
+            self.filled.notify_one();
+        }
+    }
+
+    /// Write what is queued to `out` until the queue is closed and empty.
+    fn write_to(&self, mut out: impl Write) {
+        let mut lines = Vec::new();
+        loop {
+            {
+                let mut waiting = self.lock();
+                waiting.writing = false;
+                while waiting.lines.is_empty() && waiting.lost == 0 {
+                    self.emptied.notify_all();
+                    if waiting.closed {
+                        return;
+                    }
+                    waiting = self
+                        .filled
+                        .wait(waiting)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                if waiting.lost > 0 {
+                    let lost = std::mem::take(&mut waiting.lost);
+                    write_line(
+                        &mut waiting.lines,
+                        SystemTime::now(),
+                        Level::Warn,
+                        "log_lines_lost",
+                        &[("lines", lost.into())],
+                    );
+                }
+                std::mem::swap(&mut waiting.lines, &mut lines);
+                waiting.writing = true;
+            }
+            // A closed pipe is nothing the node should stop for.
+            if out.write_all(&lines).and_then(|()| out.flush()).is_err() {
+                let lost = lines.split_inclusive(|&byte| byte == b'\n').count();
+                self.lost.fetch_add(lost as u64, Relaxed);
+            }
+            lines.clear();
+        }
+    }
+
+    /// Wait until everything queued is written, for `wait` at most.
+    fn flush(&self, wait: Duration) -> bool {
+        let by = Instant::now() + wait;
+        let mut waiting = self.lock();
+        loop {
+            if waiting.lines.is_empty() && waiting.lost == 0 && !waiting.writing {
+                return true;
+            }
+            let left = by.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            waiting = self
+                .emptied
+                .wait_timeout(waiting, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
 }
 
 /// A handle to the log, cheap to clone and share.
 #[derive(Clone, Default)]
 pub struct Log {
-    sink: Option<Arc<Mutex<Sink>>>,
+    sink: Option<Arc<Sink>>,
 }
 
 impl std::fmt::Debug for Log {
@@ -114,7 +259,9 @@ impl std::fmt::Debug for Log {
 }
 
 impl Log {
-    /// A log that writes to the process's standard output.
+    /// A log that writes to the process's standard output, on the thread that
+    /// logs: for a command, which has nothing better to do than wait for whoever
+    /// reads it. A node's is [`Log::queued`].
     #[must_use]
     pub fn stdout() -> Self {
         Self::to(io::stdout())
@@ -125,11 +272,61 @@ impl Log {
     #[must_use]
     pub fn to(out: impl Write + Send + 'static) -> Self {
         Self {
-            sink: Some(Arc::new(Mutex::new(Sink {
+            sink: Some(Arc::new(Sink::Direct(Mutex::new(Direct {
                 out: Box::new(out),
                 line: Vec::with_capacity(512),
-            }))),
+            })))),
         }
+    }
+
+    /// A log whose lines a thread of its own writes to `out`: logging never
+    /// waits for `out`, however long it takes a line. The lines wait in memory,
+    /// a megabyte of them, and past that they are lost: a `log_lines_lost` line
+    /// says how many where they would have been, and `/metrics` counts them.
+    ///
+    /// The last lines are written when the last handle is dropped or
+    /// [`flush`](Self::flush) is called: a process that ends without either
+    /// may lose them.
+    ///
+    /// # Errors
+    ///
+    /// The thread could not be started.
+    pub fn queued(out: impl Write + Send + 'static) -> io::Result<Self> {
+        let queue = Arc::new(Queue::default());
+        let writer = queue.clone();
+        std::thread::Builder::new()
+            .name("log".into())
+            .spawn(move || writer.write_to(out))?;
+        Ok(Self {
+            sink: Some(Arc::new(Sink::Queued(Queued(queue)))),
+        })
+    }
+
+    /// Wait until every line logged so far is written, for `wait` at most:
+    /// whether they all are.
+    pub fn flush(&self, wait: Duration) -> bool {
+        match self.sink.as_deref() {
+            Some(Sink::Queued(queued)) => queued.0.flush(wait),
+            // Written by the time they were logged.
+            Some(Sink::Direct(_)) | None => true,
+        }
+    }
+
+    /// How many lines were lost, because the output was behind or gone.
+    fn lost(&self) -> u64 {
+        match self.sink.as_deref() {
+            Some(Sink::Queued(queued)) => queued.0.lost.load(Relaxed),
+            Some(Sink::Direct(_)) | None => 0,
+        }
+    }
+
+    /// The log's metrics, as Prometheus text.
+    pub(crate) fn render_metrics(&self, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "# HELP hashtally_log_lines_lost_total Log lines not written: whoever reads the standard output was behind or gone.\n# TYPE hashtally_log_lines_lost_total counter\nhashtally_log_lines_lost_total {}",
+            self.lost()
+        );
     }
 
     /// A log that writes nothing.
@@ -150,17 +347,20 @@ impl Log {
         self.emit(Level::Error, event, fields);
     }
 
-    /// Write one line.
+    /// Write one line, or have it written.
     pub(crate) fn emit(&self, level: Level, event: &'static str, fields: &[Field<'_>]) {
-        let Some(sink) = &self.sink else {
-            return;
-        };
-        let mut sink = sink.lock().unwrap_or_else(PoisonError::into_inner);
-        let Sink { out, line } = &mut *sink;
-        line.clear();
-        write_line(line, SystemTime::now(), level, event, fields);
-        // A closed pipe is nothing a search should wait for or fail on.
-        let _ = out.write_all(line);
+        match self.sink.as_deref() {
+            None => {}
+            Some(Sink::Queued(queued)) => queued.0.push(level, event, fields),
+            Some(Sink::Direct(direct)) => {
+                let mut direct = direct.lock().unwrap_or_else(PoisonError::into_inner);
+                let Direct { out, line } = &mut *direct;
+                line.clear();
+                write_line(line, SystemTime::now(), level, event, fields);
+                // A closed pipe is nothing a search should fail on.
+                let _ = out.write_all(line);
+            }
+        }
     }
 }
 
@@ -279,8 +479,6 @@ pub(crate) fn chain(error: &dyn std::error::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use serde_json::{Value as Json, json};
 
     use super::*;
@@ -423,5 +621,102 @@ mod tests {
     #[test]
     fn a_sink_that_fails_does_not_fail_the_caller() {
         Log::to(Broken).error("lost", &[("error", "closed".into())]);
+        let log = Log::queued(Broken).expect("a thread");
+        log.error("lost", &[("error", "closed".into())]);
+        assert!(log.flush(Duration::from_secs(10)));
+        assert_eq!(log.lost(), 1);
+    }
+
+    /// An output that takes nothing until the gate opens.
+    struct Gated {
+        open: Arc<(Mutex<bool>, Condvar)>,
+        to: Shared,
+    }
+
+    impl Write for Gated {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let (open, opened) = &*self.open;
+            drop(
+                opened
+                    .wait_while(open.lock().unwrap(), |open| !*open)
+                    .unwrap(),
+            );
+            self.to.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Logging does not wait for an output that is stuck. What fits the queue is
+    /// written when it moves again, whole and in order, with one line where the
+    /// rest would have been; what is logged after that is written as ever.
+    #[test]
+    fn a_queued_log_waits_for_no_one_and_says_what_it_lost() {
+        let shared = Shared::default();
+        let open = Arc::new((Mutex::new(false), Condvar::new()));
+        let log = Log::queued(Gated {
+            open: open.clone(),
+            to: shared.clone(),
+        })
+        .expect("a thread");
+        // More than the queue and what the thread took hold: about 70 bytes each.
+        let logged = 40_000u64;
+        for i in 0..logged {
+            log.info("tick", &[("i", i.into())]);
+        }
+        assert!(!log.flush(Duration::from_millis(20)), "nothing is written");
+        let lost = log.lost();
+        assert!(lost > 0 && lost < logged, "{lost} of {logged}");
+
+        *open.0.lock().unwrap() = true;
+        open.1.notify_all();
+        assert!(log.flush(Duration::from_secs(10)));
+        log.info("after", &[]);
+        assert!(log.flush(Duration::from_secs(10)));
+
+        let text = String::from_utf8(shared.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<Json> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a whole line"))
+            .collect();
+        let kept = (logged - lost) as usize;
+        assert_eq!(lines.len(), kept + 2, "the ticks, the gap and the last");
+        for (i, line) in lines[..kept].iter().enumerate() {
+            assert_eq!(line["i"], i, "in order, from the first");
+        }
+        assert_eq!(lines[kept]["event"], "log_lines_lost");
+        assert_eq!(lines[kept]["level"], "warn");
+        assert_eq!(lines[kept]["lines"], lost);
+        assert_eq!(lines[kept + 1]["event"], "after");
+        assert_eq!(log.lost(), lost, "nothing more");
+        let mut metrics = String::new();
+        log.render_metrics(&mut metrics);
+        assert!(
+            metrics.ends_with(&format!("\nhashtally_log_lines_lost_total {lost}\n")),
+            "{metrics}"
+        );
+    }
+
+    /// The lines still queued when the last handle goes are written, and the
+    /// thread ends.
+    #[test]
+    fn a_queued_log_writes_its_last_lines_and_ends_with_its_last_handle() {
+        let shared = Shared::default();
+        let log = Log::queued(shared.clone()).expect("a thread");
+        let other = log.clone();
+        log.info("one", &[]);
+        drop(log);
+        other.info("two", &[]);
+        drop(other);
+        let by = Instant::now() + Duration::from_secs(10);
+        // The thread holds the output until it ends.
+        while Arc::strong_count(&shared.0) > 1 {
+            assert!(Instant::now() < by, "the thread did not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let text = String::from_utf8(shared.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
     }
 }

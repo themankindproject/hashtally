@@ -25,9 +25,10 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::App;
+use crate::config::Config;
 #[cfg(unix)]
 use crate::http::unavailable_with;
-use crate::http::{error, unavailable};
+use crate::http::{error, unavailable, unread_body};
 use crate::ops::{Batch, ROW_LEN};
 use crate::uuid::Uuid;
 
@@ -88,13 +89,10 @@ enum Shape {
 }
 
 /// A write body: the bytes, or the answer to a body that could not be read.
-fn body_of(app: &App, body: Result<Bytes, BytesRejection>) -> Result<Bytes, Response> {
-    body.map_err(|e| match e.status() {
-        StatusCode::PAYLOAD_TOO_LARGE => error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("the body is over {} bytes", app.config.max_write_body),
-        ),
-        status => error(status, e.body_text()),
+fn body_of(config: &Config, body: Result<Bytes, BytesRejection>) -> Result<Bytes, Response> {
+    body.map_err(|e| {
+        let (status, message) = unread_body(&e, config.max_write_body);
+        error(status, message)
     })
 }
 
@@ -116,67 +114,59 @@ pub(crate) async fn put(
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let arrived = Instant::now();
-    let response = put_of(&app, &key, &headers, body, arrived).await;
+    let response = match parse_put(&app.config, &key, &headers, body) {
+        Ok(batch) => submit(&app, batch, Shape::One, arrived).await,
+        Err(answer) => answer,
+    };
     counted(&app, response)
 }
 
-async fn put_of(
-    app: &Arc<App>,
+/// Check a `PUT` whole before anything is queued: its key, its version, its
+/// body and the rows of it. The batch is the one upsert, or the answer to give.
+pub(crate) fn parse_put(
+    config: &Config,
     key: &str,
     headers: &HeaderMap,
     body: Result<Bytes, BytesRejection>,
-    arrived: Instant,
-) -> Response {
-    let key = match key_of(key) {
-        Ok(key) => key,
-        Err(answer) => return answer,
-    };
+) -> Result<Batch, Response> {
+    let key = key_of(key)?;
     let version = match headers
         .get(VERSION_HEADER)
         .map(|v| v.to_str().map(str::parse::<u64>))
     {
         Some(Ok(Ok(version))) => version,
         Some(_) => {
-            return error(
+            return Err(error(
                 StatusCode::BAD_REQUEST,
                 "x-version is the reference's version: an unsigned 64-bit integer",
-            );
+            ));
         }
         None => {
-            return error(
+            return Err(error(
                 StatusCode::BAD_REQUEST,
                 "x-version, the reference's version, is required",
-            );
+            ));
         }
     };
-    let body = match body_of(app, body) {
-        Ok(body) => body,
-        Err(answer) => return answer,
-    };
+    let body = body_of(config, body)?;
     if body.is_empty() || !body.len().is_multiple_of(ROW_LEN) {
-        return error(
+        return Err(error(
             StatusCode::BAD_REQUEST,
             "the body is the reference's (hash, time) rows, at least one: little-endian u32 \
              pairs, 8 bytes a row (a removal empties a key)",
-        );
+        ));
     }
     let rows = body.len() / ROW_LEN;
-    if rows > app.config.max_rows {
-        return error(
+    if rows > config.max_rows {
+        return Err(error(
             StatusCode::PAYLOAD_TOO_LARGE,
             format!(
                 "{rows} rows are over the limit of {} for one reference",
-                app.config.max_rows
+                config.max_rows
             ),
-        );
+        ));
     }
-    submit(
-        app,
-        Batch::upsert(&key.0, version, &body),
-        Shape::One,
-        arrived,
-    )
-    .await
+    Ok(Batch::upsert(&key.0, version, &body))
 }
 
 /// Count `response` by the class of its status.
@@ -202,18 +192,9 @@ pub(crate) async fn delete(
     params: Result<UrlQuery<RemoveParams>, QueryRejection>,
 ) -> Response {
     let arrived = Instant::now();
-    let response = match (key_of(&key), params) {
-        (Err(answer), _) => answer,
-        (Ok(_), Err(e)) => error(StatusCode::BAD_REQUEST, e.body_text()),
-        (Ok(key), Ok(UrlQuery(params))) => {
-            submit(
-                &app,
-                Batch::removal(&key.0, params.version),
-                Shape::One,
-                arrived,
-            )
-            .await
-        }
+    let response = match parse_delete(&key, params) {
+        Ok(batch) => submit(&app, batch, Shape::One, arrived).await,
+        Err(answer) => answer,
     };
     counted(&app, response)
 }
@@ -230,8 +211,20 @@ pub(crate) async fn batch(
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let arrived = Instant::now();
-    let parsed = body_of(&app, body).and_then(|body| {
-        Batch::parse(body, app.config.max_rows).map_err(|e| {
+    let response = match parse_batch(&app.config, body) {
+        Ok(batch) => submit(&app, batch, Shape::Many, arrived).await,
+        Err(answer) => answer,
+    };
+    counted(&app, response)
+}
+
+/// Check the body of a `POST /v1/refs:batch` whole: every operation of it.
+pub(crate) fn parse_batch(
+    config: &Config,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Batch, Response> {
+    body_of(config, body).and_then(|body| {
+        Batch::parse(body, config.max_rows).map_err(|e| {
             let status = if e.is_too_large() {
                 StatusCode::PAYLOAD_TOO_LARGE
             } else {
@@ -239,12 +232,20 @@ pub(crate) async fn batch(
             };
             error(status, e.to_string())
         })
-    });
-    let response = match parsed {
-        Ok(batch) => submit(&app, batch, Shape::Many, arrived).await,
-        Err(answer) => answer,
-    };
-    counted(&app, response)
+    })
+}
+
+/// Check the parameters of a `DELETE`, and make its batch: the key and the
+/// version the removal is made at.
+pub(crate) fn parse_delete(
+    key: &str,
+    params: Result<UrlQuery<RemoveParams>, QueryRejection>,
+) -> Result<Batch, Response> {
+    match (key_of(key), params) {
+        (Err(answer), _) => Err(answer),
+        (Ok(_), Err(e)) => Err(error(StatusCode::BAD_REQUEST, e.body_text())),
+        (Ok(key), Ok(UrlQuery(params))) => Ok(Batch::removal(&key.0, params.version)),
+    }
 }
 
 /// Queue `batch` on the write path and answer once it is durable and
@@ -275,6 +276,9 @@ async fn submit(app: &Arc<App>, batch: Batch, shape: Shape, arrived: Instant) ->
         if !app.ready.load(Relaxed) {
             return unavailable("not ready");
         }
+        if app.metrics.disk.refusing() {
+            return disk_full(&app.metrics.disk.refuse());
+        }
         let answer = match writes.submit(batch, Instant::now() + LOG_DEADLINE) {
             Ok(answer) => answer,
             Err(Refused::Full) => return unavailable("the write queue is full"),
@@ -289,9 +293,12 @@ async fn submit(app: &Arc<App>, batch: Batch, shape: Shape, arrived: Instant) ->
                 "the write waited too long to reach the log, and nothing of it was applied",
             ),
             Ok(Ok(Err(Failure::Stopped)) | Err(_)) => unavailable("the write path has stopped"),
-            Ok(Ok(Err(Failure::Log(e) | Failure::Apply(e)))) => error(
+            // What failed is in the log (the write path says it once, as it
+            // stops): not in an answer, which a caller with a write token reads
+            // and which would name the node's files.
+            Ok(Ok(Err(Failure::Log(_) | Failure::Apply(_)))) => error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("the write failed, and the node takes no more: {e}"),
+                "the write failed, and the node takes no more writes (see its log)",
             ),
             Err(_) => error(
                 StatusCode::GATEWAY_TIMEOUT,
@@ -300,6 +307,20 @@ async fn submit(app: &Arc<App>, batch: Batch, shape: Shape, arrived: Instant) ->
             ),
         }
     }
+}
+
+/// The answer to a write refused because the disk is at the line
+/// (`--disk-full-pct`): a 503, the status of every refusal that is the node's
+/// state and not the request's, with a `Retry-After` for space is freed by a
+/// person or a purge, not at once.
+#[cfg(unix)]
+fn disk_full(why: &str) -> Response {
+    let mut response = error(StatusCode::SERVICE_UNAVAILABLE, why.to_owned());
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static(crate::disk::RETRY_AFTER),
+    );
+    response
 }
 
 /// The answer to a write that was made: one operation's, or each of a
@@ -342,6 +363,18 @@ async fn submit_to_group(
     if !app.ready.load(Relaxed) {
         return unavailable("not ready");
     }
+    // The room in the queue is held until the write is answered, as the queue
+    // of a node that leads its own log holds it: past it the caller is told to
+    // try again at once, and not left to wait with its body in memory.
+    let _queued = match app
+        .group_queue
+        .as_ref()
+        .map(|queue| queue.take(batch.as_bytes().len()))
+    {
+        Some(None) => return unavailable("the write queue is full"),
+        Some(Some(admission)) => Some(admission),
+        None => None,
+    };
     let answered = tokio::time::timeout(ANSWER_WAIT, group.write(batch)).await;
     app.metrics.writes.request.observe(arrived.elapsed());
     match answered {
@@ -374,10 +407,10 @@ async fn submit_to_group(
             "leadership moved as the write was made, and whether it landed is not known: \
              sending it again is safe, its version decides",
         ),
-        Ok(Err(Refusal::Unreachable(why))) => {
-            unavailable_with(format!("the leader could not be reached: {why}"))
-        }
-        Ok(Err(Refusal::Stopped(why))) => unavailable_with(format!("the node is stopping: {why}")),
+        // Why, which can name an address of the group's, is for the log and
+        // the counters of the peer port, not for a caller of this one.
+        Ok(Err(Refusal::Unreachable(_))) => unavailable("the leader could not be reached"),
+        Ok(Err(Refusal::Stopped(_))) => unavailable("the node is stopping"),
         Ok(Err(Refusal::Invalid { too_large, message })) => error(
             if too_large {
                 StatusCode::PAYLOAD_TOO_LARGE
@@ -386,10 +419,17 @@ async fn submit_to_group(
             },
             message,
         ),
-        Ok(Err(Refusal::Failed(why))) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("the write failed: {why}"),
-        ),
+        Ok(Err(Refusal::DiskFull(why))) => disk_full(&why),
+        Ok(Err(Refusal::Failed(why))) => {
+            app.config.log.error(
+                "write_failed",
+                &[("stage", "group".into()), ("error", why.as_str().into())],
+            );
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the write failed (see the log)",
+            )
+        }
         Err(_) => error(
             StatusCode::GATEWAY_TIMEOUT,
             "the write is not yet applied: sending it again is safe, its version decides",

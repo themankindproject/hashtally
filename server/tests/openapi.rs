@@ -24,13 +24,15 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request};
 use hashtally::{CatalogStore, Key, SearchOptions};
-use hashtally_server::{Config, GroupConfig, Log, Node, Source, routes};
+use hashtally_server::{Config, GroupConfig, Log, Node, Role, Source, routes};
 use http_body_util::BodyExt;
 use serde_json::{Number, Value, json};
 use tower::ServiceExt;
 
 #[path = "group/certs.rs"]
 mod certs;
+#[path = "group/credentials.rs"]
+mod credentials;
 
 /// The committed document.
 const DOCUMENT: &str = include_str!("../openapi.json");
@@ -70,10 +72,15 @@ const FRAMING: [&str; 2] = ["content-length", "date"];
 /// count of rows that fails, a write the log or the store fails, and one
 /// that waits past its deadline; on the membership routes the answer of a
 /// node that is not the leader (the group here is one node, which is), a
-/// change that a quorum does not answer, and one that fails inside the node.
+/// change that a quorum does not answer, and one that fails inside the node;
+/// a hand-off of leadership that the node asked for does not take, and a
+/// checkpoint that is not finished in ten minutes.
 /// Each answers with the shared `Error` body, which the lint below demands of
 /// every error, and the document's example of the answer is held to it.
-const NOT_PROVOKED: [(&str, &str, u16); 17] = [
+const NOT_PROVOKED: [(&str, &str, u16); 20] = [
+    ("post", "/v1/admin/transfer-leader", 421),
+    ("post", "/v1/admin/transfer-leader", 504),
+    ("post", "/v1/admin/checkpoint", 504),
     ("put", "/v1/admin/members/{id}", 421),
     ("put", "/v1/admin/members/{id}", 500),
     ("put", "/v1/admin/members/{id}", 504),
@@ -213,7 +220,29 @@ fn config(path: &std::path::Path) -> Config {
     config.poll = Duration::from_secs(60);
     config.search_threads = 2;
     config.log = Log::off();
+    config.tokens = Some(credentials::credentials().token_source());
     config
+}
+
+/// A token the nodes do not have.
+const UNKNOWN_TOKEN: &str = "u7Gd0TZq9WmB3xLhYp2NcVfK8sRjEa41";
+
+/// The token a request carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Token {
+    /// The first token of the role the route takes, as a caller that holds
+    /// every role's token sends it (`credentials::role_for`, written apart from the
+    /// server's own table); none where the route takes none.
+    #[default]
+    Route,
+    /// No `authorization` header.
+    Missing,
+    /// A token no node has.
+    Unknown,
+    /// A header that is not `Bearer <token>`.
+    Malformed,
+    /// The second token of a role.
+    Role(Role),
 }
 
 /// The nodes the requests go to.
@@ -346,6 +375,20 @@ impl Rig {
         for (name, value) in &call.headers {
             request = request.header(name, value);
         }
+        let authorization = match call.token {
+            Token::Route => credentials::role_for(&call.method, &call.template)
+                .map(|role| format!("Bearer {}", credentials::credentials().token(role, 0))),
+            Token::Missing => None,
+            Token::Unknown => Some(format!("Bearer {UNKNOWN_TOKEN}")),
+            Token::Malformed => Some("Basic dXNlcjpwYXNz".to_owned()),
+            Token::Role(role) => Some(format!(
+                "Bearer {}",
+                credentials::credentials().token(role, 1)
+            )),
+        };
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
+        }
         let request = request
             .body(Body::from(call.body.clone()))
             .expect("a request");
@@ -400,6 +443,7 @@ struct Call {
     body: Vec<u8>,
     /// The node is not ready while the request is made.
     draining: bool,
+    token: Token,
 }
 
 impl Call {
@@ -413,7 +457,13 @@ impl Call {
             headers: Vec::new(),
             body: Vec::new(),
             draining: false,
+            token: Token::Route,
         }
+    }
+
+    fn token(mut self, token: Token) -> Self {
+        self.token = token;
+        self
     }
 
     fn on(mut self, node: Which) -> Self {
@@ -560,6 +610,16 @@ fn promote_member() -> Call {
         .with(Place::Path, "id", "1")
 }
 
+/// Hand leadership to node 1, which leads.
+fn transfer_leader() -> Call {
+    Call::new("POST", "/v1/admin/transfer-leader").on(Which::Group)
+}
+
+/// Checkpoint the group's node.
+fn checkpoint_now() -> Call {
+    Call::new("POST", "/v1/admin/checkpoint").on(Which::Group)
+}
+
 /// Remove node 7, which is a member or is not: either way it is not one after.
 fn remove_member() -> Call {
     Call::new("DELETE", "/v1/admin/members/{id}")
@@ -672,6 +732,62 @@ fn member_scenarios() -> Vec<Scenario> {
             vec![("/reason", json!("no_group"))],
         ),
         scenario(remove_member().draining(), 503, vec![]),
+        // Leadership: node 1 leads, and is asked to; the learner cannot, and with
+        // no other voter there is none to hand it to.
+        scenario(
+            transfer_leader().with(Place::Query, "to", "1"),
+            200,
+            vec![
+                ("/changed", json!(false)),
+                ("/to", json!(1)),
+                ("/leader", json!(1)),
+            ],
+        ),
+        scenario(
+            transfer_leader(),
+            409,
+            vec![("/reason", json!("no_successor"))],
+        ),
+        scenario(
+            transfer_leader().with(Place::Query, "to", MEMBER),
+            409,
+            vec![("/reason", json!("not_a_voter"))],
+        ),
+        scenario(
+            transfer_leader().with(Place::Query, "to", "8"),
+            404,
+            vec![("/reason", json!("not_a_member"))],
+        ),
+        scenario(
+            transfer_leader().with(Place::Query, "to", "nope"),
+            400,
+            vec![],
+        ),
+        scenario(
+            transfer_leader().with(Place::Query, "to", "-1"),
+            400,
+            vec![],
+        ),
+        scenario(
+            transfer_leader().with(Place::Query, "nope", "1"),
+            400,
+            vec![],
+        ),
+        scenario(
+            transfer_leader().on(Which::Normal),
+            409,
+            vec![("/reason", json!("no_group"))],
+        ),
+        scenario(transfer_leader().draining(), 503, vec![]),
+        // A checkpoint is the node's own, and a node of no group has none to
+        // make on request.
+        scenario(checkpoint_now(), 200, vec![("/node", json!(1))]),
+        scenario(
+            checkpoint_now().on(Which::Normal),
+            409,
+            vec![("/reason", json!("no_group"))],
+        ),
+        scenario(checkpoint_now().draining(), 503, vec![]),
         // The group's own status says what it is.
         scenario(
             Call::new("GET", "/status").on(Which::Group),
@@ -875,6 +991,10 @@ fn base(method: &str, template: &str) -> (Call, u16) {
         ("put", "/v1/admin/members/{id}") => (put_member(), 200),
         ("delete", "/v1/admin/members/{id}") => (remove_member(), 200),
         ("post", "/v1/admin/members/{id}/promote") => (promote_member(), 200),
+        ("post", "/v1/admin/transfer-leader") => {
+            (transfer_leader().with(Place::Query, "to", "1"), 200)
+        }
+        ("post", "/v1/admin/checkpoint") => (checkpoint_now(), 200),
         _ => (Call::new(method, template), 200),
     }
 }
@@ -1412,6 +1532,7 @@ impl Check<'_> {
         for (at, schema, example) in shown {
             self.validate(schema, example, &format!("{at}/example"));
         }
+        self.lint_security_schemes();
         let mut ids = BTreeSet::new();
         for (template, item) in doc["paths"].as_object().into_iter().flatten() {
             for key in item.as_object().into_iter().flat_map(|o| o.keys()) {
@@ -1422,6 +1543,66 @@ impl Check<'_> {
         }
         for (method, template, operation) in operations(doc) {
             self.lint_operation(&method, &template, operation, &mut ids);
+        }
+    }
+
+    /// A bearer scheme for each role, and no other.
+    fn lint_security_schemes(&mut self) {
+        let schemes = self.doc["components"]["securitySchemes"].as_object();
+        let names: BTreeSet<&str> = schemes
+            .into_iter()
+            .flat_map(|schemes| schemes.keys().map(String::as_str))
+            .collect();
+        let roles: BTreeSet<&str> = Role::ALL.iter().map(|role| role.name()).collect();
+        if names != roles {
+            self.fail(format!(
+                "securitySchemes are the four roles {roles:?}, not {names:?}"
+            ));
+        }
+        for role in roles {
+            let scheme = &self.doc["components"]["securitySchemes"][role];
+            if scheme["type"] != "http" || scheme["scheme"] != "bearer" {
+                self.fail(format!("securitySchemes.{role} is an http bearer scheme"));
+            }
+        }
+    }
+
+    /// An operation names the role of its token, or has `security: []`, and
+    /// lists 401 and 403 exactly when it takes one.
+    fn lint_security(&mut self, who: &str, operation: &Value) {
+        let Some(requirements) = operation["security"].as_array() else {
+            return self.fail(format!(
+                "{who}: security names the role of the token, [] for a route that takes none"
+            ));
+        };
+        let mut roles = Vec::new();
+        for requirement in requirements {
+            let named: Vec<(&String, &Value)> = requirement
+                .as_object()
+                .into_iter()
+                .flat_map(|object| object.iter())
+                .collect();
+            match named.as_slice() {
+                [(name, scopes)]
+                    if Role::from_name(name).is_some()
+                        && scopes.as_array().is_some_and(Vec::is_empty) =>
+                {
+                    roles.push(name.as_str());
+                }
+                _ => self.fail(format!(
+                    "{who}: a security requirement is one role's scheme, with no scopes"
+                )),
+            }
+        }
+        if roles.len() > 1 {
+            self.fail(format!("{who}: an operation takes one role's token"));
+        }
+        for code in ["401", "403"] {
+            if operation["responses"][code].is_null() != roles.is_empty() {
+                self.fail(format!(
+                    "{who}: {code} is listed when the operation takes a token, and only then"
+                ));
+            }
         }
     }
 
@@ -1473,6 +1654,7 @@ impl Check<'_> {
             Some(id) if ids.insert(id.to_owned()) => {}
             _ => self.fail(format!("{who}: an operationId, one to an operation")),
         }
+        self.lint_security(&who, operation);
         let listed = params(doc, operation);
         let raw = operation["parameters"].as_array().map_or(0, Vec::len);
         if listed.len() != raw {
@@ -1569,6 +1751,51 @@ impl Check<'_> {
                 self.fail(format!("{who} is not a path, and answers {}", seen.status));
             }
             self.error_body(&who, &seen);
+        }
+    }
+
+    /// Who may call what, as the document says and the server does: to each
+    /// operation, with no token, a token that is not one, a header that is
+    /// not a bearer token, and each role's token. An operation that takes a
+    /// role's token refuses (401) the first three and (403) the tokens of
+    /// the other roles, and takes its own; one that takes none is not
+    /// refused for any of them.
+    async fn probe_security(&mut self, rig: &Rig) {
+        let doc = self.doc;
+        for (method, template, operation) in operations(doc) {
+            let who = format!("{method} {template}");
+            let declared: Vec<Role> = operation["security"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|requirement| requirement.as_object().into_iter().flat_map(|o| o.keys()))
+                .filter_map(|name| Role::from_name(name))
+                .collect();
+            let (call, _) = base(&method, &template);
+            let mut tries = vec![Token::Missing, Token::Unknown, Token::Malformed];
+            tries.extend(Role::ALL.map(Token::Role));
+            tries.push(Token::Route);
+            for token in tries {
+                let seen = self.send(rig, &call.clone().token(token)).await;
+                let wanted = match token {
+                    _ if declared.is_empty() => None,
+                    Token::Missing | Token::Unknown | Token::Malformed => Some(401),
+                    Token::Role(role) if !declared.contains(&role) => Some(403),
+                    Token::Role(_) | Token::Route => None,
+                };
+                let refused = matches!(seen.status, 401 | 403);
+                match wanted {
+                    Some(status) if seen.status != status => self.fail(format!(
+                        "{who} with {token:?}: the document says {declared:?} and the server answers {}, not {status}",
+                        seen.status
+                    )),
+                    None if refused => self.fail(format!(
+                        "{who} with {token:?}: the document says {declared:?} and the server refuses it with {}",
+                        seen.status
+                    )),
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -1900,6 +2127,7 @@ async fn check(rig: &Rig, doc: &Value) -> Vec<String> {
     check.lint();
     check.probe_routes(rig).await;
     check.run_scenarios(rig).await;
+    check.probe_security(rig).await;
     check.probe_parameters(rig).await;
     check.coverage();
     // A route is asked about many times; say each thing once.
@@ -2282,6 +2510,63 @@ fn drifts() -> Vec<Drift> {
                     "/paths/~1v1~1admin~1members~1{id}/delete/parameters/0/schema",
                 );
                 *id = json!({"type": "integer", "maximum": 5});
+            },
+        ),
+        drift(
+            "a search that takes the write role's token",
+            "post /v1/search with",
+            |d| {
+                *at(d, &format!("{SEARCH}/security")) = json!([{"write": []}]);
+            },
+        ),
+        drift(
+            "a route that takes a token, said to take none",
+            "get /v1/admin/digests with",
+            |d| {
+                *at(d, &format!("{DIGESTS}/security")) = json!([]);
+            },
+        ),
+        drift(
+            "a route that takes none, said to take a token",
+            "get /status with",
+            |d| {
+                *at(d, "/paths/~1status/get/security") = json!([{"metrics": []}]);
+            },
+        ),
+        drift(
+            "metrics said to take the search token",
+            "get /metrics with",
+            |d| {
+                *at(d, "/paths/~1metrics/get/security") = json!([{"search": []}]);
+            },
+        ),
+        drift(
+            "an operation with no word on its token",
+            "security names the role of the token",
+            |d| {
+                remove(d, REF, "security");
+            },
+        ),
+        drift(
+            "a refusal the document does not list",
+            "answered 401, which the document does not list",
+            |d| {
+                remove(d, &format!("{BATCH}/responses"), "401");
+            },
+        ),
+        drift(
+            "a refusal listed that nothing brings about",
+            "401 is listed when the operation takes a token, and only then",
+            |d| {
+                at(d, "/paths/~1healthz/get/responses")["401"] =
+                    json!({"$ref": "#/components/responses/Unauthorized"});
+            },
+        ),
+        drift(
+            "a role without its scheme",
+            "securitySchemes are the four roles",
+            |d| {
+                remove(d, "/components/securitySchemes", "metrics");
             },
         ),
         drift("a body that is not the one served", "is not \"OK\"", |d| {

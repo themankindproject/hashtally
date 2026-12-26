@@ -13,6 +13,19 @@ name: Nightly
 # `network-faults`: the replicated group's standing network test: three
 # server containers, netem and iptables faults, histories of writes and
 # `x-min-lsn` searches checked with Porcupine (server/tests/faults).
+#
+# `advisories`: the RustSec half of ci.yml's `deny` job, because an advisory is
+# published without a commit here.
+#
+# `image-scan`: the image of server/Dockerfile, built and scanned with Trivy
+# for vulnerabilities that have a fix (server/README.md, "Dependency and image
+# checks").
+#
+# `server-fuzz`: the fuzz targets of server/fuzz, one runner each and a time
+# box of five minutes each (the parsers of bytes that callers, peers and the
+# archive supply; server/README.md, "Fuzzing and review"). ci.yml runs the
+# library's targets on every push; these take longer to build and are worth
+# more with time, so they run here.
 on:
   schedule:
     - cron: "30 2 * * *"
@@ -218,3 +231,113 @@ jobs:
             ${{ runner.temp }}/faults/*/node*.log
             ${{ runner.temp }}/faults/*/viz
           retention-days: 14
+
+  # The advisories of ci.yml's `deny` job, again: a new one is published
+  # without a commit here, and a push is not what would find it. The steps are
+  # those of that job; change both together.
+  advisories:
+    name: advisories (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: library
+            manifest: Cargo.toml
+            arguments: --config deny.toml
+          - name: server
+            manifest: server/Cargo.toml
+            arguments: --locked --config server/deny.toml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: ${{ matrix.manifest }}
+          arguments: ${{ matrix.arguments }}
+          command-arguments: advisories
+          rust-version: stable
+
+  # Each target of server/fuzz for five minutes on its own runner, from the seed
+  # corpus in the repository (the corpus found in the run is not kept: the
+  # seeds are the real formats, and a crash is the only thing to keep). The
+  # server's lockfile is copied in so that the fuzzers build the versions the
+  # server ships, and the sanitizer needs the glibc target, as the library's
+  # job in ci.yml does. -rss_limit_mb and -max_len keep a runner from running
+  # out of memory on an input that asks for it.
+  server-fuzz:
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: batch
+          - target: write
+          - target: search
+            dict: search.dict
+          - target: peer_frames
+          - target: peer_hello
+          - target: s3_xml
+          - target: checkpoint
+            dict: json.dict
+          - target: tokens
+            dict: tokens.dict
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server/fuzz
+      - name: Fuzz
+        working-directory: server/fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+          DICT: ${{ matrix.dict }}
+        run: |
+          cp ../Cargo.lock Cargo.lock
+          mkdir -p "$RUNNER_TEMP/corpus/$TARGET"
+          args=(-max_total_time=300 -timeout=10 -rss_limit_mb=2048 -max_len=262144)
+          if [ -n "$DICT" ]; then args+=("-dict=dict/$DICT"); fi
+          cargo fuzz run -O --target x86_64-unknown-linux-gnu "$TARGET" \
+            "$RUNNER_TEMP/corpus/$TARGET" "corpus/$TARGET" -- "${args[@]}"
+      # The input that crashed it, to run again with
+      # `cargo fuzz run TARGET FILE` from server/fuzz.
+      - name: Keep the crash
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-fuzz-${{ matrix.target }}
+          path: server/fuzz/artifacts
+          retention-days: 30
+
+  # The image of server/Dockerfile, built the way a release builds it (the
+  # Dockerfile compiles the server itself, from the repository root, so the job
+  # brings no binary of its own) and scanned by Trivy. It fails on a HIGH or
+  # CRITICAL vulnerability that has a fix; one that has none yet is not the
+  # image's to fix. What Trivy reads is the Debian packages of the base image:
+  # the server is built without a list of its crates in the binary, and the
+  # crates are what cargo-deny checks. A vulnerability that is accepted goes
+  # in server/.trivyignore.yaml, with its reason and an expiry (server/README.md,
+  # "Dependency and image checks"). The action is pinned to a commit (v0.36.0,
+  # a signed release). Its database is replaced every day and this job runs
+  # once a day, so a cache of it would never be used.
+  image-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -f server/Dockerfile -t hashtally-server:scan .
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: hashtally-server:scan
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: "true"
+          exit-code: "1"
+          trivyignores: server/.trivyignore.yaml
+          cache: "false"

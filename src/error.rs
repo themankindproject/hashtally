@@ -2,9 +2,10 @@ use core::fmt;
 
 /// Why a search produced no result.
 ///
-/// Both variants are bounds the caller controls through
-/// [`SearchOptions`](crate::SearchOptions) and
-/// [`Query::from_pairs`](crate::Query::from_pairs). The catalog is never
+/// Every variant is a bound the caller controls, through
+/// [`SearchOptions`](crate::SearchOptions),
+/// [`Query::from_pairs`](crate::Query::from_pairs) or the check it gives
+/// [`Catalog::search_within`](crate::Catalog::search_within). The catalog is never
 /// modified, and the scratch is left clean for the next search.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -29,6 +30,13 @@ pub enum SearchError {
         /// The configured limit.
         max: usize,
     },
+    /// The check given to
+    /// [`Catalog::search_within`](crate::Catalog::search_within) refused the
+    /// memory the search asked for. No vote was written.
+    Refused {
+        /// The bytes the search asked to hold.
+        bytes: usize,
+    },
 }
 
 impl fmt::Display for SearchError {
@@ -45,6 +53,9 @@ impl fmt::Display for SearchError {
                     f,
                     "survivors would scatter {votes} votes, above the limit of {max}"
                 )
+            }
+            Self::Refused { bytes } => {
+                write!(f, "the search was refused the {bytes} bytes it asked for")
             }
         }
     }

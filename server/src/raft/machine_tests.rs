@@ -108,7 +108,7 @@ pub(super) async fn gone(dir: &Path) {
 pub(super) async fn applied_everywhere(nodes: &[Node], lsn: u64) {
     for node in nodes {
         node.raft
-            .wait(Some(Duration::from_secs(60)))
+            .wait(Some(super::cluster::patience(Duration::from_secs(60))))
             .applied_index_at_least(Some(lsn), format!("node {} applies {lsn}", node.id))
             .await
             .expect("the node applies it");
@@ -732,6 +732,45 @@ async fn merges_run_off_the_apply_thread_and_leave_what_one_node_applying_the_lo
     machine.stop();
 }
 
+/// A checkpoint openraft asks for begins at the flush of a full write buffer
+/// though the reference that filled it is too large for a cheap flush, with no
+/// pause between the entries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checkpoint_asked_for_begins_between_large_references_that_never_pause() {
+    let dir = TempDir::new("large-references");
+    let mut config = server_config(&dir.path().join("store"), &dir.path().join("log"));
+    config.buffer_postings = 30_000;
+    let (mut machine, _) = open_with(&config, dir.path());
+    apply(&mut machine, vec![membership_entry(0, &[1])])
+        .await
+        .unwrap();
+    let large = |index: u64| {
+        let rows: Vec<(u32, u32)> = (0..8_000).map(|i| (index as u32 * 97 + i, i)).collect();
+        entry(index, operation(&key_of(index), 1, Some(&rows)))
+    };
+    let mut index = 1;
+    apply(&mut machine, vec![large(index)]).await.unwrap();
+    let mut builder = machine
+        .try_create_snapshot_builder(false)
+        .await
+        .expect("a builder");
+    let asked = tokio::spawn(async move { builder.build_snapshot().await });
+    let since = std::time::Instant::now();
+    while !asked.is_finished() {
+        index += 1;
+        // Well before it would begin whatever the buffer holds.
+        assert!(
+            since.elapsed() < crate::checkpoint::OVERDUE / 2,
+            "no checkpoint after {index} entries"
+        );
+        apply(&mut machine, vec![large(index)]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let snapshot = asked.await.expect("a task").expect("a snapshot");
+    assert!(snapshot.meta.last_log_id.is_some_and(|id| id.index >= 1));
+    machine.stop();
+}
+
 // Groups with faults.
 
 /// `n` random operations over `keys` keys, and their rows.
@@ -796,7 +835,7 @@ async fn a_node_that_fell_behind_is_sent_a_checkpoint_and_installs_it() {
     }
     leader
         .raft
-        .wait(Some(Duration::from_secs(60)))
+        .wait(Some(super::cluster::patience(Duration::from_secs(60))))
         .metrics(
             |m| m.purged.is_some_and(|purged| purged.index > behind),
             "the leader purges the log the cut off node needs",
@@ -808,7 +847,7 @@ async fn a_node_that_fell_behind_is_sent_a_checkpoint_and_installs_it() {
     net.heal(victim.id);
     victim
         .raft
-        .wait(Some(Duration::from_secs(60)))
+        .wait(Some(super::cluster::patience(Duration::from_secs(60))))
         .applied_index_at_least(Some(last), "the node catches up")
         .await
         .expect("it catches up");
@@ -940,7 +979,7 @@ async fn a_learner_seeded_from_a_checkpoint_joins_with_no_snapshot_sent() {
     leader.raft.trigger().snapshot().await.unwrap();
     leader
         .raft
-        .wait(Some(Duration::from_secs(60)))
+        .wait(Some(super::cluster::patience(Duration::from_secs(60))))
         .metrics(
             |m| m.snapshot.is_some_and(|s| s.index >= applied),
             "the leader snapshots what it applied",
@@ -982,7 +1021,7 @@ async fn a_learner_seeded_from_a_checkpoint_joins_with_no_snapshot_sent() {
     let last = *answers.keys().max().unwrap();
     joiner
         .raft
-        .wait(Some(Duration::from_secs(60)))
+        .wait(Some(super::cluster::patience(Duration::from_secs(60))))
         .applied_index_at_least(Some(last), "the learner catches up")
         .await
         .expect("it catches up");

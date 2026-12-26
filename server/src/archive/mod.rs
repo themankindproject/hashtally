@@ -41,9 +41,37 @@
 //! start of another key's path: `a` and `a/b` cannot both be objects there.
 //! It reports [`Error::Conflict`]; S3 does not check. Lay keys out so
 //! that no key is another's parent.
+//!
+//! # What lives under which prefix
+//!
+//! - `checkpoints/`: the archived checkpoints, in [`checkpoints`], which also
+//!   holds their layout and the code that writes and reads it.
+//! - `log/`: the shipped log, in [`log`].
+//! - `collector/`: what the collector leaves for itself: one small object that
+//!   it writes to read the archive's clock (see [`collect`]). What the collector
+//!   keeps and deletes is [`retention`].
+//!
+//! # Pacing
+//!
+//! An archive that sends the files of a running node's checkpoints must not
+//! take the node's network and disk away from its searches: both backends take
+//! a rate in bytes a second for their uploads ([`DirArchive::with_upload_rate`],
+//! [`S3Config::upload_rate`]) that holds for every upload of the archive
+//! handle together. The log's archiver, which must keep up with the writes,
+//! uses a handle without one.
 
+#[cfg(unix)]
+pub mod checkpoints;
+#[cfg(unix)]
+pub mod collect;
 mod dir;
 mod files;
+#[cfg(unix)]
+pub mod log;
+#[cfg(test)]
+pub(crate) mod mem;
+mod pace;
+pub mod retention;
 mod s3;
 
 use std::fmt;
@@ -53,6 +81,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub use dir::DirArchive;
+pub(crate) use pace::Pace;
 pub use s3::{Credentials, S3Archive, S3Config};
 
 /// The longest key, in bytes. S3 allows 1,024; the rest is for the
@@ -138,6 +167,14 @@ impl Error {
     #[must_use]
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::NotFound { .. })
+    }
+
+    /// Whether S3 refused a request because this machine's clock is more than
+    /// 15 minutes from its own (`RequestTimeTooSkewed`): requests are signed
+    /// with the time, and nothing but the clock will fix this.
+    #[must_use]
+    pub fn is_clock_skew(&self) -> bool {
+        matches!(self, Self::Remote { code, .. } if code == "RequestTimeTooSkewed")
     }
 
     pub(crate) fn invalid(key: &str, reason: &'static str) -> Self {

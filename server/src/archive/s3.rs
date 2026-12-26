@@ -36,7 +36,7 @@ use tokio::task::JoinSet;
 pub use credentials::Credentials;
 
 use super::files::{TempFile, part_path};
-use super::{Archive, Error, ObjectInfo, Stored, check_key, check_prefix};
+use super::{Archive, Error, ObjectInfo, Pace, Stored, check_key, check_prefix};
 use crate::log::chain;
 use http::{Client, ReqBody, client, read_small};
 use sigv4::{Canonical, Signer, UNSIGNED_PAYLOAD};
@@ -109,6 +109,11 @@ pub struct S3Config {
     /// The times a request that failed in a way that can pass is sent
     /// again. Default 4.
     pub retries: u32,
+    /// The bytes a second that every upload of this archive is held to, all of
+    /// them together (the file is read as fast as the socket is let take it),
+    /// so that sending a node's checkpoint does not take its network from its
+    /// searches. 0 for no limit. Downloads are not held. Default 0.
+    pub upload_rate: u64,
 }
 
 impl S3Config {
@@ -123,6 +128,7 @@ impl S3Config {
             part_size: DEFAULT_PART,
             parallel_parts: DEFAULT_PARALLEL,
             retries: DEFAULT_RETRIES,
+            upload_rate: 0,
         }
     }
 }
@@ -145,6 +151,8 @@ struct Inner {
     part_size: u64,
     parallel: usize,
     retries: u32,
+    /// The rate uploads are held to, if any.
+    pace: Option<Arc<Pace>>,
 }
 
 /// Where requests go.
@@ -189,6 +197,7 @@ impl S3Archive {
             part_size,
             parallel_parts,
             retries,
+            upload_rate,
         } = config;
         let bad = |why: &str| Error::Config(why.to_owned());
         let name_ok = |s: &str| {
@@ -256,6 +265,7 @@ impl S3Archive {
                 part_size,
                 parallel: parallel_parts,
                 retries,
+                pace: Pace::new(upload_rate).map(Arc::new),
             }),
         })
     }
@@ -467,7 +477,9 @@ impl Inner {
         let body = match &call.payload {
             Payload::None => ReqBody::Empty,
             Payload::Bytes(bytes) => ReqBody::Whole(bytes.clone()),
-            Payload::File { path, offset, len } => ReqBody::file(path, *offset, *len),
+            Payload::File { path, offset, len } => {
+                ReqBody::file(path, *offset, *len, self.pace.clone())
+            }
         };
         request
             .header("authorization", authorization)
@@ -977,7 +989,7 @@ impl Inner {
                             .map_err(|why| {
                                 Failure::retry(Error::remote("list", None, "BodyFailed", why))
                             })?;
-                    self.parse_page(&String::from_utf8_lossy(&body))
+                    parse_page(&self.prefix, &String::from_utf8_lossy(&body))
                         .map_err(Failure::fatal)
                 })
                 .await?;
@@ -988,40 +1000,69 @@ impl Inner {
             }
         }
     }
+}
 
-    /// The objects of one page of a listing, with their keys as the archive
-    /// names them, and the token for the next page when there is one.
-    fn parse_page(&self, page: &str) -> Result<(Vec<ObjectInfo>, Option<String>), Error> {
-        let bad = |why: &str| Error::remote("list", Some(200), "BadResponse", why);
-        let mut objects = Vec::new();
-        for entry in xml::elements(page, "Contents") {
-            let key = xml::text(entry, "Key").ok_or_else(|| bad("an entry has no key"))?;
-            let size = xml::text(entry, "Size").and_then(|s| s.parse().ok());
-            let modified = xml::text(entry, "LastModified").and_then(|s| time::parse_iso8601(&s));
-            let (Some(size), Some(modified)) = (size, modified) else {
-                return Err(bad("an entry has no size or no last-modified time"));
-            };
-            // A key that is not an archive's: another's, or put by a tool.
-            let Some(key) = key.strip_prefix(self.prefix.as_str()) else {
-                continue;
-            };
-            if check_key(key).is_ok() {
-                objects.push(ObjectInfo {
-                    key: key.to_owned(),
-                    size,
-                    modified,
-                });
-            }
-        }
-        let truncated = xml::text(page, "IsTruncated").is_some_and(|t| t == "true");
-        let next = if truncated {
-            let token = xml::text(page, "NextContinuationToken")
-                .ok_or_else(|| bad("a truncated listing has no token"))?;
-            Some(token.into_owned())
-        } else {
-            None
+/// The objects of one page of a listing, with their keys as the archive
+/// names them (`prefix` taken off), and the token for the next page when there
+/// is one.
+fn parse_page(prefix: &str, page: &str) -> Result<(Vec<ObjectInfo>, Option<String>), Error> {
+    let bad = |why: &str| Error::remote("list", Some(200), "BadResponse", why);
+    let mut objects = Vec::new();
+    for entry in xml::elements(page, "Contents") {
+        let key = xml::text(entry, "Key").ok_or_else(|| bad("an entry has no key"))?;
+        let size = xml::text(entry, "Size").and_then(|s| s.parse().ok());
+        let modified = xml::text(entry, "LastModified").and_then(|s| time::parse_iso8601(&s));
+        let (Some(size), Some(modified)) = (size, modified) else {
+            return Err(bad("an entry has no size or no last-modified time"));
         };
-        Ok((objects, next))
+        // A key that is not an archive's: another's, or put by a tool.
+        let Some(key) = key.strip_prefix(prefix) else {
+            continue;
+        };
+        if check_key(key).is_ok() {
+            objects.push(ObjectInfo {
+                key: key.to_owned(),
+                size,
+                modified,
+            });
+        }
+    }
+    let truncated = xml::text(page, "IsTruncated").is_some_and(|t| t == "true");
+    let next = if truncated {
+        let token = xml::text(page, "NextContinuationToken")
+            .ok_or_else(|| bad("a truncated listing has no token"))?;
+        Some(token.into_owned())
+    } else {
+        None
+    };
+    Ok((objects, next))
+}
+
+impl S3Archive {
+    /// Read `body` as every answer of S3 is read: as a page of a listing under
+    /// `prefix`, as an error, as the start of a multipart upload, and its text
+    /// as a date. For the fuzz target (`server/fuzz`) and for nothing else: what
+    /// a bucket, or whatever stands in its place, sends is bytes that no code
+    /// of ours wrote, and none of them may panic. The count is for the fuzzer's
+    /// coverage; an archive key that does not pass the archive's own check is
+    /// a panic.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn read_response_for_fuzzing(prefix: &str, body: &[u8]) -> usize {
+        let text = String::from_utf8_lossy(body);
+        let mut seen = 0;
+        if let Ok((objects, next)) = parse_page(prefix, &text) {
+            for object in &objects {
+                assert!(check_key(&object.key).is_ok(), "{:?}", object.key);
+            }
+            seen += objects.len() + usize::from(next.is_some());
+        }
+        for name in ["Code", "Message", "UploadId", "ETag"] {
+            seen += xml::text(&text, name).map_or(0, |found| found.len());
+        }
+        seen += usize::from(text.contains("<Error>"));
+        seen + usize::from(time::parse_iso8601(&text).is_some())
+            + usize::from(time::parse_http_date(&text).is_some())
     }
 }
 

@@ -1,0 +1,12 @@
+# Vulnerabilities in the image that the nightly scan (.github/workflows/nightly.yml,
+# job `image-scan`) accepts, and nothing else: it fails on a HIGH or CRITICAL one
+# that has a fix. Each entry needs a `statement` (why it is accepted, or what it
+# waits on) and an `expired_at` date, after which it counts again, so that it is
+# read again. Remove an entry when the base image has the fix.
+#
+#   - id: CVE-0000-00000
+#     statement: Why it does not apply to this image, or what waits on it.
+#     expired_at: 2027-01-31
+#
+# An entry can be limited to a package (`purls`) or to files (`paths`).
+vulnerabilities: []

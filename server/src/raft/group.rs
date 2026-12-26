@@ -27,12 +27,15 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use super::admin::{self, Admin, Refused, Replica, Roster, changing};
+use super::admin::{self, Admin, Checkpointed, Handoff, Refused, Replica, Roster, changing};
+use super::contact::Contact;
+use super::failure;
 use super::net::server::{MAX_FORWARDS, Server, Shared};
 use super::net::{Net, Options, client::Factory, tls::Tls};
 use super::upkeep::{self, Counters, Policy};
 use super::{Answer, LogStore, Raft, StateMachine, Writes};
 use crate::apply::Applier;
+use crate::archiver::{Applied, Archived, Lead};
 use crate::config::{Config, GroupConfig, Source};
 use crate::metrics::Metrics;
 use crate::ops::Batch;
@@ -66,11 +69,18 @@ pub(crate) struct GroupStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) replication: Option<Vec<Replica>>,
     pub(crate) peer_addr: String,
+    /// Why the node stopped, if it stopped for a failure of its log or its
+    /// state machine and not because it was told to: it takes nothing until
+    /// it is restarted (see `failure`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) failure: Option<String>,
 }
 
 /// A running node of a group.
 pub(crate) struct Group {
     raft: Raft,
+    /// The log, which the archiver reads.
+    wal: wal::Wal,
     machine: StateMachine,
     net: Arc<Net>,
     writes: Arc<Writes>,
@@ -80,6 +90,8 @@ pub(crate) struct Group {
     upkeep: Mutex<Option<JoinHandle<()>>>,
     counters: Arc<Counters>,
     peer_addr: SocketAddr,
+    /// Tells a leader that is there from one that has gone.
+    contact: Contact,
     node: u64,
 }
 
@@ -108,6 +120,10 @@ fn raft_config(config: &Config, group: &GroupConfig) -> Result<Arc<openraft::Con
         // openraft purges nothing: the node does, by the clock (see
         // `upkeep`).
         max_in_snapshot_log_to_keep: u64::MAX,
+        // A follower that was cut off or paused asks whether it could win
+        // before it stands: without that it comes back with a higher term and
+        // deposes a leader that is well.
+        enable_pre_vote: Some(true),
         ..openraft::Config::default()
     }
     .validate()
@@ -123,11 +139,13 @@ impl Group {
     /// A log or a store that cannot be opened (or that must stop the node, as
     /// a log with a corrupt record), certificates that cannot be read, a peer
     /// port that cannot be bound.
+    #[allow(clippy::too_many_lines, reason = "the steps of a start, in order")]
     pub(crate) async fn start(
         config: &Config,
         group: &GroupConfig,
         ready: Arc<AtomicBool>,
         metrics: Arc<Metrics>,
+        archived: Option<Arc<Archived>>,
     ) -> Result<Self, String> {
         let Source::Store { path, wal: log_dir } = &config.source else {
             return Err("a group needs --store and --wal".into());
@@ -149,6 +167,7 @@ impl Group {
         })
         .await
         .map_err(|e| e.to_string())??;
+        let log_wal = log_store.wal().clone();
         let (opening, store_dir) = (config.clone(), path.clone());
         let (opened_ready, opened_metrics) = (ready.clone(), metrics.clone());
         let machine = tokio::task::spawn_blocking(move || {
@@ -180,6 +199,7 @@ impl Group {
             max_rows: config.max_rows,
             forwards: Arc::new(Semaphore::new(MAX_FORWARDS)),
             receiving: Semaphore::new(1),
+            disk: metrics.disk.clone(),
         });
         let peer_addr = listener.local_addr().map_err(|e| e.to_string())?;
         let server = Server::start(listener, shared);
@@ -204,8 +224,13 @@ impl Group {
                 Err(e) => return Err(format!("initializing the group: {e}")),
             }
         }
-        let writes = Arc::new(Writes::new(group.node_id, &raft, net.clone()));
-        let admin = Admin::new(group.node_id, &raft, config.log.clone());
+        let contact = Contact::new(group.election_max);
+        let writes = Arc::new(
+            Writes::new(group.node_id, &raft, net.clone(), contact).with_disk(metrics.disk.clone()),
+        );
+        let admin = Admin::new(group.node_id, &raft, config.log.clone())
+            .timed(group.election_min, group.election_max);
+        failure::watch(&raft, ready.clone(), config.log.clone());
         let counters = Arc::new(Counters::default());
         let upkeep = upkeep::start(
             raft.clone(),
@@ -218,9 +243,11 @@ impl Group {
             machine.snapshot_age(),
             counters.clone(),
             config.log.clone(),
+            archived,
         );
         Ok(Self {
             raft,
+            wal: log_wal,
             machine,
             net,
             writes,
@@ -229,14 +256,52 @@ impl Group {
             upkeep: Mutex::new(Some(upkeep)),
             counters,
             peer_addr,
+            contact,
             node: group.node_id,
         })
+    }
+
+    /// What archiving this node's checkpoints asks of it (see
+    /// [`checkpoint_archive`](crate::checkpoint_archive)).
+    pub(crate) fn archive_host(&self) -> std::io::Result<super::archive::GroupHost> {
+        super::archive::GroupHost::new(
+            self.raft.clone(),
+            self.machine.clone(),
+            self.node,
+            self.contact,
+        )
     }
 
     /// The catalog searches read, which the state machine replaces as it
     /// applies entries.
     pub(crate) fn current(&self) -> Arc<ArcSwap<Loaded>> {
         self.machine.current().clone()
+    }
+
+    /// The node's log: a handle on the files the group appends to, which the
+    /// log archiver reads.
+    pub(crate) fn wal(&self) -> wal::Wal {
+        self.wal.clone()
+    }
+
+    /// The log position this node has applied, for the log archiver: the raft
+    /// log's, which counts the blank entries of an election and the membership
+    /// changes that the catalog's position does not.
+    pub(crate) fn applied(&self) -> Applied {
+        let metrics = self.raft.metrics();
+        Arc::new(move || {
+            metrics
+                .borrow_watched()
+                .last_applied
+                .map_or(0, |id| id.index)
+        })
+    }
+
+    /// Whether this node leads the group now, for the log archiver, which ships
+    /// the log only from the leader.
+    pub(crate) fn lead(&self) -> Lead {
+        let metrics = self.raft.metrics();
+        Arc::new(move || metrics.borrow_watched().state == ServerState::Leader)
     }
 
     /// The position of the catalog this node serves, told as it moves.
@@ -270,6 +335,21 @@ impl Group {
         self.admin.remove(id).await
     }
 
+    /// Hand leadership to a voter: see [`Admin::transfer`].
+    pub(crate) async fn transfer_leader(&self, to: Option<u64>) -> Result<Handoff, Refused> {
+        self.admin.transfer(to).await
+    }
+
+    /// Hand leadership over before a stop: see [`Admin::step_down`].
+    pub(crate) async fn step_down(&self) {
+        self.admin.step_down().await;
+    }
+
+    /// Checkpoint this node now: see [`Admin::checkpoint`].
+    pub(crate) async fn checkpoint(&self) -> Result<Checkpointed, Refused> {
+        self.admin.checkpoint(admin::CHECKPOINT_WAIT).await
+    }
+
     /// What this node knows of the group.
     pub(crate) fn status(&self) -> GroupStatus {
         let metrics = self.raft.metrics();
@@ -284,7 +364,7 @@ impl Group {
                 ServerState::Learner => "learner",
                 ServerState::Shutdown => "shutdown",
             },
-            leader: metrics.current_leader,
+            leader: admin::leader_in(&metrics, self.contact),
             term: metrics.current_term,
             last_log: metrics.last_log_index,
             applied: metrics.last_applied.map(|id| id.index),
@@ -297,6 +377,7 @@ impl Group {
             changing: changing(&metrics),
             replication: admin::replicas(&metrics),
             peer_addr: self.peer_addr.to_string(),
+            failure: failure::cause(&metrics),
         }
     }
 
@@ -322,7 +403,7 @@ impl Group {
             (
                 "hashtally_raft_current_leader",
                 "The node this node takes to lead, 0 for none.",
-                metrics.current_leader.map_or(0.0, |id| id as f64),
+                admin::leader_in(&metrics, self.contact).map_or(0.0, |id| id as f64),
             ),
             (
                 "hashtally_raft_term",
@@ -374,6 +455,11 @@ impl Group {
                 "1 while a membership change is under way: its entry is not committed, or the membership is joint.",
                 f64::from(u8::from(changing(&metrics))),
             ),
+            (
+                "hashtally_raft_failed",
+                "1 when the node stopped for a failure of its log or its state machine: it takes nothing until it is restarted.",
+                f64::from(u8::from(failure::cause(&metrics).is_some())),
+            ),
         ]
     }
 
@@ -408,6 +494,11 @@ impl Group {
             out,
             "# HELP hashtally_raft_membership_changes_total Membership changes this node made as the leader and saw committed.\n# TYPE hashtally_raft_membership_changes_total counter\nhashtally_raft_membership_changes_total {}",
             self.admin.changes()
+        );
+        let _ = writeln!(
+            out,
+            "# HELP hashtally_raft_leader_transfers_total Hand-offs of leadership this node made as the leader and saw taken: the transfer-leader route, the removal of the leader, and its stop.\n# TYPE hashtally_raft_leader_transfers_total counter\nhashtally_raft_leader_transfers_total {}",
+            self.admin.transfers()
         );
         // On the leader: how far each peer has matched its log, learners
         // among them. A node that does not lead has no peers to report.

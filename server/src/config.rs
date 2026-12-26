@@ -10,6 +10,9 @@ use std::time::Duration;
 use hashtally::SearchOptions;
 use serde::Deserialize;
 
+use crate::archive_config::{ArchiveConfig, ArchiveParts};
+use crate::auth::Tokens;
+use crate::limits;
 use crate::log::Log;
 use crate::ops;
 use crate::preset::{Presets, Settings};
@@ -50,6 +53,19 @@ pub enum Source {
     },
 }
 
+/// Where the tokens of the four roles come from.
+#[derive(Clone, Debug)]
+pub enum TokenSource {
+    /// A file (`--tokens`; its lines are in `Tokens::parse`), which the node
+    /// reads at start and looks at again for changes: a rotation needs no
+    /// restart.
+    File(PathBuf),
+    /// Tokens given to a node that a program starts in its own process, a
+    /// test or a benchmark. The server's command line has no way to give any:
+    /// a token on it would be in the process list.
+    Fixed(Tokens),
+}
+
 /// Everything the server is told at start.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -78,6 +94,11 @@ pub struct Config {
     pub min_floor: u32,
     /// `SearchOptions::max_votes` of every search.
     pub max_votes: usize,
+    /// The bytes that the searches of the node may hold together for the
+    /// votes they count: a search that would pass it is refused with 503, and
+    /// one that could never fit with 422. A quarter of the memory the process
+    /// may use, unless it is set.
+    pub search_memory: usize,
     /// The largest search body accepted, in bytes.
     pub max_body: usize,
     /// The largest body of a write accepted, in bytes: 16 MiB.
@@ -114,6 +135,14 @@ pub struct Config {
     /// pass this many bytes: 64 MiB. The log drops whole segments only, so
     /// a small one is for tests that must see it roll and purge.
     pub wal_segment_bytes: u64,
+    /// A node refuses writes while a disk it writes to (the store's and the
+    /// log's) is this percent full or more, as `df` counts it (used over used
+    /// and available to a user), and takes them again once it is two points
+    /// under; 0 never refuses. The refusal is a 503 with `Retry-After`, made
+    /// by the leader of a group and by a node of none: searches, replication and
+    /// the node's own checkpoints go on, and a disk that fills past it fails
+    /// the log, which stops the node (see `raft::failure`). 95.
+    pub disk_full_pct: u8,
     /// The CPUs the threads that log, apply and merge keep to, and every
     /// other thread of the node keeps off (`split_cpus`); none to share
     /// every CPU, the writes at a lower priority. Give whole cores: both
@@ -124,7 +153,8 @@ pub struct Config {
     /// take what they ask for whatever this is.
     pub merge_threads: usize,
     /// A search thread gives back the buffers of its scratch when they hold
-    /// more than this many bytes beyond its counters after a search.
+    /// more than this many bytes beyond its counters after a search, or more
+    /// than its part of half of `search_memory`.
     pub scratch_limit: usize,
     /// How long the server keeps answering after a shutdown signal, while
     /// it reports itself not ready, so that load balancers stop sending.
@@ -145,6 +175,39 @@ pub struct Config {
     /// The group this node is a member of, over `--store`: replication by
     /// raft, with the peer port. `None` for a node that leads its own log.
     pub group: Option<GroupConfig>,
+    /// The archive the node's checkpoints are uploaded to, and how; `None`
+    /// for a node that archives nothing.
+    pub archive: Option<ArchiveConfig>,
+    /// The PEM file of the certificate chain of the client port, which speaks
+    /// TLS and nothing else. The node does not listen without it (see
+    /// `run`), and no option makes it.
+    pub tls_cert: Option<PathBuf>,
+    /// The PEM file of the key of `tls_cert`.
+    pub tls_key: Option<PathBuf>,
+    /// The bearer tokens of the four roles. A node does not start without
+    /// them: every route but `/healthz`, `/readyz` and `/status` takes one.
+    pub tokens: Option<TokenSource>,
+    /// How often the node looks at the tokens file and the certificate files
+    /// for a change, to take it into use without a restart: 5 s. A `SIGHUP`
+    /// looks at once. Zero for never (only the signal does).
+    pub credentials_poll: Duration,
+    /// How long the head of a request may take to arrive, and how long a
+    /// connection is kept with no request on it: 30 s. A caller that is slower
+    /// is cut off (see `crate::serve`).
+    pub header_timeout: Duration,
+    /// How long a request's body may take, from the arrival of its head to its
+    /// last byte: 30 s. A request that is slower is answered 408.
+    pub body_timeout: Duration,
+    /// How long an answer may wait to be taken by the caller with no byte of it
+    /// going: 60 s. A caller that reads slower is cut off.
+    pub write_timeout: Duration,
+    /// The most connections of the client port at once, handshakes under way
+    /// included: 1024. One more is closed unanswered.
+    pub max_connections: usize,
+    /// The bytes of request bodies that may be in flight at once, counted by
+    /// the length each says it has: 256 MiB. A request that would pass it is
+    /// answered 503 before its body is read.
+    pub max_inflight_bytes: usize,
 }
 
 /// What a node of a replicated group is told besides what a single node is:
@@ -182,8 +245,15 @@ pub struct GroupConfig {
     pub bootstrap: bool,
     /// How often a leader tells the others it leads: 250 ms.
     pub heartbeat: Duration,
-    /// The shortest and the longest a node waits for a leader before it
-    /// stands for election, the wait drawn at random between them: 1.5 s and 3 s.
+    /// The shortest and the longest wait, drawn at random between them, that
+    /// a node adds to the lease of the leader it follows before it stands for
+    /// election: 750 ms and 1.5 s. A follower grants no vote while the lease,
+    /// which is `election_max` long from the last heartbeat it had, runs, so a
+    /// leader that stops is replaced after `election_max` and the wait drawn
+    /// (2.25 to 3 s by default, and a vote or two more when two nodes stand at
+    /// once), and a longer `election_max` is a slower takeover. Keep
+    /// `election_min` at three heartbeats or more: a shorter one stands for
+    /// election against a leader a few late heartbeats away.
     pub election_min: Duration,
     /// See `election_min`.
     pub election_max: Duration,
@@ -230,8 +300,8 @@ impl GroupConfig {
             tls_name: "hashtally-peer".into(),
             bootstrap: false,
             heartbeat: Duration::from_millis(250),
-            election_min: Duration::from_millis(1500),
-            election_max: Duration::from_millis(3000),
+            election_min: Duration::from_millis(750),
+            election_max: Duration::from_millis(1500),
             connect_timeout: Duration::from_secs(1),
             timeout: Duration::from_secs(3),
             window: 16,
@@ -258,6 +328,7 @@ impl Config {
             deadline: Duration::from_secs(1),
             min_floor: 2,
             max_votes: SearchOptions::default().max_votes,
+            search_memory: limits::memory().map_or(1 << 30, |bytes| bytes / 4),
             max_body: 8 << 20,
             max_write_body: ops::MAX_BODY,
             max_rows: ops::MAX_ROWS,
@@ -268,6 +339,7 @@ impl Config {
             checkpoint_every: Duration::from_secs(300),
             checkpoint_entries: 30_000,
             wal_segment_bytes: 64 << 20,
+            disk_full_pct: 95,
             write_cpus: Vec::new(),
             merge_threads: 2,
             scratch_limit: 256 << 20,
@@ -277,6 +349,16 @@ impl Config {
             slow_search: Duration::from_millis(250),
             log: Log::stdout(),
             group: None,
+            archive: None,
+            tls_cert: None,
+            tls_key: None,
+            tokens: None,
+            credentials_poll: Duration::from_secs(5),
+            header_timeout: Duration::from_secs(30),
+            body_timeout: Duration::from_secs(30),
+            write_timeout: Duration::from_secs(60),
+            max_connections: 1024,
+            max_inflight_bytes: 256 << 20,
         }
     }
 
@@ -302,14 +384,16 @@ impl Config {
         let mut config = Self::new(Source::Snapshot(PathBuf::new()));
         let mut from_file = Sources::default();
         let mut group_file = GroupParts::default();
+        let mut archive_file = ArchiveParts::default();
         if let Some(path) = config_flag(&args)? {
             let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            (from_file, group_file) = config
+            (from_file, group_file, archive_file) = config
                 .apply_file(&text)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
         let mut flags = Sources::default();
         let mut group_flags = GroupParts::default();
+        let mut archive_flags = ArchiveParts::default();
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -331,6 +415,7 @@ impl Config {
                 "--deadline-ms" => config.deadline = millis(&flag, &value()?)?,
                 "--min-floor" => config.min_floor = parse(&flag, &value()?)?,
                 "--max-votes" => config.max_votes = parse(&flag, &value()?)?,
+                "--search-memory" => config.search_memory = parse(&flag, &value()?)?,
                 "--max-body" => config.max_body = parse(&flag, &value()?)?,
                 "--max-write-body" => config.max_write_body = parse(&flag, &value()?)?,
                 "--max-rows" => config.max_rows = parse(&flag, &value()?)?,
@@ -341,6 +426,7 @@ impl Config {
                 "--checkpoint-ms" => config.checkpoint_every = millis(&flag, &value()?)?,
                 "--checkpoint-entries" => config.checkpoint_entries = parse(&flag, &value()?)?,
                 "--wal-segment-bytes" => config.wal_segment_bytes = parse(&flag, &value()?)?,
+                "--disk-full-pct" => config.disk_full_pct = parse(&flag, &value()?)?,
                 "--write-cpus" => {
                     config.write_cpus =
                         priority::parse_cpus(&value()?).map_err(|e| format!("{flag}: {e}"))?;
@@ -351,8 +437,19 @@ impl Config {
                 "--allow-keyless" => config.allow_keyless = true,
                 "--slow-search-ms" => config.slow_search = millis(&flag, &value()?)?,
                 "--default-preset" => config.presets.set_default(&value()?)?,
+                "--tls-cert" => config.tls_cert = Some(PathBuf::from(value()?)),
+                "--tls-key" => config.tls_key = Some(PathBuf::from(value()?)),
+                "--tokens" => config.tokens = Some(TokenSource::File(PathBuf::from(value()?))),
+                "--credentials-poll-ms" => config.credentials_poll = millis(&flag, &value()?)?,
+                "--header-timeout-ms" => config.header_timeout = millis(&flag, &value()?)?,
+                "--body-timeout-ms" => config.body_timeout = millis(&flag, &value()?)?,
+                "--write-timeout-ms" => config.write_timeout = millis(&flag, &value()?)?,
+                "--max-connections" => config.max_connections = parse(&flag, &value()?)?,
+                "--max-inflight-bytes" => config.max_inflight_bytes = parse(&flag, &value()?)?,
                 other => {
-                    if !group_flags.flag(other, &mut value)? {
+                    if !group_flags.flag(other, &mut value)?
+                        && !archive_flags.flag(other, &mut value)?
+                    {
                         return Err(format!("unknown argument {other}"));
                     }
                 }
@@ -369,23 +466,133 @@ impl Config {
         };
         config.source = sources.into_source()?;
         config.group = group_file.over(group_flags).finish()?;
-        if config.group.is_some() && !matches!(config.source, Source::Store { .. }) {
+        config.archive = archive_file.over(archive_flags).finish()?;
+        config.check()?;
+        Ok(Some(config))
+    }
+
+    /// A configuration for a node of this process that only reads the catalog
+    /// directory `dir`, with what the configuration file `file` of another node
+    /// says of searches (its presets, floors and limits): whatever the file says of
+    /// that node's source, its group, its archive and its credentials is left out.
+    /// The restore drill serves a restored catalog this way, so that a search means
+    /// the same on both sides.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read, parsed or validated.
+    pub(crate) fn serving(
+        dir: &std::path::Path,
+        file: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
+        let mut config = Self::new(Source::Dir {
+            path: dir.to_owned(),
+            sync_from: None,
+        });
+        if let Some(path) = file {
+            let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            // The parts of the file that are about another node are read for their
+            // errors and dropped.
+            config
+                .apply_file(&text)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        config.group = None;
+        config.archive = None;
+        config.tls_cert = None;
+        config.tls_key = None;
+        config.tokens = None;
+        Ok(config)
+    }
+
+    /// The options that contradict each other or cannot work, once the file
+    /// and the flags are both in.
+    fn check(&self) -> Result<(), String> {
+        let store = matches!(self.source, Source::Store { .. });
+        if self.group.is_some() && !store {
             return Err("a group (--node-id, --peer, ...) needs --store and --wal".into());
         }
-        if config.search_threads == 0 || config.io_threads == 0 {
+        if self.archive.is_some() && !store {
+            return Err(
+                "an archive (--archive-dir, --archive-s3-bucket) needs --store and --wal".into(),
+            );
+        }
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
+            return Err("--tls-cert and --tls-key go together".into());
+        }
+        if self.search_threads == 0 || self.io_threads == 0 {
             return Err("thread counts must be at least 1".into());
         }
-        if config.max_rows == 0 || config.max_write_body == 0 {
+        if self.search_memory == 0 {
+            return Err("--search-memory must be at least 1".into());
+        }
+        if self.max_rows == 0 || self.max_write_body == 0 {
             return Err("--max-rows and --max-write-body must be at least 1".into());
         }
-        Ok(Some(config))
+        // A clock is added to the time of a request: one that is years long is
+        // a panic of an overflow there, and no use to anyone.
+        let day = Duration::from_hours(24);
+        for clock in [self.header_timeout, self.body_timeout, self.write_timeout] {
+            if clock.is_zero() || clock > day {
+                return Err(
+                    "--header-timeout-ms, --body-timeout-ms and --write-timeout-ms must be from 1 to 86400000 (a day)"
+                        .into(),
+                );
+            }
+        }
+        if self.max_connections == 0 || self.max_inflight_bytes == 0 {
+            return Err("--max-connections and --max-inflight-bytes must be at least 1".into());
+        }
+        if self.disk_full_pct > 100 {
+            return Err("--disk-full-pct is a percent: 0 for never, up to 100".into());
+        }
+        Ok(())
+    }
+
+    /// Take the client port's certificate, key and tokens files, and how
+    /// often they are looked at, where the configuration file names them.
+    fn apply_credentials(
+        &mut self,
+        tls_cert: Option<PathBuf>,
+        tls_key: Option<PathBuf>,
+        tokens: Option<PathBuf>,
+        poll_ms: Option<u64>,
+    ) {
+        if tls_cert.is_some() {
+            self.tls_cert = tls_cert;
+        }
+        if tls_key.is_some() {
+            self.tls_key = tls_key;
+        }
+        if let Some(path) = tokens {
+            self.tokens = Some(TokenSource::File(path));
+        }
+        set(
+            &mut self.credentials_poll,
+            poll_ms.map(Duration::from_millis),
+        );
+    }
+
+    /// Take the clocks and limits on the client port's callers, where the
+    /// configuration file names them.
+    fn apply_caller_limits(&mut self, file: &File) {
+        let millis = |ms: Option<u64>| ms.map(Duration::from_millis);
+        set(&mut self.header_timeout, millis(file.header_timeout_ms));
+        set(&mut self.body_timeout, millis(file.body_timeout_ms));
+        set(&mut self.write_timeout, millis(file.write_timeout_ms));
+        set(&mut self.max_connections, file.max_connections);
+        set(&mut self.max_inflight_bytes, file.max_inflight_bytes);
     }
 
     /// Set what the configuration file `text` names, and return the source
     /// it names. Every problem in the presets is reported at once; a
     /// problem in the syntax, an unknown key or a value of the wrong type
     /// stops at the first.
-    fn apply_file(&mut self, text: &str) -> Result<(Sources, GroupParts), String> {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one field of the file for each option"
+    )]
+    fn apply_file(&mut self, text: &str) -> Result<(Sources, GroupParts, ArchiveParts), String> {
         let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
         set(&mut self.listen, file.listen);
         set(&mut self.verify, file.verify);
@@ -399,6 +606,7 @@ impl Config {
         );
         set(&mut self.min_floor, file.min_floor);
         set(&mut self.max_votes, file.max_votes);
+        set(&mut self.search_memory, file.search_memory);
         set(&mut self.max_body, file.max_body);
         set(&mut self.max_write_body, file.max_write_body);
         set(&mut self.max_rows, file.max_rows);
@@ -412,6 +620,7 @@ impl Config {
         );
         set(&mut self.checkpoint_entries, file.checkpoint_entries);
         set(&mut self.wal_segment_bytes, file.wal_segment_bytes);
+        set(&mut self.disk_full_pct, file.disk_full_pct);
         if let Some(cpus) = &file.write_cpus {
             self.write_cpus = priority::parse_cpus(cpus).map_err(|e| format!("write_cpus: {e}"))?;
         }
@@ -422,6 +631,13 @@ impl Config {
         set(
             &mut self.slow_search,
             file.slow_search_ms.map(Duration::from_millis),
+        );
+        self.apply_caller_limits(&file);
+        self.apply_credentials(
+            file.tls_cert,
+            file.tls_key,
+            file.tokens,
+            file.credentials_poll_ms,
         );
         let mut errors = Vec::new();
         match Presets::from_settings(&file.presets) {
@@ -463,6 +679,22 @@ impl Config {
                     copy_rate: file.copy_rate,
                     log_keep: file.raft_log_keep,
                     log_keep_for: file.raft_log_keep_ms.map(Duration::from_millis),
+                },
+                ArchiveParts {
+                    dir: file.archive_dir,
+                    bucket: file.archive_s3_bucket,
+                    region: file.archive_s3_region,
+                    endpoint: file.archive_s3_endpoint,
+                    prefix: file.archive_s3_prefix,
+                    checkpoint_every: file.archive_checkpoint_ms.map(Duration::from_millis),
+                    checkpoint_rate: file.archive_checkpoint_rate,
+                    log_every: file.archive_log_ms.map(Duration::from_millis),
+                    log_bytes: file.archive_log_bytes,
+                    keep_log_days: file.archive_keep_log_days,
+                    keep_daily_days: file.archive_keep_daily_days,
+                    keep_monthly_months: file.archive_keep_monthly_months,
+                    collect_every: file.archive_collect_ms.map(Duration::from_millis),
+                    collect_grace: file.archive_collect_grace_ms.map(Duration::from_millis),
                 },
             ))
         } else {
@@ -540,6 +772,7 @@ struct File {
     deadline_ms: Option<u64>,
     min_floor: Option<u32>,
     max_votes: Option<usize>,
+    search_memory: Option<usize>,
     max_body: Option<usize>,
     max_write_body: Option<usize>,
     max_rows: Option<usize>,
@@ -550,12 +783,22 @@ struct File {
     checkpoint_ms: Option<u64>,
     checkpoint_entries: Option<u64>,
     wal_segment_bytes: Option<u64>,
+    disk_full_pct: Option<u8>,
     write_cpus: Option<String>,
     merge_threads: Option<usize>,
     scratch_limit: Option<usize>,
     drain_ms: Option<u64>,
     allow_keyless: Option<bool>,
     slow_search_ms: Option<u64>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    tokens: Option<PathBuf>,
+    credentials_poll_ms: Option<u64>,
+    header_timeout_ms: Option<u64>,
+    body_timeout_ms: Option<u64>,
+    write_timeout_ms: Option<u64>,
+    max_connections: Option<usize>,
+    max_inflight_bytes: Option<usize>,
     default_preset: Option<String>,
     node_id: Option<u64>,
     peer_listen: Option<SocketAddr>,
@@ -576,6 +819,20 @@ struct File {
     copy_rate: Option<u64>,
     raft_log_keep: Option<u64>,
     raft_log_keep_ms: Option<u64>,
+    archive_dir: Option<PathBuf>,
+    archive_s3_bucket: Option<String>,
+    archive_s3_region: Option<String>,
+    archive_s3_endpoint: Option<String>,
+    archive_s3_prefix: Option<String>,
+    archive_checkpoint_ms: Option<u64>,
+    archive_checkpoint_rate: Option<u64>,
+    archive_log_ms: Option<u64>,
+    archive_log_bytes: Option<u64>,
+    archive_keep_log_days: Option<u64>,
+    archive_keep_daily_days: Option<u64>,
+    archive_keep_monthly_months: Option<u32>,
+    archive_collect_ms: Option<u64>,
+    archive_collect_grace_ms: Option<u64>,
     #[serde(default)]
     presets: BTreeMap<String, Settings>,
 }
@@ -829,6 +1086,7 @@ fn config_flag(args: &[String]) -> Result<Option<PathBuf>, String> {
 pub const USAGE: &str = "\
 usage: hashtally-server (--dir DIR [--sync-from SRC] | --snapshot FILE | --store DIR --wal DIR) [options]
        hashtally-server import --from FILE --dir DIR [options]   (see import --help)
+       hashtally-server restore --archive-dir DIR --latest --store DIR --wal DIR   (see restore --help)
 
 Every option can also be set in the TOML file named by --config, under its name
 with underscores (poll_ms, search_threads, ...); a flag overrides the file. The
@@ -877,9 +1135,30 @@ serving
                         takes them (3,7 or 6-7), and the rest of the node keeps off: give
                         whole cores. Linux only. (none: writes share every CPU, at a lower
                         priority)
+  --disk-full-pct N     refuse writes (503) while the store's or the log's disk is N percent full or
+                        more, and take them again two points under; 0 never refuses (95)
   --merge-threads N     threads a merge may take, 0 for every core (2)
   --drain-ms N          keep answering for N ms after SIGTERM while not ready (0)
   --slow-search-ms N    log a search that takes N ms or more, arrival to answer, 0 for none (250)
+
+security (there is no plaintext port and no route open to anyone with the address; see the README)
+  --tls-cert FILE       PEM: the certificate chain of the client port, TLS 1.3 only (needed to listen)
+  --tls-key FILE        PEM: its private key
+  --tokens FILE         the bearer tokens: lines of 'ROLE TOKEN', the roles search, write, admin and
+                        metrics, one token or two (a rotation) for each (needed to start)
+  --credentials-poll-ms N
+                        look at the tokens and the certificate files for a change every N ms and
+                        take a new one into use; SIGHUP looks at once; 0 for the signal only (5000)
+  --header-timeout-ms N the head of a request must arrive within N ms of the connection waiting
+                        for it, which is also how long a connection with no request is kept (30000)
+  --body-timeout-ms N   a request's body must arrive within N ms of its head, or the answer is 408
+                        (30000)
+  --write-timeout-ms N  a caller that takes no byte of its answer for N ms is cut off (60000)
+  --max-connections N   connections of the client port at once, handshakes included; one more is
+                        closed unanswered (1024)
+  --max-inflight-bytes N
+                        bytes of request bodies being read at once, by the length each declares; a
+                        request past it is a 503 before its body is read (268435456)
 
 group (replication over --store and --wal; the peer port is mutual TLS)
   --node-id N           this node's id, a number that never changes, one in the group
@@ -895,8 +1174,11 @@ group (replication over --store and --wal; the peer port is mutual TLS)
   --bootstrap           initialize the group with the --peer members if this node has no log
                         and no vote; harmless on a node that is initialized already
   --heartbeat-ms N      how often a leader says it leads (250)
-  --election-min-ms N   the shortest wait for a leader before standing for election (1500)
-  --election-max-ms N   the longest, the wait drawn between the two (3000)
+  --election-min-ms N   the shortest wait, drawn with the longest, that a node adds to a leader's
+                        lease before standing for election (750)
+  --election-max-ms N   the longest, and the lease of a leader a follower has heard from: a
+                        leader that stops is replaced after about this and a wait drawn
+                        between the two (1500)
   --peer-connect-ms N   how long dialing a peer, handshake included, may take (1000)
   --peer-timeout-ms N   how long a peer may be silent while a request waits for it (3000)
   --peer-window N       append requests in flight to one peer (16)
@@ -908,10 +1190,48 @@ group (replication over --store and --wal; the peer port is mutual TLS)
                         peer that was away less long catches up from the log, not from a copy of
                         a checkpoint; 0 purges up to the newest checkpoint (3600000)
 
+archive (where --store's checkpoints and log are kept; see \"Archived checkpoints\" and \"Log archive\"
+in the README)
+  --archive-dir DIR     keep the archive in the directory DIR
+  --archive-s3-bucket B keep the archive in the S3 bucket B instead (the credentials are looked for
+                        as the AWS SDKs do: the environment, the shared file, the instance role)
+  --archive-s3-region R the region requests are signed for (us-east-1)
+  --archive-s3-endpoint URL
+                        an S3-compatible server's base URL, with the bucket in the path (AWS)
+  --archive-s3-prefix P keep every key under P, to share a bucket (none)
+  --archive-checkpoint-ms N
+                        upload this node's checkpoint once N ms have passed since the newest
+                        archived checkpoint, whoever wrote it: a follower of a group does; the
+                        leader only when no follower has; a node with no group does. 0 for never
+                        (900000)
+  --archive-checkpoint-rate N
+                        bytes a second the files of a checkpoint are uploaded at, 0 for no limit
+                        (67108864)
+  --archive-log-ms N    ship the committed log (by the leader, or a node with no group, which keeps
+                        its log until it is shipped) when a record that is not archived has waited
+                        N ms (10000)
+  --archive-log-bytes N ship it when N bytes of it wait, in chunks of at most N (16777216)
+  --archive-keep-log-days N
+                        point-in-time recovery: every checkpoint and all the log of the last N
+                        days (14) are kept; see \"Retention and the collector\" in the README
+  --archive-keep-daily-days N
+                        the last checkpoint of each UTC day is kept N days, 0 for none (35)
+  --archive-keep-monthly-months N
+                        the last checkpoint of each UTC month is kept N months, 0 for none (12)
+  --archive-collect-ms N
+                        the leader of the group, or a node with no group, deletes what falls out of
+                        the retention every N ms, 0 for never on this node (3600000)
+  --archive-collect-grace-ms N
+                        an object that no checkpoint names must be this old, and a checkpoint that
+                        retention dropped is kept this long, before anything is deleted: longer than
+                        any upload (21600000)
+
 search
   --default-preset NAME the preset of searches that name none (default)
   --min-floor N         lowest vote floor a search runs with (2)
   --max-votes N         SearchOptions::max_votes (67108864)
+  --search-memory N     bytes all searches together may hold for their votes; past that, 503
+                        (a quarter of the memory the process may use)
   --scratch-limit N     bytes of scratch a search thread keeps beyond its counters (268435456)
 ";
 
@@ -1002,11 +1322,84 @@ mod tests {
             "--store /s --wal /w --snapshot /f",
             "--store /s --wal /w --sync-from /x",
             "--store /s --wal /w --max-rows 0",
+            "--dir /c --search-memory 0",
             "--store /s --wal /w --max-write-body 0",
             "--store /s --wal /w --write-queue lots",
         ] {
             assert!(args(line).is_err(), "{line:?}");
         }
+    }
+
+    /// The clocks and limits that keep a slow or greedy caller from holding the
+    /// node: what they are unless said, the flag, the file, and what is refused.
+    #[test]
+    fn the_clocks_and_limits_on_callers_are_set_by_flags_and_by_the_file() {
+        let config = args("--dir /c").unwrap().unwrap();
+        assert_eq!(config.header_timeout, Duration::from_secs(30));
+        assert_eq!(config.body_timeout, Duration::from_secs(30));
+        assert_eq!(config.write_timeout, Duration::from_secs(60));
+        assert_eq!(config.max_connections, 1024);
+        assert_eq!(config.max_inflight_bytes, 256 << 20);
+        assert!(config.search_memory > 0);
+        let config = args("--dir /c --search-memory 77").unwrap().unwrap();
+        assert_eq!(config.search_memory, 77);
+        let file = TempFile::new("dir = \"/c\"\nsearch_memory = 78\n");
+        let config = args(&file.arg()).unwrap().unwrap();
+        assert_eq!(config.search_memory, 78);
+        let config = args(
+            "--dir /c --header-timeout-ms 5 --body-timeout-ms 6 --write-timeout-ms 7 --max-connections 8 --max-inflight-bytes 9",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (
+                config.header_timeout,
+                config.body_timeout,
+                config.write_timeout,
+                config.max_connections,
+                config.max_inflight_bytes
+            ),
+            (
+                Duration::from_millis(5),
+                Duration::from_millis(6),
+                Duration::from_millis(7),
+                8,
+                9
+            )
+        );
+        let file = TempFile::new(
+            "dir = \"/c\"\nheader_timeout_ms = 11\nbody_timeout_ms = 12\nwrite_timeout_ms = 13\nmax_connections = 14\nmax_inflight_bytes = 15\n",
+        );
+        let config = args(&format!("--body-timeout-ms 99 {}", file.arg()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.header_timeout, Duration::from_millis(11));
+        assert_eq!(
+            config.body_timeout,
+            Duration::from_millis(99),
+            "a flag wins"
+        );
+        assert_eq!(config.write_timeout, Duration::from_millis(13));
+        assert_eq!(
+            (config.max_connections, config.max_inflight_bytes),
+            (14, 15)
+        );
+        // Zero would be a clock that is over before it starts, or no room at all.
+        for flag in [
+            "--header-timeout-ms 0",
+            "--body-timeout-ms 0",
+            "--write-timeout-ms 0",
+            "--body-timeout-ms 86400001",
+            "--header-timeout-ms 18446744073709551615",
+            "--max-connections 0",
+            "--max-inflight-bytes 0",
+            "--max-connections many",
+            "--body-timeout-ms soon",
+        ] {
+            assert!(args(&format!("--dir /c {flag}")).is_err(), "{flag}");
+        }
+        let file = TempFile::new("dir = \"/c\"\nmax_connections = 0\n");
+        assert!(args(&file.arg()).is_err());
     }
 
     #[test]
@@ -1144,6 +1537,72 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_credentials_of_the_client_port_come_from_flags_or_the_file() {
+        // Given none, a config has none: it is the start that refuses it.
+        let config = args("--dir /c").unwrap().unwrap();
+        assert!(config.tls_cert.is_none() && config.tls_key.is_none() && config.tokens.is_none());
+        assert_eq!(config.credentials_poll, Duration::from_secs(5));
+
+        let config = args(
+            "--dir /c --tls-cert /n.pem --tls-key /k.pem --tokens /t --credentials-poll-ms 250",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.tls_cert, Some(PathBuf::from("/n.pem")));
+        assert_eq!(config.tls_key, Some(PathBuf::from("/k.pem")));
+        assert!(matches!(&config.tokens, Some(TokenSource::File(p)) if p == &PathBuf::from("/t")));
+        assert_eq!(config.credentials_poll, Duration::from_millis(250));
+
+        // A certificate without its key, or a key without its certificate, is a
+        // mistake of the command line, and so is a poll that is not a number.
+        for line in [
+            "--dir /c --tls-cert /n.pem",
+            "--dir /c --tls-key /k.pem",
+            "--dir /c --tls-cert",
+            "--dir /c --tokens",
+            "--dir /c --credentials-poll-ms often",
+        ] {
+            assert!(args(line).is_err(), "{line:?}");
+        }
+        let error = args("--dir /c --tls-cert /n.pem").unwrap_err();
+        assert!(error.contains("go together"), "{error}");
+
+        // The file's keys, and the flags replace what the file says one by one.
+        let file = TempFile::new(
+            "dir = \"/c\"\ntls_cert = \"/f.pem\"\ntls_key = \"/fk.pem\"\ntokens = \"/ft\"\ncredentials_poll_ms = 0\n",
+        );
+        let config = args(&file.arg()).unwrap().unwrap();
+        assert_eq!(config.tls_cert, Some(PathBuf::from("/f.pem")));
+        assert_eq!(config.tls_key, Some(PathBuf::from("/fk.pem")));
+        assert!(matches!(&config.tokens, Some(TokenSource::File(p)) if p == &PathBuf::from("/ft")));
+        assert_eq!(
+            config.credentials_poll,
+            Duration::ZERO,
+            "0: on a signal only"
+        );
+        let config = args(&format!(
+            "--tls-cert /n.pem --tokens /t {} --credentials-poll-ms 100",
+            file.arg()
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.tls_cert, Some(PathBuf::from("/n.pem")));
+        assert_eq!(config.tls_key, Some(PathBuf::from("/fk.pem")));
+        assert!(matches!(&config.tokens, Some(TokenSource::File(p)) if p == &PathBuf::from("/t")));
+        assert_eq!(config.credentials_poll, Duration::from_millis(100));
+        // A key of the file that is no option: no way to say the port is plain.
+        for key in [
+            "tls = false",
+            "insecure = true",
+            "plaintext = true",
+            "tokens = 7",
+        ] {
+            let file = TempFile::new(&format!("dir = \"/c\"\n{key}\n"));
+            assert!(args(&file.arg()).is_err(), "{key}");
+        }
+    }
+
     const GROUP: &str = "--store /s --wal /w --node-id 2 --peer-listen 0.0.0.0:7000 \
         --peer 1=a:7000 --peer 2=b:7000 --peer 3=c:7000 \
         --peer-ca /ca.pem --peer-cert /c.pem --peer-key /k.pem";
@@ -1179,8 +1638,8 @@ mod tests {
         assert_eq!(group.tls_name, "hashtally-peer");
         assert!(!group.bootstrap);
         assert_eq!(group.heartbeat, Duration::from_millis(250));
-        assert_eq!(group.election_min, Duration::from_millis(1500));
-        assert_eq!(group.election_max, Duration::from_millis(3000));
+        assert_eq!(group.election_min, Duration::from_millis(750));
+        assert_eq!(group.election_max, Duration::from_millis(1500));
         assert_eq!((group.window, group.window_bytes), (16, 16 << 20));
         assert_eq!((group.copy_rate, group.log_keep), (256 << 20, 1000));
         assert_eq!(group.log_keep_for, Duration::from_hours(1));
@@ -1241,10 +1700,10 @@ mod tests {
         // election with no range, empty windows, no timeouts.
         for tuning in [
             "--heartbeat-ms 0",
-            "--heartbeat-ms 1500",
+            "--heartbeat-ms 750",
             "--heartbeat-ms 2000",
             "--election-min-ms 3000",
-            "--election-max-ms 1000",
+            "--election-max-ms 700",
             "--peer-window 0",
             "--peer-window-bytes 0",
             "--peer-connect-ms 0",
@@ -1330,5 +1789,34 @@ mod tests {
         let bad =
             TempFile::new("store = \"/s\"\nwal = \"/w\"\npeers = [\"nonsense\"]\nnode_id = 1\n");
         assert!(args(&bad.arg()).is_err());
+    }
+
+    #[test]
+    fn the_line_a_disk_is_refused_writes_at_is_95_percent_unless_told_otherwise() {
+        assert_eq!(args("--dir /c").unwrap().unwrap().disk_full_pct, 95);
+        let tuned = args("--store /s --wal /w --disk-full-pct 90")
+            .unwrap()
+            .unwrap();
+        assert_eq!(tuned.disk_full_pct, 90);
+        // 0 is no line, 100 a disk that is full to the last block.
+        assert_eq!(
+            args("--dir /c --disk-full-pct 0")
+                .unwrap()
+                .unwrap()
+                .disk_full_pct,
+            0
+        );
+        assert!(args("--dir /c --disk-full-pct 101").is_err());
+        assert!(args("--dir /c --disk-full-pct -1").is_err());
+        assert!(args("--dir /c --disk-full-pct many").is_err());
+        let file = TempFile::new("store = \"/s\"\nwal = \"/w\"\ndisk_full_pct = 85\n");
+        assert_eq!(args(&file.arg()).unwrap().unwrap().disk_full_pct, 85);
+        // A flag replaces the file's.
+        let over = args(&format!("{} --disk-full-pct 70", file.arg()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(over.disk_full_pct, 70);
+        let too_much = TempFile::new("dir = \"/c\"\ndisk_full_pct = 120\n");
+        assert!(args(&too_much.arg()).is_err());
     }
 }

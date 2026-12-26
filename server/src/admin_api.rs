@@ -1,5 +1,7 @@
 //! The membership routes: `GET /v1/admin/members`, `PUT` and `DELETE
-//! /v1/admin/members/{id}` and `POST /v1/admin/members/{id}/promote`.
+//! /v1/admin/members/{id}` and `POST /v1/admin/members/{id}/promote`; and the
+//! two operations that go with them, `POST /v1/admin/transfer-leader` and `POST
+//! /v1/admin/checkpoint`.
 //!
 //! What they do is [`raft::Admin`](crate::raft)'s: a node is added as a
 //! learner, promoted to a voter once it has caught up, and removed, one change
@@ -15,7 +17,18 @@
 //! A node that is not the leader answers **421** and names the leader it knows
 //! of, rather than forwarding: the leader's client address is not something
 //! the membership holds, and an operator can ask any node who leads (`/status`).
-//! The node that has no leader to name answers 503 with a `Retry-After`.
+//! The node that has no leader to name answers 503 with a `Retry-After`. (A
+//! forwarded admin call would also need a message of its own on the peer port,
+//! and a wait of its own: a change waits up to 30 s for a quorum, and the peer
+//! port gives up on a silent peer after 3 s.)
+//!
+//! **Transfer-leader** is a membership route in its conventions: 421 on a node
+//! that does not lead (naming the leader), `changed: false` when the node asked
+//! for leads already (so that a request sent again after it timed out, to the old
+//! leader or the new, is an answer and not an error), 409 `change_in_progress`
+//! while another change is under way, and the answer comes once the node leads.
+//! **Checkpoint** is the node's own: any node may be asked, and it is made
+//! where the request lands.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -78,6 +91,12 @@ struct Refusal {
     lag: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_lag: Option<u64>,
+    /// For `quorum_unreachable`: the voters that would remain and answer, and
+    /// the number a quorum of them needs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reachable: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    needed: Option<usize>,
 }
 
 fn refusal(status: StatusCode, reason: &'static str, error: impl Into<String>) -> Response {
@@ -89,6 +108,8 @@ fn refusal(status: StatusCode, reason: &'static str, error: impl Into<String>) -
             leader: None,
             lag: None,
             max_lag: None,
+            reachable: None,
+            needed: None,
         }),
     )
         .into_response()
@@ -104,7 +125,11 @@ fn retry(mut response: Response) -> Response {
 }
 
 /// The response a refused change gets.
-fn answer(refused: Refused, id: u64) -> Response {
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm for each refusal, each with its status and its words"
+)]
+fn answer(app: &App, refused: Refused, id: u64) -> Response {
     match refused {
         Refused::NotLeader(Some(leader)) => (
             StatusCode::MISDIRECTED_REQUEST,
@@ -116,6 +141,8 @@ fn answer(refused: Refused, id: u64) -> Response {
                 leader: Some(leader),
                 lag: None,
                 max_lag: None,
+                reachable: None,
+                needed: None,
             }),
         )
             .into_response(),
@@ -164,6 +191,8 @@ fn answer(refused: Refused, id: u64) -> Response {
                 leader: None,
                 lag,
                 max_lag: Some(max_lag),
+                reachable: None,
+                needed: None,
             }),
         )
             .into_response(),
@@ -190,17 +219,125 @@ fn answer(refused: Refused, id: u64) -> Response {
              when one does (GET /v1/admin/members says `settled`), and until then no other \
              change is made",
         ),
-        Refused::Stopped(why) => retry(refusal(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "stopping",
-            format!("the node is stopping: {why}"),
-        )),
-        Refused::Failed(why) => refusal(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "failed",
-            format!("the change could not be made: {why}"),
+        // What went wrong inside, which can name an address or a path, is for
+        // the log; a caller is told the sentence that is always the same.
+        Refused::Stopped(why) => {
+            app.config
+                .log
+                .warn("admin_stopping", &[("error", why.as_str().into())]);
+            retry(refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "stopping",
+                "the node is stopping",
+            ))
+        }
+        Refused::Failed(why) => {
+            app.config
+                .log
+                .error("admin_failed", &[("error", why.as_str().into())]);
+            refusal(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed",
+                "the change could not be made (see the log)",
+            )
+        }
+        Refused::NotAVoter => refusal(
+            StatusCode::CONFLICT,
+            "not_a_voter",
+            format!("node {id} is a learner: only a voter can lead, promote it first"),
+        ),
+        Refused::Silent { silent } => refusal(
+            StatusCode::CONFLICT,
+            "unreachable",
+            match silent {
+                Some(silent) => format!(
+                    "node {id} has not answered the leader for {} ms: it is not asked to lead",
+                    silent.as_millis()
+                ),
+                None => format!(
+                    "node {id} has not answered the leader since the leader was elected: it is \
+                     not asked to lead (is it running, and at the address given?)"
+                ),
+            },
+        ),
+        Refused::NoSuccessor => refusal(
+            StatusCode::CONFLICT,
+            "no_successor",
+            "no other voter answers the leader and is near enough to its log to take over: \
+             nothing was changed",
+        ),
+        Refused::NotTransferred(leader) => refusal(
+            StatusCode::GATEWAY_TIMEOUT,
+            "not_transferred",
+            match leader {
+                Some(leader) => format!(
+                    "leadership did not move to the node asked within the wait: node {leader} \
+                     leads (GET /status says)"
+                ),
+                None => "leadership did not move to the node asked within the wait, and no \
+                         leader is known: an election is under way (GET /status says)"
+                    .to_owned(),
+            },
+        ),
+        Refused::QuorumUnreachable { reachable, needed } => (
+            StatusCode::CONFLICT,
+            Json(Refusal {
+                error: format!(
+                    "{reachable} of the voters that would remain answer the leader and a quorum \
+                     of them is {needed}: removing node {id} would leave the group without one"
+                ),
+                reason: "quorum_unreachable",
+                leader: None,
+                lag: None,
+                max_lag: None,
+                reachable: Some(reachable),
+                needed: Some(needed),
+            }),
+        )
+            .into_response(),
+        Refused::HandedOff(leader) => (
+            StatusCode::MISDIRECTED_REQUEST,
+            Json(Refusal {
+                error: format!(
+                    "node {id} led and has handed leadership to node {leader}, which leads now: \
+                     send the removal there"
+                ),
+                reason: "leadership_handed_off",
+                leader: Some(leader),
+                lag: None,
+                max_lag: None,
+                reachable: None,
+                needed: None,
+            }),
+        )
+            .into_response(),
+        Refused::CheckpointPending => refusal(
+            StatusCode::GATEWAY_TIMEOUT,
+            "checkpoint_pending",
+            "the checkpoint is not finished: it goes on, and the node's \
+             hashtally_raft_snapshot_index says when it is",
         ),
     }
+}
+
+/// The answer to a hand-off of leadership: whether it moved, who leads, and the
+/// membership as the node now has it.
+#[derive(Serialize)]
+struct Moved {
+    changed: bool,
+    /// The node that leads.
+    to: u64,
+    #[serde(flatten)]
+    members: Roster,
+}
+
+/// The parameters of `POST /v1/admin/transfer-leader`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TransferParams {
+    /// The voter to hand leadership to; without it, the voter that answers the
+    /// leader and is nearest its log.
+    to: Option<u64>,
 }
 
 /// The group, or the answer of a node that has none.
@@ -301,7 +438,7 @@ pub(crate) async fn put_member(
             "addr is the node's peer address: host:port, a port from 1 to 65535",
         );
     }
-    changed(group, group.put_member(id, &put.addr).await, id)
+    changed(&app, group, group.put_member(id, &put.addr).await, id)
 }
 
 /// `POST /v1/admin/members/{id}/promote`: make the learner a voter.
@@ -327,7 +464,7 @@ pub(crate) async fn promote(
         Err(e) => return error(StatusCode::BAD_REQUEST, e.body_text()),
     };
     let max_lag = params.max_lag.unwrap_or(crate::raft::MAX_PROMOTE_LAG);
-    changed(group, group.promote(id, max_lag).await, id)
+    changed(&app, group, group.promote(id, max_lag).await, id)
 }
 
 /// `DELETE /v1/admin/members/{id}`: take the node out of the membership.
@@ -340,17 +477,59 @@ pub(crate) async fn remove_member(State(app): State<Arc<App>>, Path(id): Path<St
         Ok(id) => id,
         Err(response) => return response,
     };
-    changed(group, group.remove_member(id).await, id)
+    changed(&app, group, group.remove_member(id).await, id)
+}
+
+/// `POST /v1/admin/transfer-leader`: hand leadership to a voter, the one in
+/// `to` or else the one nearest the leader's log that answers it.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "extractors are taken by value"
+)]
+pub(crate) async fn transfer_leader(
+    State(app): State<Arc<App>>,
+    params: Result<UrlQuery<TransferParams>, QueryRejection>,
+) -> Response {
+    let group = match usable(&app) {
+        Ok(group) => group,
+        Err(response) => return response,
+    };
+    let UrlQuery(params) = match params {
+        Ok(params) => params,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e.body_text()),
+    };
+    match group.transfer_leader(params.to).await {
+        Ok(handoff) => Json(Moved {
+            changed: handoff.moved,
+            to: handoff.to,
+            members: group.members(),
+        })
+        .into_response(),
+        Err(refused) => answer(&app, refused, params.to.unwrap_or(0)),
+    }
+}
+
+/// `POST /v1/admin/checkpoint`: checkpoint this node now, if none covers what
+/// it has applied. Answered when the checkpoint is made.
+pub(crate) async fn checkpoint(State(app): State<Arc<App>>) -> Response {
+    let group = match usable(&app) {
+        Ok(group) => group,
+        Err(response) => return response,
+    };
+    match group.checkpoint().await {
+        Ok(done) => Json(done).into_response(),
+        Err(refused) => answer(&app, refused, 0),
+    }
 }
 
 /// The answer to a change: the membership as the node now has it.
-fn changed(group: &Group, made: Result<bool, Refused>, id: u64) -> Response {
+fn changed(app: &App, group: &Group, made: Result<bool, Refused>, id: u64) -> Response {
     match made {
         Ok(changed) => Json(Changed {
             changed,
             members: group.members(),
         })
         .into_response(),
-        Err(refused) => answer(refused, id),
+        Err(refused) => answer(app, refused, id),
     }
 }

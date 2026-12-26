@@ -101,9 +101,11 @@ pub(crate) enum Outcome {
     /// Refused before it was queued: a body that is not pairs, or bad
     /// parameters.
     BadRequest,
-    /// The search ran and returned an error (vote limits).
+    /// The search ran and returned an error (vote limits), or needed more
+    /// memory than one search may have.
     Failed,
-    /// The queue was full, or the node is not ready.
+    /// The queue was full, the memory for searches was in use, or the node is
+    /// not ready.
     Rejected,
     /// The deadline passed, in the queue or while waiting for the answer.
     Expired,
@@ -145,11 +147,33 @@ pub(crate) struct Metrics {
     pub(crate) lsn_wait: Histogram,
     /// Searches queued and not yet taken by a thread.
     pub(crate) queued: AtomicUsize,
+    /// Bytes the search threads hold of the memory for searches, beyond their
+    /// counters (see `crate::pool`).
+    pub(crate) search_memory: AtomicUsize,
+    /// Searches refused for want of that memory: the node's, or what one
+    /// search may have.
+    pub(crate) memory_refusals: AtomicU64,
+    /// Searches a thread did not run, or stopped, because their caller waited
+    /// no longer.
+    pub(crate) abandoned: AtomicU64,
     pub(crate) reloads: AtomicU64,
     pub(crate) reload_errors: AtomicU64,
     pub(crate) sync_errors: AtomicU64,
+    /// Requests that were refused for want of room to read their bodies, before
+    /// they were read (see `crate::serve`).
+    pub(crate) busy: AtomicU64,
     /// What the write path does, on a node that writes.
     pub(crate) writes: WriteMetrics,
+    /// What archiving the node's checkpoints does, on a node that has an archive.
+    #[cfg(unix)]
+    pub(crate) checkpoint_archive: crate::checkpoint_archive::Stats,
+    /// What the collector of the archive does, on a node that has one.
+    #[cfg(unix)]
+    pub(crate) collector: crate::collector::Stats,
+    /// How full the disks of a node that writes are, and whether it refuses
+    /// writes for that.
+    #[cfg(unix)]
+    pub(crate) disk: std::sync::Arc<crate::disk::Disk>,
 }
 
 /// The write path's latencies and counts.
@@ -436,6 +460,21 @@ impl Metrics {
                 &self.lsn_timeouts,
             ),
             (
+                "hashtally_requests_busy_total",
+                "Requests with a body that were answered 503 at once, because the bodies being read held the room there is for them.",
+                &self.busy,
+            ),
+            (
+                "hashtally_search_memory_refusals_total",
+                "Searches refused because the memory they needed was in use (503) or is more than one search may have (422).",
+                &self.memory_refusals,
+            ),
+            (
+                "hashtally_searches_abandoned_total",
+                "Searches a thread did not run, or stopped, because their deadline had passed or their caller had gone.",
+                &self.abandoned,
+            ),
+            (
                 "hashtally_reloads_total",
                 "Catalogs loaded and swapped in.",
                 &self.reloads,
@@ -459,13 +498,22 @@ impl Metrics {
             );
         }
         self.writes.render(&mut out);
+        #[cfg(unix)]
+        self.checkpoint_archive.render(&mut out);
+        #[cfg(unix)]
+        self.collector.render(&mut out);
         let queued = self.queued.load(Relaxed) as f64;
         let queue = (
             "hashtally_queued_searches",
             "Searches waiting for a thread.",
             queued,
         );
-        for (name, help, value) in gauges.iter().copied().chain([queue]) {
+        let memory = (
+            "hashtally_search_memory_bytes",
+            "Bytes the search threads hold of the memory for searches.",
+            self.search_memory.load(Relaxed) as f64,
+        );
+        for (name, help, value) in gauges.iter().copied().chain([queue, memory]) {
             let _ = writeln!(
                 out,
                 "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}"

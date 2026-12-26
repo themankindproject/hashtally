@@ -4,7 +4,7 @@
     "title": "hashtally search node",
     "version": "0.1.0",
     "summary": "Search a hashtally catalog by the rows of a clip, and write it by key.",
-    "description": "A node serves one catalog and answers searches: the body is the `(hash, time)` rows of a clip, the answer the references it matches, named by key. A node started with `--store` also takes writes: references added, replaced and removed by key and version, each durable in its log before it is answered.\n\nThis document describes what a node serves today: searches, writes, key lookups, the reference digests, the membership of a replicated group, health and metrics. It is written by hand and held to the server by `tests/openapi.rs`, which sends every route a request for every status code, parameter and header it lists and compares what comes back with what is written here. A path, method, parameter, header, status code or body that the server and this file disagree about fails that test, and so CI. `info.version` is the version of the server it was checked against.\n\nEverything is under `/v1`, and changes inside it are additive: a new path, a new optional parameter or a new field in an answer. A breaking change gets `/v2`, served beside `/v1` for one release. Paths the service will add (administration) are listed here when a node serves them.\n\nEvery error, from any path, has the body `{\"error\": \"...\"}`; the membership routes add a `reason` to it that a program can tell apart. A path that is not listed answers 404 and a listed path with a method it does not take answers 405, both with that body. Tokens, and with them 401 and 403, come in a later release.\n\nOn a 503 or a connection error, retry, here or on another node: a read changes nothing, and a write carries its version, so any retry is safe. Do not retry the 504 of a search: it was too slow for its deadline. The 504 of a write may be retried.",
+    "description": "A node serves one catalog and answers searches: the body is the `(hash, time)` rows of a clip, the answer the references it matches, named by key. A node started with `--store` also takes writes: references added, replaced and removed by key and version, each durable in its log before it is answered.\n\nThis document describes what a node serves today: searches, writes, key lookups, the reference digests, the membership of a replicated group, health and metrics. It is written by hand and held to the server by `tests/openapi.rs`, which sends every route a request for every status code, parameter and header it lists and compares what comes back with what is written here. A path, method, parameter, header, status code or body that the server and this file disagree about fails that test, and so CI. `info.version` is the version of the server it was checked against.\n\nEverything is under `/v1`, and changes inside it are additive: a new path, a new optional parameter or a new field in an answer. A breaking change gets `/v2`, served beside `/v1` for one release. Paths the service will add (administration) are listed here when a node serves them.\n\nEvery error, from any path, has the body `{\"error\": \"...\"}`; the membership routes add a `reason` to it that a program can tell apart. A path that is not listed answers 404 and a listed path with a method it does not take answers 405, both with that body. Every route but `/healthz`, `/readyz` and `/status` takes a bearer token, sent as `authorization: Bearer <token>`, and a token has one role: `search` (a search, a lookup by key), `write` (the writes), `admin` (everything under `/v1/admin`: the reference digests and the membership of the group) or `metrics` (`/metrics`). A request with no token, a header that is not `Bearer <token>` or a token the node does not have is answered 401; a valid token of another role is answered 403. Two tokens of each role are valid at once, so that a rotation cuts no caller off. The client port speaks TLS 1.3 and nothing else (there is no plaintext port), with a certificate of the group's authority, which callers trust.\n\nOn a 503 or a connection error, retry, here or on another node: a read changes nothing, and a write carries its version, so any retry is safe. Do not retry the 504 of a search: it was too slow for its deadline. The 504 of a write may be retried.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -14,6 +14,11 @@
     "/v1/search": {
       "post": {
         "operationId": "search",
+        "security": [
+          {
+            "search": []
+          }
+        ],
         "summary": "Search a clip",
         "description": "The body is the clip's rows: `(hash, time)` pairs, each two little-endian `u32`s, 8 bytes a row (in NumPy, `rows.astype('<u4').tobytes()`). An empty body is a clip with no rows and finds nothing.\n\nThe options of the search come from a preset, a named set in the node's configuration (the default preset when none is named), and any of the other query parameters replace the preset's value of that option. A parameter this document does not list is a 400, as is a preset the node does not define. Whatever is asked for, a floor under the node's minimum is raised to it, and its vote limit caps every search: they protect the node, so they are not parameters.\n\nCandidates are the references the clip matches, each with its votes in all and in its best bin and the noise around that bin.",
         "parameters": [
@@ -184,6 +189,12 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "413": {
             "description": "The body is over the node's limit.",
             "content": {
@@ -195,7 +206,7 @@
             }
           },
           "422": {
-            "description": "The catalog refused the search: it would cast more votes than the node allows, or a vote total overflowed.",
+            "description": "The catalog refused the search: it would cast more votes than the node allows, it needs more memory than the node gives one search (`--search-memory`), or a vote total overflowed. Sent again it is refused again: raise its vote floor or send fewer rows.",
             "content": {
               "application/json": {
                 "schema": {
@@ -226,6 +237,11 @@
     "/v1/refs/{key}": {
       "get": {
         "operationId": "getReference",
+        "security": [
+          {
+            "search": []
+          }
+        ],
         "summary": "Look a reference up by key",
         "description": "Whether the catalog served has a live reference for the key, the key's version and the rows it holds. A removed key is still known, at the version of its removal.",
         "parameters": [
@@ -268,6 +284,12 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "description": "The catalog has never had the key, or has no keys at all.",
             "content": {
@@ -288,6 +310,11 @@
       },
       "put": {
         "operationId": "putReference",
+        "security": [
+          {
+            "write": []
+          }
+        ],
         "summary": "Add or replace a reference",
         "description": "Make the rows of the body the key's reference at the version of `x-version`: `added` when the key has no live reference, `replaced` when it has one of an older version, and `ignored` when the key is at this version or a later one, live or removed, which leaves everything as it was. The answer comes once the write is durable in the node's log and applied, so a search that starts after it sees the change. Sending a write again is safe: the version decides. Only a node started with `--store` takes writes.",
         "parameters": [
@@ -350,6 +377,12 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "409": {
             "$ref": "#/components/responses/ReadOnly"
           },
@@ -369,6 +402,11 @@
       },
       "delete": {
         "operationId": "removeReference",
+        "security": [
+          {
+            "write": []
+          }
+        ],
         "summary": "Remove a reference",
         "description": "Remove the key's reference at `version`: `removed` when the version is later than the key's, and `ignored` otherwise. The key stays known at the version of its removal, so that a write of that version or an older one that arrives late is ignored; a key the node never had is recorded as removed too. The answer comes once the removal is durable and applied. Sending it again is safe.",
         "parameters": [
@@ -418,6 +456,12 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "409": {
             "$ref": "#/components/responses/ReadOnly"
           },
@@ -436,6 +480,11 @@
     "/v1/refs:batch": {
       "post": {
         "operationId": "writeBatch",
+        "security": [
+          {
+            "write": []
+          }
+        ],
         "summary": "Write many references at once",
         "description": "Upserts and removals in one body, applied in the order sent, each as its own `PUT` or `DELETE` would be, and answered together once every one is durable and applied. The body is checked whole first: when any operation is malformed or over a limit, none is applied. The operations share a sync of the log, which makes a batch the fast way to load many references.",
         "requestBody": {
@@ -487,6 +536,12 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "409": {
             "$ref": "#/components/responses/ReadOnly"
           },
@@ -508,6 +563,11 @@
     "/v1/admin/digests": {
       "get": {
         "operationId": "getDigests",
+        "security": [
+          {
+            "admin": []
+          }
+        ],
         "summary": "The reference digests of the catalog served",
         "description": "One line for every live reference that has a key, sorted by key (the bytes of the keys, which is the order of their UUID strings), each the reference's key, version, row count and a checksum of its rows. Two nodes that hold the same data answer the same lines whatever their segments, merges or the order the rows came in, and a row that differs changes its reference's line: a restored node is held against a follower by comparing these, and a store against the system it was loaded from.\n\nThe checksum is the sum, modulo 2^64, of the XXH64 (seed 0) of each of the reference's distinct `(hash, time)` rows taken as eight bytes, the hash and then the time, each a little-endian `u32`. ClickHouse gives it as `sum(xxHash64(bitOr(toUInt64(hash), bitShiftLeft(toUInt64(t_anchor), 32))))` over the distinct rows of a reference; the library's usage guide has the whole query.\n\nThe pass over the postings makes every digest before the first line is written, which takes time proportional to the catalog (about a minute at 2 billion postings on one thread) and holds 16 bytes per reference id for each thread; one pass runs at a time, and a request that arrives during one is answered 503. The lines are then streamed in chunks, so the answer is never held whole. A caller that stops reading for a minute ends the pass; one that goes during the pass over the postings does not cancel it. The answer is the catalog as loaded when the request arrived; the headers say which. A reference that has no key, and a removed key, has no line.",
         "parameters": [
@@ -569,6 +629,12 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "503": {
             "$ref": "#/components/responses/Unavailable"
           }
@@ -578,8 +644,13 @@
     "/v1/admin/members": {
       "get": {
         "operationId": "getMembers",
+        "security": [
+          {
+            "admin": []
+          }
+        ],
         "summary": "The membership of the group",
-        "description": "Who is in the group, as this node knows it: every member's id and peer address, whether it votes, and on the leader how far each is behind the log. Any node answers; only the leader knows the lag. `settled` says whether the next change may be made.\n\nAn admin route: the token roles come with their own change, and until then it is open to whoever reaches the client port, as `/v1/admin/digests` is.",
+        "description": "Who is in the group, as this node knows it: every member's id and peer address, whether it votes, and on the leader how far each is behind the log. Any node answers; only the leader knows the lag. `settled` says whether the next change may be made.\n\nAn admin route: it takes a token of the `admin` role, as `/v1/admin/digests` does.",
         "responses": {
           "200": {
             "description": "The membership.",
@@ -590,6 +661,12 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "409": {
             "description": "The node is not a member of a group (`reason`: `no_group`).",
@@ -610,8 +687,13 @@
     "/v1/admin/members/{id}": {
       "put": {
         "operationId": "putMember",
+        "security": [
+          {
+            "admin": []
+          }
+        ],
         "summary": "Add a node to the group as a learner, or change its address",
-        "description": "Makes the node a member at the address in the body: a learner if it is none, which the leader then sends its log to (a node started from a checkpoint copy, with `hashtally-server seed`, takes up from the log after it); at that address if it is a member already, voter or learner. A member that is at that address already is left as it is (`changed` false). A learner receives the log and does not vote: promote it with `POST /v1/admin/members/{id}/promote` once it has caught up.\n\nThe answer is given once the change is committed. An admin route: the token roles come with their own change, and until then it is open to whoever reaches the client port, as `/v1/admin/digests` is. Only the group's leader makes changes, and one at a time.",
+        "description": "Makes the node a member at the address in the body: a learner if it is none, which the leader then sends its log to (a node started from a checkpoint copy, with `hashtally-server seed`, takes up from the log after it); at that address if it is a member already, voter or learner. A member that is at that address already is left as it is (`changed` false). A learner receives the log and does not vote: promote it with `POST /v1/admin/members/{id}/promote` once it has caught up.\n\nThe answer is given once the change is committed. An admin route: it takes a token of the `admin` role, as `/v1/admin/digests` does. Only the group's leader makes changes, and one at a time.",
         "parameters": [
           {
             "name": "id",
@@ -659,6 +741,12 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "409": {
             "description": "Not made: the node is not a member of a group (`no_group`), a change is under way (`change_in_progress`), the membership is a joint one (`joint`), or the address is another member's (`address_taken`).",
             "content": {
@@ -695,8 +783,13 @@
       },
       "delete": {
         "operationId": "deleteMember",
+        "security": [
+          {
+            "admin": []
+          }
+        ],
         "summary": "Take a node out of the group",
-        "description": "Removes the node from the membership, voter or learner. A node that is not a member is left as it is (`changed` false). The last voter is not removed. The leader itself may be: it leads until the change is committed, and the others elect another leader.\n\nA removed node is told nothing and stops being sent the log; stop it. A voter is removed without asking whether the voters that remain are up: promote its replacement first, and remove it once the replacement is a voter. An admin route: the token roles come with their own change, and until then it is open to whoever reaches the client port, as `/v1/admin/digests` is. Only the group's leader makes changes, and one at a time.",
+        "description": "Removes the node from the membership, voter or learner. A node that is not a member is left as it is (`changed` false). The last voter is not removed. A voter is removed only if a majority of the voters that would remain have answered the leader within an election timeout (`quorum_unreachable` otherwise, with how many did and how many are needed): with one of three voters down, the one that is down may be removed and one of the others may not. A learner takes no part in a quorum and is removed whatever it answers.\n\nThe leader itself may be removed: it hands leadership to the voter of those that remain that is nearest its log (as `POST /v1/admin/transfer-leader` does), and then answers 421 with `reason` `leadership_handed_off` and `leader` the node that leads now; the removal is sent there, where it is made as any other, and sent again it is idempotent. With no voter that answers and is near enough to take over (`no_successor`) nothing is changed.\n\nA removed node is told nothing and stops being sent the log; stop it. An admin route: it takes a token of the `admin` role, as `/v1/admin/digests` does. Only the group's leader makes changes, and one at a time.",
         "parameters": [
           {
             "name": "id",
@@ -730,8 +823,14 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "409": {
-            "description": "Not made: the node is not a member of a group (`no_group`), a change is under way (`change_in_progress`), the membership is a joint one (`joint`), or the node is the last voter (`last_voter`).",
+            "description": "Not made: the node is not a member of a group (`no_group`), a change is under way (`change_in_progress`), the membership is a joint one (`joint`), the node is the last voter (`last_voter`), the voters that would remain are not answering by a majority (`quorum_unreachable`, with `reachable` and `needed`), or the leader is to be removed and no other voter can take over (`no_successor`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -758,8 +857,13 @@
     "/v1/admin/members/{id}/promote": {
       "post": {
         "operationId": "promoteMember",
+        "security": [
+          {
+            "admin": []
+          }
+        ],
         "summary": "Make a learner a voter",
-        "description": "Makes the learner a voter once it is within `max_lag` entries of the leader's last log position. A learner the leader has heard nothing from is not within it. A member that votes already is left as it is (`changed` false). An admin route: the token roles come with their own change, and until then it is open to whoever reaches the client port, as `/v1/admin/digests` is. Only the group's leader makes changes, and one at a time.",
+        "description": "Makes the learner a voter once it is within `max_lag` entries of the leader's last log position. A learner the leader has heard nothing from is not within it. A member that votes already is left as it is (`changed` false). An admin route: it takes a token of the `admin` role, as `/v1/admin/digests` does. Only the group's leader makes changes, and one at a time.",
         "parameters": [
           {
             "name": "id",
@@ -804,6 +908,12 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "description": "The node is not a member: add it with `PUT /v1/admin/members/{id}` (`reason`: `not_a_member`).",
             "content": {
@@ -845,9 +955,160 @@
         }
       }
     },
+    "/v1/admin/transfer-leader": {
+      "post": {
+        "operationId": "transferLeader",
+        "security": [
+          {
+            "admin": []
+          }
+        ],
+        "summary": "Hand leadership of the group to a voter",
+        "description": "Moves leadership to the voter named in `to`, or, without it, to the voter that answers the leader and is nearest its log. The old leader refuses writes from the moment it asks (the nodes that take them send them to the new leader), the voter stands for election at once, whatever lease the others hold, and the answer is given when it leads and has committed an entry of its own term. A write through any node while it moves waits a moment and goes through on a retry: the gap, with idle or loaded groups, is tens of milliseconds to a few hundred. A voter that has not answered the leader within an election timeout, or is more than 1000 entries behind, is not asked (`unreachable`, `not_caught_up`); a learner cannot lead (`not_a_voter`).\n\nIdempotent: when the node asked for leads already, which a request sent again after a timeout finds, nothing changes (`changed` false), whichever node it is sent to. Only the group's leader hands leadership over, and one change at a time (`change_in_progress` while a membership change or another hand-off is under way); another node answers 421 and names the leader. An admin route: it takes a token of the `admin` role, as `/v1/admin/digests` does.",
+        "parameters": [
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "The id of the voter to hand leadership to: the whole number it was started with (`--node-id`), 0 or more.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 1
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The node in `to` leads, whether this request moved leadership there (`changed`), and the membership as the node now has it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LeaderMoved"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`to` is not a whole number from 0, or another parameter is given.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "The node in `to` is not a member (`not_a_member`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not moved: the node is not a member of a group (`no_group`), a change is under way (`change_in_progress`), the membership is a joint one (`joint`), the node asked for is a learner (`not_a_voter`), has not answered the leader lately (`unreachable`) or is too far behind its log (`not_caught_up`, with its `lag`), or no other voter can take over (`no_successor`). Nothing was changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "421": {
+            "$ref": "#/components/responses/NotLeader"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "description": "The node asked for did not take leadership within the wait (two election timeouts, with the node's timers): `not_transferred`. The old leader, or another node, leads; `GET /status` says which. Sending the request again is safe.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "leadership did not move to the node asked within the wait: node 1 leads (GET /status says)",
+                  "reason": "not_transferred"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/admin/checkpoint": {
+      "post": {
+        "operationId": "checkpoint",
+        "security": [
+          {
+            "admin": []
+          }
+        ],
+        "summary": "Checkpoint this node now",
+        "description": "Makes the checkpoint of what this node has applied, if none covers it, as the node's clock and its count of entries between two checkpoints would make it, and answers when it is made: the log before it may then be purged (the node purges it once it is past the time the log is kept). A node whose checkpoint covers what it has applied already is left as it is (`changed` false). It is the node's own: any node of the group may be asked, a follower too, and the request is not forwarded. Only a node of a group takes it: a node that leads its own log checkpoints by its schedule (`--checkpoint-ms`, `--checkpoint-entries`). An admin route: it takes a token of the `admin` role, as `/v1/admin/digests` does.",
+        "responses": {
+          "200": {
+            "description": "The node's checkpoint covers what it had applied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Checkpointed"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The node is not a member of a group (`no_group`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "description": "The checkpoint is not finished within the wait (ten minutes): `checkpoint_pending`. It goes on; the node's `hashtally_raft_snapshot_index` says when it is made.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "the checkpoint is not finished: it goes on, and the node's hashtally_raft_snapshot_index says when it is",
+                  "reason": "checkpoint_pending"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/healthz": {
       "get": {
         "operationId": "getHealth",
+        "security": [],
         "summary": "Liveness",
         "description": "Answers while the process runs, ready or not.",
         "responses": {
@@ -868,6 +1129,7 @@
     "/readyz": {
       "get": {
         "operationId": "getReadiness",
+        "security": [],
         "summary": "Readiness",
         "description": "Whether a catalog is loaded and the node is not draining: a load balancer sends searches only to a node that says yes.",
         "responses": {
@@ -899,6 +1161,7 @@
     "/status": {
       "get": {
         "operationId": "getStatus",
+        "security": [],
         "summary": "The catalog served",
         "description": "The catalog the node serves and how busy it is, as JSON.",
         "responses": {
@@ -918,6 +1181,11 @@
     "/metrics": {
       "get": {
         "operationId": "getMetrics",
+        "security": [
+          {
+            "metrics": []
+          }
+        ],
         "summary": "Prometheus metrics",
         "description": "Searches by outcome, request and search latency histograms, queued searches, reloads and their failures, sync failures and the catalog's gauges, in the Prometheus text format.",
         "responses": {
@@ -930,6 +1198,12 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           }
         }
       }
@@ -1006,9 +1280,16 @@
               "leader_changed",
               "not_committed",
               "stopping",
-              "failed"
+              "failed",
+              "not_a_voter",
+              "unreachable",
+              "no_successor",
+              "not_transferred",
+              "quorum_unreachable",
+              "leadership_handed_off",
+              "checkpoint_pending"
             ],
-            "description": "Only on the membership routes: why the change was not made. `no_group`: the node is not a member of a group. `not_leader`: send the change to the node in `leader`. `no_leader`: none is known, try again. `change_in_progress`: a change is under way, wait for `settled` and send it again. `joint`: the membership is a joint one, which these routes never make. `leader_not_ready`: the leader was elected a moment ago, try again. `not_a_member`: the node is not a member. `not_caught_up`: the learner is more than `max_lag` entries behind (`lag`). `last_voter`: it would leave the group no voter. `address_taken`: another member has that address. `leader_changed`: leadership moved as the change was made, and whether it landed is not known. `not_committed`: the change is in the log and no quorum has answered it yet. `stopping`: the node is stopping. `failed`: the change could not be made."
+            "description": "Only on the membership routes, `transfer-leader` and `checkpoint`: why the request was not made. `no_group`: the node is not a member of a group. `not_leader`: send the change to the node in `leader`. `no_leader`: none is known, try again. `change_in_progress`: a change is under way, wait for `settled` and send it again. `joint`: the membership is a joint one, which these routes never make. `leader_not_ready`: the leader was elected a moment ago, try again. `not_a_member`: the node is not a member. `not_caught_up`: the learner is more than `max_lag` entries behind (`lag`). `last_voter`: it would leave the group no voter. `address_taken`: another member has that address. `leader_changed`: leadership moved as the change was made, and whether it landed is not known. `not_committed`: the change is in the log and no quorum has answered it yet. `stopping`: the node is stopping. `failed`: the change could not be made. `not_a_voter`: the node asked to lead is a learner. `unreachable`: the node asked to lead has not answered the leader within an election timeout. `no_successor`: no other voter answers the leader and is near enough to its log to take over. `not_transferred`: the node asked did not take leadership within the wait (the old leader may lead on). `quorum_unreachable`: the voters that would remain are not answering by a majority (`reachable` of `needed`). `leadership_handed_off`: the leader removed itself by handing leadership to `leader`, which leads now: send the removal there. `checkpoint_pending`: the checkpoint is not finished, and goes on."
           },
           "leader": {
             "type": "integer",
@@ -1027,6 +1308,18 @@
             "minimum": 0,
             "maximum": 18446744073709551615,
             "description": "With `not_caught_up`: how many entries behind it may be."
+          },
+          "reachable": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "With `quorum_unreachable`: how many of the voters that would remain answer the leader."
+          },
+          "needed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "With `quorum_unreachable`: how many of them a quorum is."
           }
         },
         "example": {
@@ -1638,6 +1931,99 @@
           }
         }
       },
+      "LeaderMoved": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "changed",
+          "to",
+          "node",
+          "leader",
+          "log_index",
+          "settled",
+          "members"
+        ],
+        "description": "The answer to a hand-off of leadership: whether it moved, who leads, and the membership as the node then has it.",
+        "properties": {
+          "changed": {
+            "type": "boolean",
+            "description": "False when the node asked for led already, so that a request that timed out is sent again as it was."
+          },
+          "to": {
+            "$ref": "#/components/schemas/U64"
+          },
+          "node": {
+            "$ref": "#/components/schemas/U64"
+          },
+          "leader": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The node this node takes to lead, null while it knows none."
+          },
+          "log_index": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The log position of the entry that holds the membership in effect."
+          },
+          "settled": {
+            "type": "boolean",
+            "description": "The membership in effect is committed and is not a joint one."
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Member"
+            },
+            "description": "Every member, voters and learners, by id."
+          }
+        }
+      },
+      "Checkpointed": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "changed",
+          "node",
+          "snapshot",
+          "applied"
+        ],
+        "description": "The answer to a checkpoint asked for.",
+        "properties": {
+          "changed": {
+            "type": "boolean",
+            "description": "True when a checkpoint was made: none covered what the node had applied."
+          },
+          "node": {
+            "$ref": "#/components/schemas/U64"
+          },
+          "snapshot": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The log position of the node's checkpoint after the request; null if it has none."
+          },
+          "applied": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The log position the node had applied when it was asked; null if it had applied nothing."
+          }
+        }
+      },
       "MemberAddress": {
         "type": "object",
         "additionalProperties": false,
@@ -1665,6 +2051,14 @@
         "schema": {
           "type": "integer",
           "minimum": 0
+        }
+      },
+      "WWWAuthenticate": {
+        "description": "How to authenticate: a bearer token.",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "const": "Bearer"
         }
       }
     },
@@ -1720,7 +2114,7 @@
         }
       },
       "Unavailable": {
-        "description": "The node is not ready (starting or draining, or its write path has failed) or, for a search, every search thread is busy and the queue is full or, for the digests, a pass is already running or, for a write, the writes waiting fill the write queue or the node is stopping, or, on a node of a replicated group, no leader is known (an election is under way) or the leader cannot be reached or cannot take the write now. Try again, here or on another node: the write goes through when a leader is known, and is answered `ignored` if the first try had landed. The membership routes also answer 503 while no leader is known (`no_leader`), for a leader elected a moment ago (`leader_not_ready`), when leadership moved as the change was made and whether it landed is not known (`leader_changed`), and when the node is stopping (`stopping`).",
+        "description": "The node is not ready (starting or draining, or its write path has failed) or, for a search, every search thread is busy and the queue is full, or the searches under way hold the memory this one needs or, for the digests, a pass is already running or, for a write, the writes waiting fill the write queue or the node is stopping, or, on a node of a replicated group, no leader is known (an election is under way) or the leader cannot be reached or cannot take the write now. Try again, here or on another node: the write goes through when a leader is known, and is answered `ignored` if the first try had landed. A write is refused with 503 as well while the disk of the node that would append it (the leader's, or the node's own where it has no group) is at the line `--disk-full-pct` (95 percent by default): its `Retry-After` is 30 seconds, for space is freed by a person or a purge, and searches, replication and checkpoints go on. A node whose log failed (a sync or a write that returned an error) is not ready until it is restarted. The membership routes also answer 503 while no leader is known (`no_leader`), for a leader elected a moment ago (`leader_not_ready`), when leadership moved as the change was made and whether it landed is not known (`leader_changed`), and when the node is stopping (`stopping`).",
         "headers": {
           "Retry-After": {
             "$ref": "#/components/headers/RetryAfter"
@@ -1735,7 +2129,7 @@
         }
       },
       "NotLeader": {
-        "description": "This node is not the leader of the group: `leader` names the node that is, and the change is sent there. The node does not forward it.",
+        "description": "This node is not the leader of the group: `leader` names the node that is, and the request is sent there. The node does not forward it. Removing the leader (`DELETE /v1/admin/members/{id}` of the node that leads) hands leadership to another voter first and then answers this too, with `reason` `leadership_handed_off` and `leader` the node that leads now: the removal is sent there.",
         "content": {
           "application/json": {
             "schema": {
@@ -1776,6 +2170,53 @@
             }
           }
         }
+      },
+      "Unauthorized": {
+        "description": "No token, a header that is not `Bearer <token>` (or more than one), or a token the node does not have. Send the token of the role the route takes, which its `security` names.",
+        "headers": {
+          "WWW-Authenticate": {
+            "$ref": "#/components/headers/WWWAuthenticate"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "The token is valid and of another role than the route takes, which its `security` names.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "search": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "A bearer token of the `search` role: Searches (`POST /v1/search`) and lookups by key (`GET /v1/refs/{key}`). A role is only itself: a token of another role is refused with 403. Two tokens of a role are valid at once."
+      },
+      "write": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "A bearer token of the `write` role: Upserts, removals and batches (`PUT` and `DELETE /v1/refs/{key}`, `POST /v1/refs:batch`). A role is only itself: a token of another role is refused with 403. Two tokens of a role are valid at once."
+      },
+      "admin": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "A bearer token of the `admin` role: Everything under `/v1/admin`: the reference digests and the membership of the group. A role is only itself: a token of another role is refused with 403. Two tokens of a role are valid at once."
+      },
+      "metrics": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "A bearer token of the `metrics` role: The Prometheus metrics (`GET /metrics`). A role is only itself: a token of another role is refused with 403. Two tokens of a role are valid at once."
       }
     }
   }

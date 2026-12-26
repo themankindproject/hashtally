@@ -48,18 +48,30 @@ futures-util     = { version = "0.3", default-features = false, features = ["std
 # aws-lc, no system store), and ring's HMAC and SHA-256 for the request
 # signatures. Compared with the AWS SDK, object_store and rusty-s3 in
 # README.md.
-hyper          = { version = "1", default-features = false, features = ["client", "http1"] }
-hyper-util     = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+# The client port's connection loop (src/serve.rs) is hyper's own, since axum's
+# puts no clock on a connection: the server side of it, and its service adapter.
+hyper          = { version = "1", default-features = false, features = ["client", "server", "http1"] }
+hyper-util     = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "service", "tokio"] }
+# The request body's trait, for the body with a clock on it; already in the tree
+# through hyper.
+http-body      = "1"
+# Layer and Service, for the layer that puts that clock on, which makes no
+# future of its own (a middleware function boxes one for each request). No
+# features: the tests ask for the utilities.
+tower          = { version = "0.5", default-features = false }
 hyper-rustls   = { version = "0.27", default-features = false, features = ["http1", "ring", "webpki-roots", "tls12"] }
 http-body-util = "0.1"
 ring           = "0.17"
+# Constant-time comparison of a token's hash with the hashes of the tokens that
+# are valid (ring deprecates its own); already in the tree through rustls.
+subtle         = { version = "2.6", default-features = false, features = ["core_hint_black_box"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The nice value of a thread (setpriority on its id), so that the threads
 # that write run below the searches, and the keep-alive timers of the peer
 # connections (a peer that vanished without a FIN is found in seconds, not
 # after two hours); libc would need unsafe code for both.
-rustix = { version = "1", default-features = false, features = ["std", "process", "thread", "net"] }
+rustix = { version = "1", default-features = false, features = ["std", "process", "thread", "net", "fs"] }
 
 [dev-dependencies]
 tower          = { version = "0.5", features = ["util"] }
@@ -81,8 +93,10 @@ mutant-ack-before-replication = []
 mutant-ignore-min-lsn = []
 
 # Its own workspace, so the library's builds, lockfile and minimum Rust
-# version never see the server's dependencies.
+# version never see the server's dependencies. The fuzz targets are another one
+# (fuzz/, with the server's lockfile copied into it to run).
 [workspace]
+exclude = ["fuzz"]
 
 [lints.rust]
 unsafe_code = "forbid"

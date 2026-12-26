@@ -432,7 +432,7 @@ fields.
 | `min_best_votes` | `0` | Floor on the best bin: a survivor none of whose bins has this many votes is left out. `0` and `1` leave every survivor in. | Set it to the fewest votes a match needs at one offset. It pays when the total floor is low beside it (a loose tier): on the real clips at a total floor of 16, a best-bin floor of 16 made searches 2 to 3 times faster. With a strict total floor it costs nothing: the filter skips itself when the survivors' votes are few. Holds a byte per four survivor votes in the scratch, up to 64 MiB. |
 | `offset_tolerance` | `2` | Bins within `±offset_tolerance` frames of the best Δ are left out of the noise statistics. | At 62.5 frames per second, 2 frames is ±32 ms. Raise it if true matches smear over neighbouring bins (resampling, slight drift). Does not change `votes`. |
 | `min_noise_bins` | `10` | With fewer noise bins than this, the noise mean, deviation and max are reported as `0`. | Avoids statistics from a handful of bins. `noise.bins` always counts them. |
-| `max_votes` | `1 << 26` | Most votes the survivors of one search may scatter; the histogram holds 8 bytes per vote and 32 per group, and in the worst case (every posting its own group) 40 bytes per vote: about 0.5 GiB at the default, up to 2.5 GiB. Exceeding it returns `TooManyVotes`. With a best-bin floor it counts the survivors the filter lets through, which are those with a bin at the floor and a few that share a counter with others, the same ones on every number of threads. | A guard against a query with a floor so low that the histogram would exhaust memory. Lower it on small machines. |
+| `max_votes` | `1 << 26` | Most votes the survivors of one search may scatter; the histogram holds 8 bytes per vote and 32 per group, and in the worst case (every posting its own group) 40 bytes per vote: about 0.5 GiB at the default, up to 2.5 GiB. Exceeding it returns `TooManyVotes`. With a best-bin floor it counts the survivors the filter lets through, which are those with a bin at the floor and a few that share a counter with others, the same ones on every number of threads. | A guard against a query with a floor so low that the histogram would exhaust memory. Lower it on small machines. It bounds one search; for several that share memory, see `search_within` in [section 15](#15-errors). |
 | `threads` | `1` | Threads one search may run on (`std`): a search that reads two million postings or more splits its runs between them, up to the hardware's thread count, and a best-bin filter that reads and casts a quarter of a million postings and votes a thread has splits its references between them. Results do not change, and neither does whether `max_votes` refuses the search. | Leave it at 1 when the server already runs a search per core. Where cores sit idle, 4 took a third off the searches of 5 ms and more on the real clips and left the others as they were; each extra thread keeps its own counters in the scratch (1 byte per id, and 4 more per reference whose total passes 255). |
 | `near_bins` | `None` | Scoring extra: report in `Candidate::near_votes` the votes in the bins within `±near_bins` frames of the best Δ, the best bin included. `Some(0)` is the best bin's own votes, `Some(1)` the three bins around it. | For a copy that drifts a frame now and then, which spreads its votes over neighbouring bins. Read off the best bin's neighbours: 5 to 14 ns a candidate over 8 to 400 bins. `None` costs nothing. |
 | `second_peak` | `false` | Scoring extra: report in `Candidate::second_peak` the bin with the most votes among those more than `offset_tolerance` frames from the best Δ (ties to the smaller Δ). | For a matcher that takes the ratio of the two peaks as a measure of ambiguity. A scan of the bins that stops at the peak: about 4 ns a candidate over 8 bins, 12 over 30, 35 over 100. `false` costs nothing. |
@@ -1964,6 +1964,13 @@ clean.
 |---|---|---|
 | `TotalsOverflow { reference }` | A live reference's total reached `u32::MAX` | Cap the query's times per hash, lower the fanout, or split the query. Only absurd queries get here (billions of votes). |
 | `TooManyVotes { votes, max }` | The survivors would scatter more than `max_votes` votes (8 to 40 bytes each) | Raise the floor (usually the floor is far too low), lower the fanout, or raise `max_votes` if the memory is there |
+| `Refused { bytes }` | The check given to `Catalog::search_within` said no to `bytes` | What the check meant by it: try again when other searches have ended, or give up |
+
+`Catalog::search_within` is `Catalog::search` with a check: it asks before the
+buffers for its groups and votes grow, with the bytes they would hold in all,
+and stops on a no. How much a search takes is known only once its postings are
+counted, so a program that runs several at once shares its memory out there,
+not before. A search with no survivor does not ask.
 
 ```rust
 use hashtally::{Candidate, Catalog, Query, Scratch, SearchError, SearchOptions};
@@ -2121,7 +2128,7 @@ copies an array that grows where glibc remaps its pages.
   everything after large removals.
 - **Bound the work**: a proportional floor (`vote_floor`), `Some(64)` times
   per hash and fanout, `max_votes` sized to the memory you can spend per
-  search.
+  search, or `search_within` where all of them share one amount.
 - **Watch** `stats()` (the counters and each segment's size in one
   call: `posting_count`, `live_count`, `heap_bytes`, the segments) and
   search latency percentiles.

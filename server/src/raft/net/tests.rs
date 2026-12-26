@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use openraft::Config as RaftConfig;
+use openraft::Instant as _;
 use openraft::entry::RaftEntry;
 use openraft::impls::BasicNode;
 use openraft::impls::EntryPayload;
@@ -35,10 +36,12 @@ use super::server::{Server, Shared};
 use super::tls::Tls;
 use super::wire::{self, Frame, MAX_FRAME, Out, PROTOCOL, Role, kind, read_frame};
 use super::{Net, Options, Stats};
+use crate::disk::{Disk, Usage};
 use crate::log::Log;
 use crate::ops::{Batch, BatchBuilder, MAX_ROWS};
-use crate::raft::admin::{Admin, Refused};
+use crate::raft::admin::{Admin, Handoff, Refused};
 use crate::raft::cluster::{self, Node, Rng};
+use crate::raft::contact::Contact;
 use crate::raft::machine_tests::{
     applied_everywhere, assert_equal, clips, random_ops, seed, write, write_all,
 };
@@ -323,12 +326,19 @@ struct Harness {
     spare: BTreeMap<u64, TcpListener>,
     files: BTreeMap<u64, certs::Files>,
     running: BTreeMap<u64, Running>,
+    /// Where the nodes log: nowhere, unless a test says.
+    log: Log,
+    /// Nodes whose log fails every sync while the flag is set.
+    failing: BTreeMap<u64, Arc<AtomicBool>>,
+    /// The disks of the nodes, as the tests say they are.
+    disks: BTreeMap<u64, Arc<Disk>>,
 }
 
 struct Running {
     node: Node,
     net: Arc<Net>,
     server: Server,
+    disk: Arc<Disk>,
     /// What a write to this node goes through.
     writes: Arc<Writes>,
     /// What a change of the membership through this node goes through.
@@ -367,6 +377,9 @@ impl Harness {
             spare,
             files: BTreeMap::new(),
             running: BTreeMap::new(),
+            log: Log::off(),
+            failing: BTreeMap::new(),
+            disks: BTreeMap::new(),
         }
     }
 
@@ -387,7 +400,7 @@ impl Harness {
             tls,
             options: self.options.clone(),
             stats: Stats::default(),
-            log: Log::off(),
+            log: self.log.clone(),
         })
     }
 
@@ -402,10 +415,23 @@ impl Harness {
         let net = self.net(id);
         let root = self.dir.path().join(format!("node{id}"));
         let (log_dir, store_dir) = (root.join("log"), root.join("store"));
+        let failing = self.failing.entry(id).or_default().clone();
+        let disk = self
+            .disks
+            .entry(id)
+            .or_insert_with(|| Disk::fixed(95, &["store"]))
+            .clone();
         let mut store = LogStore::open(
             &log_dir,
             wal::Options {
                 segment_bytes: 16 << 10,
+                // A disk that goes away: every sync fails while the flag is set.
+                sync_hook: Some(Arc::new(move |handle| {
+                    if failing.load(SeqCst) {
+                        return Err(std::io::Error::other("the disk went away"));
+                    }
+                    handle.file.sync_data()
+                })),
                 ..wal::Options::default()
             },
         )
@@ -429,10 +455,20 @@ impl Harness {
             max_rows: crate::ops::MAX_ROWS,
             forwards: Arc::new(Semaphore::new(super::server::MAX_FORWARDS)),
             receiving: Semaphore::new(1),
+            disk: disk.clone(),
         });
         let server = Server::start(listener, shared);
-        let writes = Arc::new(Writes::new(id, &raft, net.clone()));
-        let admin = Arc::new(Admin::new(id, &raft, Log::off()));
+        let (min, max) = (
+            Duration::from_millis(self.config.election_timeout_min),
+            Duration::from_millis(self.config.election_timeout_max),
+        );
+        // A hand-off, and a node that hears nothing from its leader, wait as
+        // long as the test machine may need: six of the longest elections, not
+        // two.
+        let writes = Arc::new(
+            Writes::new(id, &raft, net.clone(), Contact::new(max * 3)).with_disk(disk.clone()),
+        );
+        let admin = Arc::new(Admin::new(id, &raft, Log::off()).timed(min, max * 3));
         let node = Node {
             id,
             raft,
@@ -445,6 +481,7 @@ impl Harness {
                 node,
                 net,
                 server,
+                disk,
                 writes,
                 admin,
             },
@@ -501,7 +538,7 @@ impl Harness {
         first
             .node
             .raft
-            .wait(Some(Duration::from_secs(20)))
+            .wait(Some(cluster::patience(Duration::from_secs(20))))
             .metrics(|m| m.current_leader.is_some(), "a leader is elected")
             .await
             .expect("a leader");
@@ -634,7 +671,7 @@ async fn a_leader_hands_leadership_to_a_peer_that_takes_it_at_once() {
         .await
         .expect("the request is taken");
     to.raft
-        .wait(Some(Duration::from_secs(30)))
+        .wait(Some(cluster::patience(Duration::from_secs(30))))
         .metrics(
             |m| m.current_leader == Some(to.id) && m.state.is_leader(),
             "the peer leads",
@@ -705,17 +742,36 @@ async fn a_node_that_fell_behind_is_sent_a_checkpoint_over_tls_and_installs_it()
     rows.extend(r);
     let mut last = 0;
     for op in &ops {
-        last = leader
-            .raft
-            .client_write(op.clone())
-            .await
-            .expect("a write with a quorum")
-            .log_id
-            .index;
+        // A leader that a busy machine made late with a heartbeat may have lost
+        // its place: the write is sent again (its version decides), to whoever leads.
+        let started = std::time::Instant::now();
+        last = loop {
+            let node = h
+                .running
+                .values()
+                .find(|r| r.node.raft.is_leader())
+                .map(|r| r.node.clone());
+            let answer = match node {
+                Some(node) => node
+                    .raft
+                    .client_write(op.clone())
+                    .await
+                    .map_err(|e| e.to_string()),
+                None => Err("no node leads".to_owned()),
+            };
+            match answer {
+                Ok(done) => break done.log_id.index,
+                Err(e) if started.elapsed() < cluster::patience(Duration::from_secs(20)) => {
+                    eprintln!("a write with a quorum was refused, sent again: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("a write with a quorum: {e}"),
+            }
+        };
     }
     leader
         .raft
-        .wait(Some(Duration::from_secs(60)))
+        .wait(Some(cluster::patience(Duration::from_secs(60))))
         .metrics(
             |m| m.purged.is_some_and(|p| p.index > behind),
             "the leader purges what the node needs",
@@ -728,7 +784,7 @@ async fn a_node_that_fell_behind_is_sent_a_checkpoint_over_tls_and_installs_it()
     let victim_node = h.running[&victim].node.clone();
     victim_node
         .raft
-        .wait(Some(Duration::from_secs(60)))
+        .wait(Some(cluster::patience(Duration::from_secs(60))))
         .applied_index_at_least(Some(last), "the node catches up")
         .await
         .expect("it catches up");
@@ -971,7 +1027,7 @@ async fn a_checkpoint_copy_that_is_cut_goes_on_with_the_files_that_arrived_and_r
     let (last, rows) = write_big(&leader, &mut rng, 100, 60).await;
     leader
         .raft
-        .wait(Some(Duration::from_secs(120)))
+        .wait(Some(cluster::patience(Duration::from_secs(120))))
         .metrics(
             |m| m.purged.is_some_and(|p| p.index > behind),
             "the log node 3 needs is purged",
@@ -981,7 +1037,7 @@ async fn a_checkpoint_copy_that_is_cut_goes_on_with_the_files_that_arrived_and_r
     // Let the leader's last checkpoint settle: it is the one that is copied.
     leader
         .raft
-        .wait(Some(Duration::from_secs(120)))
+        .wait(Some(cluster::patience(Duration::from_secs(120))))
         .metrics(
             |m| m.snapshot.is_some_and(|s| s.index + 10 > last),
             "a recent checkpoint",
@@ -1018,7 +1074,14 @@ async fn a_checkpoint_copy_that_is_cut_goes_on_with_the_files_that_arrived_and_r
     let victim = h.running[&3].node.machine.clone();
     let arrived = settled_files(victim.pins_dir()).await;
     assert!(!arrived.is_empty(), "files arrived whole before the cut");
-    assert!(arrived.len() < files.len(), "and not all of them");
+    // Not all of the files the leader holds: the leader may have made a newer
+    // checkpoint since they were listed (a busy machine holds an election
+    // now and then, and each takes an entry), so it is the longer list that counts.
+    let (sent, _) = newest_pin(leader.machine.pins_dir());
+    assert!(
+        arrived.len() < files.len().max(sent.len()),
+        "and not all of them"
+    );
     let (path, len) = arrived
         .iter()
         .max_by_key(|(_, len)| *len)
@@ -1032,7 +1095,7 @@ async fn a_checkpoint_copy_that_is_cut_goes_on_with_the_files_that_arrived_and_r
     h.running[&3]
         .node
         .raft
-        .wait(Some(Duration::from_secs(120)))
+        .wait(Some(cluster::patience(Duration::from_secs(120))))
         .applied_index_at_least(Some(last), "node 3 catches up")
         .await
         .expect("node 3 catches up");
@@ -1103,6 +1166,65 @@ async fn raw(
 ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
     let tcp = TcpStream::connect(addr).await?;
     net.tls.connector.connect(net.tls.name.clone(), tcp).await
+}
+
+/// The last frame of an exchange arrives, though the connection was full when it
+/// was written and nothing is written after it: TLS takes bytes the connection
+/// has no room for yet and says they are written, and only a flush, or the next
+/// write, sends them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_frame_arrives_whole_over_a_connection_that_was_full() {
+    /// Send `frames` from `near`, which then stays open and quiet, and check
+    /// that `far` reads all of each.
+    async fn check<N, R>(mut near: N, mut far: R, frames: &[usize])
+    where
+        N: tokio::io::AsyncWrite + Unpin + Send + 'static,
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        let (out, mut queue) = tokio::sync::mpsc::channel(4);
+        let writing =
+            tokio::spawn(async move { wire::write_queue(&mut near, &mut queue).await.is_ok() });
+        for &len in frames {
+            let mut frame = Out::new(kind::SNAPSHOT_DATA, 0);
+            frame.put_shared(&Bytes::from(vec![7u8; len]));
+            out.send(frame).await.expect("queued");
+        }
+        for &len in frames {
+            let frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut far))
+                .await
+                .unwrap_or_else(|_| panic!("the end of a frame of {len} bytes never came"))
+                .expect("a frame")
+                .expect("not the end");
+            assert_eq!(frame.body.len(), len);
+        }
+        drop(out);
+        assert!(writing.await.expect("the writer"), "it ends with its queue");
+    }
+
+    let dir = TempDir::new("fullpipe");
+    let name = "hashtally-peer";
+    let files = certs::Authority::new("authority").write(dir.path(), "a", &[name]);
+    let tls = Tls::load(&files.ca, &files.cert, &files.key, name).expect("TLS");
+    for frames in [
+        &[1 << 20][..],
+        &[100_000],
+        &[1 << 20, 1 << 20, 300_000, 100],
+    ] {
+        for dialer_writes in [true, false] {
+            // Room for less than one TLS record: full after every write.
+            let (near, far) = tokio::io::duplex(4 << 10);
+            let (near, far) = tokio::join!(
+                tls.connector.connect(tls.name.clone(), near),
+                tls.acceptor.accept(far)
+            );
+            let (near, far) = (near.expect("a client"), far.expect("a server"));
+            if dialer_writes {
+                check(near, far, frames).await;
+            } else {
+                check(far, near, frames).await;
+            }
+        }
+    }
 }
 
 /// What the other end does with the connection after `write`: it answers
@@ -1201,6 +1323,95 @@ async fn only_a_peer_with_a_certificate_of_the_groups_authority_gets_a_connectio
         .await
         .expect("a member connects after all of it");
     h.stop_all().await;
+}
+
+/// A buffer the log writes to, and the test reads.
+#[derive(Clone, Default)]
+struct Written(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Written {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(
+            &self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_owned()
+    }
+}
+
+/// A connection that fails, to the peer port, is logged without where it came
+/// from: no line of the log names an address of a peer or of whoever dialed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_peer_connection_is_logged_without_an_address() {
+    let written = Written::default();
+    let mut h = Harness::new(
+        "port-log",
+        &[1],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.log = Log::to(written.clone());
+    h.start_all().await;
+    let addr = h.listen[&1];
+
+    // Not TLS at all, and a hello that is not one: two failures.
+    let mut plain = TcpStream::connect(addr).await.expect("a connection");
+    plain
+        .write_all(
+            b"GET / HTTP/1.1
+host: peer
+
+",
+        )
+        .await
+        .expect("written");
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), plain.read_to_end(&mut rest)).await;
+    let dir = h.dir.path().join("others");
+    let member = h.authority.write(&dir, "member", &["hashtally-peer"]);
+    let dialing = dialer(&member.ca, &member.cert, &member.key, "hashtally-peer");
+    let mut stream = raw(&dialing, addr).await.expect("a member's handshake");
+    wire::Out::with_body(wire::kind::VOTE, b"{}")
+        .write(&mut stream)
+        .await
+        .expect("written");
+    let _ = answer(&mut stream).await;
+
+    let by = std::time::Instant::now() + Duration::from_secs(10);
+    while written.text().matches("peer_connection_failed").count() < 2 {
+        assert!(std::time::Instant::now() < by, "{}", written.text());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    h.stop_all().await;
+    let text = written.text();
+    assert!(text.contains("peer_connection_failed"), "{text}");
+    for line in text.lines() {
+        // The node says where it listens, once: its own address.
+        if line.contains("\"peer_listening\"") {
+            continue;
+        }
+        assert!(
+            !line.contains("127.0.0.1") && !line.contains("::1") && !line.contains("\"from\""),
+            "{line}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1303,7 +1514,8 @@ fn upsert(n: u64, version: u64, rows: &[(u32, u32)]) -> Batch {
 
 /// Wait until every node of `h` takes the same node to lead, and say which.
 async fn agree_on_the_leader(h: &Harness) -> u64 {
-    for _ in 0..400 {
+    let started = std::time::Instant::now();
+    while started.elapsed() < cluster::patience(Duration::from_secs(20)) {
         let seen: Vec<Option<u64>> = h.running.values().map(|r| r.writes.leader()).collect();
         if let Some(Some(leader)) = seen.first().copied()
             && seen.iter().all(|&s| s == Some(leader))
@@ -1327,7 +1539,7 @@ async fn made_eventually(writes: &Writes, batch: &Batch) -> Vec<Done> {
                 | Refusal::Unreachable(_)
                 | Refusal::NotLeader(_)
                 | Refusal::Discarded(_),
-            ) if started.elapsed() < Duration::from_secs(20) => {
+            ) if started.elapsed() < cluster::patience(Duration::from_secs(20)) => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             answer => return made(answer),
@@ -1741,7 +1953,7 @@ async fn a_node_that_knows_no_leader_refuses_a_write_at_once_and_one_whose_leade
         Err(Refusal::NoLeader)
     ));
     assert!(
-        started.elapsed() < Duration::from_millis(200),
+        started.elapsed() < cluster::patience(Duration::from_millis(200)),
         "refused at once"
     );
     h.stop_all().await;
@@ -1803,16 +2015,37 @@ async fn writes_to_a_follower_while_the_leader_is_replaced_are_refused_to_be_tri
     // Something is in flight to the leader as it stops: its answer is a
     // refusal that says to try again, or the leader's own; never a loss the
     // caller is not told of.
+    // The writer goes on until the new leader is known (an election takes as
+    // long as the machine makes it), and the leader is stopped once one write
+    // has been answered, so that "some were written before" holds on a busy
+    // machine too.
     let writes = h.running[&survivors[0]].writes.clone();
-    let pending = tokio::spawn(async move {
-        let mut seen = Vec::new();
-        for n in 0..200u64 {
-            seen.push(writes.write(&upsert(1_000 + n, 1, &[(n as u32, 1)])).await);
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    let (over, answered) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let pending = tokio::spawn({
+        let (over, answered) = (over.clone(), answered.clone());
+        async move {
+            let mut seen = Vec::new();
+            for n in 0..5_000u64 {
+                if over.load(SeqCst) {
+                    break;
+                }
+                let answer = writes.write(&upsert(1_000 + n, 1, &[(n as u32, 1)])).await;
+                if answer.is_ok() {
+                    answered.fetch_add(1, SeqCst);
+                }
+                seen.push(answer);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            seen
         }
-        seen
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    eventually("a write to be answered before the leader stops", || {
+        (answered.load(SeqCst) > 0).then_some(())
+    })
+    .await;
     h.stop(leader).await;
 
     // A client that tries again gets through once another node leads.
@@ -1834,7 +2067,7 @@ async fn writes_to_a_follower_while_the_leader_is_replaced_are_refused_to_be_tri
             Err(other) => panic!("a refusal that is not one to try again: {other:?}"),
         }
         assert!(
-            started.elapsed() < Duration::from_secs(20),
+            started.elapsed() < cluster::patience(Duration::from_secs(20)),
             "no leader in 20 s"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1847,6 +2080,7 @@ async fn writes_to_a_follower_while_the_leader_is_replaced_are_refused_to_be_tri
     // What the first follower sent while it happened: every write either has
     // its answer or was refused for the client to send again; sent again, each
     // lands (ignored when it had).
+    over.store(true, SeqCst);
     let seen = pending.await.expect("the writer ends");
     assert!(seen.iter().any(Result::is_ok), "some were written before");
     for (n, answer) in seen.iter().enumerate() {
@@ -1880,7 +2114,8 @@ async fn writes_to_a_follower_while_the_leader_is_replaced_are_refused_to_be_tri
 
 /// Wait until `condition` gives something, for up to 30 s.
 async fn eventually<T>(what: &str, mut condition: impl FnMut() -> Option<T>) -> T {
-    for _ in 0..600 {
+    let started = std::time::Instant::now();
+    while started.elapsed() < cluster::patience(Duration::from_secs(30)) {
         if let Some(found) = condition() {
             return found;
         }
@@ -2104,6 +2339,11 @@ async fn a_node_is_added_as_a_learner_promoted_and_removed_one_change_at_a_time(
     ));
     assert!(admin.remove(5).await.expect("removed"));
     assert!(!admin.remove(5).await.expect("removed already"));
+    // Those changes were committed without waiting for the learner.
+    eventually("the learner to catch up again", || {
+        learner(&h).filter(|m| m.lag == Some(0))
+    })
+    .await;
     assert!(admin.promote(4, 0).await.expect("promoted"));
     assert!(!admin.promote(4, 0).await.expect("promoted already"));
     let view = admin.members();
@@ -2147,8 +2387,20 @@ async fn a_node_is_added_as_a_learner_promoted_and_removed_one_change_at_a_time(
     let queries = clips(&mut rng, &rows);
     assert_equal(&Arc::new(nodes), &queries).await;
 
-    // The leader itself leaves: the others elect, and the group is settled.
-    assert!(admin.remove(leader).await.expect("the leader leaves"));
+    // The leader itself leaves: it hands leadership to a voter that stays, and
+    // the removal is made by that one, as it is sent again.
+    let handed = admin.remove(leader).await;
+    let Err(Refused::HandedOff(next)) = handed else {
+        panic!("the leader is handed off first: {handed:?}");
+    };
+    assert_ne!(next, leader);
+    assert!(
+        h.running[&next]
+            .admin
+            .remove(leader)
+            .await
+            .expect("the new leader removes it")
+    );
     h.stop(leader).await;
     let rest: Vec<u64> = others.iter().copied().filter(|&id| id != leader).collect();
     let next = leader_of(&h, &rest).await;
@@ -2369,4 +2621,720 @@ async fn what_the_address_check_costs_a_write_through_a_follower() {
         );
     }
     h.stop_all().await;
+}
+
+/// What a write through a follower pays for being let go when the leader it was
+/// sent to is not the leader any more (`Writes::forward_while_leading`): a clone
+/// of the watch that carries the node's state, a future that waits on it, and a
+/// `select` of that and the forward. Measured around a forward that is ready at
+/// once (so the whole of the forward's own cost is left out), against the same
+/// forward awaited alone; the forwarded hop it is added to takes 30 to 70 us. A
+/// measurement: `cargo test --release --lib -- --ignored --nocapture
+/// what_letting_a_forwarded_write_go_costs`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement"]
+async fn what_letting_a_forwarded_write_go_costs() {
+    use std::hint::black_box;
+    const CALLS: u32 = 5_000_000;
+    fn forward(n: u32) -> std::future::Ready<u32> {
+        std::future::ready(black_box(n))
+    }
+    let (_sender, status) = tokio::sync::watch::channel(1_u64);
+    let mut rounds = Vec::new();
+    for _ in 0..7 {
+        let started = std::time::Instant::now();
+        let mut sum = 0_u64;
+        for n in 0..CALLS {
+            sum += u64::from(forward(black_box(n)).await);
+        }
+        let alone = started.elapsed();
+        let started = std::time::Instant::now();
+        for n in 0..CALLS {
+            let mut watched = black_box(&status).clone();
+            let moved = async {
+                while watched.changed().await.is_ok() {
+                    if *watched.borrow() != 1 {
+                        return;
+                    }
+                }
+                std::future::pending::<()>().await;
+            };
+            let answer = tokio::select! {
+                answer = forward(black_box(n)) => Some(answer),
+                () = moved => None,
+            };
+            sum += u64::from(answer.unwrap_or(0));
+        }
+        let released = started.elapsed();
+        black_box(sum);
+        rounds.push((
+            alone.as_secs_f64() * 1e9 / f64::from(CALLS),
+            released.as_secs_f64() * 1e9 / f64::from(CALLS),
+        ));
+    }
+    for (alone, released) in &rounds {
+        eprintln!(
+            "forward alone {alone:.1} ns; with the watch and the select {released:.1} ns; added {:.1} ns",
+            released - alone
+        );
+    }
+}
+
+#[test]
+fn the_timers_of_the_tests_keep_their_proportions_as_the_machine_slows() {
+    let config = cluster::raft_config(10, 5);
+    // Measured when the config was made: 1 at rest, up to 8 on a machine that
+    // is oversubscribed, and only ever more later.
+    assert!((1..=8).contains(&cluster::slowness()));
+    assert_eq!(config.heartbeat_interval % 40, 0);
+    assert_eq!(config.election_timeout_min, config.heartbeat_interval * 5);
+    assert_eq!(config.election_timeout_max, config.election_timeout_min * 2);
+    assert_eq!(
+        cluster::patience(Duration::from_secs(2)),
+        Duration::from_secs(2) * cluster::slowness()
+    );
+}
+
+// Leadership, failure and the disk.
+
+impl Harness {
+    /// The node `id`'s log fails every sync from now on.
+    fn fail_sync(&self, id: u64) {
+        self.failing[&id].store(true, SeqCst);
+    }
+
+    /// The disk of node `id` is `percent` full.
+    fn fill(&self, id: u64, percent: u64) {
+        self.running[&id].disk.observe(
+            0,
+            Usage {
+                total: 1_000,
+                used: percent * 10,
+                avail: 1_000 - percent * 10,
+            },
+        );
+    }
+
+    /// Let go of a node that failed, which cannot be stopped as one that
+    /// runs: its raft has stopped already.
+    async fn abandon(&mut self, id: u64) {
+        let running = self.running.remove(&id).expect("a running node");
+        running.server.stop().await;
+        let _ = running.node.raft.shutdown().await;
+        let machine = running.node.machine.clone();
+        tokio::task::spawn_blocking(move || machine.stop())
+            .await
+            .expect("the state machine stops");
+    }
+}
+
+/// The voters other than `id`, in order.
+fn others(id: u64) -> Vec<u64> {
+    [1, 2, 3].into_iter().filter(|&n| n != id).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_hands_leadership_to_the_voter_asked_for_and_asked_again_changes_nothing() {
+    let mut h = Harness::with_spares(
+        "handoff",
+        &[1, 2, 3],
+        &[4],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    for id in [1, 2, 3] {
+        h.start(id).await;
+    }
+    h.initialize().await;
+    let first = leader_of(&h, &[1, 2, 3]).await;
+    let (to, other) = (others(first)[0], others(first)[1]);
+    made_eventually(&h.running[&first].writes, &upsert(1, 1, &[(1, 1), (2, 2)])).await;
+
+    // A node that does not lead names the leader that does.
+    let refused = h.running[&other].admin.transfer(Some(to)).await;
+    assert!(
+        matches!(refused, Err(Refused::NotLeader(Some(l))) if l == first),
+        "{refused:?}"
+    );
+    // Not a member, and not a voter.
+    let refused = h.running[&first].admin.transfer(Some(9)).await;
+    assert!(matches!(refused, Err(Refused::NotAMember)), "{refused:?}");
+    h.start(4).await;
+    assert!(
+        h.running[&first]
+            .admin
+            .put(4, &addr(&h, 4))
+            .await
+            .expect("added")
+    );
+    let refused = h.running[&first].admin.transfer(Some(4)).await;
+    assert!(matches!(refused, Err(Refused::NotAVoter)), "{refused:?}");
+    // While another change is being served, the one at a time rule holds.
+    {
+        let _held = h.running[&first].admin.hold();
+        let refused = h.running[&first].admin.transfer(Some(to)).await;
+        assert!(matches!(refused, Err(Refused::InProgress)), "{refused:?}");
+    }
+
+    let done = h.running[&first]
+        .admin
+        .transfer(Some(to))
+        .await
+        .expect("handed over");
+    assert_eq!(done, Handoff { to, moved: true });
+    assert!(h.running[&to].node.raft.is_leader());
+    assert!(!h.running[&first].node.raft.is_leader());
+    // Asked again, of the old leader and of the new one, it is an answer: of a
+    // node once it knows who leads (a follower hears of the new leader with its
+    // first heartbeat, which a busy machine may be late with).
+    assert_eq!(leader_of(&h, &[first, to, other]).await, to);
+    for node in [first, to, other] {
+        let again = h.running[&node].admin.transfer(Some(to)).await;
+        assert_eq!(again.expect("an answer"), Handoff { to, moved: false });
+    }
+    // Another voter asked of the old leader: it names the one that leads.
+    let refused = h.running[&first].admin.transfer(Some(other)).await;
+    assert!(
+        matches!(refused, Err(Refused::NotLeader(Some(l))) if l == to),
+        "{refused:?}"
+    );
+    assert_eq!(h.running[&first].admin.transfers(), 1);
+    assert_eq!(h.running[&to].admin.transfers(), 0);
+    // The group takes writes under the new leader, through any node.
+    for node in [first, to, other] {
+        made_eventually(&h.running[&node].writes, &upsert(10 + node, 1, &[(3, 3)])).await;
+    }
+    h.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_without_a_name_picks_a_voter_that_answers_and_one_that_is_down_is_not_asked() {
+    let mut h = Harness::new(
+        "successor",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let first = leader_of(&h, &[1, 2, 3]).await;
+    let (down, up) = (others(first)[0], others(first)[1]);
+    made_eventually(&h.running[&first].writes, &upsert(1, 1, &[(1, 1), (2, 2)])).await;
+    h.stop(down).await;
+    // The leader has not heard from it for longer than a node is taken to be
+    // reachable: it is not asked to lead, named or not.
+    let admin = h.running[&first].admin.clone();
+    eventually("the leader to find the node silent", || {
+        matches!(
+            h.running[&first].node.raft.metrics().borrow_watched().heartbeat.as_ref().and_then(|b| b.get(&down).copied().flatten()),
+            Some(at) if at.elapsed() > Duration::from_millis(h.config.election_timeout_min * 2)
+        )
+        .then_some(())
+    })
+    .await;
+    let refused = admin.transfer(Some(down)).await;
+    assert!(
+        matches!(refused, Err(Refused::Silent { silent: Some(_) })),
+        "{refused:?}"
+    );
+    let done = admin.transfer(None).await.expect("handed over");
+    assert_eq!(
+        done,
+        Handoff {
+            to: up,
+            moved: true
+        }
+    );
+    assert!(h.running[&up].node.raft.is_leader());
+    // With the other voter down and no one left to take over, nothing moves.
+    h.stop(first).await;
+    let alone = h.running[&up].admin.clone();
+    eventually("the leader to find the node silent", || {
+        matches!(
+            h.running[&up].node.raft.metrics().borrow_watched().heartbeat.as_ref().and_then(|b| b.get(&first).copied().flatten()),
+            Some(at) if at.elapsed() > Duration::from_millis(h.config.election_timeout_min * 2)
+        )
+        .then_some(())
+    })
+    .await;
+    let refused = alone.transfer(None).await;
+    assert!(matches!(refused, Err(Refused::NoSuccessor)), "{refused:?}");
+    h.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_steps_down_to_a_voter_that_can_lead_and_does_not_wait_long_for_one() {
+    let mut h = Harness::new(
+        "step-down",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let first = leader_of(&h, &[1, 2, 3]).await;
+    made_eventually(&h.running[&first].writes, &upsert(1, 1, &[(1, 1), (2, 2)])).await;
+    // A node that does not lead has nothing to hand over.
+    let follower = others(first)[0];
+    h.running[&follower].admin.step_down().await;
+    assert!(h.running[&first].node.raft.is_leader());
+
+    // A change that is under way is let finish.
+    let admin = h.running[&first].admin.clone();
+    let held = admin.hold();
+    let stepping = tokio::spawn({
+        let admin = admin.clone();
+        async move { admin.step_down().await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!stepping.is_finished(), "a change is under way");
+    drop(held);
+    stepping.await.expect("it steps down");
+    assert_eq!(admin.transfers(), 1);
+    let next = leader_of(&h, &[1, 2, 3]).await;
+    assert_ne!(next, first);
+
+    // The last to stop has no one to hand to, and goes on with its stop.
+    for id in others(next) {
+        h.stop(id).await;
+    }
+    let last = h.running[&next].admin.clone();
+    tokio::time::timeout(cluster::patience(Duration::from_secs(10)), last.step_down())
+        .await
+        .expect("it gives up");
+    assert_eq!(last.transfers(), 0);
+    h.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_under_write_load_loses_no_acknowledged_write_and_the_writes_wait_a_moment() {
+    let mut rng = Rng(seed());
+    let mut h = Harness::new(
+        "handoff-load",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let nodes = Arc::new(h.nodes());
+    let first = leader_of(&h, &[1, 2, 3]).await;
+    made_eventually(&h.running[&first].writes, &upsert(1, 1, &[(1, 1), (2, 2)])).await;
+
+    // Four clients write for as long as the hand-offs take, each through its
+    // own node's writes, as clients do, sending a refused write again.
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut clients = Vec::new();
+    for client in 0..4u64 {
+        let (writes, stop) = (h.running[&(client % 3 + 1)].writes.clone(), stop.clone());
+        clients.push(tokio::spawn(async move {
+            let mut done: Vec<(std::time::Instant, u64)> = Vec::new();
+            let mut n = 0u64;
+            while !stop.load(SeqCst) {
+                n += 1;
+                let rows: Vec<(u32, u32)> = (0..20)
+                    .map(|i| (client as u32 * 1000 + i, n as u32))
+                    .collect();
+                let batch = upsert(1_000 + client * 100_000 + n, 1, &rows);
+                let answered = made_eventually(&writes, &batch).await;
+                done.push((std::time::Instant::now(), answered[0].lsn));
+            }
+            done
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Three hand-offs, to a voter each time that the leader is not.
+    let began = std::time::Instant::now();
+    for _ in 0..3 {
+        let leader = leader_of(&h, &[1, 2, 3]).await;
+        h.running[&leader]
+            .admin
+            .transfer(None)
+            .await
+            .expect("handed over");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    stop.store(true, SeqCst);
+    let mut all = Vec::new();
+    for client in clients {
+        all.extend(client.await.expect("a client"));
+    }
+    all.sort_by_key(|&(at, _)| at);
+    // The longest the writes went unanswered, all clients together, within the
+    // hand-offs.
+    let gap = all
+        .windows(2)
+        .filter(|w| w[0].0 >= began)
+        .map(|w| w[1].0.duration_since(w[0].0))
+        .max()
+        .expect("writes");
+    eprintln!(
+        "{} writes, the longest quiet through 3 hand-offs: {gap:?}",
+        all.len()
+    );
+    assert!(
+        gap < cluster::patience(Duration::from_secs(2)),
+        "writes were held {gap:?}"
+    );
+    // Every acknowledged write is on every node, and the nodes end equal.
+    let last = all.iter().map(|&(_, lsn)| lsn).max().expect("writes");
+    applied_everywhere(&nodes, last).await;
+    let rows: Vec<Vec<(u32, u32)>> = (0..30)
+        .map(|n| (0..20).map(|i| (n * 31 + i, n)).collect())
+        .collect();
+    for (n, rows) in rows.iter().enumerate() {
+        made_eventually(
+            &h.running[&first].writes,
+            &upsert(900_000 + n as u64, 1, rows),
+        )
+        .await;
+    }
+    applied_everywhere(&nodes, last + 30).await;
+    let queries = clips(&mut rng, &rows);
+    assert_equal(&nodes, &queries).await;
+    let handoffs: u64 = h.running.values().map(|r| r.admin.transfers()).sum();
+    assert_eq!(handoffs, 3);
+    h.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_the_leader_hands_leadership_off_first_and_the_new_leader_removes_it() {
+    let mut h = Harness::new(
+        "remove-leader",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let first = leader_of(&h, &[1, 2, 3]).await;
+    made_eventually(&h.running[&first].writes, &upsert(1, 1, &[(1, 1), (2, 2)])).await;
+    eventually("the leader to settle", || {
+        h.running[&first].admin.members().settled.then_some(())
+    })
+    .await;
+
+    let handed = h.running[&first].admin.remove(first).await;
+    let Err(Refused::HandedOff(to)) = handed else {
+        panic!("{handed:?}");
+    };
+    assert_ne!(to, first);
+    assert!(h.running[&to].node.raft.is_leader());
+    assert_eq!(h.running[&first].admin.transfers(), 1);
+    // Nothing was removed yet: the old leader is a member, and a follower.
+    assert_eq!(h.running[&to].admin.members().members.len(), 3);
+    // The same request sent to the old leader names the one that leads now.
+    let again = h.running[&first].admin.remove(first).await;
+    assert!(
+        matches!(again, Err(Refused::NotLeader(Some(l))) if l == to),
+        "{again:?}"
+    );
+    // The new leader removes it, once; asked again, it is gone already.
+    eventually("the new leader to settle", || {
+        h.running[&to].admin.members().settled.then_some(())
+    })
+    .await;
+    assert!(h.running[&to].admin.remove(first).await.expect("removed"));
+    assert!(
+        !h.running[&to]
+            .admin
+            .remove(first)
+            .await
+            .expect("removed already")
+    );
+    let view = h.running[&to].admin.members();
+    assert_eq!(view.members.len(), 2);
+    assert!(view.members.iter().all(|m| m.id != first));
+    h.stop(first).await;
+    let rest = others(first);
+    let leader = leader_of(&h, &rest).await;
+    made_eventually(&h.running[&leader].writes, &upsert(2, 1, &[(5, 5)])).await;
+    h.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_is_not_removed_while_the_voters_that_would_remain_do_not_answer_by_a_majority() {
+    let mut h = Harness::new(
+        "quorum",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let leader = leader_of(&h, &[1, 2, 3]).await;
+    let (down, up) = (others(leader)[0], others(leader)[1]);
+    made_eventually(&h.running[&leader].writes, &upsert(1, 1, &[(1, 1), (2, 2)])).await;
+    eventually("the leader to settle", || {
+        h.running[&leader].admin.members().settled.then_some(())
+    })
+    .await;
+    // All three answer: one may go.
+    h.stop(down).await;
+    eventually("the leader to find the node silent", || {
+        matches!(
+            h.running[&leader].node.raft.metrics().borrow_watched().heartbeat.as_ref().and_then(|b| b.get(&down).copied().flatten()),
+            Some(at) if at.elapsed() > Duration::from_millis(h.config.election_timeout_min * 2)
+        )
+        .then_some(())
+    })
+    .await;
+    // With one of three down, taking out the other follower would leave the
+    // leader and the one that is down: one of two answers, and two are needed.
+    let refused = h.running[&leader].admin.remove(up).await;
+    assert!(
+        matches!(
+            refused,
+            Err(Refused::QuorumUnreachable {
+                reachable: 1,
+                needed: 2
+            })
+        ),
+        "{refused:?}"
+    );
+    // Taking out the one that is down leaves two that answer.
+    assert!(
+        h.running[&leader]
+            .admin
+            .remove(down)
+            .await
+            .expect("removed")
+    );
+    // And the leader cannot leave to a group of one that answers and none to
+    // take over besides: it leaves as the last voter but one, to the one that
+    // answers.
+    let view = h.running[&leader].admin.members();
+    assert_eq!(view.members.len(), 2);
+    h.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_whose_sync_fails_is_never_acknowledged_stops_taking_anything_and_the_others_elect()
+ {
+    let mut h = Harness::new(
+        "sync-failure",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let leader = leader_of(&h, &[1, 2, 3]).await;
+    let survivors = others(leader);
+    let ready = Arc::new(AtomicBool::new(true));
+    super::super::failure::watch(&h.running[&leader].node.raft, ready.clone(), Log::off());
+    // What is acknowledged before the failure.
+    let mut last = 0;
+    for n in 0..20u64 {
+        let done = made_eventually(
+            &h.running[&leader].writes,
+            &upsert(n, 1, &[(n as u32, 1), (2, 2)]),
+        )
+        .await;
+        last = last.max(done[0].lsn);
+    }
+    applied_everywhere(&h.nodes(), last).await;
+    assert!(ready.load(SeqCst));
+    assert!(
+        super::super::failure::cause(&h.running[&leader].node.raft.metrics().borrow_watched())
+            .is_none()
+    );
+
+    // The disk goes away. The write that finds it is not acknowledged.
+    h.fail_sync(leader);
+    let refused = h.running[&leader]
+        .node
+        .raft
+        .client_write(cluster::operation(
+            &cluster::key_of(500),
+            1,
+            Some(&[(9, 9)]),
+        ))
+        .await;
+    assert!(
+        refused.is_err(),
+        "a write whose sync failed was acknowledged"
+    );
+    let why = eventually("the node to say why it stopped", || {
+        super::super::failure::cause(&h.running[&leader].node.raft.metrics().borrow_watched())
+    })
+    .await;
+    assert!(why.contains("the disk went away"), "{why}");
+    assert_eq!(
+        h.running[&leader]
+            .node
+            .raft
+            .metrics()
+            .borrow_watched()
+            .state,
+        openraft::ServerState::Shutdown
+    );
+    eventually("the node to report itself not ready", || {
+        (!ready.load(SeqCst)).then_some(())
+    })
+    .await;
+    // What goes to it is refused, not lost.
+    let refused = h.running[&leader]
+        .writes
+        .write(&upsert(501, 1, &[(1, 1)]))
+        .await;
+    assert!(matches!(refused, Err(Refusal::NoLeader)), "{refused:?}");
+    // The others elect, take writes, and have everything that was acknowledged.
+    let next = leader_of(&h, &survivors).await;
+    assert!(survivors.contains(&next));
+    for n in 100..110u64 {
+        let done = made_eventually(
+            &h.running[&next].writes,
+            &upsert(n, 1, &[(n as u32, 1), (2, 2)]),
+        )
+        .await;
+        last = last.max(done[0].lsn);
+    }
+    let alive: Vec<Node> = survivors
+        .iter()
+        .map(|id| h.running[id].node.clone())
+        .collect();
+    applied_everywhere(&alive, last).await;
+    let mut rng = Rng(seed());
+    let rows: Vec<Vec<(u32, u32)>> = (0..20u32)
+        .map(|n| (0..20).map(|i| (n * 31 + i, n)).collect())
+        .collect();
+    assert_equal(&alive, &clips(&mut rng, &rows)).await;
+    h.abandon(leader).await;
+    h.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_whose_disk_is_at_the_line_refuses_writes_its_own_and_its_followers() {
+    let mut h = Harness::new(
+        "disk-line",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let leader = leader_of(&h, &[1, 2, 3]).await;
+    let follower = others(leader)[0];
+    // Through both: a follower knows its leader a moment before it knows the
+    // members, and refuses to forward to one that is not among them.
+    for through in [leader, follower] {
+        let batch = upsert(1, 1, &[(1, 1), (2, 2)]);
+        made_eventually(&h.running[&through].writes, &batch).await;
+    }
+
+    h.fill(leader, 97);
+    for through in [leader, follower] {
+        let refused = h.running[&through]
+            .writes
+            .write(&upsert(2, 1, &[(3, 3)]))
+            .await;
+        assert!(
+            matches!(&refused, Err(Refusal::DiskFull(why)) if why.contains("97 percent")),
+            "through node {through}: {refused:?}"
+        );
+    }
+    assert_eq!(
+        h.running[&leader].disk.refused(),
+        2,
+        "both counted where the leader refused"
+    );
+    // The line is the leader's: a follower over it takes what it is sent.
+    h.fill(leader, 50);
+    h.fill(follower, 99);
+    for through in [leader, follower] {
+        made_eventually(&h.running[&through].writes, &upsert(3, 1, &[(4, 4)])).await;
+    }
+    assert!(h.running[&follower].disk.refusing());
+    assert_eq!(h.running[&follower].disk.refused(), 0);
+    // Leadership that moves to a node at the line brings the refusal with it.
+    h.running[&leader]
+        .admin
+        .transfer(Some(follower))
+        .await
+        .expect("handed over");
+    let refused = h.running[&leader]
+        .writes
+        .write(&upsert(4, 1, &[(3, 3)]))
+        .await;
+    assert!(matches!(refused, Err(Refusal::DiskFull(_))), "{refused:?}");
+    h.fill(follower, 80);
+    made_eventually(&h.running[&leader].writes, &upsert(4, 1, &[(3, 3)])).await;
+    h.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkpoint_asked_for_is_made_once_and_asked_again_changes_nothing() {
+    let mut h = Harness::new(
+        "checkpoint-now",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let leader = leader_of(&h, &[1, 2, 3]).await;
+    let mut last = 0;
+    for n in 0..30u64 {
+        let done = made_eventually(
+            &h.running[&leader].writes,
+            &upsert(n, 1, &[(n as u32, 1), (2, 2)]),
+        )
+        .await;
+        last = last.max(done[0].lsn);
+    }
+    applied_everywhere(&h.nodes(), last).await;
+    // On a follower, as on the leader: the node's own.
+    for id in [others(leader)[0], leader] {
+        let admin = &h.running[&id].admin;
+        let made = admin
+            .checkpoint(Duration::from_secs(30))
+            .await
+            .expect("a checkpoint");
+        assert!(made.changed && made.node == id, "{made:?}");
+        assert!(made.snapshot >= made.applied, "{made:?}");
+        let again = admin
+            .checkpoint(Duration::from_secs(30))
+            .await
+            .expect("a checkpoint");
+        assert!(!again.changed, "{again:?}");
+        assert_eq!(again.snapshot, made.snapshot);
+    }
+    // More is applied: it makes another.
+    let done = made_eventually(&h.running[&leader].writes, &upsert(99, 1, &[(1, 1)])).await;
+    applied_everywhere(&h.nodes(), done[0].lsn).await;
+    let made = h.running[&leader]
+        .admin
+        .checkpoint(Duration::from_secs(30))
+        .await
+        .expect("a checkpoint");
+    assert!(
+        made.changed && made.snapshot >= Some(done[0].lsn),
+        "{made:?}"
+    );
+    h.stop_all().await;
+}
+
+#[tokio::test]
+async fn a_refusal_for_a_full_disk_is_the_same_after_the_wire() {
+    use super::wire::{decode_forward_reply, encode_forward_reply};
+    let frame = through(encode_forward_reply(
+        8,
+        &Err(Refusal::DiskFull("the disk is 97 percent full".into())),
+    ))
+    .await;
+    let (id, answer) = decode_forward_reply(frame.body).expect("an answer");
+    assert_eq!(id, 8);
+    assert!(
+        matches!(answer, Err(Refusal::DiskFull(text)) if text == "the disk is 97 percent full")
+    );
 }

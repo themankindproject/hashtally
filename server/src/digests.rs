@@ -26,6 +26,7 @@ use hashtally::{Catalog, Keys, ReferenceDigest, ReferenceDigests};
 use tokio::sync::mpsc::{self, error::TrySendError};
 
 use crate::App;
+use crate::auth::Role;
 use crate::refs::KeyTable;
 use crate::source::Loaded;
 use crate::uuid::Uuid;
@@ -147,6 +148,7 @@ struct Gone(&'static str);
 fn log(app: &App, passed: &Pass, threads: usize, took: Duration, outcome: &str) {
     let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
     let fields = [
+        ("role", Role::Admin.name().into()),
         ("references", passed.references.into()),
         ("threads", threads.into()),
         ("sum_ms", millis(passed.summed).into()),

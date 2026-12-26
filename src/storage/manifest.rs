@@ -543,9 +543,14 @@ pub(super) fn named_id(name: &str) -> Option<u32> {
     segment_id(name).or_else(|| file_id(name, "keys-", ".afk"))
 }
 
+/// The id of the segment whose temporary file is called `name`.
+pub(super) fn temp_id(name: &str) -> Option<u32> {
+    file_id(name, "seg-", ".tmp")
+}
+
 /// Whether `name` is the name of a file being written.
 pub(super) fn is_temp(name: &str) -> bool {
-    name == MANIFEST_TEMP || file_id(name, "seg-", ".tmp").is_some()
+    name == MANIFEST_TEMP || temp_id(name).is_some()
 }
 
 /// The id in `<prefix><8 hex><suffix>`, as [`segment_name`] spells it.

@@ -53,7 +53,11 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "../group/certs.rs"]
+mod certs;
 mod client;
+#[path = "../group/credentials.rs"]
+mod credentials;
 mod lineage;
 mod model;
 mod node;

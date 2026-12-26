@@ -327,7 +327,10 @@ cargo fmt --all -- --check
 
 CI runs `fmt`, `clippy` and the docs on the latest stable Rust, the tests
 on Ubuntu, Windows and 32-bit x86 (and on macOS nightly), `no_std` builds for
-`thumbv7em-none-eabi` and `wasm32`, and checks the library on Rust 1.93.
+`thumbv7em-none-eabi` and `wasm32`, and checks the library on Rust 1.93. It also
+runs `cargo-deny` (`deny.toml`: advisories, licenses, duplicate and wildcard
+dependencies, sources) on the library and the server; see
+[the server's notes](server/README.md#dependency-and-image-checks).
 For performance changes, follow
 [Reproducing](docs/PERFORMANCE.md#reproducing).
 

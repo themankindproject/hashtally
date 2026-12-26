@@ -403,6 +403,11 @@ pub(super) async fn serve(shared: &Shared, body: Bytes) -> io::Result<Out> {
     let (id, batch) = wire::decode_forward(body)?;
     shared.net.stats.forwards_received.fetch_add(1, Relaxed);
     let answer = match Batch::parse(batch, shared.max_rows) {
+        // A leader at the line takes nothing more; a node that does not lead
+        // says so, as it does without a line.
+        Ok(_) if shared.disk.refusing() && shared.raft.is_leader() => {
+            Err(Refusal::DiskFull(shared.disk.refuse()))
+        }
         Ok(batch) => append(&shared.raft, &batch).await,
         Err(e) => Err(Refusal::Invalid {
             too_large: e.is_too_large(),

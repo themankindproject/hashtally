@@ -107,12 +107,10 @@ impl Conn {
         let writer = tokio::spawn({
             let (broken, sender) = (broken.clone(), sender.clone());
             async move {
-                while let Some(mut frame) = queue.recv().await {
-                    if let Err(e) = frame.write(&mut writer).await {
-                        broken.store(true, Release);
-                        let _ = sender.send(Err(e)).await;
-                        return;
-                    }
+                if let Err(e) = wire::write_queue(&mut writer, &mut queue).await {
+                    broken.store(true, Release);
+                    let _ = sender.send(Err(e)).await;
+                    return;
                 }
                 let _ = writer.shutdown().await;
             }

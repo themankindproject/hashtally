@@ -2,9 +2,20 @@
 //! as it takes them, with searches alongside, and the latency of each.
 //!
 //! ```text
-//! cargo run --release --example writeload -- --url http://127.0.0.1:8080 \
-//!     --refs 1000 --rows 4150 --batch 1 --rate 100 --search-rate 50
+//! cargo run --release --example writeload -- --url https://127.0.0.1:8080 \
+//!     --ca ca.pem --tokens tokens --refs 1000 --rows 4150 --batch 1 --rate 100 \
+//!     --search-rate 50
 //! ```
+//!
+//! A node speaks TLS and takes tokens, so an `https` URL needs the authority
+//! its certificate is signed by (`--ca FILE`, a PEM file; the platform's
+//! public roots are not used) and `--tokens FILE`, a file of the format the
+//! node reads (lines of `ROLE TOKEN`): the writes take the `write` token and
+//! the searches the `search` one. `--server-name NAME` verifies the
+//! certificate against a name other than the URL's host (a node reached by
+//! address, whose certificate names it by a DNS name). Tokens are never taken
+//! from the command line. An `http` URL is spoken as plain HTTP, to an
+//! earlier build or whatever else listens: no node of this one does.
 //!
 //! With `--rate`, requests start on a schedule whatever the answers do, and
 //! a latency runs from the time a request was due, so a stall shows in every
@@ -25,16 +36,26 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use tokio::sync::Mutex;
 
-type Http = Client<HttpConnector, Full<Bytes>>;
+type Http = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
 #[derive(Clone, Debug)]
 struct Args {
     url: String,
+    /// The authority the node's certificate is signed by, as PEM.
+    ca: Option<String>,
+    /// The name the certificate is verified against, if not the URL's host.
+    server_name: Option<String>,
+    /// The first token of each role of a node's tokens file: what the writes
+    /// and the searches present.
+    write_token: Option<String>,
+    search_token: Option<String>,
     first: u64,
     refs: u64,
     rows: usize,
@@ -58,7 +79,11 @@ struct Args {
 
 fn args() -> Result<Args, String> {
     let mut out = Args {
-        url: "http://127.0.0.1:8080".into(),
+        url: "https://127.0.0.1:8080".into(),
+        ca: None,
+        server_name: None,
+        write_token: None,
+        search_token: None,
         first: 0,
         refs: 1000,
         rows: 4150,
@@ -79,6 +104,20 @@ fn args() -> Result<Args, String> {
         let bad = |e: &dyn std::fmt::Display| format!("{flag}: {e}");
         match flag.as_str() {
             "--url" => out.url = value()?,
+            "--ca" => {
+                let path = value()?;
+                out.ca = Some(std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?);
+            }
+            "--server-name" => out.server_name = Some(value()?),
+            "--tokens" => {
+                let path = value()?;
+                let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+                (out.write_token, out.search_token) =
+                    (role_token(&text, "write"), role_token(&text, "search"));
+                if out.write_token.is_none() || out.search_token.is_none() {
+                    return Err(format!("{path}: it has no write token and search token"));
+                }
+            }
             "--first" => out.first = value()?.parse().map_err(|e| bad(&e))?,
             "--refs" => out.refs = value()?.parse().map_err(|e| bad(&e))?,
             "--rows" => out.rows = value()?.parse().map_err(|e| bad(&e))?,
@@ -102,6 +141,55 @@ fn args() -> Result<Args, String> {
         return Err("--batch, --concurrency and --rows are at least 1".into());
     }
     Ok(out)
+}
+
+/// The first token of `role` in a tokens file's text: lines of `ROLE TOKEN`,
+/// with comments and blank lines left out.
+fn role_token(text: &str, role: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .find_map(|line| {
+            let (name, token) = line.split_once(char::is_whitespace)?;
+            (name == role).then(|| token.trim().to_owned())
+        })
+}
+
+/// The client: plain HTTP for `http` URLs, TLS 1.3 that trusts `--ca` for
+/// `https` ones.
+#[allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider; it is the one the server is built on"
+)]
+fn client(args: &Args) -> Result<Http, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    if let Some(pem) = &args.ca {
+        for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+            let cert = cert.map_err(|e| format!("--ca: {e}"))?;
+            roots.add(cert).map_err(|e| format!("--ca: {e}"))?;
+        }
+    }
+    if args.url.starts_with("https://") && roots.is_empty() {
+        return Err("an https URL needs --ca FILE, the authority of the node's certificate".into());
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = HttpsConnectorBuilder::new()
+        .with_tls_config(config)
+        .https_or_http();
+    let connector = match &args.server_name {
+        Some(name) => connector.with_server_name(name.clone()),
+        None => connector,
+    }
+    .enable_http1()
+    .build();
+    Ok(Client::builder(TokioExecutor::new())
+        .pool_max_idle_per_host(1024)
+        .build(connector))
 }
 
 /// The `.csv` files of `dir`, in name order, each as a search body: its
@@ -195,12 +283,15 @@ fn request(args: &Args, i: u64) -> Request<Full<Bytes>> {
     if args.batch == 1 {
         let mut body = Vec::with_capacity(args.rows * 8);
         rows(from, args.rows, &mut body);
-        return Request::builder()
-            .method(Method::PUT)
-            .uri(format!("{}/v1/refs/{}", args.url, uuid(&key(from))))
-            .header("x-version", args.version.to_string())
-            .body(Full::new(Bytes::from(body)))
-            .unwrap();
+        return authorized(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("{}/v1/refs/{}", args.url, uuid(&key(from))))
+                .header("x-version", args.version.to_string()),
+            args.write_token.as_deref(),
+        )
+        .body(Full::new(Bytes::from(body)))
+        .unwrap();
     }
     let mut body = Vec::with_capacity((to - from) as usize * (29 + args.rows * 8));
     for r in from..to {
@@ -210,11 +301,25 @@ fn request(args: &Args, i: u64) -> Request<Full<Bytes>> {
         body.extend_from_slice(&(args.rows as u32).to_le_bytes());
         rows(r, args.rows, &mut body);
     }
-    Request::builder()
-        .method(Method::POST)
-        .uri(format!("{}/v1/refs:batch", args.url))
-        .body(Full::new(Bytes::from(body)))
-        .unwrap()
+    authorized(
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("{}/v1/refs:batch", args.url)),
+        args.write_token.as_deref(),
+    )
+    .body(Full::new(Bytes::from(body)))
+    .unwrap()
+}
+
+/// `request` with the bearer token, if there is one.
+fn authorized(
+    request: hyper::http::request::Builder,
+    token: Option<&str>,
+) -> hyper::http::request::Builder {
+    match token {
+        Some(token) => request.header("authorization", format!("Bearer {token}")),
+        None => request,
+    }
 }
 
 #[derive(Default)]
@@ -326,11 +431,14 @@ fn start_searches(
             } else {
                 args.clips[(n - 1) as usize % args.clips.len()].clone()
             };
-            let mut request = Request::builder().method(Method::POST).uri(format!(
-                "{}/v1/search?preset={}",
-                args.search_url.as_deref().unwrap_or(&args.url),
-                args.search_preset
-            ));
+            let mut request = authorized(
+                Request::builder().method(Method::POST).uri(format!(
+                    "{}/v1/search?preset={}",
+                    args.search_url.as_deref().unwrap_or(&args.url),
+                    args.search_preset
+                )),
+                args.search_token.as_deref(),
+            );
             if args.search_min_lsn {
                 request = request.header("x-min-lsn", LATEST_LSN.load(Relaxed).to_string());
             }
@@ -433,9 +541,13 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let http: Http = Client::builder(TokioExecutor::new())
-        .pool_max_idle_per_host(1024)
-        .build_http();
+    let http = match client(&args) {
+        Ok(http) => http,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let writes = Arc::new(Mutex::new(Tally::default()));
     let searches = Arc::new(Mutex::new(Tally::default()));
     let done = Arc::new(AtomicU64::new(0));

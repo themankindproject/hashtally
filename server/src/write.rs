@@ -97,12 +97,20 @@ pub(crate) type Answer = Result<Vec<Outcome>, Failure>;
 /// Bytes of batches that are queued or in the path, bounded: a request is
 /// refused rather than queued past it.
 #[derive(Debug)]
-struct Budget {
+pub(crate) struct Budget {
     used: AtomicUsize,
     limit: usize,
 }
 
 impl Budget {
+    /// A budget of `limit` bytes.
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            used: AtomicUsize::new(0),
+            limit,
+        })
+    }
+
     /// Whether no batch is queued or in the path.
     fn is_idle(&self) -> bool {
         self.used.load(Relaxed) == 0
@@ -110,7 +118,7 @@ impl Budget {
 
     /// Take `bytes`, if the queue has room; the first batch is always taken,
     /// so that a batch larger than the budget is not refused for ever.
-    fn take(self: &Arc<Self>, bytes: usize) -> Option<Admission> {
+    pub(crate) fn take(self: &Arc<Self>, bytes: usize) -> Option<Admission> {
         let mut used = self.used.load(Relaxed);
         loop {
             if used != 0 && used.saturating_add(bytes) > self.limit {
@@ -134,7 +142,7 @@ impl Budget {
 /// Bytes taken from the budget, given back when the batch is answered or
 /// dropped.
 #[derive(Debug)]
-struct Admission {
+pub(crate) struct Admission {
     budget: Arc<Budget>,
     bytes: usize,
 }
@@ -184,6 +192,9 @@ pub(crate) struct Settings {
     pub(crate) schedule: crate::checkpoint::Schedule,
     /// The CPUs the threads of the path keep to; none for every CPU.
     pub(crate) cpus: Vec<usize>,
+    /// With an archive: the log is purged up to what a checkpoint covers and
+    /// the archive holds, not to the checkpoint alone.
+    pub(crate) archived: Option<Arc<crate::archiver::Archived>>,
 }
 
 /// The front of the write path: where a request queues its batch.
@@ -279,7 +290,6 @@ mod pipeline {
     use std::collections::VecDeque;
     use std::io;
     use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
     use std::sync::{Arc, Mutex};
@@ -294,7 +304,8 @@ mod pipeline {
         Admission, Answer, Budget, Failure, Job, NODE, Outcome, Settings, Step, TERM, Writes,
     };
     use crate::apply::{Applier, Status};
-    use crate::checkpoint::{CHEAP_FLUSH, QUIET, Schedule};
+    use crate::archiver::Archived;
+    use crate::checkpoint::{Lull, Queue, Schedule};
     use crate::log::{Log, chain};
     use crate::metrics::Metrics;
     use crate::ops::Batch;
@@ -352,13 +363,11 @@ mod pipeline {
                 queue,
                 schedule,
                 cpus,
+                archived,
             } = settings;
             let extent = wal.extent();
             let wal = Arc::new(wal);
-            let budget = Arc::new(Budget {
-                used: AtomicUsize::new(0),
-                limit: queue,
-            });
+            let budget = Budget::new(queue);
             let cpus: Arc<[usize]> = cpus.into();
             let fatal = Arc::new(Fatal {
                 failed: AtomicBool::new(false),
@@ -392,7 +401,7 @@ mod pipeline {
                     .name("checkpoint".into())
                     .spawn(move || {
                         priority::enter(priority::MERGE, &cpus);
-                        checkpoint_all(&checkpointing, &results, &wal, &fatal);
+                        checkpoint_all(&checkpointing, &results, &wal, &fatal, archived.as_deref());
                     })?
             };
             let log_thread = {
@@ -409,7 +418,7 @@ mod pipeline {
                     schedule,
                     jobs: to_checkpoint,
                     flight: None,
-                    last_batch: Instant::now(),
+                    lull: Lull::new(Instant::now()),
                 };
                 thread::Builder::new().name("apply".into()).spawn(move || {
                     priority::enter(priority::WRITE, &cpus);
@@ -543,7 +552,7 @@ mod pipeline {
         let mut held: VecDeque<(Appended, Instant, bool)> = VecDeque::new();
         loop {
             // Without work, the thread wakes when a checkpoint falls due.
-            let step = match checkpoints.deadline(&applier) {
+            let step = match checkpoints.deadline(&applier, budget) {
                 Some(at) => {
                     match steps.recv_timeout(at.saturating_duration_since(Instant::now())) {
                         Ok(step) => Some(step),
@@ -586,7 +595,7 @@ mod pipeline {
                 let (appended, came, _) = held.pop_front().expect("a batch waits");
                 fatal.metrics.writes.hold.observe(came.elapsed());
                 stopped = answer(&mut applier, appended, stopped, merges, fatal);
-                checkpoints.applied();
+                checkpoints.applied(&applier);
             }
             // The batch that came last, if it waits, was not counted yet.
             if let Some((_, _, counted)) = held.back_mut()
@@ -596,7 +605,7 @@ mod pipeline {
                 fatal.metrics.writes.held.fetch_add(1, Relaxed);
             }
             if !fatal.is_set() {
-                checkpoints.maybe_begin(&mut applier, budget.is_idle(), merges, fatal);
+                checkpoints.maybe_begin(&mut applier, budget, merges, fatal);
             }
         }
     }
@@ -634,8 +643,8 @@ mod pipeline {
         jobs: Sender<CheckpointJob>,
         /// The checkpoint being written, if one is.
         flight: Option<Flight>,
-        /// When the last batch was applied, or the thread started.
-        last_batch: Instant,
+        /// Tells when a freeze holds up no write.
+        lull: Lull,
     }
 
     /// A checkpoint being written.
@@ -649,39 +658,41 @@ mod pipeline {
 
     impl Checkpoints {
         /// When the apply thread, with no other work, must wake to begin a
-        /// checkpoint: when one is due, and with more in the write buffer
-        /// than a cheap flush, not before the quiet after the last batch.
-        fn deadline(&self, applier: &Applier) -> Option<Instant> {
+        /// checkpoint: when one is due and its flush holds up no write (see
+        /// [`Lull::begins_at`]). `None` while none is, or one is written.
+        fn deadline(&self, applier: &Applier, budget: &Budget) -> Option<Instant> {
             if self.flight.is_some() {
                 return None;
             }
             let due = self.schedule.due_at(applier.applied())?;
-            Some(if applier.buffered() <= CHEAP_FLUSH {
-                due
+            let queue = if budget.is_idle() {
+                Queue::Empty
             } else {
-                due.max(self.last_batch + QUIET)
-            })
+                Queue::Waiting
+            };
+            Some(self.lull.begins_at(due, applier.buffered(), queue))
         }
 
         /// A batch was applied.
-        fn applied(&mut self) {
-            self.last_batch = Instant::now();
+        fn applied(&mut self, applier: &Applier) {
+            let now = Instant::now();
+            self.schedule.applied(applier.applied(), now);
+            self.lull.applied(applier.buffered(), now);
         }
 
-        /// Begin a checkpoint, if one is due and the flush of the write
-        /// buffer its freeze begins with holds up no write: the buffer holds
-        /// little, or no write waits (`idle`) and none has come for a while.
+        /// Begin a checkpoint, if its time has come (see
+        /// [`Checkpoints::deadline`]).
         fn maybe_begin(
             &mut self,
             applier: &mut Applier,
-            idle: bool,
+            budget: &Budget,
             merges: &Sender<StoreMerge>,
             fatal: &Fatal,
         ) {
-            let now = Instant::now();
-            let cheap = applier.buffered() <= CHEAP_FLUSH
-                || (idle && now.duration_since(self.last_batch) >= QUIET);
-            if self.flight.is_some() || !cheap || !self.schedule.due(applier.applied(), now) {
+            if self
+                .deadline(applier, budget)
+                .is_none_or(|at| Instant::now() < at)
+            {
                 return;
             }
             if let Some(checkpoint) = self.freeze(applier, fatal) {
@@ -828,6 +839,7 @@ mod pipeline {
         results: &Sender<Step>,
         wal: &Wal,
         fatal: &Fatal,
+        archived: Option<&Archived>,
     ) {
         let metrics = &fatal.metrics.writes;
         for job in jobs {
@@ -845,7 +857,15 @@ mod pipeline {
                     let started = Instant::now();
                     let _ = leftovers.clear();
                     // A purge that fails has stopped the log.
-                    if let Err(e) = wal.purge(through) {
+                    let purged = match archived {
+                        None => wal.purge(through),
+                        // The log waits for the archive too.
+                        Some(archived) => {
+                            archived.cover(through.index);
+                            archived.purge_covered(wal)
+                        }
+                    };
+                    if let Err(e) = purged {
                         fatal.set("purge", &chain(&e));
                     }
                     metrics.purge.observe(started.elapsed());

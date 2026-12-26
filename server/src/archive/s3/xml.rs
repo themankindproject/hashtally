@@ -27,6 +27,9 @@ pub(super) fn elements<'a>(xml: &'a str, name: &'a str) -> impl Iterator<Item = 
     })
 }
 
+/// The longest entity, `&` and `;` included: `&#x10FFFF;`.
+const MAX_ENTITY: usize = 10;
+
 /// Decode `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;` and numeric references. A
 /// `&` that starts none of them stays as it is.
 fn unescape(s: &str) -> Cow<'_, str> {
@@ -38,7 +41,11 @@ fn unescape(s: &str) -> Cow<'_, str> {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let decoded = rest.find(';').and_then(|end| {
+        // An entity is short: the longest is `#x10FFFF`. Looking for its end
+        // no further than that keeps a text of many `&` and no `;` linear (it
+        // was a search to the end of the text from each `&`).
+        let end = rest.bytes().take(MAX_ENTITY).position(|b| b == b';');
+        let decoded = end.and_then(|end| {
             let c = match &rest[1..end] {
                 "amp" => '&',
                 "lt" => '<',
@@ -111,6 +118,27 @@ mod tests {
             unescape("a & b &c; &#xZZ; &#1114112; tail&"),
             "a & b &c; &#xZZ; &#1114112; tail&"
         );
+    }
+
+    /// A page of nothing but `&`, which a service could send (a page may be 16
+    /// MiB), was read in time that grows with the square of its length.
+    #[test]
+    fn a_text_of_ampersands_with_no_semicolon_is_decoded_in_linear_time() {
+        // A mebibyte: the quadratic reading took half a minute over it, this
+        // a tenth of a second, even in a build with no optimization.
+        let text = "&".repeat(1 << 20);
+        let started = std::time::Instant::now();
+        assert_eq!(unescape(&text), text);
+        let doubled = format!("<Key>{}</Key>", "&amp;".repeat(1 << 18));
+        assert_eq!(super::text(&doubled, "Key").unwrap().len(), 1 << 18);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        // The longest entity is still one; one past it is not.
+        assert_eq!(unescape("&#x10FFFF;"), "\u{10FFFF}");
+        assert_eq!(unescape("&#x0000041;"), "&#x0000041;");
     }
 
     #[test]

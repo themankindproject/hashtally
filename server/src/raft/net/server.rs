@@ -40,6 +40,8 @@ pub(crate) struct Shared {
     pub(crate) forwards: Arc<Semaphore>,
     /// One checkpoint is received at a time.
     pub(crate) receiving: Semaphore,
+    /// The node's disks: a leader at the line refuses forwarded writes too.
+    pub(crate) disk: Arc<crate::disk::Disk>,
 }
 
 /// The peer port, running: stop it with [`Server::stop`].
@@ -70,11 +72,11 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>, mut stopped: watch::
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((tcp, from)) => {
+                Ok((tcp, _)) => {
                     let Ok(permit) = permits.clone().try_acquire_owned() else {
                         shared.net.log.warn(
                             "peer_connection_refused",
-                            &[("from", from.to_string().as_str().into()), ("reason", "too many connections".into())],
+                            &[("reason", "too many connections".into())],
                         );
                         continue;
                     };
@@ -83,9 +85,11 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>, mut stopped: watch::
                     connections.spawn(async move {
                         let _permit = permit;
                         if let Err(e) = connection(&shared, tcp, stopped).await {
+                            // Not where it came from: no line names an address,
+                            // and the error names the node that said it was one.
                             shared.net.log.warn(
                                 "peer_connection_failed",
-                                &[("from", from.to_string().as_str().into()), ("error", e.to_string().as_str().into())],
+                                &[("error", e.to_string().as_str().into())],
                             );
                         }
                     });
@@ -196,12 +200,7 @@ async fn accepted(net: &Net, tcp: TcpStream) -> io::Result<Accepted> {
 /// Write the frames queued, in order, until the queue ends or an error frame
 /// has gone out, then close.
 async fn write_frames(mut writer: WriteHalf<Tls>, mut queue: mpsc::Receiver<Out>) {
-    while let Some(mut frame) = queue.recv().await {
-        let last = frame.kind() == kind::ERROR;
-        if frame.write(&mut writer).await.is_err() || last {
-            break;
-        }
-    }
+    let _ = wire::write_queue(&mut writer, &mut queue).await;
     let _ = writer.shutdown().await;
 }
 

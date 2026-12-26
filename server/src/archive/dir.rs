@@ -1,12 +1,13 @@
 //! The directory backend: a key is a path under a root directory.
 
 use std::fs::{self, File};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::files::{TempFile, blocking, part_path, sync_dir, unique_name};
-use super::{Archive, Error, ObjectInfo, Stored, check_key, check_prefix};
+use super::{Archive, Error, ObjectInfo, Pace, Stored, check_key, check_prefix};
 
 /// Where the archive writes a file before it renames it into place: under
 /// the root, so that both are in one file system. No key can name it, since
@@ -15,6 +16,9 @@ const TMP: &str = ".tmp";
 
 /// A temporary file untouched for this long is left over from a crash.
 const STALE: Duration = Duration::from_hours(24);
+
+/// The bytes of a paced upload read and written at a time.
+const CHUNK: usize = 256 * 1024;
 
 /// An archive in a directory. A key is a path under the root, a part for
 /// each `/`, so the objects can be read with ordinary tools.
@@ -26,6 +30,8 @@ const STALE: Duration = Duration::from_hours(24);
 #[derive(Clone, Debug)]
 pub struct DirArchive {
     root: PathBuf,
+    /// The rate uploads are held to, shared by the clones of the handle.
+    pace: Option<Arc<Pace>>,
 }
 
 /// Whether a write may replace an object.
@@ -47,7 +53,16 @@ impl DirArchive {
         let tmp = root.join(TMP);
         fs::create_dir_all(&tmp).map_err(|e| Error::io("create", &tmp, e))?;
         sweep(&tmp);
-        Ok(Self { root })
+        Ok(Self { root, pace: None })
+    }
+
+    /// The same archive with its uploads held to `bytes_per_second`, all of
+    /// the handle's and its clones' together (the files are then copied in
+    /// chunks, not by the kernel); zero for no limit. Downloads are not held.
+    #[must_use]
+    pub fn with_upload_rate(mut self, bytes_per_second: u64) -> Self {
+        self.pace = Pace::new(bytes_per_second).map(Arc::new);
+        self
     }
 
     /// The directory the objects are under.
@@ -60,7 +75,7 @@ impl DirArchive {
         let tmp = TempFile::new(self.root.join(TMP).join(unique_name()));
         let mut from = File::open(src).map_err(|e| Error::io("open", src, e))?;
         let mut to = File::create(tmp.path()).map_err(|e| Error::io("create", tmp.path(), e))?;
-        io::copy(&mut from, &mut to).map_err(|e| Error::io("copy", src, e))?;
+        copy(&mut from, &mut to, self.pace.as_deref()).map_err(|e| Error::io("copy", src, e))?;
         to.sync_all()
             .map_err(|e| Error::io("sync", tmp.path(), e))?;
         drop(to);
@@ -205,6 +220,27 @@ impl DirArchive {
         walk(&start, dir_key, prefix, after, &mut found)?;
         found.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         Ok(found)
+    }
+}
+
+/// Copy `from` to `to`: by the kernel, or in chunks that wait their turn at
+/// `pace`.
+fn copy(from: &mut File, to: &mut File, pace: Option<&Pace>) -> io::Result<u64> {
+    let Some(pace) = pace else {
+        return io::copy(from, to);
+    };
+    let mut buffer = vec![0; CHUNK];
+    let mut copied = 0;
+    loop {
+        let n = match from.read(&mut buffer) {
+            Ok(0) => return Ok(copied),
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        std::thread::sleep(pace.take(n as u64));
+        to.write_all(&buffer[..n])?;
+        copied += n as u64;
     }
 }
 

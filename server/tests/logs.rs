@@ -2,7 +2,6 @@
 //! error, read back as JSON; and no token value in any of them.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,14 +13,31 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hashtally::{CatalogStore, Key};
-use hashtally_server::{Config, Log, Node, Source};
+use hashtally_server::{Config, Log, Node, Role, Source};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
 
-/// A token a caller might send, and a part of it that is as telling.
-const TOKEN: &str = "tok_9f3a7c51-SECRET-d41d8cd9";
+#[path = "group/certs.rs"]
+mod certs;
+#[path = "crash/client.rs"]
+mod client;
+#[path = "group/credentials.rs"]
+mod credentials;
+
+/// A token a caller might send that the node does not have, and a part of it
+/// that is as telling.
+const TOKEN: &str = "tok_9f3a7c51-SECRET-d41d8cd9-0123456789";
 const TOKEN_PART: &str = "SECRET-d41d";
+
+/// Every token of the test process's credentials, which the node knows.
+fn valid_tokens() -> Vec<String> {
+    Role::ALL
+        .iter()
+        .flat_map(|&role| (0..credentials::TOKENS_PER_ROLE).map(move |n| (role, n)))
+        .map(|(role, n)| credentials::credentials().token(role, n).to_owned())
+        .collect()
+}
 
 /// A directory removed at the end of the test.
 struct TempDir(PathBuf);
@@ -163,6 +179,7 @@ fn config(source: Source, log: &Captured) -> Config {
     config.poll = Duration::from_millis(20);
     config.search_threads = 2;
     config.log = Log::to(log.clone());
+    config.tokens = Some(credentials::credentials().token_source());
     config
 }
 
@@ -174,6 +191,7 @@ fn dir_source(path: &Path) -> Source {
 }
 
 async fn call(router: &Router, request: Request<Body>) -> (StatusCode, Vec<u8>) {
+    let request = credentials::authorized(request);
     let response = router.clone().oneshot(request).await.expect("an answer");
     let status = response.status();
     let bytes = response
@@ -385,7 +403,13 @@ fn the_threshold_is_set_in_the_file_and_by_a_flag() {
 
 /// A token in any part of a request reaches no line of the log: not in a
 /// header, a parameter, a path or a body, whether the request is searched,
-/// refused or slow.
+/// refused or slow, and whether the token is one the node has or not. The
+/// lines of a request name the role of its token and nothing else of it, and
+/// no line names the caller's address.
+#[allow(
+    clippy::too_many_lines,
+    reason = "each place a token could reach a log, one after another"
+)]
 #[tokio::test(flavor = "multi_thread")]
 async fn no_token_value_reaches_a_log_line() {
     let scratch = TempDir::new("tokens");
@@ -397,9 +421,10 @@ async fn no_token_value_reaches_a_log_line() {
     let node = Node::start(config).await.expect("a node");
     let router = node.router();
 
+    // The token of the route's role is sent as the node's callers send it (`call`
+    // adds it); the made-up one is everywhere else.
     let with_token = |request: axum::http::request::Builder| {
         request
-            .header("authorization", format!("Bearer {TOKEN}"))
             .header("x-api-key", TOKEN)
             .header("cookie", format!("session={TOKEN}"))
     };
@@ -462,6 +487,25 @@ async fn no_token_value_reaches_a_log_line() {
         let request = with_token(Request::get(uri)).body(Body::empty()).unwrap();
         assert_eq!(call(&router, request).await.0, want);
     }
+    // Refused for a token: a valid one of another role, and one the node does
+    // not have, in the header. The first is logged, by role; the second came
+    // within the second and is only counted.
+    let other_role = Request::post("/v1/search")
+        .header(
+            "authorization",
+            format!(
+                "Bearer {}",
+                credentials::credentials().token(Role::Write, 1)
+            ),
+        )
+        .body(Body::from(body(&clip(2))))
+        .unwrap();
+    assert_eq!(call(&router, other_role).await.0, StatusCode::FORBIDDEN);
+    let unknown = Request::post("/v1/search")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Body::from(body(&clip(2))))
+        .unwrap();
+    assert_eq!(call(&router, unknown).await.0, StatusCode::UNAUTHORIZED);
     until("the line of the digest pass", async || {
         log.lines().iter().any(|l| l["event"] == "digests")
     })
@@ -473,6 +517,47 @@ async fn no_token_value_reaches_a_log_line() {
         !text.contains(TOKEN) && !text.contains(TOKEN_PART),
         "{text}"
     );
+    for token in valid_tokens() {
+        assert!(
+            !text.contains(&token),
+            "a valid token is in the log: {text}"
+        );
+        assert!(!text.contains(&token[..12]), "part of a token: {text}");
+    }
+    // Nothing of where a request came from: the loopback address is nowhere.
+    assert!(
+        !text.contains("127.0.0.1") && !text.contains("::1"),
+        "{text}"
+    );
+    let by_role = |event: &str| -> Vec<String> {
+        log.lines()
+            .iter()
+            .filter(|l| l["event"] == event)
+            .map(|l| l["role"].as_str().unwrap_or("").to_owned())
+            .collect()
+    };
+    assert!(by_role("slow_search").iter().all(|r| r == "search"));
+    assert_eq!(by_role("digests"), ["admin"]);
+    let denied: Vec<Value> = log
+        .lines()
+        .into_iter()
+        .filter(|l| l["event"] == "denied")
+        .collect();
+    assert_eq!(denied.len(), 1, "a refusal a second: {denied:?}");
+    assert_eq!(
+        (
+            &denied[0]["reason"],
+            &denied[0]["needed"],
+            &denied[0]["presented"]
+        ),
+        (
+            &Value::from("forbidden"),
+            &Value::from("search"),
+            &Value::from("write")
+        )
+    );
+    assert_eq!(denied[0]["level"], "warn");
+    assert_eq!(denied[0]["also"], 0, "no refusal came before it");
     for forbidden in ["authorization", "Bearer", "cookie", "x-api-key"] {
         assert!(
             !text.to_lowercase().contains(&forbidden.to_lowercase()),
@@ -488,15 +573,16 @@ async fn no_token_value_reaches_a_log_line() {
     assert_eq!(events(&lines).last(), Some(&"stopped"));
 }
 
-/// One request on its own connection: the status and the body.
-fn http(addr: &str, request: &[u8]) -> (u16, String) {
-    let mut conn = TcpStream::connect(addr).expect("a connection");
-    conn.write_all(request).expect("a write");
-    let mut answer = Vec::new();
-    conn.read_to_end(&mut answer).expect("an answer");
-    let answer = String::from_utf8_lossy(&answer).into_owned();
-    let status = answer[9..12].parse().expect("a status");
-    (status, answer)
+/// One request on its own connection, over TLS and with the token of its
+/// route's role: the status and the body.
+fn http(addr: &str, method: &str, path: &str, body: &[u8]) -> (u16, String) {
+    let addr: std::net::SocketAddr = addr.parse().expect("an address");
+    let mut client = client::Client::connect(addr, Duration::from_secs(60)).expect("a connection");
+    let answer = client.send(method, path, &[], body).expect("an answer");
+    (
+        answer.status,
+        String::from_utf8_lossy(&answer.body).into_owned(),
+    )
 }
 
 /// A server process and what it has written to its standard output, line
@@ -511,8 +597,10 @@ struct Process {
 
 impl Process {
     fn start(dir: &Path, args: &[&str]) -> Self {
+        let credentials = credentials::credentials().flags(&dir.with_file_name("client"));
         let mut child = Command::new(env!("CARGO_BIN_EXE_hashtally-server"))
             .args(["--dir", dir.to_str().unwrap(), "--listen", "127.0.0.1:0"])
+            .args(credentials)
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -583,17 +671,6 @@ impl Process {
     }
 }
 
-/// A search of `rows` with a token in its headers, as one request.
-fn heavy_request(payload: &[u8]) -> Vec<u8> {
-    let mut request = format!(
-        "POST /v1/search?preset=default HTTP/1.1\r\nhost: test\r\nauthorization: Bearer {TOKEN}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
-        payload.len()
-    )
-    .into_bytes();
-    request.extend_from_slice(payload);
-    request
-}
-
 /// The real process: JSON lines on its standard output, nothing on its
 /// standard error, a state change at each step of its life, and no token.
 #[cfg(unix)]
@@ -614,7 +691,10 @@ fn the_process_writes_json_lines_to_stdout() {
     // Three times the rows of every reference's clip, so that even an
     // optimised build takes more than the millisecond of the threshold.
     let heavy: Vec<(u32, u32)> = (0..90).flat_map(|r| clip(r % 30)).collect();
-    assert_eq!(http(&addr, &heavy_request(&body(&heavy))).0, 200);
+    assert_eq!(
+        http(&addr, "POST", "/v1/search?preset=default", &body(&heavy)).0,
+        200
+    );
     let slow = server.wait_for("slow_search");
     assert_eq!(
         (&slow["level"], &slow["preset"], &slow["status"]),
@@ -625,10 +705,7 @@ fn the_process_writes_json_lines_to_stdout() {
         )
     );
     assert_eq!(slow["rows"], heavy.len());
-    let lookup = format!(
-        "GET /v1/refs/{TOKEN} HTTP/1.1\r\nhost: test\r\nauthorization: Bearer {TOKEN}\r\nconnection: close\r\n\r\n"
-    );
-    assert_eq!(http(&addr, lookup.as_bytes()).0, 400);
+    assert_eq!(http(&addr, "GET", &format!("/v1/refs/{TOKEN}"), &[]).0, 400);
 
     // A signal: not ready, then stopped, and the exit is clean.
     let (exit, stdout, stderr) = server.terminate();
@@ -638,8 +715,21 @@ fn the_process_writes_json_lines_to_stdout() {
         !stdout.contains(TOKEN) && !stdout.contains(TOKEN_PART),
         "{stdout}"
     );
+    for token in valid_tokens() {
+        assert!(!stdout.contains(&token), "a token is in the log: {stdout}");
+    }
     let lines = lines_of(&stdout);
     assert_framed(&lines);
+    // The one line that names an address is the one that says where the node
+    // listens: not the caller's.
+    for line in stdout.lines().filter(|l| l.contains("127.0.0.1")) {
+        assert!(line.contains("\"event\":\"listening\""), "{line}");
+    }
+    assert!(
+        by_event(&lines, "slow_search")
+            .iter()
+            .all(|l| l["role"] == "search")
+    );
     let kinds = events(&lines);
     let at = |event| {
         kinds
@@ -667,12 +757,100 @@ fn the_process_writes_json_lines_to_stdout() {
     assert_eq!(kinds.last(), Some(&"stopped"));
 }
 
+/// A node whose log no one reads goes on answering, health probes too, and
+/// stops when it is told to: the pipe of its standard output is full, and no
+/// thread that answers waits for it. What was logged meanwhile is there when the
+/// log is read again.
+#[cfg(unix)]
+#[test]
+fn a_node_answers_though_no_one_reads_its_log() {
+    /// The pipe of the standard output holds this much.
+    const PIPE: usize = 64 << 10;
+
+    let scratch = TempDir::new("stalled");
+    let dir = scratch.0.join("catalog");
+    drop(store(&dir, 30));
+    // Slow by the threshold, as in the test above: each is a line of about 200
+    // bytes, and together they are more than twice what the pipe holds.
+    let heavy: Vec<(u32, u32)> = (0..90).flat_map(|r| clip(r % 30)).collect();
+    let heavy = body(&heavy);
+    for read_again in [true, false] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hashtally-server"))
+            .args(["--dir", dir.to_str().unwrap(), "--listen", "127.0.0.1:0"])
+            .args(["--slow-search-ms", "1"])
+            .args(credentials::credentials().flags(&dir.with_file_name("client")))
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the server");
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut text = String::new();
+        let addr: std::net::SocketAddr = loop {
+            let at = text.len();
+            assert_ne!(stdout.read_line(&mut text).expect("a line"), 0, "{text}");
+            let line: Value = serde_json::from_str(&text[at..]).expect("JSON");
+            if line["event"] == "listening" {
+                let addr = line["addr"].as_str().expect("an address");
+                break addr.parse().expect("an address");
+            }
+        };
+
+        // From here on no one reads.
+        let wait = Duration::from_secs(10);
+        let mut caller = client::Client::connect(addr, wait).expect("a connection");
+        for i in 0..700 {
+            let answer = caller
+                .send("POST", "/v1/search?preset=default", &[], &heavy)
+                .unwrap_or_else(|e| {
+                    let _ = child.kill();
+                    panic!("search {i} was not answered: {e}")
+                });
+            assert_eq!(answer.status, 200, "search {i}");
+        }
+        let health = client::Client::connect(addr, wait)
+            .and_then(|mut probe| probe.send("GET", "/healthz", &[], &[]))
+            .expect("the probe is answered");
+        assert_eq!(health.status, 200);
+
+        let killed = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .expect("kill");
+        assert!(killed.success());
+        if read_again {
+            stdout.read_to_string(&mut text).expect("the rest");
+        }
+        let by = Instant::now() + Duration::from_secs(20);
+        let exit = loop {
+            if let Some(exit) = child.try_wait().expect("a wait") {
+                break exit;
+            }
+            if Instant::now() > by {
+                let _ = child.kill();
+                panic!("the node did not stop (read again: {read_again})");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(exit.success(), "{exit}");
+        if read_again {
+            assert!(text.len() > 2 * PIPE, "{} bytes fit the pipe", text.len());
+            let lines = lines_of(&text);
+            assert_eq!(events(&lines).last(), Some(&"stopped"));
+            assert_eq!(by_event(&lines, "log_lines_lost").len(), 0);
+        }
+    }
+}
+
 /// A server that cannot start says why as a line of JSON, with the level
 /// error, and exits with a failure; a bad command line is refused before any
 /// of that, with a message on the standard error and the code 2.
 #[cfg(unix)]
 #[test]
 fn a_failed_start_is_an_error_line() {
+    fn with<'a>(dir: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+        let mut args = vec!["--dir", dir, "--listen", "127.0.0.1:0"];
+        args.extend(extra);
+        args
+    }
     let scratch = TempDir::new("failed");
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_hashtally-server"))
@@ -680,12 +858,11 @@ fn a_failed_start_is_an_error_line() {
             .output()
             .expect("the server")
     };
-    let output = run(&[
-        "--dir",
-        scratch.0.to_str().unwrap(),
-        "--listen",
-        "127.0.0.1:0",
-    ]);
+    let credentials = credentials::credentials().flags(&scratch.0.join("client"));
+    let dir = scratch.0.to_str().unwrap();
+    let mut args = with(dir, &[]);
+    args.extend(credentials.iter().map(String::as_str));
+    let output = run(&args);
     assert_eq!(output.status.code(), Some(1));
     let lines = lines_of(&String::from_utf8(output.stdout).unwrap());
     assert_eq!(events(&lines), ["failed"]);
@@ -694,6 +871,41 @@ fn a_failed_start_is_an_error_line() {
         lines[0]["error"].as_str().unwrap().contains("MANIFEST"),
         "{}",
         lines[0]
+    );
+
+    // There is no plaintext port to fall back to: a node without its
+    // certificate, or without tokens, says so and does not listen, whatever
+    // else it is given.
+    let files = credentials::credentials().write(&scratch.0.join("client"));
+    for (extra, wants) in [
+        (vec![], "TLS only"),
+        (vec!["--tokens", files.tokens.to_str().unwrap()], "TLS only"),
+        (
+            vec![
+                "--tls-cert",
+                files.cert.to_str().unwrap(),
+                "--tls-key",
+                files.key.to_str().unwrap(),
+            ],
+            "--tokens",
+        ),
+    ] {
+        let output = run(&with(dir, &extra));
+        assert_eq!(output.status.code(), Some(1), "{extra:?}");
+        let lines = lines_of(&String::from_utf8(output.stdout).unwrap());
+        assert_eq!(events(&lines), ["failed"], "{extra:?}");
+        let error = lines[0]["error"].as_str().unwrap();
+        assert!(error.contains(wants), "{error} for {extra:?}");
+        assert!(
+            !error.contains("MANIFEST"),
+            "it failed before the catalog: {error}"
+        );
+    }
+    let output = run(&with(dir, &["--tls-cert", files.cert.to_str().unwrap()]));
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "a certificate without its key"
     );
 
     let output = run(&["--bogus"]);

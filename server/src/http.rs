@@ -9,7 +9,8 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query as UrlQuery, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, delete, get, post, put};
 use hashtally::Candidate;
@@ -20,12 +21,14 @@ use tokio::time::error::Elapsed;
 use crate::App;
 #[cfg(unix)]
 use crate::admin_api;
+use crate::auth::{Guard, Role, guard};
 use crate::config::Config;
 use crate::digests;
 use crate::metrics::Outcome;
 use crate::pool::{Answer, Job, Reply};
 use crate::preset::{Preset, Settings};
 use crate::refs::{KeyReader, KeyTable};
+use crate::serve::{BodyClock, Inflight, admit, is_body_timeout};
 use crate::source::Loaded;
 use crate::uuid::Uuid;
 use crate::write_api;
@@ -37,6 +40,9 @@ struct Route {
     /// sends every other method to the path and expects a 405.
     method: &'static str,
     path: &'static str,
+    /// The role of the token the route takes (see `crate::auth`); `None` for
+    /// a route that takes none: `/healthz`, `/readyz` and `/status`.
+    role: Option<Role>,
     mount: fn(&Config) -> MethodRouter<Arc<App>>,
 }
 
@@ -47,75 +53,103 @@ const ROUTES: &[Route] = &[
     Route {
         method: "POST",
         path: "/v1/search",
+        role: Some(Role::Search),
         mount: |_| post(search),
     },
     Route {
         method: "GET",
         path: "/v1/refs/{key}",
+        role: Some(Role::Search),
         mount: |_| get(reference),
     },
     Route {
         method: "PUT",
         path: "/v1/refs/{key}",
+        role: Some(Role::Write),
         mount: |config| put(write_api::put).layer(DefaultBodyLimit::max(config.max_write_body)),
     },
     Route {
         method: "DELETE",
         path: "/v1/refs/{key}",
+        role: Some(Role::Write),
         mount: |_| delete(write_api::delete),
     },
     Route {
         method: "POST",
         path: "/v1/refs:batch",
+        role: Some(Role::Write),
         mount: |config| post(write_api::batch).layer(DefaultBodyLimit::max(config.max_write_body)),
     },
     Route {
         method: "GET",
         path: "/v1/admin/digests",
+        role: Some(Role::Admin),
         mount: |_| get(digests),
     },
     #[cfg(unix)]
     Route {
         method: "GET",
         path: "/v1/admin/members",
+        role: Some(Role::Admin),
         mount: |_| get(admin_api::members),
     },
     #[cfg(unix)]
     Route {
         method: "PUT",
         path: "/v1/admin/members/{id}",
+        role: Some(Role::Admin),
         mount: |_| put(admin_api::put_member).layer(DefaultBodyLimit::max(admin_api::MAX_BODY)),
     },
     #[cfg(unix)]
     Route {
         method: "DELETE",
         path: "/v1/admin/members/{id}",
+        role: Some(Role::Admin),
         mount: |_| delete(admin_api::remove_member),
     },
     #[cfg(unix)]
     Route {
         method: "POST",
         path: "/v1/admin/members/{id}/promote",
+        role: Some(Role::Admin),
         mount: |_| post(admin_api::promote),
+    },
+    #[cfg(unix)]
+    Route {
+        method: "POST",
+        path: "/v1/admin/transfer-leader",
+        role: Some(Role::Admin),
+        mount: |_| post(admin_api::transfer_leader),
+    },
+    #[cfg(unix)]
+    Route {
+        method: "POST",
+        path: "/v1/admin/checkpoint",
+        role: Some(Role::Admin),
+        mount: |_| post(admin_api::checkpoint),
     },
     Route {
         method: "GET",
         path: "/healthz",
+        role: None,
         mount: |_| get(healthz),
     },
     Route {
         method: "GET",
         path: "/readyz",
+        role: None,
         mount: |_| get(readyz),
     },
     Route {
         method: "GET",
         path: "/status",
+        role: None,
         mount: |_| get(status),
     },
     Route {
         method: "GET",
         path: "/metrics",
+        role: Some(Role::Metrics),
         mount: |_| get(metrics),
     },
 ];
@@ -126,13 +160,77 @@ pub fn routes() -> impl Iterator<Item = (&'static str, &'static str)> {
     ROUTES.iter().map(|route| (route.method, route.path))
 }
 
+/// The prefix of the paths that are for the admin role, and nothing else.
+const ADMIN: &str = "/v1/admin";
+
+/// Whether `path` is `/v1/admin` or under it.
+pub(crate) fn is_admin_path(path: &str) -> bool {
+    path.strip_prefix(ADMIN)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The role a route takes. Whatever its row says, a route under `/v1/admin`
+/// takes the admin role: the default of that namespace is closed, and a row
+/// that forgot its role does not open it (`tests/auth.rs` and the tests below
+/// hold the rows to it as well).
+fn role_of(route: &Route) -> Option<Role> {
+    if is_admin_path(route.path) {
+        Some(Role::Admin)
+    } else {
+        route.role
+    }
+}
+
+/// What to answer a request for a path or a method the routes do not have,
+/// when it is for `/v1/admin`: nothing is said of that namespace, not even that
+/// a path is not in it, to a caller that has no admin token.
+fn admin_refusal(app: &App, uri: &Uri, headers: &HeaderMap) -> Option<Response> {
+    if is_admin_path(uri.path()) {
+        app.auth.authorize(Role::Admin, headers).err()
+    } else {
+        None
+    }
+}
+
+/// The routes, to be driven in a process: the whole of [`app_routes`], with the clock
+/// on the bodies of its requests that a connection of the node puts on them
+/// itself (see [`crate::serve`]).
 pub(crate) fn router(app: Arc<App>) -> Router {
+    let clock = BodyClock(app.config.body_timeout);
+    app_routes(app).layer(clock)
+}
+
+/// The routes: every path of the client port, with the role each takes and the
+/// room each takes of the bodies in flight.
+pub(crate) fn app_routes(app: Arc<App>) -> Router {
     let max_body = app.config.max_body;
-    // Rows of one path merge into one method router.
+    let inflight = Inflight::new(app.config.max_inflight_bytes, max_body, app.metrics.clone());
+    // Rows of one path merge into one method router. The layer of a role is
+    // `route_layer`: it runs for a method the route takes, so that a method it
+    // does not take is still a 405, whoever asks. The last layer added runs
+    // first: the role is checked, then the room for the body is taken.
     ROUTES
         .iter()
         .fold(Router::new(), |router, route| {
-            router.route(route.path, (route.mount)(&app.config))
+            let mut mounted = (route.mount)(&app.config);
+            if let Some(role) = role_of(route) {
+                let each = match role {
+                    Role::Search => Some(max_body),
+                    Role::Write => Some(app.config.max_write_body),
+                    // A few hundred bytes of JSON, which `admin_api` limits.
+                    Role::Admin | Role::Metrics => None,
+                };
+                if let Some(each) = each {
+                    mounted =
+                        mounted.route_layer(from_fn_with_state(inflight.for_route(each), admit));
+                }
+                let guarded = Guard {
+                    auth: app.auth.clone(),
+                    role,
+                };
+                mounted = mounted.route_layer(from_fn_with_state(guarded, guard));
+            }
+            router.route(route.path, mounted)
         })
         .fallback(no_such_path)
         .method_not_allowed_fallback(wrong_method)
@@ -144,7 +242,7 @@ pub(crate) fn router(app: Arc<App>) -> Router {
 /// options that replace the preset's.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Params {
+pub(crate) struct Params {
     /// The preset to start from; the default preset without it.
     preset: Option<String>,
     /// `min_total_votes`: a fixed floor on total votes, raised to the
@@ -317,49 +415,61 @@ pub(crate) fn unavailable_with(message: String) -> Response {
 }
 
 /// Any path that is not a route, the unversioned ones of earlier releases
-/// among them.
-async fn no_such_path() -> Response {
-    error(StatusCode::NOT_FOUND, "no such path")
+/// among them. Under `/v1/admin` it is a 401 or a 403 to a caller without an
+/// admin token, as a route there would be.
+async fn no_such_path(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Response {
+    admin_refusal(&app, &uri, &headers)
+        .unwrap_or_else(|| error(StatusCode::NOT_FOUND, "no such path"))
 }
 
-async fn wrong_method() -> Response {
-    error(
-        StatusCode::METHOD_NOT_ALLOWED,
-        "the path does not take this method",
-    )
+async fn wrong_method(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Response {
+    admin_refusal(&app, &uri, &headers).unwrap_or_else(|| {
+        error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "the path does not take this method",
+        )
+    })
 }
 
 /// A search request that passed every check made before the queue.
-struct Accepted<'a> {
-    body: Bytes,
+pub(crate) struct Accepted<'a> {
+    pub(crate) body: Bytes,
     /// How long it may take from its arrival.
-    budget: Duration,
+    pub(crate) budget: Duration,
     /// The preset it names, or the default, with the options the request
     /// sets itself.
-    preset: Preset,
+    pub(crate) preset: Preset,
     /// The name of that preset as the configuration has it.
-    name: &'a str,
+    pub(crate) name: &'a str,
     /// The log position the request waits for the node to have applied
     /// (`x-min-lsn`), if it names one.
-    min_lsn: Option<u64>,
+    pub(crate) min_lsn: Option<u64>,
+}
+
+/// The status and message of a body that could not be read: 413 for one over
+/// `max` bytes, 408 for one that did not arrive in time, and what the
+/// extractor says for the rest.
+pub(crate) fn unread_body(e: &BytesRejection, max: usize) -> (StatusCode, String) {
+    match e.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("the body is over {max} bytes"),
+        ),
+        _ if is_body_timeout(e) => (StatusCode::REQUEST_TIMEOUT, e.body_text()),
+        status => (status, e.body_text()),
+    }
 }
 
 /// Check what a search request says. The error is the status and message
 /// of the first thing wrong with it.
-fn accept<'a>(
-    app: &'a App,
+pub(crate) fn accept<'a>(
+    config: &'a Config,
     params: Result<UrlQuery<Params>, QueryRejection>,
     headers: &HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Accepted<'a>, (StatusCode, String)> {
     let UrlQuery(params) = params.map_err(|e| (StatusCode::BAD_REQUEST, e.body_text()))?;
-    let body = body.map_err(|e| match e.status() {
-        StatusCode::PAYLOAD_TOO_LARGE => (
-            e.status(),
-            format!("the body is over {} bytes", app.config.max_body),
-        ),
-        status => (status, e.body_text()),
-    })?;
+    let body = body.map_err(|e| unread_body(&e, config.max_body))?;
     if !body.len().is_multiple_of(8) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -370,9 +480,9 @@ fn accept<'a>(
         ));
     }
     let budget = match headers.get("x-deadline-ms") {
-        None => app.config.deadline,
+        None => config.deadline,
         Some(value) => match value.to_str().ok().and_then(|v| v.parse().ok()) {
-            Some(ms) => Duration::from_millis(ms).min(app.config.deadline),
+            Some(ms) => Duration::from_millis(ms).min(config.deadline),
             None => {
                 return Err((
                     StatusCode::BAD_REQUEST,
@@ -393,7 +503,7 @@ fn accept<'a>(
             }
         },
     };
-    let presets = &app.config.presets;
+    let presets = &config.presets;
     let (name, preset) = match params.preset.as_deref() {
         None => presets.default_preset(),
         Some(name) => match presets.get(name) {
@@ -525,6 +635,32 @@ fn answered(answer: Result<Result<Reply, RecvError>, Elapsed>, second_peak: bool
             )
         },
         Ok(Ok(Reply {
+            answer: Answer::Busy,
+            took,
+        })) => Answered {
+            search: took,
+            ..ended(
+                Outcome::Rejected,
+                unavailable("the memory for searches is in use"),
+            )
+        },
+        Ok(Ok(Reply {
+            answer: Answer::TooLarge { bytes, most },
+            took,
+        })) => Answered {
+            search: took,
+            ..ended(
+                Outcome::Failed,
+                error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!(
+                        "the search needs {bytes} bytes of memory, more than the {most} that one \
+                         search may have: raise its vote floor or send fewer rows"
+                    ),
+                ),
+            )
+        },
+        Ok(Ok(Reply {
             answer: Answer::Expired,
             ..
         }))
@@ -561,6 +697,7 @@ fn note(app: &App, name: &str, rows: usize, done: &Answered, took: Duration) {
     }
     let micros = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
     let fields = [
+        ("role", Role::Search.name().into()),
         ("preset", name.into()),
         ("rows", rows.into()),
         ("outcome", done.outcome.label().into()),
@@ -595,7 +732,7 @@ async fn search(
         preset,
         name,
         min_lsn,
-    } = match accept(&app, params, &headers, body) {
+    } = match accept(&app.config, params, &headers, body) {
         Ok(accepted) => accepted,
         Err((status, message)) => {
             app.metrics.count(Outcome::BadRequest);
@@ -963,5 +1100,119 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
     if let Some(group) = &app.group {
         group.render_metrics(&mut text);
     }
+    #[cfg(unix)]
+    app.metrics.disk.render(&mut text);
+    app.auth.render_metrics(&mut text);
+    app.config.log.render_metrics(&mut text);
+    #[cfg(unix)]
+    if let Some(archived) = &app.archived {
+        archived.render(&mut text);
+    }
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A search refused for the memory others hold is one to send again; one
+    /// that needs more than a search may have is not.
+    #[test]
+    fn a_search_without_memory_is_a_503_or_a_422_by_whether_to_try_again() {
+        let answer = |answer| {
+            let took = Duration::ZERO;
+            answered(Ok(Ok(Reply { answer, took })), false)
+        };
+        let busy = answer(Answer::Busy);
+        assert!(matches!(busy.outcome, Outcome::Rejected));
+        assert_eq!(busy.response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.response.headers()[header::RETRY_AFTER], "1");
+        let large = answer(Answer::TooLarge { bytes: 9, most: 8 });
+        assert!(matches!(large.outcome, Outcome::Failed));
+        assert_eq!(large.response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!large.response.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    /// Every route under `/v1/admin` takes the admin role, in its row as well
+    /// as in the router (`role_of`): a new row that forgets its role is found
+    /// here, and would not have been open anyway.
+    #[test]
+    fn everything_under_admin_is_for_the_admin_role() {
+        let mut under = 0;
+        for route in ROUTES {
+            if is_admin_path(route.path) {
+                under += 1;
+                assert_eq!(
+                    route.role,
+                    Some(Role::Admin),
+                    "{} {} is under /v1/admin: its row takes the admin role",
+                    route.method,
+                    route.path
+                );
+                assert_eq!(role_of(route), Some(Role::Admin));
+            }
+        }
+        assert!(under >= 1, "the digests, at least");
+    }
+
+    /// A row with no role is a route open to anyone who can reach the port:
+    /// there are three, the probes, and a fourth is a decision to be made here.
+    #[test]
+    fn the_routes_that_take_no_token_are_the_three_probes() {
+        let open: Vec<&str> = ROUTES
+            .iter()
+            .filter(|route| role_of(route).is_none())
+            .map(|route| route.path)
+            .collect();
+        assert_eq!(open, ["/healthz", "/readyz", "/status"]);
+        for route in ROUTES {
+            if route.path.starts_with("/v1/") {
+                assert!(role_of(route).is_some(), "{} {}", route.method, route.path);
+            }
+        }
+    }
+
+    /// A row that says a role the route's namespace does not take is a mistake
+    /// that is not made silently: the router takes the namespace's role, and
+    /// this is how a row that disagrees is found.
+    #[test]
+    fn a_row_under_admin_that_says_another_role_is_overruled() {
+        let row = Route {
+            method: "GET",
+            path: "/v1/admin/forgotten",
+            role: None,
+            mount: |_| get(healthz),
+        };
+        assert_eq!(role_of(&row), Some(Role::Admin));
+        let row = Route {
+            role: Some(Role::Search),
+            ..row
+        };
+        assert_eq!(role_of(&row), Some(Role::Admin));
+    }
+
+    #[test]
+    fn a_path_is_under_admin_at_a_slash_and_nowhere_else() {
+        for yes in [
+            "/v1/admin",
+            "/v1/admin/",
+            "/v1/admin/x",
+            "/v1/admin/members/7/promote",
+        ] {
+            assert!(is_admin_path(yes), "{yes}");
+        }
+        for no in [
+            "/v1/administrator",
+            "/v1/adminx/",
+            "/v1/admi",
+            "/v2/admin",
+            "/V1/admin",
+            "/v1/refs/admin",
+            "/v1",
+            "/",
+            "",
+        ] {
+            assert!(!is_admin_path(no), "{no}");
+        }
+    }
 }
