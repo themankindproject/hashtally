@@ -1,8 +1,12 @@
 //! `hashtally-server`: see `--help` and the crate docs.
 
 use std::process::ExitCode;
+use std::time::Duration;
 
-use hashtally_server::{Config, USAGE, import};
+use hashtally_server::{Config, Log, USAGE, import};
+
+/// How long a node that ends waits for its last log lines to be read.
+const LAST_LINES: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
@@ -18,7 +22,7 @@ fn main() -> ExitCode {
     if args.next_if(|first| first == "drill").is_some() {
         return run_drill(args);
     }
-    let config = match Config::from_args(args) {
+    let mut config = match Config::from_args(args) {
         Ok(Some(config)) => config,
         Ok(None) => {
             print!("{USAGE}");
@@ -41,8 +45,19 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // The node's threads do not wait for whoever reads its log.
+    let log = match Log::queued(std::io::stdout()) {
+        Ok(log) => log,
+        Err(e) => {
+            eprintln!("hashtally-server: the log's thread: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    config.log = log.clone();
     // A failure is in the log, as a line of JSON, before it gets here.
-    match runtime.block_on(hashtally_server::run(config)) {
+    let served = runtime.block_on(hashtally_server::run(config));
+    log.flush(LAST_LINES);
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }

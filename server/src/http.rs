@@ -1077,6 +1077,7 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
     #[cfg(unix)]
     app.metrics.disk.render(&mut text);
     app.auth.render_metrics(&mut text);
+    app.config.log.render_metrics(&mut text);
     #[cfg(unix)]
     if let Some(archived) = &app.archived {
         archived.render(&mut text);

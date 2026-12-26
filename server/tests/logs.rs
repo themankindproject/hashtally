@@ -757,6 +757,89 @@ fn the_process_writes_json_lines_to_stdout() {
     assert_eq!(kinds.last(), Some(&"stopped"));
 }
 
+/// A node whose log no one reads goes on answering, health probes too, and
+/// stops when it is told to: the pipe of its standard output is full, and no
+/// thread that answers waits for it. What was logged meanwhile is there when the
+/// log is read again.
+#[cfg(unix)]
+#[test]
+fn a_node_answers_though_no_one_reads_its_log() {
+    /// The pipe of the standard output holds this much.
+    const PIPE: usize = 64 << 10;
+
+    let scratch = TempDir::new("stalled");
+    let dir = scratch.0.join("catalog");
+    drop(store(&dir, 30));
+    // Slow by the threshold, as in the test above: each is a line of about 200
+    // bytes, and together they are more than twice what the pipe holds.
+    let heavy: Vec<(u32, u32)> = (0..90).flat_map(|r| clip(r % 30)).collect();
+    let heavy = body(&heavy);
+    for read_again in [true, false] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hashtally-server"))
+            .args(["--dir", dir.to_str().unwrap(), "--listen", "127.0.0.1:0"])
+            .args(["--slow-search-ms", "1"])
+            .args(credentials::credentials().flags(&dir.with_file_name("client")))
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the server");
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut text = String::new();
+        let addr: std::net::SocketAddr = loop {
+            let at = text.len();
+            assert_ne!(stdout.read_line(&mut text).expect("a line"), 0, "{text}");
+            let line: Value = serde_json::from_str(&text[at..]).expect("JSON");
+            if line["event"] == "listening" {
+                let addr = line["addr"].as_str().expect("an address");
+                break addr.parse().expect("an address");
+            }
+        };
+
+        // From here on no one reads.
+        let wait = Duration::from_secs(10);
+        let mut caller = client::Client::connect(addr, wait).expect("a connection");
+        for i in 0..700 {
+            let answer = caller
+                .send("POST", "/v1/search?preset=default", &[], &heavy)
+                .unwrap_or_else(|e| {
+                    let _ = child.kill();
+                    panic!("search {i} was not answered: {e}")
+                });
+            assert_eq!(answer.status, 200, "search {i}");
+        }
+        let health = client::Client::connect(addr, wait)
+            .and_then(|mut probe| probe.send("GET", "/healthz", &[], &[]))
+            .expect("the probe is answered");
+        assert_eq!(health.status, 200);
+
+        let killed = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .expect("kill");
+        assert!(killed.success());
+        if read_again {
+            stdout.read_to_string(&mut text).expect("the rest");
+        }
+        let by = Instant::now() + Duration::from_secs(20);
+        let exit = loop {
+            if let Some(exit) = child.try_wait().expect("a wait") {
+                break exit;
+            }
+            if Instant::now() > by {
+                let _ = child.kill();
+                panic!("the node did not stop (read again: {read_again})");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(exit.success(), "{exit}");
+        if read_again {
+            assert!(text.len() > 2 * PIPE, "{} bytes fit the pipe", text.len());
+            let lines = lines_of(&text);
+            assert_eq!(events(&lines).last(), Some(&"stopped"));
+            assert_eq!(by_event(&lines, "log_lines_lost").len(), 0);
+        }
+    }
+}
+
 /// A server that cannot start says why as a line of JSON, with the level
 /// error, and exits with a failure; a bad command line is refused before any
 /// of that, with a message on the standard error and the code 2.

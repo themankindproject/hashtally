@@ -896,6 +896,15 @@ container's log driver to ship to CloudWatch. Nothing else is written there
 or to the standard error once it runs; a command line it cannot read is the
 one thing that goes to the standard error, with the exit code 2.
 
+No thread that answers waits for the log to be read. The lines go to a queue in
+memory, 1 MiB of them (about 5,000 lines), and a thread of its own writes them: a
+log driver that is behind or stuck, as `awslogs` is in its default `blocking`
+mode when CloudWatch cannot be reached, costs lines and not the node. Lines the
+queue has no room for are lost: a `log_lines_lost` line says how many, where they
+would have been, and `hashtally_log_lines_lost_total` in `/metrics` counts them:
+alert when it climbs. A node that stops waits up to a second for its last lines
+to be read; one that is killed may lose those of its last moment.
+
 Every line has `ts` (UTC, milliseconds), `level` (`info`, `warn` or `error`)
 and `event`, then the fields of the event:
 
@@ -908,6 +917,7 @@ and `event`, then the fields of the event:
 | `stopped` | info | the last search is answered | |
 | `leadership_transferred` | info | this node led a group and another node leads now | `role` (`admin` for the transfer route and the removal of the leader, `node` for a leader that stops), `from`, `to`, `took_ms` |
 | `leadership_not_transferred` | warn | a leader that stops found no voter to lead in its place: it stops all the same, and the others elect when its lease has run out | `from`, `error` |
+| `log_lines_lost` | warn | whoever reads the log was behind and the queue filled: this many lines are missing here | `lines` |
 | `slow_search` | warn | a search took `slow_search_ms` or longer, arrival to answer | `preset`, `rows`, `outcome` (as in `/metrics`), `status`, `request_us`, `search_us` (on its thread; 0 if it never ran), `candidates`, `role` (`search`, the role of the token that asked) |
 | `reload_failed` | error | a new catalog could not be loaded; the one served stays | `kept_version`, `error` |
 | `sync_failed` / `sync_recovered` | error / info | the first failed `--sync-from` sync, and the first good one after it | `error` |
