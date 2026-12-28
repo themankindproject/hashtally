@@ -14,6 +14,10 @@ follows [Semantic Versioning](https://semver.org/).
   a no. For a program that shares its memory between searches, where
   `max_votes` bounds one, or that wants to give a search up part-way.
   `Catalog::search` is the same search with every answer yes.
+- `StorageError::IdsExhausted`: a `CatalogStore` (`add`, `add_many`,
+  `upsert`, `remove_key`) and its builder answer it once all 2^32 - 1
+  reference ids are given, and are left as they were. They panicked.
+  `Catalog::add` and `Catalog::add_many`, which return no error, still do.
 
 ### Changed
 

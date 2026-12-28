@@ -185,6 +185,13 @@ Ids are dense `u32`s assigned in call order, starting at `0`:
 - A catalog snapshot keeps the whole id space and the liveness table, so
   ids survive a restart and the next `add` returns the id it would have
   returned before.
+- There are 2<sup>32</sup> − 1 of them, and a replaced or removed reference
+  does not give its id back. Past the last, a `CatalogStore` and its builder
+  answer `StorageError::IdsExhausted` and are left as they were;
+  `Catalog::add`, which returns no error, panics. Watch
+  `reference_count()` against `live_count()`: a catalog that has given many
+  more ids than it has live references spends memory on them, and is best
+  built anew from its source.
 
 The catalog stores no names. Keep your own table from id to whatever
 identifies a recording, and persist it next to the snapshot:
@@ -2015,6 +2022,7 @@ pub fn search_or_nothing(
 | `Locked` | Another store holds the directory's lock |
 | `Conflict` | Another writer changed the directory under the store: stop the store |
 | `SyncFailed(e)` | A sync failed, in this save or an earlier one: open the directory again |
+| `IdsExhausted` | Every reference id has been given: the change was not made, and the store is as it was. Build the catalog anew from its source |
 
 `Truncated` to `Corrupt` mean the file is not a usable snapshot or
 directory: rebuild it from the source rows, or fall back to the previous
@@ -2064,7 +2072,8 @@ Segments are shared through `Arc` on targets with atomic pointers and
 `Rc` elsewhere, where a catalog is then not `Send`.
 
 **Limits.** A segment holds fewer than 2<sup>40</sup> postings. Ids are
-`u32`; `add` panics once every id below `u32::MAX` is assigned. The crate
+`u32`; once every id below `u32::MAX` is assigned, `Catalog::add` panics
+and a `CatalogStore` answers `StorageError::IdsExhausted`. The crate
 is tested on 32-bit x86. `Catalog::from_segment` panics on a segment
 that holds the id `u32::MAX`, which no catalog assigns.
 
