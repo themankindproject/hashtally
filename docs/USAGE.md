@@ -913,7 +913,7 @@ caps it.
 | A posting | Its reference (17 bits packed on the real catalog, 12.5 coded as gaps) plus its time width, in bits (`Segment::bits`, `Segment::time_bits`) |
 | A distinct hash, per segment | 4 bytes of key plus about 20 of directory (27 over references coded as gaps), or plus about 48 (64) in a segment of fewer than 2<sup>20</sup> keys |
 | An id | 1 byte of liveness table |
-| A `Scratch`, per thread | 5 bytes and a bit per id of the largest catalog it searched (4 of the bytes are written only for survivors and for totals past 255), plus buffers that grow with the queries; a search on several threads adds a byte per id (and 4 per total past 255) for each thread beyond the first |
+| A `Scratch`, per thread | 5 bytes and a bit per id of the largest catalog it searched (4 of the bytes are written only for survivors and for totals past 255), plus buffers that grow with the queries; once a catalog has outgrown it, up to a quarter more, zeros that take no memory until a search touches them; a search on several threads adds a byte per id (and 4 per total past 255) for each thread beyond the first |
 | A search's histogram | 8 bytes per survivor vote and 32 bytes per survivor group, while it runs |
 | Building with `CatalogBuilder` | 12 bytes per collected posting, about 20 while `build` runs |
 

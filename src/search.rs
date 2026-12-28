@@ -437,7 +437,8 @@ impl RunLoc {
 /// test of the histogram pass, and a byte per block of 64 counters, which
 /// a search that reads few postings sets as it writes a block so that its
 /// survivor scan can leave the others out), plus the run, group, vote and
-/// bin buffers.
+/// bin buffers. A scratch that a catalog has outgrown takes a quarter more
+/// ids than the catalog has, as zeros whose pages are not written.
 /// After the first search on a catalog, [`Catalog::search_with`] on a
 /// query of similar size allocates nothing but the small vector of
 /// segment views it collects on every search that finds one of its
@@ -562,7 +563,7 @@ impl Scratch {
     fn fit(&mut self, n_refs: usize) {
         self.fit_counters(n_refs);
         if self.survivor_bits.len() < n_refs.div_ceil(64) {
-            self.survivor_bits.resize(n_refs.div_ceil(64), 0);
+            renew(&mut self.survivor_bits, self.totals.len().div_ceil(64));
         }
     }
 
@@ -581,20 +582,33 @@ impl Scratch {
             self.dirty = false;
         }
         if self.totals.len() < n_refs {
-            if self.totals.is_empty() {
-                // Zeroed memory from the allocator: pages are taken as
-                // counters in them are first written, so a thread of a
-                // parallel search holds only the pages of its own range,
-                // and the high parts only the pages of totals past 255.
-                self.totals = alloc::vec![0; n_refs];
-                self.counts = alloc::vec![0; n_refs];
+            // Zeroed memory from the allocator, never a longer `Vec`: pages
+            // are taken as counters in them are first written, so a thread
+            // of a parallel search holds only the pages of its own range,
+            // and the high parts only the pages of totals past 255. A
+            // `Vec` that grows writes its new zeros, and a catalog that is
+            // written to gives ids for ever: every id would take its five
+            // bytes in every scratch. What is let go is all zero, so there
+            // is nothing to copy. A scratch that has to grow takes a quarter
+            // more than it needs, so that one in use next to a writer does
+            // not start on fresh pages at every search.
+            let n = if self.totals.is_empty() {
+                n_refs
             } else {
-                self.totals.resize(n_refs, 0);
-                self.counts.resize(n_refs, 0);
-            }
-            self.touched.resize(n_refs.div_ceil(SCAN_BLOCK), 0);
+                n_refs.saturating_add(n_refs / 4)
+            };
+            renew(&mut self.totals, n);
+            renew(&mut self.counts, n);
+            renew(&mut self.touched, n.div_ceil(SCAN_BLOCK));
         }
     }
+}
+
+/// Put `n` zeros from the allocator in place of `counters`, which are all
+/// zero, and let the old ones go first.
+fn renew<T: Clone + Default>(counters: &mut Vec<T>, n: usize) {
+    *counters = Vec::new();
+    *counters = alloc::vec![T::default(); n];
 }
 
 impl fmt::Debug for Scratch {
@@ -4034,6 +4048,26 @@ mod tests {
         assert!(alloc::format!("{s:?}").contains("reference_capacity: 100"));
         s.shrink_to_fit();
         assert_eq!(s.heap_bytes(), 0);
+    }
+
+    /// A scratch that a catalog outgrew has clean counters for every id again,
+    /// and some to spare; one that is large enough is left alone.
+    #[test]
+    fn a_scratch_grows_by_a_quarter_and_stays_clean() {
+        let mut s = Scratch::new();
+        s.fit(1_000);
+        assert_eq!(s.totals.len(), 1_000, "the first time as many as asked");
+        s.fit(1_001);
+        assert_eq!(s.totals.len(), 1_251);
+        for n in [1_002, 1_251, 10] {
+            s.fit(n);
+            assert_eq!(s.totals.len(), 1_251, "enough for {n}");
+        }
+        s.fit(5_000);
+        assert_eq!((s.totals.len(), s.counts.len()), (6_250, 6_250));
+        assert_eq!(s.touched.len(), 6_250usize.div_ceil(SCAN_BLOCK));
+        assert_eq!(s.survivor_bits.len(), 6_250usize.div_ceil(64));
+        assert!(s.totals.iter().all(|&t| t == 0) && s.counts.iter().all(|&c| c == 0));
     }
 
     /// The block filter is an OR, so a block can pass it with no counter at

@@ -17,6 +17,14 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- A `Scratch` that searches a growing catalog no longer writes its counters
+  for every new id: it takes fresh zeroed memory, a quarter more than it
+  needs, where it lengthened its buffers and so touched every new page. Next
+  to a catalog that went from 100,000 ids to 30 million with no more live
+  references, a scratch came to hold 31 MB resident where it held 160 MB, and
+  to 60 million, nothing measurable where it held 304 MB. A search that does
+  not outgrow its scratch takes the same time.
+
 - A search that leaves its totals pass out no longer holds the groups of all
   its survivors before it checks `max_votes`: it holds those of `max_votes`
   votes at most. A million hashes at floors of 2 on the real catalog (499
