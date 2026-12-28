@@ -21,6 +21,10 @@ pub(crate) trait MergeParts {
     /// Why a merge can fail; a merge in memory cannot.
     type Error;
 
+    /// What a change returns when it needs an id and every one has been
+    /// given. A catalog on the heap, whose changes return no error, panics.
+    fn exhausted() -> Self::Error;
+
     /// Merge `sides`, each filtered by its `keep` if it has one, into one
     /// part stored as `coding` says, or `None` when no posting is left.
     ///
@@ -43,6 +47,11 @@ pub(crate) struct InMemory;
 
 impl MergeParts for InMemory {
     type Error = core::convert::Infallible;
+
+    #[cold]
+    fn exhausted() -> Self::Error {
+        panic!("reference ids exhausted")
+    }
 
     // Nothing a merge in memory returns is an error, so the caller's error
     // path compiles away once this is inlined.
@@ -101,7 +110,9 @@ pub(crate) fn never<T>(result: Result<T, core::convert::Infallible>) -> T {
 /// # Memory
 ///
 /// The liveness table costs one byte per id, and a [`Scratch`](crate::Scratch)
-/// another four bytes and a bit per id, whether or not the id has postings.
+/// the address space of another five per id, whether or not the id has
+/// postings; of a scratch's, only the pages of ids that searches found
+/// votes for take memory.
 ///
 /// A catalog is `Send + Sync` where the target has atomic pointers;
 /// searches take `&self`, so threads share one catalog and own a
@@ -652,7 +663,7 @@ impl Catalog {
         rows: impl IntoIterator<Item = (u32, u32)>,
         merges: &mut M,
     ) -> Result<u32, M::Error> {
-        let id = self.next_id();
+        let id = self.next_id().ok_or_else(M::exhausted)?;
         let rows = sorted_rows(rows);
         self.live.push(true);
         self.live_count += 1;
@@ -742,7 +753,7 @@ impl Catalog {
                 .checked_add(count)
                 .and_then(|id| u32::try_from(id).ok())
                 .filter(|&id| id < u32::MAX)
-                .expect("reference ids exhausted");
+                .ok_or_else(M::exhausted)?;
             count += 1;
             rows.extend(reference.into_iter().map(|(hash, time)| Posting {
                 hash,
@@ -752,8 +763,8 @@ impl Catalog {
         }
         if count == 0 {
             // No id is taken, but the range still starts where the next
-            // reference's would.
-            let next = self.next_id();
+            // reference's would. There are at most `u32::MAX` ids.
+            let next = u32::try_from(start).expect("the count of the ids fits a u32");
             return Ok(next..next);
         }
         // Every id in the batch passed the check above, so both fit.
@@ -917,6 +928,19 @@ impl Catalog {
         }
     }
 
+    /// Give every id that is left to references that are removed.
+    #[cfg(all(
+        test,
+        feature = "mmap",
+        target_os = "linux",
+        target_pointer_width = "64"
+    ))]
+    pub(crate) fn exhaust_ids(&mut self) {
+        let mut live = alloc::vec![false; u32::MAX as usize];
+        live[..self.live.len()].copy_from_slice(&self.live);
+        self.live = live;
+    }
+
     /// Give back the last `n` ids, all live, after a call that added them
     /// failed.
     fn take_back(&mut self, n: usize) {
@@ -924,11 +948,12 @@ impl Catalog {
         self.live_count -= n;
     }
 
-    fn next_id(&self) -> u32 {
+    /// The id the next reference gets, or `None` once every one below
+    /// `u32::MAX` has been given.
+    fn next_id(&self) -> Option<u32> {
         u32::try_from(self.live.len())
             .ok()
             .filter(|&id| id < u32::MAX)
-            .expect("reference ids exhausted")
     }
 
     /// Tombstone a reference. Returns `false` if the id is unknown or

@@ -175,6 +175,20 @@ impl Extent {
         self.bytes.load(Relaxed)
     }
 
+    /// The extent of a log whose last record is `last`.
+    #[cfg(test)]
+    pub(crate) fn at(last: u64) -> Self {
+        let extent = Self::default();
+        extent.set_last(last);
+        extent
+    }
+
+    /// Say that the last record is `last`.
+    #[cfg(test)]
+    pub(crate) fn set_last(&self, last: u64) {
+        self.last.store(last, Relaxed);
+    }
+
     /// Publish what `state` holds.
     fn publish(&self, state: &State) {
         let last = state.last.or(state.purged).map_or(0, |id| id.index);

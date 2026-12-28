@@ -459,14 +459,11 @@ impl CatalogStore {
     ///
     /// # Errors
     ///
-    /// Any error of a merge that writes a file, and
+    /// Any error of a merge that writes a file,
     /// [`StorageError::Conflict`] when another writer has a file of the
-    /// name the merge was to write. The store and its catalog are then what
-    /// they were before the call.
-    ///
-    /// # Panics
-    ///
-    /// Panics once every id below `u32::MAX` has been assigned.
+    /// name the merge was to write, and [`StorageError::IdsExhausted`] once
+    /// every id below `u32::MAX` has been given. The store and its catalog are
+    /// then what they were before the call.
     pub fn add(&mut self, rows: impl IntoIterator<Item = (u32, u32)>) -> Result<u32, StorageError> {
         self.change(|catalog, merges| catalog.add_of(rows, merges))
     }
@@ -478,10 +475,6 @@ impl CatalogStore {
     /// # Errors
     ///
     /// As [`CatalogStore::add`].
-    ///
-    /// # Panics
-    ///
-    /// Panics once every id below `u32::MAX` has been assigned.
     pub fn add_many<I, R>(&mut self, references: I) -> Result<core::ops::Range<u32>, StorageError>
     where
         I: IntoIterator<Item = R>,
@@ -527,10 +520,6 @@ impl CatalogStore {
     ///
     /// As [`CatalogStore::add`]. The store, its catalog and its keys are
     /// then what they were before the call.
-    ///
-    /// # Panics
-    ///
-    /// Panics once every id below `u32::MAX` has been assigned.
     pub fn upsert(
         &mut self,
         key: Key,
@@ -566,10 +555,6 @@ impl CatalogStore {
     /// # Errors
     ///
     /// As [`CatalogStore::add`].
-    ///
-    /// # Panics
-    ///
-    /// Panics once every id below `u32::MAX` has been assigned.
     pub fn remove_key(&mut self, key: Key, version: u64) -> Result<bool, StorageError> {
         let latest = self.keys.latest(&key);
         if latest.is_some_and(|latest| version <= latest.version) {
@@ -1338,6 +1323,11 @@ struct DirMerger<'a> {
 impl MergeParts for DirMerger<'_> {
     type Error = StorageError;
 
+    #[cold]
+    fn exhausted() -> StorageError {
+        StorageError::IdsExhausted
+    }
+
     fn merge<F: Fn(u32) -> bool + Sync>(
         &mut self,
         sides: &[(&Segment, Option<&F>)],
@@ -1533,6 +1523,11 @@ struct OneFile<'a> {
 
 impl MergeParts for OneFile<'_> {
     type Error = StorageError;
+
+    #[cold]
+    fn exhausted() -> StorageError {
+        StorageError::IdsExhausted
+    }
 
     fn merge<F: Fn(u32) -> bool + Sync>(
         &mut self,
@@ -3500,6 +3495,42 @@ mod tests {
             store.upsert(key(k), 1, rows(rng, 40)).expect("an upsert");
         }
         store
+    }
+
+    /// A store that has given every id changes nothing more and says so; it
+    /// goes on searching what it has. Its liveness table is 4 GB of zeros that
+    /// nobody writes to, which take no memory where they come from `mmap`.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_store_out_of_ids_says_so_and_changes_nothing() {
+        let scratch = TempDir::new("no-ids");
+        let mut store = CatalogStore::create(scratch.0.join("store")).expect("creates");
+        store.upsert(key(1), 5, [(1, 1)]).expect("an id");
+        store.catalog.exhaust_ids();
+        let before = (store.keys().clone(), store.catalog().segment_count());
+        for refused in [
+            store.add([(1, 1)]).map(drop),
+            store.add_many([[(1, 1)], [(2, 2)]]).map(drop),
+            store.upsert(key(1), 6, [(1, 1)]).map(drop),
+            store.remove_key(key(1), 6).map(drop),
+            store.remove_key(key(2), 1).map(drop),
+        ] {
+            assert!(
+                matches!(refused, Err(StorageError::IdsExhausted)),
+                "{refused:?}"
+            );
+        }
+        // What takes no id is no error.
+        assert_eq!(
+            store.upsert(key(1), 5, [(1, 1)]).expect("a replay"),
+            Upsert::Ignored
+        );
+        let none: [[(u32, u32); 0]; 0] = [];
+        assert_eq!(store.add_many(none).expect("nothing"), u32::MAX..u32::MAX);
+        assert_eq!(
+            (store.keys().clone(), store.catalog().segment_count()),
+            before
+        );
     }
 
     /// Changes of every kind: a replaced key, a new one, a removal, a

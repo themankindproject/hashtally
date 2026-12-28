@@ -166,15 +166,15 @@ impl CatalogStoreBuilder {
     /// Any error of writing a chunk file. The builder is then of no further
     /// use: drop it, which removes its files. The rows of the chunk are
     /// lost with the file, so every later call returns an error rather
-    /// than build a catalog without them.
-    ///
-    /// # Panics
-    ///
-    /// Panics once every id below `u32::MAX` has been assigned.
+    /// than build a catalog without them. [`StorageError::IdsExhausted`] once
+    /// every id below `u32::MAX` has been given; the builder can still be
+    /// finished.
     pub fn add(&mut self, rows: impl IntoIterator<Item = (u32, u32)>) -> Result<u32, StorageError> {
         self.usable()?;
         let id = self.next;
-        assert!(id < u32::MAX, "reference ids exhausted");
+        if id == u32::MAX {
+            return Err(StorageError::IdsExhausted);
+        }
         self.next = id + 1;
         // A chunk's rows and the slack of the reference that ends it, so
         // that the rows do not grow to twice a chunk by doubling: reserved
@@ -221,10 +221,6 @@ impl CatalogStoreBuilder {
     /// # Errors
     ///
     /// As [`CatalogStoreBuilder::add`].
-    ///
-    /// # Panics
-    ///
-    /// Panics once every id below `u32::MAX` has been assigned.
     pub fn upsert(
         &mut self,
         key: Key,
@@ -598,6 +594,28 @@ mod tests {
             plain.add(rows.iter().copied());
         }
         assert_same(builder.finish().unwrap().catalog(), &plain.build(), "again");
+    }
+
+    /// Once every id is given the builder takes no further reference, and what
+    /// it has is still a catalog.
+    #[test]
+    fn a_builder_out_of_ids_says_so_and_can_be_finished() {
+        let scratch = TempDir::new("no-ids");
+        let mut builder = CatalogStore::builder(scratch.0.join("store")).expect("a builder");
+        builder.upsert([1; 16], 1, [(1, 1)]).expect("an id");
+        builder.next = u32::MAX;
+        for refused in [
+            builder.add([(2, 2)]).map(drop),
+            builder.upsert([1; 16], 2, [(2, 2)]).map(drop),
+        ] {
+            assert!(
+                matches!(refused, Err(StorageError::IdsExhausted)),
+                "{refused:?}"
+            );
+        }
+        builder.next = 1;
+        let store = builder.finish().expect("the catalog");
+        assert_eq!(store.catalog().posting_count(), 1);
     }
 
     /// A builder whose chunk could not be written has lost that chunk's

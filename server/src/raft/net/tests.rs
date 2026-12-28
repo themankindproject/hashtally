@@ -50,6 +50,7 @@ use crate::raft::{
     Answer, Applied, Done, Entry, LogId, LogStore, Membership, Operation, Raft, Refusal,
     StateMachine, Vote, Writes,
 };
+use crate::room::Room;
 use crate::wal;
 
 #[path = "../../../tests/group/certs.rs"]
@@ -338,7 +339,9 @@ struct Running {
     node: Node,
     net: Arc<Net>,
     server: Server,
-    disk: Arc<Disk>,
+    /// Its disk, and its reference ids, of which there are enough unless a test
+    /// says.
+    room: Room,
     /// What a write to this node goes through.
     writes: Arc<Writes>,
     /// What a change of the membership through this node goes through.
@@ -421,6 +424,10 @@ impl Harness {
             .entry(id)
             .or_insert_with(|| Disk::fixed(95, &["store"]))
             .clone();
+        let space = Room {
+            disk,
+            ids: Arc::default(),
+        };
         let mut store = LogStore::open(
             &log_dir,
             wal::Options {
@@ -455,7 +462,7 @@ impl Harness {
             max_rows: crate::ops::MAX_ROWS,
             forwards: Arc::new(Semaphore::new(super::server::MAX_FORWARDS)),
             receiving: Semaphore::new(1),
-            disk: disk.clone(),
+            room: space.clone(),
         });
         let server = Server::start(listener, shared);
         let (min, max) = (
@@ -466,7 +473,7 @@ impl Harness {
         // long as the test machine may need: six of the longest elections, not
         // two.
         let writes = Arc::new(
-            Writes::new(id, &raft, net.clone(), Contact::new(max * 3)).with_disk(disk.clone()),
+            Writes::new(id, &raft, net.clone(), Contact::new(max * 3)).with_room(space.clone()),
         );
         let admin = Arc::new(Admin::new(id, &raft, Log::off()).timed(min, max * 3));
         let node = Node {
@@ -481,7 +488,7 @@ impl Harness {
                 node,
                 net,
                 server,
-                disk,
+                room: space,
                 writes,
                 admin,
             },
@@ -2705,7 +2712,7 @@ impl Harness {
 
     /// The disk of node `id` is `percent` full.
     fn fill(&self, id: u64, percent: u64) {
-        self.running[&id].disk.observe(
+        self.running[&id].room.disk.observe(
             0,
             Usage {
                 total: 1_000,
@@ -3238,12 +3245,12 @@ async fn a_leader_whose_disk_is_at_the_line_refuses_writes_its_own_and_its_follo
             .write(&upsert(2, 1, &[(3, 3)]))
             .await;
         assert!(
-            matches!(&refused, Err(Refusal::DiskFull(why)) if why.contains("97 percent")),
+            matches!(&refused, Err(Refusal::NoRoom(why)) if why.contains("97 percent")),
             "through node {through}: {refused:?}"
         );
     }
     assert_eq!(
-        h.running[&leader].disk.refused(),
+        h.running[&leader].room.disk.refused(),
         2,
         "both counted where the leader refused"
     );
@@ -3253,8 +3260,8 @@ async fn a_leader_whose_disk_is_at_the_line_refuses_writes_its_own_and_its_follo
     for through in [leader, follower] {
         made_eventually(&h.running[&through].writes, &upsert(3, 1, &[(4, 4)])).await;
     }
-    assert!(h.running[&follower].disk.refusing());
-    assert_eq!(h.running[&follower].disk.refused(), 0);
+    assert!(h.running[&follower].room.disk.refusing());
+    assert_eq!(h.running[&follower].room.disk.refused(), 0);
     // Leadership that moves to a node at the line brings the refusal with it.
     h.running[&leader]
         .admin
@@ -3265,9 +3272,73 @@ async fn a_leader_whose_disk_is_at_the_line_refuses_writes_its_own_and_its_follo
         .writes
         .write(&upsert(4, 1, &[(3, 3)]))
         .await;
-    assert!(matches!(refused, Err(Refusal::DiskFull(_))), "{refused:?}");
+    assert!(matches!(refused, Err(Refusal::NoRoom(_))), "{refused:?}");
     h.fill(follower, 80);
     made_eventually(&h.running[&leader].writes, &upsert(4, 1, &[(3, 3)])).await;
+    h.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_that_runs_out_of_ids_refuses_writes_and_goes_on() {
+    let mut h = Harness::new(
+        "ids-line",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let leader = leader_of(&h, &[1, 2, 3]).await;
+    let follower = others(leader)[0];
+    let mut last = 0;
+    for through in [leader, follower] {
+        let done = made_eventually(
+            &h.running[&through].writes,
+            &upsert(1, 1, &[(1, 1), (2, 2)]),
+        )
+        .await;
+        last = last.max(done[0].lsn);
+    }
+    applied_everywhere(&h.nodes(), last).await;
+
+    // One id is given: the leader has two more to give, and a write that is
+    // ignored gives none but may have, until it is applied.
+    let running = &h.running[&leader];
+    running.room.ids.watch(
+        running.node.machine.current().clone(),
+        running.node.reader.wal().extent(),
+        3,
+        Log::off(),
+    );
+    for n in 2..=3 {
+        let batch = upsert(n, 1, &[(3, 3)]);
+        made_eventually(&h.running[&follower].writes, &batch).await;
+    }
+    for through in [leader, follower] {
+        for batch in [upsert(4, 1, &[(3, 3)]), Batch::removal(&[7; 16], 1)] {
+            let refused = h.running[&through].writes.write(&batch).await;
+            assert!(
+                matches!(&refused, Err(Refusal::NoRoom(why)) if why.contains("given 3 reference ids")),
+                "through node {through}: {refused:?}"
+            );
+        }
+    }
+    assert_eq!(
+        h.running[&leader].room.ids.refused(),
+        4,
+        "all counted where the leader refused"
+    );
+    // Nothing refused is in the log, and nothing has stopped: the group writes
+    // on through a leader that has ids to give.
+    h.running[&leader]
+        .admin
+        .transfer(Some(follower))
+        .await
+        .expect("handed over");
+    let done = made_eventually(&h.running[&leader].writes, &upsert(4, 1, &[(3, 3)])).await;
+    assert_eq!(done[0].applied, Applied::Added, "the first to be logged");
+    applied_everywhere(&h.nodes(), done[0].lsn).await;
     h.stop_all().await;
 }
 
@@ -3329,12 +3400,10 @@ async fn a_refusal_for_a_full_disk_is_the_same_after_the_wire() {
     use super::wire::{decode_forward_reply, encode_forward_reply};
     let frame = through(encode_forward_reply(
         8,
-        &Err(Refusal::DiskFull("the disk is 97 percent full".into())),
+        &Err(Refusal::NoRoom("the disk is 97 percent full".into())),
     ))
     .await;
     let (id, answer) = decode_forward_reply(frame.body).expect("an answer");
     assert_eq!(id, 8);
-    assert!(
-        matches!(answer, Err(Refusal::DiskFull(text)) if text == "the disk is 97 percent full")
-    );
+    assert!(matches!(answer, Err(Refusal::NoRoom(text)) if text == "the disk is 97 percent full"));
 }

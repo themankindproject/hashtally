@@ -94,6 +94,8 @@ mod recover;
 mod refs;
 #[cfg(unix)]
 pub mod restore;
+#[cfg(unix)]
+mod room;
 mod serve;
 mod source;
 mod tls;
@@ -199,7 +201,7 @@ impl Node {
                 .archive
                 .as_ref()
                 .map(|_| Arc::new(archiver::Archived::new()));
-            metrics.disk.watch(
+            metrics.room.disk.watch(
                 config.disk_full_pct,
                 vec![("store", path.clone()), ("wal", wal.clone())],
                 config.log.clone(),
@@ -214,6 +216,12 @@ impl Node {
                 )
                 .await?;
                 let current = started.current();
+                metrics.room.ids.watch(
+                    current.clone(),
+                    started.wal().extent(),
+                    room::IDS_LINE,
+                    config.log.clone(),
+                );
                 let log_archive = start_log_archiver(
                     &config,
                     log_state,
@@ -247,6 +255,12 @@ impl Node {
             recover::log_opened(&config.log, &opened);
             let current = opened.applier.current().clone();
             let progress = opened.applier.progress();
+            metrics.room.ids.watch(
+                current.clone(),
+                opened.wal.extent(),
+                room::IDS_LINE,
+                config.log.clone(),
+            );
             // A node that leads its own log ships it, and purges what a
             // checkpoint covers once the archive holds it too.
             let purging = log_state.as_ref().map(|state| {

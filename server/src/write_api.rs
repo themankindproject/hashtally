@@ -276,8 +276,8 @@ async fn submit(app: &Arc<App>, batch: Batch, shape: Shape, arrived: Instant) ->
         if !app.ready.load(Relaxed) {
             return unavailable("not ready");
         }
-        if app.metrics.disk.refusing() {
-            return disk_full(&app.metrics.disk.refuse());
+        if let Some(why) = app.metrics.room.refusal() {
+            return no_room(&why);
         }
         let answer = match writes.submit(batch, Instant::now() + LOG_DEADLINE) {
             Ok(answer) => answer,
@@ -309,12 +309,12 @@ async fn submit(app: &Arc<App>, batch: Batch, shape: Shape, arrived: Instant) ->
     }
 }
 
-/// The answer to a write refused because the disk is at the line
-/// (`--disk-full-pct`): a 503, the status of every refusal that is the node's
-/// state and not the request's, with a `Retry-After` for space is freed by a
-/// person or a purge, not at once.
+/// The answer to a write refused because the node has no room for it, on a disk
+/// (`--disk-full-pct`) or among the reference ids: a 503, the status of every
+/// refusal that is the node's state and not the request's, with a `Retry-After`,
+/// for room is made by a person or a purge, not at once.
 #[cfg(unix)]
-fn disk_full(why: &str) -> Response {
+fn no_room(why: &str) -> Response {
     let mut response = error(StatusCode::SERVICE_UNAVAILABLE, why.to_owned());
     response.headers_mut().insert(
         axum::http::header::RETRY_AFTER,
@@ -419,7 +419,7 @@ async fn submit_to_group(
             },
             message,
         ),
-        Ok(Err(Refusal::DiskFull(why))) => disk_full(&why),
+        Ok(Err(Refusal::NoRoom(why))) => no_room(&why),
         Ok(Err(Refusal::Failed(why))) => {
             app.config.log.error(
                 "write_failed",
@@ -439,6 +439,57 @@ async fn submit_to_group(
 
 #[cfg(test)]
 mod tests {
+    /// A node that leads its own log refuses a write it may have no id for, and
+    /// takes it once it has.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_without_ids_to_give_refuses_a_write_before_its_log() {
+        use std::time::Instant;
+
+        use axum::http::{StatusCode, header::RETRY_AFTER};
+
+        use crate::ops::Batch;
+        use crate::{Config, Node, Source, TokenSource, Tokens};
+
+        let dir = std::env::temp_dir().join(format!("hashtally-no-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut config = Config::new(Source::Store {
+            path: dir.join("store"),
+            wal: dir.join("wal"),
+        });
+        config.search_threads = 1;
+        config.log = crate::Log::off();
+        let tokens = ["search", "write", "admin", "metrics"]
+            .map(|role| format!("{role} {role}-Zc7YrTn4XwVqLk2oMs9PbJhUfAe3dG5i\n"));
+        config.tokens = Some(TokenSource::Fixed(
+            Tokens::parse(&tokens.concat()).expect("tokens"),
+        ));
+        let node = Node::start(config).await.expect("a node");
+        let app = &node.app;
+        let write = || {
+            super::submit(
+                app,
+                Batch::removal(&[7; 16], 1),
+                super::Shape::One,
+                Instant::now(),
+            )
+        };
+
+        // As if the log held as many records to apply as there are ids.
+        let extent = app.writes.as_ref().expect("a node that writes").extent();
+        extent.set_last(crate::room::IDS_LINE);
+        let refused = write().await;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.headers()[RETRY_AFTER], crate::disk::RETRY_AFTER);
+        assert_eq!(app.metrics.room.ids.refused(), 1);
+
+        extent.set_last(0);
+        assert_eq!(write().await.status(), StatusCode::OK);
+        assert_eq!(extent.last(), 1, "the first record: the other left none");
+        node.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_answer_is_status_and_position() {
         let done = super::Done {

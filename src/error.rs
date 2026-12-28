@@ -120,6 +120,14 @@ pub enum StorageError {
     /// until its [`Written`](crate::Written) is finished, or it or the
     /// `Written` is dropped. Nothing was changed; ask again then.
     CheckpointInFlight,
+    /// Every reference id below `u32::MAX` has been given: the store, or the
+    /// builder, can add nothing more and record no removal of a key.
+    /// Nothing was changed, and the store can still be searched, saved and
+    /// compacted. Ids are never used again, those of removed references
+    /// included: a store that is short of them
+    /// ([`Catalog::reference_count`](crate::Catalog::reference_count)) is
+    /// built anew from its live references, which numbers them from 0.
+    IdsExhausted,
 }
 
 #[cfg(feature = "std")]
@@ -148,6 +156,7 @@ impl fmt::Display for StorageError {
             Self::CheckpointInFlight => {
                 f.write_str("a checkpoint of this store is in flight: finish or drop it first")
             }
+            Self::IdsExhausted => f.write_str("every reference id has been given"),
         }
     }
 }
@@ -175,7 +184,8 @@ impl From<StorageError> for std::io::Error {
             StorageError::Locked
             | StorageError::Conflict
             | StorageError::SyncFailed(_)
-            | StorageError::CheckpointInFlight => ErrorKind::Other,
+            | StorageError::CheckpointInFlight
+            | StorageError::IdsExhausted => ErrorKind::Other,
             _ => ErrorKind::InvalidData,
         };
         Self::new(kind, e)

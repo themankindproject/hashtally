@@ -195,8 +195,9 @@ is held and nothing polls.
 ```
 
 `key` names the reference: the UUID (lowercase, hyphenated) it was added
-with. `reference` is the catalog's own id for it, which callers need not
-use. `lsn` is the log position the node had applied (`null` on a node that has no
+with. `reference` is the id this node's catalog gives it: it means nothing
+outside this answer, for a replaced reference gets another, and a store built
+anew numbers its references from 0 again. Keep the `key`. `lsn` is the log position the node had applied (`null` on a node that has no
 log). `generation` is the manifest generation searched (`null` for a
 snapshot); `version` counts the loads since the server started.
 
@@ -3430,6 +3431,23 @@ for a sync, and on a laptop that other work shares the sync takes 15 to 40 ms no
 and then, for either build (the ranges are runs that met such a sync; the others
 are within 2 % of each other); searches use no disk and keep within 3 %.
 
+**Reference ids that run out.** Every upsert that is not ignored, and every removal, takes a
+reference id, a `u32`, and none is given twice: 100 writes a second give them all in 497 days,
+however few references are live. A node that leads (or a single node) **refuses writes with 503
+`Retry-After: 30`** once the ids given, and those the log may still ask for, are within 16 million of
+the last (`the catalog has given 4278190079 reference ids, past the line of ...`), through every node of
+a group and with the same kind 6 as a full disk. Searches, replication and checkpoints go on. Before
+this line a write past the last id panicked in the apply path of every node. Waiting does not lift the
+refusal: build the store anew from its source, which numbers the references from 0. The event is
+`ids_exhausted` (error, once a start). The check costs a write 30 to 45 ns (`what_asking_for_room_costs`). Do it long before the line, for each id given costs a node about
+73 bytes of memory whether or not it is live. Alerts:
+
+| Expression | What it says |
+|---|---|
+| `hashtally_catalog_references > 1e7 and hashtally_catalog_references / hashtally_catalog_live_references > 16` | most of what the ids cost is spent on references that are gone: plan to build the store anew |
+| `hashtally_catalog_references / hashtally_catalog_reference_limit > 0.25` (warn), `> 0.5` (page) | the ids are running out |
+| `increase(hashtally_ids_writes_refused_total[5m]) > 0` | writes are refused for want of ids |
+
 **`POST /v1/admin/checkpoint`** makes this node's checkpoint now, if none covers what it has
 applied, and answers when it is made: `changed`, `node`, `snapshot` and `applied` (log positions).
 It is the node's own, so any node of a group takes it (a follower too, and nothing is forwarded);
@@ -3462,6 +3480,10 @@ queue, its wait for the log, its apply and the merges
 | `hashtally_wal_appended_lsn`, `hashtally_wal_durable_lsn` | gauge | the last position appended to the log, and the last a sync has made durable |
 | `hashtally_wal_first_lsn` | gauge | the first position the log still holds (one past the last when it holds none): a checkpoint's purge moves it |
 | `hashtally_wal_bytes` | gauge | bytes of the log's segment files |
+| `hashtally_catalog_references`, `hashtally_catalog_live_references` | gauge | reference ids given, and those of them that are live (a node that only reads has these too) |
+| `hashtally_catalog_keys` | gauge | keys known: with a live reference, or a record of their removal (a node that only reads has it too) |
+| `hashtally_catalog_reference_limit` | gauge | ids given at which writes are refused |
+| `hashtally_ids_writes_refused_total` | counter | writes refused because the ids are running out |
 
 The sizes are histograms in steps of four: `le` 1, 4, 16 and so on for
 counts, 64 B, 256 B, 1 KiB and so on for bytes. Their `_sum` and `_count`

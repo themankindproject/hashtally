@@ -14,8 +14,20 @@ follows [Semantic Versioning](https://semver.org/).
   a no. For a program that shares its memory between searches, where
   `max_votes` bounds one, or that wants to give a search up part-way.
   `Catalog::search` is the same search with every answer yes.
+- `StorageError::IdsExhausted`: a `CatalogStore` (`add`, `add_many`,
+  `upsert`, `remove_key`) and its builder answer it once all 2^32 - 1
+  reference ids are given, and are left as they were. They panicked.
+  `Catalog::add` and `Catalog::add_many`, which return no error, still do.
 
 ### Changed
+
+- A `Scratch` that searches a growing catalog no longer writes its counters
+  for every new id: it takes fresh zeroed memory, a quarter more than it
+  needs, where it lengthened its buffers and so touched every new page. Next
+  to a catalog that went from 100,000 ids to 30 million with no more live
+  references, a scratch came to hold 31 MB resident where it held 160 MB, and
+  to 60 million, nothing measurable where it held 304 MB. A search that does
+  not outgrow its scratch takes the same time.
 
 - A search that leaves its totals pass out no longer holds the groups of all
   its survivors before it checks `max_votes`: it holds those of `max_votes`

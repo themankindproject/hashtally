@@ -1078,6 +1078,11 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
             catalog.live_count() as f64,
         ),
         (
+            "hashtally_catalog_keys",
+            "Keys known: with a live reference, or a record of their removal.",
+            loaded.keys.known() as f64,
+        ),
+        (
             "hashtally_catalog_postings",
             "Postings across all segments.",
             catalog.posting_count() as f64,
@@ -1101,7 +1106,7 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
         group.render_metrics(&mut text);
     }
     #[cfg(unix)]
-    app.metrics.disk.render(&mut text);
+    app.metrics.room.render(&mut text);
     app.auth.render_metrics(&mut text);
     app.config.log.render_metrics(&mut text);
     #[cfg(unix)]
