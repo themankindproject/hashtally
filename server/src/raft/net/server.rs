@@ -40,8 +40,8 @@ pub(crate) struct Shared {
     pub(crate) forwards: Arc<Semaphore>,
     /// One checkpoint is received at a time.
     pub(crate) receiving: Semaphore,
-    /// The node's disks: a leader at the line refuses forwarded writes too.
-    pub(crate) disk: Arc<crate::disk::Disk>,
+    /// The node's room for writes: a leader without refuses forwarded ones too.
+    pub(crate) room: crate::room::Room,
 }
 
 /// The peer port, running: stop it with [`Server::stop`].

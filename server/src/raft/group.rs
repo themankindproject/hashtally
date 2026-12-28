@@ -199,7 +199,7 @@ impl Group {
             max_rows: config.max_rows,
             forwards: Arc::new(Semaphore::new(MAX_FORWARDS)),
             receiving: Semaphore::new(1),
-            disk: metrics.disk.clone(),
+            room: metrics.room.clone(),
         });
         let peer_addr = listener.local_addr().map_err(|e| e.to_string())?;
         let server = Server::start(listener, shared);
@@ -226,7 +226,7 @@ impl Group {
         }
         let contact = Contact::new(group.election_max);
         let writes = Arc::new(
-            Writes::new(group.node_id, &raft, net.clone(), contact).with_disk(metrics.disk.clone()),
+            Writes::new(group.node_id, &raft, net.clone(), contact).with_room(metrics.room.clone()),
         );
         let admin = Admin::new(group.node_id, &raft, config.log.clone())
             .timed(group.election_min, group.election_max);

@@ -403,12 +403,19 @@ pub(super) async fn serve(shared: &Shared, body: Bytes) -> io::Result<Out> {
     let (id, batch) = wire::decode_forward(body)?;
     shared.net.stats.forwards_received.fetch_add(1, Relaxed);
     let answer = match Batch::parse(batch, shared.max_rows) {
-        // A leader at the line takes nothing more; a node that does not lead
-        // says so, as it does without a line.
-        Ok(_) if shared.disk.refusing() && shared.raft.is_leader() => {
-            Err(Refusal::DiskFull(shared.disk.refuse()))
+        // A leader without room takes nothing more; a node that does not lead
+        // says so, whatever its room.
+        Ok(batch) => {
+            let refusal = if shared.raft.is_leader() {
+                shared.room.refusal()
+            } else {
+                None
+            };
+            match refusal {
+                Some(why) => Err(Refusal::NoRoom(why)),
+                None => append(&shared.raft, &batch).await,
+            }
         }
-        Ok(batch) => append(&shared.raft, &batch).await,
         Err(e) => Err(Refusal::Invalid {
             too_large: e.is_too_large(),
             message: e.to_string(),

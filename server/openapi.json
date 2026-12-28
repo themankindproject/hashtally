@@ -1381,7 +1381,8 @@
             "description": "The key of the reference; null for one added without a key, which a node serves only when told to for a benchmark."
           },
           "reference": {
-            "$ref": "#/components/schemas/U32"
+            "$ref": "#/components/schemas/U32",
+            "description": "The id this node's catalog gives the reference. It means nothing outside this answer: another node, or the same one later, may give the reference another. Keep the key."
           },
           "total_votes": {
             "$ref": "#/components/schemas/U32"

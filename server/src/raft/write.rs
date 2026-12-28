@@ -59,10 +59,10 @@ pub(crate) enum Refusal {
     Invalid { too_large: bool, message: String },
     /// The write could not be made.
     Failed(String),
-    /// The leader's disk is at the line past which it takes no writes
-    /// (`--disk-full-pct`): the reason, to be shown. Sent again once space is
-    /// freed.
-    DiskFull(String),
+    /// The leader has no room for writes, on a disk (`--disk-full-pct`) or among
+    /// its reference ids ([`room`](crate::room)): the reason, to be shown. Sent
+    /// again once there is.
+    NoRoom(String),
 }
 
 /// What an operation did and the log position it took.
@@ -199,9 +199,9 @@ pub(crate) struct Writes {
     /// Tells a leader that is there from one that has gone.
     contact: Contact,
     forwarder: Forwarder,
-    /// The node's disks: this node refuses what it would append while one is
-    /// at the line.
-    disk: Arc<crate::disk::Disk>,
+    /// The node's room for writes: without, this node refuses what it would
+    /// append.
+    room: crate::room::Room,
 }
 
 impl std::fmt::Debug for Writes {
@@ -242,13 +242,13 @@ impl Writes {
             status: raft.server_metrics(),
             contact,
             forwarder: Forwarder::new(net),
-            disk: Arc::default(),
+            room: crate::room::Room::default(),
         }
     }
 
-    /// The same, refusing writes while a disk of `disk` is at the line.
-    pub(crate) fn with_disk(mut self, disk: Arc<crate::disk::Disk>) -> Self {
-        self.disk = disk;
+    /// The same, refusing writes while `room` has none.
+    pub(crate) fn with_room(mut self, room: crate::room::Room) -> Self {
+        self.room = room;
         self
     }
 
@@ -329,10 +329,12 @@ impl Writes {
         let mut moved = 0;
         let answer = loop {
             match self.route() {
-                Route::Here if self.disk.refusing() => {
-                    break Err(Refusal::DiskFull(self.disk.refuse()));
+                Route::Here => {
+                    break match self.room.refusal() {
+                        Some(why) => Err(Refusal::NoRoom(why)),
+                        None => append(&self.raft, batch).await,
+                    };
                 }
-                Route::Here => break append(&self.raft, batch).await,
                 Route::Forward(leader) => match self.forward_while_leading(leader, batch).await {
                     Some(answer) => break answer,
                     None if moved < 2 => moved += 1,
