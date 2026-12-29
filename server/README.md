@@ -2742,7 +2742,11 @@ Connections persist: one that is whole and idle goes to the peer's pool
 written, or one that failed, is closed, never reused; one that nobody used for a
 minute is not trusted and is dialed anew (the accepting end closes after 5 minutes
 of silence). TCP keep-alive (Linux: 10 s idle, 5 s apart, 3 probes) finds a peer that
-vanished in about 25 s. Each end reads and writes a connection in separate tasks, so
+vanished in about 25 s. Every voter keeps two connections idle to each other voter, tried
+when nobody has used them for 20 s: an election is between nodes that have nothing else
+open to each other, and to dial first (four round trips to the answer) would take most of the
+750 ms a vote may take where a round trip is 200 ms. A vote that is not answered in 250 ms is
+asked for again on another connection, three times in all. Each end reads and writes a connection in separate tasks, so
 a request being written never stops its answers from being read. A node takes 64
 connections at once.
 
