@@ -3673,7 +3673,7 @@ was told to, must fail it.
 ```bash
 cargo test --release --test faults -- --ignored --nocapture smoke    # every fault once, about 2 minutes
 cargo test --release --test faults -- --ignored --nocapture full     # FAULTS_SECONDS (600) of random faults, a node replaced
-cargo test --release --test faults -- --ignored --nocapture mutant   # both broken nodes must be caught
+cargo test --release --test faults -- --ignored --nocapture mutant   # every broken node must be caught
 ```
 
 It needs Linux, `docker` (the containers take `NET_ADMIN`; the host needs the
@@ -3773,7 +3773,7 @@ network and image of a run are labelled and removed when it ends or fails.
   so a lookup is held to those checks that a later state does not break.
 - **The nightly job** (`.github/workflows/nightly.yml`, `network-faults`): installs
   the netem modules on the runner, runs the checker's own tests, builds the server
-  and the two mutants, runs the smoke run, a full run of 20 minutes
+  and the mutants, runs the smoke run, a full run of 20 minutes
   (`FAULTS_SECONDS`, the `fault_seconds` input; the seed is the run's id, or the
   `seed` input) and the mutation check, and keeps the history, the nodes' logs
   and the checker's drawing of the keys that are not linearizable (`FAULTS_KEEP`,
@@ -3792,7 +3792,7 @@ network and image of a run are labelled and removed when it ends or fails.
 - **Settings**, as environment variables: `FAULTS_SECONDS` (600), `FAULTS_SEED`,
   `FAULTS_WRITERS` (6), `FAULTS_READERS` (5), `FAULTS_VMAX` (100: a key's last
   version before its slot moves to a new one), `FAULTS_REPLACE=0` (no node
-  replaced), `FAULTS_NETEM=0` (no netem), `FAULTS_WRITE_PACE_MIN_MS` and
+  replaced), `FAULTS_NETEM` (0: no netem, 1: drawn, 2: the worst profile all the time), `FAULTS_WRITE_PACE_MIN_MS` and
   `_MAX_MS` (15 and 60), `FAULTS_READ_PACE_MIN_MS` and `_MAX_MS` (10 and 40),
   `FAULTS_TAKEOVER_S` (25: how long the others have to elect a leader after
   the leader is isolated, killed or paused), `FAULTS_NODE_FLAGS` (more options for
@@ -3872,9 +3872,84 @@ network and image of a run are labelled and removed when it ends or fails.
   so that nothing is said of the order of writes to two keys beyond their log
   positions (a batch's operations have consecutive positions, which is
   checked); the faults are on the peer port and on whole processes, not on the
-  disk (the power cuts are the crash test's); and a bug that needs a particular
+  disk (the power cuts are the crash test's and the failover rounds'); and a bug that needs a particular
   instant is found as often as that instant is hit, which the seeds and the
   nightly's length are for.
+
+## Failover rounds
+
+The standing test of phase 4 (specification, "Phases and gates"): the leader of a
+group is lost 1,000 times a night under the clients' writes, and each time
+another node must lead within 5 s, with no write that was answered lost. It is a
+script of the network fault test (`tests/faults/failover.rs`), with its
+containers, its netem, its workload and its checker.
+
+```bash
+cargo test --release --test faults -- --ignored --nocapture failover_rounds    # FAILOVER_ROUNDS (1000), about 6 s each
+cargo test --release --test faults -- --ignored --nocapture a_disk_that_lies   # must be caught, about a minute
+cargo test --release --test faults -- --ignored --nocapture mutant_that_forgets
+```
+
+- **A round** draws a netem for each node, loses the leader, waits for another
+  node to lead and for a write to be answered, lets the clients write for a
+  moment, gives the lost node back and waits until the group agrees and nobody is
+  far behind. There is no rest between rounds. How the leader is lost is drawn from
+  the seed:
+  - *killed* (40%): SIGKILL, which keeps what the page cache holds;
+  - *isolated* (40%): cut off from both others, both ways;
+  - *its power cut* (15%): killed, and what it had not synced is lost with it;
+  - *a blackout* (5%): the power of all three cut at one moment. Nobody can take
+    over, so nothing is asked of the time, but only this finds a node that
+    answers an append before its sync: a write that one node loses is still on
+    another.
+- **The power cuts** are the crash loops' (`tests/crash/shim.c` and `power.rs`,
+  above, with their limits). A node's store and log are in a directory of the host
+  instead of a volume, its server runs as the user that runs the test, under the
+  shim, and after the kill the driver takes from the files what the shim's journal
+  does not say was synced. The cut of several nodes is at one moment because each
+  has a switch, a file (`HTSHIM_OFF`): once it is there no sync, truncation,
+  rename or removal of that node returns, so nothing is answered on the strength of
+  one while the nodes are killed one after another.
+- **The time** is from the loss to the first answer in which another node says that
+  it leads. The nodes are asked every 25 ms from before the loss, a node is
+  killed by a signal to its process, and an isolation is one command that says when
+  it was done: docker can take seconds to do either (8 s was seen for a
+  `docker kill`), and that is not the group's time. A round slower than 4 s prints
+  what the nodes said until then. The limit (`FAILOVER_LIMIT_MS`) is stretched on a
+  slow machine as the other limits are, and the run says so.
+- **What else is held.** Leaders only follow in the order of their terms and node
+  ids (`leader-order`): in the mode of openraft that the server uses a term can
+  have two leaders one after the other, the second of the higher id, and never the
+  other way round. And a node whose power was cut still has the vote it had
+  told of before (`forgotten-vote`), or it could vote twice.
+- **The mutation checks.** A disk that lies about the log (`HTSHIM_LIE`: its syncs
+  answer and are not journaled) stands for a node that answers an append before
+  its sync: five blackouts lose nothing with an honest disk, and must lose
+  answered writes with this one. `--features mutant-forget-vote` answers votes that
+  it never writes, and three power cuts must find it (`FAULTS_MUTANT_VOTE_SERVER`,
+  prebuilt).
+- **The nightly job** (`failover-rounds`) shares the rounds out over four runners,
+  250 each, with seeds of their own. The mutation checks are in `network-faults`.
+- **Settings**: those of the network fault test, `FAILOVER_ROUNDS`,
+  `FAILOVER_ROUNDS_PER_GROUP` (100: each group is new and has a history of its own to
+  check), `FAILOVER_LIMIT_MS` (5000), and `FAILOVER_HOW` (`kill`, `isolate`, `power-cut` or
+  `blackout`: every leader is lost that way).
+- **Results**, on a laptop. The first rounds, without the connections that voters keep
+  ready (see [the peer port](#the-peer-port)), found that they were
+  needed: of 976 rounds two passed the limit, at 6.5 and 5.1 s, both with the leader cut off
+  at 100 ms and 5% loss each way. No answered write was lost in the 900 of them whose
+  histories were checked (a run that is stopped does not check its last group's). The worst case
+  alone (`FAULTS_NETEM=2 FAILOVER_HOW=isolate`, 60 rounds, one seed, no write lost), in ms:
+
+  | | median | p90 | max |
+  |---|---|---|---|
+  | a leader, without them | 3882 | 4094 | 4586 |
+  | a leader, with them | 3280 | 3534 | 3654 |
+  | a write, without them | 5198 | 5551 | 7733 |
+  | a write, with them | 4536 | 4945 | 5385 |
+
+  **The 1,000 rounds have not been run with them yet**: 42 drawn rounds were (a leader after 2.8 s
+  in the median and 3.3 s at most, histories not checked). The nightly job is what will say.
 
 ## Container
 
