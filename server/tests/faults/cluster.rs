@@ -844,6 +844,14 @@ impl Cluster {
         docker_for(&["logs", &name], Duration::from_secs(60)).unwrap_or_default()
     }
 
+    /// Whether the disks of the nodes lie about what is durable.
+    pub fn disk_lies(&self) -> bool {
+        self.plan
+            .power
+            .as_ref()
+            .is_some_and(|power| power.lie.is_some())
+    }
+
     /// `GET path` on a node, or `None` if it does not answer in time.
     pub fn get(&self, id: u64, path: &str) -> Option<crate::client::Response> {
         let mut client = Client::connect_within(

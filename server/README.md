@@ -3925,7 +3925,10 @@ cargo test --release --test faults -- --ignored --nocapture mutant_that_forgets
 - **The mutation checks.** A disk that lies about the log (`HTSHIM_LIE`: its syncs
   answer and are not journaled) stands for a node that answers an append before
   its sync: five blackouts lose nothing with an honest disk, and must lose
-  answered writes with this one. `--features mutant-forget-vote` answers votes that
+  answered writes with this one (after a checkpoint of each node, which keeps the
+  membership: a group that has lost that too elects nobody, and shows nothing). Its nodes
+  may differ for good after that, and one that finds out stops (`node_failed`), so that
+  run alone is judged by what the clients were told whether or not the group comes to rest. `--features mutant-forget-vote` answers votes that
   it never writes, and three power cuts must find it (`FAULTS_MUTANT_VOTE_SERVER`,
   prebuilt).
 - **The nightly job** (`failover-rounds`) shares the rounds out over four runners,
@@ -3948,8 +3951,9 @@ cargo test --release --test faults -- --ignored --nocapture mutant_that_forgets
   | a write, without them | 5198 | 5551 | 7733 |
   | a write, with them | 4536 | 4945 | 5385 |
 
-  **The 1,000 rounds have not been run with them yet**: 42 drawn rounds were (a leader after 2.8 s
-  in the median and 3.3 s at most, histories not checked). The nightly job is what will say.
+  The 1,000 rounds with them, on four runners of GitHub (250 rounds and a seed each): no
+  write lost, and in the 958 where a node was left to take over, a leader after 2.7 to 2.8 s
+  in the median of each runner and 4.5 s at most.
 
 ## Container
 

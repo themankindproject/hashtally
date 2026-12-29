@@ -197,7 +197,13 @@ fn check(dir: &Path, history: &Path) -> Result<Value, String> {
 /// Wait for every node to apply what the others have, for good: the same leader
 /// and the same positions on two looks a second apart. The position.
 fn quiesce(scenario: &Scenario<'_>) -> Result<u64, String> {
-    let limit = Duration::from_secs(180);
+    // Nodes whose disks lied may have come to differ for good, and one that finds
+    // that out stops: they are not waited for as long.
+    let limit = Duration::from_secs(if scenario.cluster.disk_lies() {
+        30
+    } else {
+        180
+    });
     let snapshot = |c: &Cluster| -> Option<(u64, u64)> {
         let ids = scenario.members.clone();
         let views = c.views(&ids);
@@ -221,14 +227,14 @@ fn quiesce(scenario: &Scenario<'_>) -> Result<u64, String> {
             .cluster
             .wait(limit.saturating_sub(started.elapsed()), snapshot);
         let Some(first) = first else {
-            return Err("the nodes did not come to rest within 3 minutes".into());
+            return Err(format!("the nodes did not come to rest within {limit:?}"));
         };
         thread::sleep(Duration::from_millis(1200));
         if snapshot(scenario.cluster) == Some(first) {
             return Ok(first.0);
         }
         if started.elapsed() > limit {
-            return Err("the nodes did not stay at rest within 3 minutes".into());
+            return Err(format!("the nodes did not stay at rest within {limit:?}"));
         }
     }
 }
@@ -458,19 +464,17 @@ pub fn run(s: &Settings) -> Result<Outcome, String> {
         );
         quiesce(&scenario)
     });
-    let lsn = match result {
-        Ok(lsn) => lsn,
-        Err(e) => {
-            shared.history.problem(&e);
+    let rest = result.and_then(|lsn| final_state(&scenario, &shared, lsn).map(|()| lsn));
+    if let Err(e) = &rest {
+        shared.history.problem(e);
+        // What a lying disk has cost is in what the clients were told, and the
+        // checker looks at that with the group at rest or not.
+        if !cluster.disk_lies() {
             shared.history.flush();
-            return Err(failed(&e, &cluster, &scenario.members, &s.dir));
+            return Err(failed(e, &cluster, &scenario.members, &s.dir));
         }
-    };
-    if let Err(e) = final_state(&scenario, &shared, lsn) {
-        shared.history.problem(&e);
-        shared.history.flush();
-        return Err(failed(&e, &cluster, &scenario.members, &s.dir));
     }
+    let lsn = rest.unwrap_or_default();
     shared.history.flush();
     let c = &shared.counters;
     eprintln!(

@@ -187,6 +187,12 @@ impl Scenario<'_> {
     pub fn failover_rounds(&mut self, rounds: u32, only: Option<How>) -> Vec<Lost> {
         let mut lost = Vec::new();
         let mut terms = Terms::default();
+        if self.cluster.disk_lies()
+            && let Err(e) = self.keep_membership()
+        {
+            self.shared.history.problem(&e);
+            return lost;
+        }
         for round in 1..=rounds {
             let how = only.unwrap_or_else(|| How::draw(&mut self.rng));
             let cut = only.map_or_else(|| Cut::pick(&mut self.rng), |_| Cut::Drop);
@@ -216,6 +222,36 @@ impl Scenario<'_> {
             }
         }
         lost
+    }
+
+    /// Have every node make a checkpoint, once clients have written. A disk that lies
+    /// about the log may lose all of it, down to the first entry, which says who
+    /// the members are: nodes that all lost that one never elect anybody, and
+    /// there is no service left to find anything out about. A checkpoint
+    /// says it too, and is not lied about.
+    fn keep_membership(&mut self) -> Result<(), String> {
+        let limit = self.patience(Duration::from_secs(60));
+        let ids = self.members.clone();
+        self.cluster
+            .wait(limit, |c| {
+                let views = c.views(&ids);
+                (views.len() == ids.len() && views.iter().all(|v| v.applied >= 20)).then_some(())
+            })
+            .ok_or("the nodes had not applied 20 entries to checkpoint")?;
+        for id in ids {
+            let answer = self
+                .cluster
+                .request(id, "POST", "/v1/admin/checkpoint", &[], limit)
+                .ok_or_else(|| format!("node {id} did not answer for its checkpoint"))?;
+            if answer.status != 200 {
+                return Err(format!(
+                    "node {id} made no checkpoint: {} {}",
+                    answer.status,
+                    String::from_utf8_lossy(&answer.body)
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// A netem for each node, drawn for the round, and how bad each is.
