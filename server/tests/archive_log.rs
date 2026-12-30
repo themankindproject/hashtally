@@ -233,10 +233,7 @@ async fn a_node_ships_its_log_and_a_restart_continues_the_archive_where_it_ended
     until!(
         "nothing waits",
         metric(&router, "hashtally_archive_log_lag_entries").await == 0.0
-    );
-    assert_eq!(
-        metric(&router, "hashtally_archive_log_lag_seconds").await,
-        0.0
+            && metric(&router, "hashtally_archive_log_lag_seconds").await == 0.0
     );
     assert!(metric(&router, "hashtally_archive_log_uploads_total").await >= 1.0);
     assert_eq!(
@@ -348,9 +345,10 @@ async fn the_log_stays_on_the_node_while_the_archive_cannot_take_it_and_goes_whe
         "the log is purged behind the checkpoint",
         metric(&router, "hashtally_wal_first_lsn").await >= 30.0
     );
-    assert_eq!(
-        metric(&router, "hashtally_archive_log_lag_seconds").await,
-        0.0
+    // The archiver says so once the purge it asked for is done.
+    until!(
+        "nothing waits",
+        metric(&router, "hashtally_archive_log_lag_seconds").await == 0.0
     );
     // What was kept is what was archived: the archive reads as the writes.
     node.stop().await;

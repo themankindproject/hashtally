@@ -1291,7 +1291,10 @@ pub(crate) mod tests {
         assert_exactly(&rig.chunks().await, 1, 5);
         until!("the metric", rig.metric("hashtally_archive_log_lsn") == 5.0);
         assert_eq!(rig.metric("hashtally_archive_log_lag_entries"), 0.0);
-        assert_eq!(rig.metric("hashtally_archive_log_lag_seconds"), 0.0);
+        until!(
+            "nothing waits",
+            rig.metric("hashtally_archive_log_lag_seconds") == 0.0
+        );
 
         rig.append(3).await;
         until!("the second chunk", rig.chunks().await.len() == 2);
