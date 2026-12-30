@@ -92,6 +92,7 @@ pub mod raft;
 #[cfg(unix)]
 mod recover;
 mod refs;
+pub mod release;
 #[cfg(unix)]
 pub mod restore;
 #[cfg(unix)]

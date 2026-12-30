@@ -36,11 +36,11 @@ use super::forward::Members as _;
 use super::server::{Server, Shared};
 use super::tls::Tls;
 use super::wire::{self, Frame, MAX_FRAME, Out, PROTOCOL, Role, kind, read_frame};
-use super::{Net, Options, Stats};
+use super::{Net, Options, Stats, Versions};
 use crate::disk::{Disk, Usage};
 use crate::log::Log;
 use crate::ops::{Batch, BatchBuilder, MAX_ROWS};
-use crate::raft::admin::{Admin, Handoff, Refused};
+use crate::raft::admin::{Admin, Behind, Finalized, Handoff, Refused};
 use crate::raft::cluster::{self, Node, Rng};
 use crate::raft::contact::Contact;
 use crate::raft::machine_tests::{
@@ -51,6 +51,7 @@ use crate::raft::{
     Answer, Applied, Done, Entry, LogId, LogStore, Membership, Operation, Raft, Refusal,
     StateMachine, TypeConfig, Vote, Writes,
 };
+use crate::release::{self, Level};
 use crate::room::Room;
 use crate::wal;
 
@@ -238,6 +239,86 @@ async fn append_answers_are_the_same_after_the_wire() {
     assert!(wire::decode_append_result(Bytes::new()).is_err());
 }
 
+/// What a release says to its peers is frozen with its number: a node of the
+/// release before cannot decode a frame, a role, an entry or an answer that this
+/// build has and it has not, so each of them is a release of its own and is sent
+/// only to a peer that said it is that release. Reply 6 of a forwarded write (the
+/// refusal for a full disk, or for ids that are all given) was the last to be
+/// added before release 1 was frozen, and is release 1's. A change to what is
+/// held here changes `release::RELEASE`, and this test with it.
+#[tokio::test]
+async fn the_frames_roles_entries_and_answers_of_a_release_are_the_ones_it_was_frozen_with() {
+    assert_eq!(
+        release::RELEASE,
+        2,
+        "a new release freezes what it says to its peers: list it here"
+    );
+    assert_eq!(
+        [
+            kind::HELLO,
+            kind::APPEND,
+            kind::VOTE,
+            kind::PRE_VOTE,
+            kind::TRANSFER_LEADER,
+            kind::SNAPSHOT_OFFER,
+            kind::SNAPSHOT_DATA,
+            kind::SNAPSHOT_COMMIT,
+            kind::FORWARD,
+            kind::REPLY,
+            kind::ERROR,
+        ],
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 0x80, 0xFF],
+        "a frame kind that is added is a release of its own"
+    );
+    let roles: Vec<u8> = (0..=u8::MAX)
+        .filter(|&byte| Role::from_byte(byte).is_some())
+        .collect();
+    assert_eq!(
+        roles,
+        [1, 2, 3, 4],
+        "a role that is added is a release of its own"
+    );
+
+    // The answers to a forwarded write, 0 to 6 and no more: the bodies that are
+    // whole for each, and an answer of any other kind refused.
+    let reply = |answer: u8, rest: &[u8]| {
+        let mut body = 7u64.to_le_bytes().to_vec();
+        body.push(answer);
+        body.extend_from_slice(rest);
+        Bytes::from(body)
+    };
+    let mut known = vec![0u8];
+    known.extend_from_slice(&0u64.to_le_bytes());
+    let whole: [(u8, Vec<u8>); 7] = [
+        (0, 0u32.to_le_bytes().to_vec()),
+        (1, known.clone()),
+        (2, known),
+        (3, b"stopped".to_vec()),
+        (4, b"failed".to_vec()),
+        (5, [&[0u8][..], b"too large"].concat()),
+        (6, b"the disk is full".to_vec()),
+    ];
+    for (answer, rest) in &whole {
+        assert!(
+            wire::decode_forward_reply(reply(*answer, rest)).is_ok(),
+            "answer {answer}"
+        );
+    }
+    for answer in 7..=u8::MAX {
+        assert!(
+            wire::decode_forward_reply(reply(answer, &[0; 16])).is_err(),
+            "answer {answer}"
+        );
+    }
+    // The kinds of an entry of the log: operations, and 3 to 5 for the group's
+    // own; 6 to 15 are not given, and 0 is a record that was never written.
+    for tag in (6..=15).chain([0]) {
+        let sent = request(vec![operation_entry(12, tag, 4)]);
+        let frame = through(wire::encode_append(&sent).expect("encoded")).await;
+        assert!(wire::decode_append(frame.body).is_err(), "entry kind {tag}");
+    }
+}
+
 #[tokio::test]
 async fn a_hello_says_the_protocol_the_node_and_the_role() {
     for role in [Role::Replication, Role::Heartbeat, Role::Snapshot] {
@@ -334,6 +415,8 @@ struct Harness {
     failing: BTreeMap<u64, Arc<AtomicBool>>,
     /// The disks of the nodes, as the tests say they are.
     disks: BTreeMap<u64, Arc<Disk>>,
+    /// The release a node says it is of, where a test makes it another.
+    releases: BTreeMap<u64, u16>,
 }
 
 struct Running {
@@ -386,6 +469,7 @@ impl Harness {
             log: Log::off(),
             failing: BTreeMap::new(),
             disks: BTreeMap::new(),
+            releases: BTreeMap::new(),
         }
     }
 
@@ -399,15 +483,29 @@ impl Harness {
     }
 
     fn net(&mut self, id: u64) -> Arc<Net> {
+        self.net_at(id, Level::default())
+    }
+
+    /// The transport of node `id`, whose level is shared with what else on the
+    /// node writes a format.
+    fn net_at(&mut self, id: u64, level: Level) -> Arc<Net> {
         let files = self.files(id);
         let tls = Tls::load(&files.ca, &files.cert, &files.key, "hashtally-peer").expect("TLS");
+        let release = self.releases.get(&id).copied().unwrap_or(release::RELEASE);
         Arc::new(Net {
             node: id,
             tls,
             options: self.options.clone(),
             stats: Stats::default(),
+            versions: Versions::of_release(level, release),
             log: self.log.clone(),
         })
+    }
+
+    /// Make node `id` say it is of `release` in its hellos from its next start:
+    /// a node of the release before this one, or of another that is not beside it.
+    fn run_as_release(&mut self, id: u64, release: u16) {
+        self.releases.insert(id, release);
     }
 
     /// Start (or start again) node `id`, opening what is in its directories.
@@ -418,7 +516,9 @@ impl Harness {
                 .await
                 .expect("the port binds again"),
         };
-        let net = self.net(id);
+        // One level for everything on the node that writes a format.
+        let level = Level::default();
+        let net = self.net_at(id, level.clone());
         let root = self.dir.path().join(format!("node{id}"));
         let (log_dir, store_dir) = (root.join("log"), root.join("store"));
         let failing = self.failing.entry(id).or_default().clone();
@@ -442,13 +542,16 @@ impl Harness {
                     }
                     handle.file.sync_data()
                 })),
+                level: level.clone(),
                 ..wal::Options::default()
             },
         )
         .expect("the log opens");
         let reader = store.get_log_reader().await;
-        let machine = StateMachine::open(&cluster::server_config(&store_dir, &log_dir), &store_dir)
-            .expect("the state machine opens");
+        let mut node_config = cluster::server_config(&store_dir, &log_dir);
+        node_config.level = level.clone();
+        let machine =
+            StateMachine::open(&node_config, &store_dir).expect("the state machine opens");
         let factory = Factory::new(net.clone());
         let raft = Raft::new(
             id,
@@ -479,7 +582,11 @@ impl Harness {
         let writes = Arc::new(
             Writes::new(id, &raft, net.clone(), Contact::new(max * 3)).with_room(space.clone()),
         );
-        let admin = Arc::new(Admin::new(id, &raft, Log::off()).timed(min, max * 3));
+        let admin = Arc::new(
+            Admin::new(id, &raft, Log::off())
+                .timed(min, max * 3)
+                .asking(net.clone()),
+        );
         let node = Node {
             id,
             raft,
@@ -521,6 +628,23 @@ impl Harness {
         tokio::task::spawn_blocking(move || machine.stop())
             .await
             .expect("the state machine stops");
+    }
+
+    /// Stop node `id` as a crash would: what it applied last is only in its log,
+    /// with no last checkpoint.
+    async fn crash(&mut self, id: u64) {
+        let running = self.running.remove(&id).expect("a running node");
+        running.server.stop().await;
+        running
+            .node
+            .raft
+            .shutdown()
+            .await
+            .expect("the node shuts down");
+        let machine = running.node.machine.clone();
+        tokio::task::spawn_blocking(move || machine.crash())
+            .await
+            .expect("the state machine crashes");
     }
 
     async fn stop_all(&mut self) {
@@ -1157,6 +1281,7 @@ fn dialer(ca: &std::path::Path, cert: &std::path::Path, key: &std::path::Path, n
         tls: Tls::load(ca, cert, key, name).expect("TLS"),
         options: Options::default(),
         stats: Stats::default(),
+        versions: Versions::new(Level::default()),
         log: Log::off(),
     }
 }
@@ -3441,7 +3566,7 @@ async fn hard_of_hearing(net: Arc<Net>, mute: u64) -> (SocketAddr, Arc<AtomicU64
                 let hello = read_frame(&mut reader).await.expect("read");
                 let (_, _, role) =
                     wire::decode_hello(hello.expect("a hello").body).expect("a hello");
-                let mut answer = wire::encode_hello_reply(net.node, role);
+                let mut answer = wire::encode_hello_reply_as(net.versions.release, net.node, role);
                 loop {
                     answer.write(&mut writer).await.expect("written");
                     writer.flush().await.expect("flushed");
@@ -3601,4 +3726,662 @@ async fn voters_keep_connections_ready_to_one_another_and_a_vote_dials_nothing()
     for task in tasks.into_values() {
         task.await.expect("the task ends with its node");
     }
+}
+
+// Upgrades: releases beside each other, and finalize (see `crate::release`).
+
+/// The format number of the segment files in `dir`, by first index.
+fn segment_formats(dir: &std::path::Path) -> Vec<(u64, u16)> {
+    let mut found: Vec<(u64, u16)> = std::fs::read_dir(dir)
+        .expect("the log directory")
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            let first: u64 = name.strip_suffix(".wal")?.parse().ok()?;
+            let bytes = std::fs::read(dir.join(&name)).ok()?;
+            Some((first, u16::from_le_bytes([*bytes.get(4)?, *bytes.get(5)?])))
+        })
+        .collect();
+    found.sort_unstable();
+    found
+}
+
+/// The format of the metadata of the checkpoint a node holds as its snapshot,
+/// and the level it records.
+fn newest_checkpoint(h: &Harness, id: u64) -> (u16, u16) {
+    let (_, pinned) = h.running[&id]
+        .node
+        .machine
+        .newest_pin()
+        .expect("the node has a checkpoint");
+    let manifest = hashtally::Manifest::read(pinned.path()).expect("a manifest");
+    let metadata = manifest.metadata();
+    let recorded = crate::checkpoint::read(metadata)
+        .expect("readable")
+        .expect("a checkpoint's");
+    (
+        u16::from_le_bytes([metadata[4], metadata[5]]),
+        recorded.level,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one group walked through a finalize, start to end"
+)]
+async fn a_group_is_finalized_when_every_member_runs_the_release_and_then_writes_the_new_formats() {
+    let mut h = Harness::new(
+        "finalize",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    // Node 3 is of the release before: a rolling upgrade that is not done.
+    h.run_as_release(3, release::OLDEST);
+    h.start_all().await;
+    h.initialize().await;
+    let mut leader = leader_of(&h, &[1, 2, 3]).await;
+    if leader == 3 {
+        h.running[&3]
+            .admin
+            .transfer(Some(1))
+            .await
+            .expect("handed over");
+        leader = leader_of(&h, &[1, 2, 3]).await;
+    }
+    let mut last = 0;
+    for n in 0..20u64 {
+        let done = made_eventually(
+            &h.running[&leader].writes,
+            &upsert(n, 1, &[(n as u32, 1), (2, 2)]),
+        )
+        .await;
+        last = last.max(done[0].lsn);
+    }
+    applied_everywhere(&h.nodes(), last).await;
+
+    // Not the leader: it names the one that is.
+    let follower = others(leader)
+        .into_iter()
+        .find(|&n| n != 3)
+        .expect("a follower");
+    let refused = h.running[&follower].admin.finalize().await;
+    assert!(
+        matches!(refused, Err(Refused::NotLeader(Some(l))) if l == leader),
+        "{refused:?}"
+    );
+    // The leader asks the members now, and names the one that says release 1.
+    let refused = h.running[&leader].admin.finalize().await;
+    assert!(
+        matches!(&refused, Err(Refused::Releases(behind))
+            if *behind == [Behind { node: 3, release: Some(release::OLDEST) }]),
+        "{refused:?}"
+    );
+    // What the leader saw is in its status.
+    let peers = h.running[&leader].net.versions.peers();
+    assert!(
+        peers
+            .iter()
+            .any(|p| p.node == 3 && p.release == release::OLDEST),
+        "{peers:?}"
+    );
+    // Nothing was written in the new formats: every node is at the level before.
+    for id in [1, 2, 3] {
+        assert_eq!(h.running[&id].net.versions.level.get(), release::OLDEST);
+    }
+    // A member that does not answer is named too, with no release.
+    h.stop(3).await;
+    let refused = h.running[&leader].admin.finalize().await;
+    assert!(
+        matches!(&refused, Err(Refused::Releases(behind))
+            if *behind == [Behind { node: 3, release: None }]),
+        "{refused:?}"
+    );
+
+    // Node 3 is upgraded: it runs this release, and catches up.
+    h.run_as_release(3, release::RELEASE);
+    h.start(3).await;
+    let finalized = {
+        let started = std::time::Instant::now();
+        loop {
+            match h.running[&leader].admin.finalize().await {
+                Ok(done) => break done,
+                Err(refused) if started.elapsed() < cluster::patience(Duration::from_secs(30)) => {
+                    let _ = refused;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(refused) => panic!("the group was not finalized: {refused:?}"),
+            }
+        }
+    };
+    assert!(finalized.changed, "{finalized:?}");
+    assert_eq!(finalized.release, release::RELEASE);
+    assert_eq!(finalized.node, leader);
+    let at = finalized.index.expect("the entry's position");
+    // The leader applied it before it answered; the others do as they catch up.
+    for id in [1, 2, 3] {
+        let level = h.running[&id].net.versions.level.clone();
+        eventually("the node to apply the finalize entry", || {
+            (level.get() == release::RELEASE).then_some(())
+        })
+        .await;
+    }
+    // Asked again, at any node that leads, it is an answer and changes nothing.
+    let again = h.running[&leader]
+        .admin
+        .finalize()
+        .await
+        .expect("an answer");
+    assert_eq!(
+        again,
+        Finalized {
+            changed: false,
+            release: release::RELEASE,
+            index: None,
+            node: leader
+        }
+    );
+
+    // From the entry on, every node writes this release's formats: its
+    // checkpoints record the level, and the segments the log makes are in the
+    // format of the level, while the ones it has stay as they were.
+    let before: BTreeMap<u64, Vec<(u64, u16)>> = [1, 2, 3]
+        .into_iter()
+        .map(|id| {
+            (
+                id,
+                segment_formats(&h.dir.path().join(format!("node{id}/log"))),
+            )
+        })
+        .collect();
+    for n in 100..500u64 {
+        let done = made_eventually(
+            &h.running[&leader].writes,
+            &upsert(n, 1, &[(n as u32, 1), (2, 2)]),
+        )
+        .await;
+        last = last.max(done[0].lsn);
+    }
+    assert!(last > at);
+    applied_everywhere(&h.nodes(), last).await;
+    let wrote = release::formats_at(release::RELEASE);
+    for id in [1, 2, 3] {
+        h.running[&id]
+            .admin
+            .checkpoint(Duration::from_secs(30))
+            .await
+            .expect("a checkpoint");
+        assert_eq!(
+            newest_checkpoint(&h, id),
+            (wrote.checkpoint, release::RELEASE),
+            "node {id}'s checkpoint"
+        );
+        // (The log is purged as it goes: the old segments may be gone.)
+        let after = segment_formats(&h.dir.path().join(format!("node{id}/log")));
+        let mut made_since = 0;
+        for (first, format) in &after {
+            let was = before[&id].iter().find(|(f, _)| f == first);
+            if let Some((_, old)) = was {
+                assert_eq!(format, old, "node {id}: segment {first} is as it was");
+            } else {
+                made_since += 1;
+                assert_eq!(*format, wrote.wal_segment, "node {id}: segment {first}");
+            }
+        }
+        assert!(made_since > 0, "node {id} made a segment since: {after:?}");
+    }
+
+    // A node that starts again takes its level from what it holds, and a node
+    // is not left behind by the log it has purged: both are in the checkpoint.
+    h.stop(2).await;
+    h.start(2).await;
+    assert_eq!(
+        h.running[&2].net.versions.level.get(),
+        release::RELEASE,
+        "a restart reads the level from the checkpoint and the log"
+    );
+    let done = made_eventually(&h.running[&leader].writes, &upsert(999, 1, &[(1, 1)])).await;
+    applied_everywhere(&h.nodes(), done[0].lsn).await;
+    h.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_of_the_release_before_is_refused_once_the_group_is_finalized_and_not_before() {
+    let (mut h, addr) = lone_port().await;
+    let net = h.net(9);
+    let hello = |protocol: u16| {
+        let mut out = Out::new(kind::HELLO, 11);
+        out.put_slice(&protocol.to_le_bytes());
+        out.put_u64(9);
+        out.put_u8(Role::Replication as u8);
+        out
+    };
+    let before = release::OLDEST;
+    // The group is not finalized: a node of the release before is a peer.
+    let mut stream = raw(&net, addr).await.expect("a TLS connection");
+    hello(before).write(&mut stream).await.expect("written");
+    let frame = answer(&mut stream).await.expect("a hello back");
+    assert_eq!(frame.kind, kind::HELLO | kind::REPLY);
+    assert_eq!(
+        wire::decode_hello(frame.body).expect("a hello").0,
+        PROTOCOL,
+        "the reply says this node's release"
+    );
+    // The node applies a finalize entry.
+    h.running[&1].net.versions.level.raise(release::RELEASE);
+    let mut stream = raw(&net, addr).await.expect("a TLS connection");
+    hello(before).write(&mut stream).await.expect("written");
+    let frame = answer(&mut stream).await.expect("a refusal");
+    assert_eq!(frame.kind, kind::ERROR);
+    let said = String::from_utf8_lossy(&frame.body).into_owned();
+    assert!(
+        said.contains("finalized at release") && said.contains("restore from the archive"),
+        "{said}"
+    );
+    // Its own release, and the one after, are still taken; a gap is not.
+    for protocol in [release::RELEASE, release::RELEASE + 1] {
+        let mut stream = raw(&net, addr).await.expect("a TLS connection");
+        hello(protocol).write(&mut stream).await.expect("written");
+        let frame = answer(&mut stream).await.expect("a hello back");
+        assert_eq!(frame.kind, kind::HELLO | kind::REPLY, "release {protocol}");
+    }
+    let mut stream = raw(&net, addr).await.expect("a TLS connection");
+    hello(release::RELEASE + 2)
+        .write(&mut stream)
+        .await
+        .expect("written");
+    let frame = answer(&mut stream).await.expect("a refusal");
+    assert_eq!(frame.kind, kind::ERROR);
+    assert!(String::from_utf8_lossy(&frame.body).contains("more than one"));
+    // Counted, and seen: the peer's release is in the status.
+    let mut text = String::new();
+    h.running[&1].net.versions.render(&mut text);
+    assert!(
+        text.contains("hashtally_peer_hellos_refused_total{reason=\"below_level\"} 1")
+            && text.contains("hashtally_peer_hellos_refused_total{reason=\"gap\"} 1")
+            && text.contains("hashtally_peer_release{node=\"9\"}"),
+        "{text}"
+    );
+    h.stop_all().await;
+}
+
+#[tokio::test]
+async fn a_finalize_entry_is_the_same_after_the_wire_and_in_the_log() {
+    let entry = |payload: Vec<u8>| {
+        Entry::new(
+            at(3, 9),
+            openraft::impls::EntryPayload::Normal(Operation::new(crate::raft::FINALIZE, payload)),
+        )
+    };
+    let request = |entries| AppendEntriesRequest {
+        vote: Vote {
+            leader_id: LeaderId {
+                term: 3,
+                node_id: 1,
+            },
+            committed: true,
+        },
+        prev_log_id: Some(at(3, 8)),
+        entries,
+        leader_commit: Some(at(3, 8)),
+    };
+    let sent = request(vec![Entry::new(
+        at(3, 9),
+        openraft::impls::EntryPayload::Normal(Operation::finalize(7)),
+    )]);
+    let frame = through(wire::encode_append(&sent).expect("encoded")).await;
+    let got = wire::decode_append(frame.body).expect("decoded");
+    assert_eq!(got.entries.len(), 1);
+    let openraft::impls::EntryPayload::Normal(op) = &got.entries[0].payload else {
+        panic!("a normal entry");
+    };
+    assert_eq!(
+        (op.tag(), crate::raft::finalize_level(op.payload())),
+        (crate::raft::FINALIZE, Ok(7))
+    );
+    // A payload that is not a release is refused on the wire, not applied.
+    for bad in [vec![], vec![1], vec![1, 0, 0]] {
+        let frame =
+            through(wire::encode_append(&request(vec![entry(bad)])).expect("encoded")).await;
+        assert!(wire::decode_append(frame.body).is_err());
+    }
+}
+
+/// The position of the finalize entry in the log of node `id`, if it holds one.
+async fn finalize_in_log(h: &Harness, id: u64) -> Option<u64> {
+    use openraft::storage::RaftLogReader as _;
+    let node = &h.running[&id].node;
+    let last = node
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .unwrap_or(0);
+    let entries = node
+        .reader
+        .clone()
+        .try_get_log_entries(0..=last)
+        .await
+        .expect("the entries of the log");
+    entries
+        .iter()
+        .find(|e| matches!(&e.payload, openraft::impls::EntryPayload::Normal(op) if op.tag() == crate::raft::FINALIZE))
+        .map(|e| e.log_id.index)
+}
+
+/// Write `n` upserts through the leader, and wait until every node applied them.
+async fn written(h: &Harness, leader: u64, from: u64, n: u64) -> u64 {
+    let mut last = 0;
+    for k in from..from + n {
+        let done = made_eventually(
+            &h.running[&leader].writes,
+            &upsert(k, 1, &[(k as u32, 1), (2, 2)]),
+        )
+        .await;
+        last = last.max(done[0].lsn);
+    }
+    applied_everywhere(&h.nodes(), last).await;
+    last
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_crashes_after_the_finalize_reads_the_level_back_from_its_log() {
+    let mut h = Harness::new(
+        "finalize-crash",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let mut leader = leader_of(&h, &[1, 2, 3]).await;
+    let mut last = written(&h, leader, 0, 20).await;
+    // Every node has a checkpoint of the group as it is not yet finalized.
+    for id in [1, 2, 3] {
+        h.running[&id]
+            .admin
+            .checkpoint(Duration::from_secs(30))
+            .await
+            .expect("a checkpoint");
+        assert_eq!(newest_checkpoint(&h, id), (2, release::OLDEST), "node {id}");
+    }
+    let finalized = h.running[&leader]
+        .admin
+        .finalize()
+        .await
+        .expect("finalized");
+    assert!(finalized.changed);
+    for id in [1, 2, 3] {
+        let level = h.running[&id].net.versions.level.clone();
+        eventually("the node to apply the finalize entry", || {
+            (level.get() == release::RELEASE).then_some(())
+        })
+        .await;
+        // The checkpoint each holds is still the one before: the finalize is
+        // in the log and nowhere else on disk.
+        assert_eq!(newest_checkpoint(&h, id), (2, release::OLDEST), "node {id}");
+    }
+
+    // A follower crashes, with nothing but the log to say that the group is
+    // finalized, and comes back at the level of the group.
+    let follower = others(leader).into_iter().next().expect("a follower");
+    h.crash(follower).await;
+    last = written(&h, leader, 100, 10).await.max(last);
+    h.start(follower).await;
+    let level = h.running[&follower].net.versions.level.clone();
+    eventually("the node to read the level back from its log", || {
+        (level.get() == release::RELEASE).then_some(())
+    })
+    .await;
+    assert_eq!(finalize_in_log(&h, follower).await, finalized.index);
+
+    // So does the leader, and another is elected meanwhile.
+    h.crash(leader).await;
+    let rest: Vec<u64> = [1, 2, 3].into_iter().filter(|&n| n != leader).collect();
+    let taken = leader_of(&h, &rest).await;
+    last = written_by(&h, taken, 200, 10).await.max(last);
+    h.start(leader).await;
+    let level = h.running[&leader].net.versions.level.clone();
+    eventually("the old leader to read the level back from its log", || {
+        (level.get() == release::RELEASE).then_some(())
+    })
+    .await;
+    leader = taken;
+    let done = made_eventually(&h.running[&leader].writes, &upsert(999, 1, &[(1, 1)])).await;
+    applied_everywhere(&h.nodes(), done[0].lsn.max(last)).await;
+    for id in [1, 2, 3] {
+        assert_eq!(h.running[&id].net.versions.level.get(), release::RELEASE);
+        assert_eq!(finalize_in_log(&h, id).await, finalized.index, "node {id}");
+    }
+    h.stop_all().await;
+}
+
+/// Write through `leader`, which is among some of the nodes only, and wait for
+/// those to apply it.
+async fn written_by(h: &Harness, leader: u64, from: u64, n: u64) -> u64 {
+    let mut last = 0;
+    for k in from..from + n {
+        let done = made_eventually(
+            &h.running[&leader].writes,
+            &upsert(k, 1, &[(k as u32, 1), (2, 2)]),
+        )
+        .await;
+        last = last.max(done[0].lsn);
+    }
+    applied_everywhere(&h.nodes(), last).await;
+    last
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finalize_entry_raises_no_level_until_it_is_committed_and_the_group_agrees_after_a_crash()
+{
+    let mut h = Harness::new(
+        "finalize-uncommitted",
+        &[1, 2, 3],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let leader = leader_of(&h, &[1, 2, 3]).await;
+    written(&h, leader, 0, 10).await;
+    // The leader alone: its followers are gone, so nothing it appends is
+    // committed. The finalize entry (which the route would not have written
+    // while a member did not answer) is appended to its log all the same.
+    let followers = others(leader);
+    for id in &followers {
+        h.stop(*id).await;
+    }
+    let asked = tokio::time::timeout(
+        Duration::from_millis(600),
+        h.running[&leader]
+            .node
+            .raft
+            .client_write(Operation::finalize(release::RELEASE)),
+    )
+    .await;
+    assert!(asked.is_err(), "no quorum, so no answer: {asked:?}");
+    assert!(
+        finalize_in_log(&h, leader).await.is_some(),
+        "it is in the log"
+    );
+    assert_eq!(
+        h.running[&leader].net.versions.level.get(),
+        release::OLDEST,
+        "an entry that is appended and not committed is not applied: the level stays"
+    );
+    // The leader crashes with it in its log, and starts again by itself: the
+    // entry is there, and nothing has committed it.
+    h.crash(leader).await;
+    h.start(leader).await;
+    tokio::time::sleep(cluster::patience(Duration::from_millis(1_500))).await;
+    assert!(finalize_in_log(&h, leader).await.is_some());
+    assert_eq!(
+        h.running[&leader].net.versions.level.get(),
+        release::OLDEST,
+        "a node that holds the entry and cannot commit it is not finalized"
+    );
+    // The others come back and elect a leader. If it is the one with the entry
+    // it commits it, and if it is another the entry is cut from the log: either
+    // way the nodes agree, and are at the level the log says.
+    for id in &followers {
+        h.start(*id).await;
+    }
+    let taken = leader_of(&h, &[1, 2, 3]).await;
+    let done = made_eventually(&h.running[&taken].writes, &upsert(500, 1, &[(1, 1)])).await;
+    applied_everywhere(&h.nodes(), done[0].lsn).await;
+    let finalized = finalize_in_log(&h, taken).await;
+    for id in [1, 2, 3] {
+        assert_eq!(finalize_in_log(&h, id).await, finalized, "node {id}'s log");
+        let level = h.running[&id].net.versions.level.clone();
+        let want = if finalized.is_some() {
+            release::RELEASE
+        } else {
+            release::OLDEST
+        };
+        eventually("the level to be the log's", || {
+            (level.get() == want).then_some(())
+        })
+        .await;
+    }
+    h.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one group walked through an upgrade with learners seeded on the way"
+)]
+async fn a_learner_seeded_in_the_middle_of_an_upgrade_or_after_the_finalize_has_the_level_of_its_checkpoint()
+ {
+    let mut h = Harness::with_spares(
+        "finalize-seeded",
+        &[1, 2, 3],
+        &[4, 5, 6],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    // Node 3 is of the release before: the upgrade is half done.
+    h.run_as_release(3, release::OLDEST);
+    for id in [1, 2, 3] {
+        h.start(id).await;
+    }
+    h.initialize().await;
+    let mut leader = leader_of(&h, &[1, 2, 3]).await;
+    if leader == 3 {
+        h.running[&3]
+            .admin
+            .transfer(Some(1))
+            .await
+            .expect("handed over");
+        leader = leader_of(&h, &[1, 2, 3]).await;
+    }
+    written(&h, leader, 0, 30).await;
+    let seed_from = |h: &Harness, donor: u64, node: u64| {
+        let (_, pinned) = h.running[&donor]
+            .node
+            .machine
+            .newest_pin()
+            .expect("the donor has a checkpoint");
+        crate::raft::seed::run(&crate::raft::seed::Config {
+            checkpoint: pinned.path().to_owned(),
+            store: h.dir.path().join(format!("node{node}/store")),
+            wal: h.dir.path().join(format!("node{node}/log")),
+            node_id: node,
+            vote_term: None,
+        })
+        .expect("the node is seeded");
+    };
+
+    // Mid-upgrade: a checkpoint of the release before's format, and a learner of
+    // this release seeded from it. It writes what the release before reads, and
+    // the finalize names the node that is still on the release before, and not it.
+    let donor = 1;
+    h.running[&donor]
+        .admin
+        .checkpoint(Duration::from_secs(30))
+        .await
+        .expect("a checkpoint");
+    assert_eq!(newest_checkpoint(&h, donor), (2, release::OLDEST));
+    seed_from(&h, donor, 4);
+    h.start(4).await;
+    assert_eq!(h.running[&4].net.versions.level.get(), release::OLDEST);
+    let admin = h.running[&leader].admin.clone();
+    assert!(admin.put(4, &addr(&h, 4)).await.expect("added"));
+    written(&h, leader, 100, 10).await;
+    let refused = admin.finalize().await;
+    assert!(
+        matches!(&refused, Err(Refused::Releases(behind))
+            if *behind == [Behind { node: 3, release: Some(release::OLDEST) }]),
+        "{refused:?}"
+    );
+
+    // Node 3 is upgraded, and the group, learner included, is finalized.
+    h.stop(3).await;
+    h.run_as_release(3, release::RELEASE);
+    h.start(3).await;
+    let finalized = loop {
+        match admin.finalize().await {
+            Ok(done) => break done,
+            Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    };
+    assert!(finalized.changed);
+    for id in [1, 2, 3, 4] {
+        let level = h.running[&id].net.versions.level.clone();
+        eventually("every member, the learner too, to be finalized", || {
+            (level.get() == release::RELEASE).then_some(())
+        })
+        .await;
+    }
+
+    // After the finalize: a checkpoint that records the level, and a learner
+    // seeded from it is at that level before it has heard from anyone.
+    written(&h, leader, 200, 10).await;
+    h.running[&donor]
+        .admin
+        .checkpoint(Duration::from_secs(30))
+        .await
+        .expect("a checkpoint");
+    assert_eq!(newest_checkpoint(&h, donor), (3, release::RELEASE));
+    seed_from(&h, donor, 5);
+    h.start(5).await;
+    assert_eq!(
+        h.running[&5].net.versions.level.get(),
+        release::RELEASE,
+        "a node seeded from a finalized group's checkpoint writes at its level from the start"
+    );
+    assert!(admin.put(5, &addr(&h, 5)).await.expect("added"));
+    written(&h, leader, 300, 10).await;
+
+    // A learner of the release before, added now, is never taken: the leader
+    // says so in its counters, and it never catches up.
+    h.run_as_release(6, release::OLDEST);
+    h.start(6).await;
+    assert!(admin.put(6, &addr(&h, 6)).await.expect("added"));
+    let net = h.running[&leader].net.clone();
+    eventually(
+        "the leader to refuse the learner of the release before",
+        || {
+            let mut text = String::new();
+            net.versions.render(&mut text);
+            text.lines()
+                .find_map(|line| {
+                    line.strip_prefix(
+                        "hashtally_peer_hellos_refused_total{reason=\"below_level\"} ",
+                    )
+                })
+                .and_then(|count| count.parse::<u64>().ok())
+                .filter(|&count| count > 0)
+        },
+    )
+    .await;
+    let view = h.running[&leader].admin.members();
+    let sixth = view.members.iter().find(|m| m.id == 6).expect("a member");
+    assert!(sixth.matched.is_none(), "it took nothing: {sixth:?}");
+    h.stop_all().await;
 }

@@ -32,6 +32,7 @@ use openraft::type_config::alias::{SnapshotMetaOf, StoredMembershipOf};
 use super::log::from_wal;
 use super::types::TypeConfig;
 use crate::checkpoint;
+use crate::release;
 use crate::wal::LogId;
 
 /// What openraft keeps of a snapshot besides its data: the last log id it
@@ -236,6 +237,25 @@ pub(crate) fn read_meta(dir: &Path) -> io::Result<SnapshotMeta> {
     meta_of(manifest.metadata())
 }
 
+/// The level a pin's checkpoint records, as the release's rules read it (see
+/// [`crate::release::check`]); `None` for a store no checkpoint wrote.
+pub(crate) fn read_level(dir: &Path) -> io::Result<Option<u16>> {
+    let manifest = Manifest::read(dir).map_err(storage_error)?;
+    level_of(manifest.metadata())
+}
+
+/// The level a manifest's metadata records, if a checkpoint wrote it, and
+/// whether this build reads what it says.
+pub(crate) fn level_of(metadata: &[u8]) -> io::Result<Option<u16>> {
+    let invalid =
+        |e: &dyn std::fmt::Display| io::Error::new(io::ErrorKind::InvalidData, e.to_string());
+    let Some(recorded) = checkpoint::read(metadata).map_err(|e| invalid(&e))? else {
+        return Ok(None);
+    };
+    release::check(recorded.level).map_err(|e| invalid(&e))?;
+    Ok(Some(recorded.level))
+}
+
 /// The snapshot metadata a manifest's metadata records.
 pub(crate) fn meta_of(metadata: &[u8]) -> io::Result<SnapshotMeta> {
     let invalid =
@@ -260,5 +280,35 @@ pub(crate) fn storage_error(error: StorageError) -> io::Error {
     match error {
         StorageError::Io(e) => e,
         other => io::Error::other(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_checkpoint_says_the_level_it_was_made_at_and_a_node_reads_no_level_it_does_not_know() {
+        let position = LogId {
+            term: 3,
+            node: 1,
+            index: 77,
+        };
+        // Not finalized, and finalized: the level is what the metadata says.
+        let before = checkpoint::encode_group(position, b"{}", release::OLDEST);
+        assert_eq!(level_of(&before).unwrap(), Some(release::OLDEST));
+        let after = checkpoint::encode_group(position, b"{}", release::RELEASE);
+        assert_eq!(level_of(&after).unwrap(), Some(release::RELEASE));
+        // A checkpoint of a group finalized at a release after this build's is
+        // refused with the sentence for the operator, and so is one of a group
+        // that skipped a release.
+        let newer = checkpoint::encode_group(position, b"{}", release::RELEASE + 1);
+        let refused = level_of(&newer).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        assert!(refused.to_string().contains("restore"), "{refused}");
+        // A store no checkpoint wrote has no level, and metadata that is not a
+        // checkpoint's is refused.
+        assert_eq!(level_of(b"").unwrap(), None);
+        assert!(level_of(&[7u8; 64]).is_err());
     }
 }

@@ -22,10 +22,13 @@
 //!   single-node write path logs, and a read hands the payload back as a slice
 //!   of the buffer it filled. Two more kinds are the replication layer's: a
 //!   blank entry (the one a new leader appends) is kind [`BLANK`] (3) with no
-//!   payload, and a membership change is kind [`MEMBERSHIP`] (4) with the
+//!   payload, a membership change is kind [`MEMBERSHIP`] (4) with the
 //!   membership as JSON (it is rare, and a text format keeps a log written by
-//!   one release readable by the next). A kind this module does not know (0,
-//!   or 5 to 15) is an error when read, not a record to skip, and an
+//!   one release readable by the next), and the **finalize** entry of an
+//!   upgrade is kind [`FINALIZE`] (5) with the release it finalizes, a `u16`
+//!   (see [`release`](crate::release): a release before 2 does not know it, and
+//!   it is written only when no node runs one). A kind this module does not
+//!   know (0, or 6 to 15) is an error when read, not a record to skip, and an
 //!   operation whose tag is one of those is refused when appended.
 //! - **The vote** is its own file, `vote`, replaced atomically on every
 //!   change (written beside, synced, renamed over, the directory synced), so
@@ -141,7 +144,7 @@ mod upkeep;
 mod vote;
 mod write;
 
-pub(crate) use admin::{MAX_LAG as MAX_PROMOTE_LAG, Refused as MembershipRefusal, Roster};
+pub(crate) use admin::{Behind, MAX_LAG as MAX_PROMOTE_LAG, Refused as MembershipRefusal, Roster};
 pub(crate) use group::{Group, GroupStatus};
 pub use log::{LogReader, LogStore};
 pub use machine::{Seeded, Snapshot, SnapshotBuilder, StateMachine};
@@ -151,6 +154,6 @@ pub(crate) use write::{Answer, Done, Refusal, Writes, append};
 /// openraft over the service's types: what a node of a group runs.
 pub type Raft = openraft::Raft<TypeConfig, StateMachine>;
 pub use types::{
-    Applied, BLANK, Entry, LogId, MEMBERSHIP, Membership, Operation, TypeConfig, Vote,
-    is_operation_tag,
+    Applied, BLANK, Entry, FINALIZE, LogId, MEMBERSHIP, Membership, Operation, TypeConfig, Vote,
+    finalize_level, is_normal_tag, is_operation_tag,
 };

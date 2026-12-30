@@ -15,9 +15,10 @@ pub(crate) const HEADER_LEN: u64 = 20;
 
 const MAGIC: [u8; 4] = *b"HTWL";
 
-/// The format this code writes, and the only one it reads. A later release
-/// that adds a format reads this one too (the service's upgrade rule).
-const FORMAT: u16 = 1;
+/// The formats a segment may be in, which a build reads (see
+/// [`crate::release`]: it reads its own release's and the one before it); the
+/// one it writes is the node's level's.
+use crate::release::WAL_SEGMENT_READS;
 
 /// The longest file a segment's 32-bit offsets can describe.
 const MAX_LEN: u64 = u32::MAX as u64;
@@ -39,11 +40,11 @@ pub(crate) fn parse_file_name(name: &str) -> Option<u64> {
         .flatten()
 }
 
-/// The header of a segment whose first record is `first`.
-pub(crate) fn encode_header(first: u64) -> [u8; HEADER_LEN as usize] {
+/// The header of a segment of `format` whose first record is `first`.
+pub(crate) fn encode_header(first: u64, format: u16) -> [u8; HEADER_LEN as usize] {
     let mut header = [0u8; HEADER_LEN as usize];
     header[0..4].copy_from_slice(&MAGIC);
-    header[4..6].copy_from_slice(&FORMAT.to_le_bytes());
+    header[4..6].copy_from_slice(&format.to_le_bytes());
     header[8..16].copy_from_slice(&first.to_le_bytes());
     let crc = crc32c::crc32c(&header[..16]);
     header[16..20].copy_from_slice(&crc.to_le_bytes());
@@ -59,7 +60,9 @@ pub(crate) fn decode_header(header: &[u8; HEADER_LEN as usize]) -> Result<u64, &
     if crc != crc32c::crc32c(&header[..16]) {
         return Err("segment header fails its checksum");
     }
-    if u16::from_le_bytes(header[4..6].try_into().expect("2 bytes")) != FORMAT {
+    if !WAL_SEGMENT_READS.contains(&u16::from_le_bytes(
+        header[4..6].try_into().expect("2 bytes"),
+    )) {
         return Err("segment is in a format this version does not read");
     }
     Ok(u64::from_le_bytes(
@@ -221,14 +224,14 @@ pub(crate) fn verify(expected: u64, bytes: &[u8]) -> Result<ParsedHead, &'static
 ///
 /// Nothing is synced: the first sync of a batch written to it makes the
 /// header and the records durable, and the flusher syncs the directory.
-pub(crate) fn create(dir: &Path, first: u64) -> io::Result<Segment> {
+pub(crate) fn create(dir: &Path, first: u64, format: u16) -> io::Result<Segment> {
     let path = dir.join(file_name(first));
     let file = OpenOptions::new()
         .read(true)
         .append(true)
         .create_new(true)
         .open(&path)?;
-    (&file).write_all(&encode_header(first))?;
+    (&file).write_all(&encode_header(first, format))?;
     Ok(Segment {
         first,
         offsets: Vec::with_capacity(1024),

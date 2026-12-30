@@ -96,15 +96,18 @@ pub(crate) mod wire;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use tokio::task::AbortHandle;
 
 use crate::config::GroupConfig;
 use crate::log::Log;
 use crate::metrics::Histogram;
+use crate::release::{self, Level, PeerRelease};
 use tls::Tls;
 
 /// How long a connection that no one used is trusted: past it a link dials
@@ -167,7 +170,133 @@ pub(crate) struct Net {
     pub(crate) tls: Tls,
     pub(crate) options: Options,
     pub(crate) stats: Stats,
+    /// The releases this node runs beside: what its hellos say, which peers it
+    /// takes, and what it has seen of each.
+    pub(crate) versions: Versions,
     pub(crate) log: Log,
+}
+
+/// What a node knows of the releases of its peers, and the rule for taking
+/// them (see [`crate::release`]).
+///
+/// Every hello, dialed or accepted, says the release of the node that sent
+/// it, and is noted here by node: that is how `/status` tells an operator which
+/// nodes run which release during an upgrade, and how the leader's
+/// `finalize` knows it has asked each member (see `Admin::finalize`). A hello
+/// that the rule refuses is noted too, and counted.
+#[derive(Debug)]
+pub(crate) struct Versions {
+    /// The level this node writes at, which a finalized group raises.
+    pub(crate) level: Level,
+    /// The release this node says in its hello: [`release::RELEASE`], except in a
+    /// test that makes a node of another.
+    pub(crate) release: u16,
+    seen: Mutex<BTreeMap<u64, Seen>>,
+    /// Hellos refused for a gap of more than one release.
+    refused_gap: AtomicU64,
+    /// Hellos refused for a release below the level of a finalized group.
+    refused_level: AtomicU64,
+}
+
+/// The most peers whose releases are noted: a group has a handful of nodes, and
+/// a hello says its node's id, so a table that took every id would grow with
+/// whoever holds a certificate of the group's authority.
+const MAX_SEEN: usize = 64;
+
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    release: u16,
+    at: Instant,
+}
+
+impl Versions {
+    /// A node of this build's release, at `level`.
+    pub(crate) fn new(level: Level) -> Self {
+        Self::of_release(level, release::RELEASE)
+    }
+
+    /// A node that says it is of release `release`.
+    pub(crate) fn of_release(level: Level, release: u16) -> Self {
+        Self {
+            level,
+            release,
+            seen: Mutex::new(BTreeMap::new()),
+            refused_gap: AtomicU64::new(0),
+            refused_level: AtomicU64::new(0),
+        }
+    }
+
+    /// Note that `node` says it is of release `peer`, and say whether this node
+    /// takes it.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, counted, for a release that is not taken.
+    pub(crate) fn admit(&self, node: u64, peer: u16) -> Result<(), release::Refusal> {
+        {
+            let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            if seen.len() < MAX_SEEN || seen.contains_key(&node) {
+                seen.insert(
+                    node,
+                    Seen {
+                        release: peer,
+                        at: Instant::now(),
+                    },
+                );
+            }
+        }
+        let verdict = release::admits(self.release, self.level.get(), peer);
+        match verdict {
+            Err(release::Refusal::Gap) => self.refused_gap.fetch_add(1, Relaxed),
+            Err(release::Refusal::BelowLevel(_)) => self.refused_level.fetch_add(1, Relaxed),
+            Ok(()) => 0,
+        };
+        verdict
+    }
+
+    /// The release each peer last said, by node.
+    pub(crate) fn peers(&self) -> Vec<PeerRelease> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(&node, seen)| PeerRelease {
+                node,
+                release: seen.release,
+                seen_ms_ago: u64::try_from(seen.at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            })
+            .collect()
+    }
+
+    /// The text of `/metrics`: each peer's release, and the hellos refused.
+    pub(crate) fn render(&self, out: &mut String) {
+        let peers = self.peers();
+        if !peers.is_empty() {
+            out.push_str(
+                "# HELP hashtally_peer_release The release the peer said it is of, in its last hello to or from this node.\n# TYPE hashtally_peer_release gauge\n",
+            );
+            for peer in peers {
+                let _ = writeln!(
+                    out,
+                    "hashtally_peer_release{{node=\"{}\"}} {}",
+                    peer.node, peer.release
+                );
+            }
+        }
+        out.push_str(
+            "# HELP hashtally_peer_hellos_refused_total Peer connections refused for their release: more than one away from this node's, or below the level of a finalized group.\n# TYPE hashtally_peer_hellos_refused_total counter\n",
+        );
+        for (reason, count) in [
+            ("gap", &self.refused_gap),
+            ("below_level", &self.refused_level),
+        ] {
+            let _ = writeln!(
+                out,
+                "hashtally_peer_hellos_refused_total{{reason=\"{reason}\"}} {}",
+                count.load(Relaxed)
+            );
+        }
+    }
 }
 
 /// Counters of what the transport did, for `/metrics`.

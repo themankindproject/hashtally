@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-use hashtally::{CatalogStore, ReferenceDigest, ReferenceDigests, verify};
+use hashtally::{CatalogStore, Manifest, ReferenceDigest, ReferenceDigests, verify};
 use hashtally_server::ArchiveBackend;
 use hashtally_server::archive::checkpoints::{self, Point};
 use hashtally_server::archive::log::{self, Chunk};
@@ -275,6 +275,29 @@ fn restore_checkpoint(
     runtime().block_on(restore::run(&config))
 }
 
+/// Finalize the group, whose nodes all run this build: the log position of
+/// the entry (the nodes were all asked, and may take a moment to answer).
+fn finalize(group: &Group) -> u64 {
+    group.wait("the group to be finalized", |g| {
+        let leader = g.leader()?;
+        let (status, body, _) = g.admin(leader, "POST", "/v1/admin/finalize", &[]);
+        (status == 200).then(|| body["index"].as_u64().expect("the position of the entry"))
+    })
+}
+
+/// The format and the level a restored checkpoint records: format 2 is the
+/// release before's, which has no level, and format 3 records one.
+fn level_of(dir: &Path) -> (u16, Option<u16>) {
+    let manifest = Manifest::read(dir).expect("a manifest");
+    let meta = manifest.metadata();
+    assert_eq!(&meta[..4], b"HTCP", "{meta:?}");
+    let format = u16::from_le_bytes([meta[4], meta[5]]);
+    (
+        format,
+        (format >= 3).then(|| u16::from_le_bytes([meta[32], meta[33]])),
+    )
+}
+
 /// Run `hashtally-server restore` with `args`: its exit code, the lines of
 /// JSON it printed and what it said on stderr.
 fn command(args: &[String]) -> (Option<i32>, Vec<Value>, String) {
@@ -347,7 +370,13 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
     group.wait("the third archived checkpoint", |_| {
         (points(&archive_dir).len() >= 3).then_some(())
     });
-    stage("round three done; the second leader is paused");
+    // The group is finalized here: its log holds the entry, the checkpoints
+    // archived after it are of the format that records the level, and a restore
+    // to a position before it must come out at the level before.
+    let finalized_at = finalize(&group);
+    stage(&format!(
+        "round three done; the group is finalized at {finalized_at}; the second leader is paused"
+    ));
     group.pause(second);
     let others: Vec<u64> = [1, 2, 3].into_iter().filter(|&id| id != second).collect();
     let third = group.wait("another leader", |g| {
@@ -415,6 +444,17 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
         );
         let report = verify::dir(&out);
         assert!(report.is_clean(), "{:?}", report.faults);
+        // The level of the position: replayed from the finalize entry or read from
+        // a checkpoint archived after it, and recorded as the release's formats.
+        assert_eq!(
+            level_of(&out),
+            if position >= finalized_at {
+                (3, Some(hashtally_server::release::RELEASE))
+            } else {
+                (2, None)
+            },
+            "the level of the restore to position {position} (the group was finalized at {finalized_at})"
+        );
         std::fs::remove_dir_all(&out).unwrap();
     }
 

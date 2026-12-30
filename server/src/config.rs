@@ -17,6 +17,7 @@ use crate::log::Log;
 use crate::ops;
 use crate::preset::{Presets, Settings};
 use crate::priority;
+use crate::release::Level;
 
 /// Where the catalog comes from, and whether this node writes it.
 ///
@@ -175,6 +176,11 @@ pub struct Config {
     /// The group this node is a member of, over `--store`: replication by
     /// raft, with the peer port. `None` for a node that leads its own log.
     pub group: Option<GroupConfig>,
+    /// The level this node writes its formats at (see [`crate::release`]): a
+    /// group's is raised, never lowered, by its `finalize` entry, and everything
+    /// on the node that writes a format reads it. Not an option: a group is
+    /// finalized by its leader's route, not by a flag on a node.
+    pub level: Level,
     /// The archive the node's checkpoints are uploaded to, and how; `None`
     /// for a node that archives nothing.
     pub archive: Option<ArchiveConfig>,
@@ -349,6 +355,7 @@ impl Config {
             slow_search: Duration::from_millis(250),
             log: Log::stdout(),
             group: None,
+            level: Level::default(),
             archive: None,
             tls_cert: None,
             tls_key: None,

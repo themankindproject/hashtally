@@ -92,6 +92,8 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use tokio::sync::oneshot;
 
+use crate::release::Level;
+
 mod error;
 mod flusher;
 mod purged;
@@ -211,6 +213,11 @@ pub struct Options {
     pub max_batch_bytes: usize,
     /// Called after each sync with what it covered.
     pub observer: Option<SyncObserver>,
+    /// The level the node writes its formats at (see [`crate::release`]): a
+    /// segment is made in the format the level asks for when it is made, so a
+    /// log holds segments of both formats from the moment its group is
+    /// finalized, and a build reads both.
+    pub level: Level,
     /// Replaces `fdatasync` in tests: to delay it, fail it, or see what is
     /// synced when the callers are answered.
     #[cfg(test)]
@@ -223,6 +230,7 @@ impl Default for Options {
             segment_bytes: 64 << 20,
             max_batch_bytes: 1 << 20,
             observer: None,
+            level: Level::default(),
             #[cfg(test)]
             sync_hook: None,
         }
@@ -536,6 +544,13 @@ impl Wal {
         self.inner.recovery
     }
 
+    /// The format of the segments this log makes now, which the level of its
+    /// node says: the archive's chunks are written in it too.
+    #[must_use]
+    pub fn segment_format(&self) -> u16 {
+        self.inner.options.level.formats().wal_segment
+    }
+
     /// A handle on where the log stands, which reads without its lock: see
     /// [`Extent`].
     pub fn extent(&self) -> Arc<Extent> {
@@ -700,7 +715,9 @@ impl Wal {
             if let Some(old) = state.segments.last_mut().and_then(|s| s.handle.take()) {
                 sync_file(&inner.options, &old).map_err(|e| self.fail(e))?;
             }
-            let segment = segment::create(&inner.dir, first).map_err(|e| self.fail(e))?;
+            let segment =
+                segment::create(&inner.dir, first, inner.options.level.formats().wal_segment)
+                    .map_err(|e| self.fail(e))?;
             state.segments.push(segment);
         }
         let segment = state.segments.last_mut().expect("a segment to append to");

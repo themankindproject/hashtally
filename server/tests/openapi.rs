@@ -77,10 +77,13 @@ const FRAMING: [&str; 2] = ["content-length", "date"];
 /// checkpoint that is not finished in ten minutes.
 /// Each answers with the shared `Error` body, which the lint below demands of
 /// every error, and the document's example of the answer is held to it.
-const NOT_PROVOKED: [(&str, &str, u16); 20] = [
+const NOT_PROVOKED: [(&str, &str, u16); 23] = [
     ("post", "/v1/admin/transfer-leader", 421),
     ("post", "/v1/admin/transfer-leader", 504),
     ("post", "/v1/admin/checkpoint", 504),
+    ("post", "/v1/admin/finalize", 421),
+    ("post", "/v1/admin/finalize", 500),
+    ("post", "/v1/admin/finalize", 504),
     ("put", "/v1/admin/members/{id}", 421),
     ("put", "/v1/admin/members/{id}", 500),
     ("put", "/v1/admin/members/{id}", 504),
@@ -620,6 +623,12 @@ fn checkpoint_now() -> Call {
     Call::new("POST", "/v1/admin/checkpoint").on(Which::Group)
 }
 
+/// Finalize the group, which is node 1 alone: every member runs this release,
+/// so the first request writes the entry and the ones after find it written.
+fn finalize_group() -> Call {
+    Call::new("POST", "/v1/admin/finalize").on(Which::Group)
+}
+
 /// Remove node 7, which is a member or is not: either way it is not one after.
 fn remove_member() -> Call {
     Call::new("DELETE", "/v1/admin/members/{id}")
@@ -788,6 +797,46 @@ fn member_scenarios() -> Vec<Scenario> {
             vec![("/reason", json!("no_group"))],
         ),
         scenario(checkpoint_now().draining(), 503, vec![]),
+        // A finalize is the group's, the leader's, and waits for every member to
+        // say it runs this release: node 7, a learner at an address nothing
+        // listens at, holds it back and is named. Without it the group of one
+        // writes the entry at once and says so, and says nothing changed when it
+        // is asked again; node 7 is put back as the scenarios after expect it.
+        scenario(
+            finalize_group(),
+            409,
+            vec![
+                ("/reason", json!("not_all_current")),
+                ("/nodes/0/node", json!(7)),
+                ("/nodes/0/release", Value::Null),
+            ],
+        ),
+        scenario(remove_member(), 200, vec![]),
+        scenario(
+            finalize_group(),
+            200,
+            vec![
+                ("/changed", json!(true)),
+                ("/release", json!(hashtally_server::release::RELEASE)),
+                ("/node", json!(1)),
+            ],
+        ),
+        scenario(
+            finalize_group(),
+            200,
+            vec![
+                ("/changed", json!(false)),
+                ("/index", Value::Null),
+                ("/release", json!(hashtally_server::release::RELEASE)),
+            ],
+        ),
+        scenario(put_member(), 200, vec![]),
+        scenario(
+            finalize_group().on(Which::Normal),
+            409,
+            vec![("/reason", json!("no_group"))],
+        ),
+        scenario(finalize_group().draining(), 503, vec![]),
         // The group's own status says what it is.
         scenario(
             Call::new("GET", "/status").on(Which::Group),
@@ -795,6 +844,24 @@ fn member_scenarios() -> Vec<Scenario> {
             vec![
                 ("/group/state", json!("leader")),
                 ("/group/changing", json!(false)),
+                (
+                    "/release/release",
+                    json!(hashtally_server::release::RELEASE),
+                ),
+                ("/release/finalized", json!(true)),
+                ("/release/level", json!(hashtally_server::release::RELEASE)),
+            ],
+        ),
+        scenario(
+            Call::new("GET", "/status"),
+            200,
+            vec![
+                (
+                    "/release/release",
+                    json!(hashtally_server::release::RELEASE),
+                ),
+                ("/release/oldest", json!(hashtally_server::release::OLDEST)),
+                ("/release/finalized", json!(false)),
             ],
         ),
     ]
@@ -995,6 +1062,7 @@ fn base(method: &str, template: &str) -> (Call, u16) {
             (transfer_leader().with(Place::Query, "to", "1"), 200)
         }
         ("post", "/v1/admin/checkpoint") => (checkpoint_now(), 200),
+        ("post", "/v1/admin/finalize") => (finalize_group(), 200),
         _ => (Call::new(method, template), 200),
     }
 }
