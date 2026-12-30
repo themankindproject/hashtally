@@ -1750,7 +1750,10 @@ pub(crate) mod tests {
         );
         let before = rig.metric("hashtally_archive_log_lag_seconds");
         rig.lead.store(true, Relaxed);
-        until!("it leads", rig.metric("hashtally_archive_log_active") == 1.0);
+        until!(
+            "it leads",
+            rig.metric("hashtally_archive_log_active") == 1.0
+        );
         assert!(
             rig.metric("hashtally_archive_log_lag_seconds") >= before,
             "the time already waited is not lost on being elected"
