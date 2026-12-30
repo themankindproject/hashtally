@@ -39,6 +39,23 @@ groups:
             election that does not finish: the peers cannot reach each other),
             and at the peer_connection_failed and node_failed events.
 
+      - alert: HashtallyLeaderWithoutQuorum
+        expr: max by (group) (hashtally_raft_quorum_ack_age_seconds) > 10
+        for: 5s
+        labels:
+          severity: critical
+        annotations:
+          summary: "The leader of the hashtally group {{ $labels.group }} has not been answered by a majority for {{ $value | humanizeDuration }}"
+          description: >-
+            A node says it leads and no majority of the voters has answered it
+            for that long: it takes no write (they wait for a commit that cannot
+            come), and it does not step down by itself, so
+            HashtallyNoLeader does not fire. Searches are still answered. Look
+            first at how many nodes are up (HashtallyNodeDown) and at the peer
+            port between them: hashtally_raft_replication_lag_seconds on the
+            leader says which peers it does not hear, and its
+            peer_connection_failed events why.
+
       - alert: HashtallyNodeBehind
         expr: max by (group, node) (hashtally_raft_replication_lag_seconds) > 30
         for: 1m
@@ -213,7 +230,7 @@ groups:
     interval: 30s
     rules:
       - alert: HashtallyArchiveLag
-        expr: max by (group) (hashtally_archive_log_lag_seconds) > 60
+        expr: max by (group) (hashtally_archive_log_lag_seconds and on (group, instance) (hashtally_archive_log_active == 1)) > 60
         for: 1m
         labels:
           severity: warning
@@ -221,7 +238,9 @@ groups:
           summary: "The log archive of the hashtally group {{ $labels.group }} is {{ $value | humanizeDuration }} behind"
           description: >-
             The oldest committed record that is not in the archive has waited
-            that long: it is the age of what losing the leader's disks would lose.
+            that long, on the node that ships the log (the leader; the figure of
+            a follower says nothing): it is the age of what losing the leader's
+            disks would lose.
             Look first at the leader's archive_log_failed events and
             hashtally_archive_log_errors_total (credentials, the bucket, the
             network), then hashtally_archive_log_blocked and

@@ -246,6 +246,23 @@ fn the_drill_passes_on_a_group_whose_archive_has_aged_and_been_collected_and_its
         };
         [1u64, 2, 3].into_iter().all(ours).then_some(())
     });
+    // Only the leader says how long ago a majority answered it, and it was just now.
+    let ages: Vec<f64> = [1u64, 2, 3]
+        .into_iter()
+        .filter_map(|id| {
+            let text = String::from_utf8(group.get(id, "/metrics").body).expect("text");
+            text.lines().find_map(|line| {
+                line.strip_prefix("hashtally_raft_quorum_ack_age_seconds ")?
+                    .parse()
+                    .ok()
+            })
+        })
+        .collect();
+    assert_eq!(ages.len(), 1, "one node leads and says so: {ages:?}");
+    assert!(
+        ages[0] < 5.0,
+        "a majority answered the leader lately: {ages:?}"
+    );
     if let Ok(file) = std::env::var("DRILL_VERDICT") {
         std::fs::write(file, &stdout).expect("the verdict is kept");
     }

@@ -412,7 +412,7 @@ impl Group {
         let metrics = metrics.borrow_watched();
         let index = |id: Option<&crate::raft::LogId>| id.map_or(0.0, |id| id.index as f64);
         let membership = metrics.membership_config.membership();
-        vec![
+        let mut gauges = vec![
             (
                 "hashtally_raft_leader",
                 "1 when this node is the leader.",
@@ -478,7 +478,22 @@ impl Group {
                 "1 when the node stopped for a failure of its log or its state machine: it takes nothing until it is restarted.",
                 f64::from(u8::from(failure::cause(&metrics).is_some())),
             ),
-        ]
+        ];
+        // A leader that no majority answers does not step down by itself, and
+        // says it leads; this is what tells it from a leader that commits.
+        // Not said by a node that does not lead, nor by a leader that none has
+        // answered yet.
+        if metrics.state == ServerState::Leader
+            && let Some(acked) = metrics.last_quorum_acked.as_ref()
+        {
+            use openraft::Instant as _;
+            gauges.push((
+                "hashtally_raft_quorum_ack_age_seconds",
+                "On the leader: seconds since a majority of the voters last answered it. A leader that no majority hears takes no write.",
+                acked.elapsed().as_secs_f64(),
+            ));
+        }
+        gauges
     }
 
     /// The transport's counters, what the node's own tasks have done, and

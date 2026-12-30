@@ -324,12 +324,32 @@ tests:
         exp_samples:
           - labels: 'ALERTS{alertname="HashtallySearchOverTarget", alertstate="firing", group="g", instance="n1", preset="strict", severity="warning"}'
             value: 1
+  - name: "a leader that no majority answers fires, one that is answered does not"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_raft_quorum_ack_age_seconds{job="hashtally", group="g", instance="n1"}'
+        values: '0.3x4 12x60'
+      - series: 'hashtally_raft_quorum_ack_age_seconds{job="hashtally", group="g2", instance="n4"}'
+        values: '0.4x64'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyLeaderWithoutQuorum", alertstate="firing"}'
+        eval_time: 45s
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyLeaderWithoutQuorum", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyLeaderWithoutQuorum", alertstate="firing", group="g", severity="critical"}'
+            value: 1
   - name: "the log archive lags: 61 s fires, 59 s and none do"
     interval: 15s
     input_series:
       - series: 'hashtally_archive_log_lag_seconds{job="hashtally", group="g", instance="n1"}'
         values: '0x4 61x60'
+      - series: 'hashtally_archive_log_active{job="hashtally", group="g", instance="n1"}'
+        values: '1x64'
       - series: 'hashtally_archive_log_lag_seconds{job="hashtally", group="g", instance="n2"}'
+        values: '0x64'
+      - series: 'hashtally_archive_log_active{job="hashtally", group="g", instance="n2"}'
         values: '0x64'
     promql_expr_test:
       - expr: 'ALERTS{alertname="HashtallyArchiveLag", alertstate="firing"}'
@@ -345,6 +365,26 @@ tests:
     input_series:
       - series: 'hashtally_archive_log_lag_seconds{job="hashtally", group="g", instance="n1"}'
         values: '59x80'
+      - series: 'hashtally_archive_log_active{job="hashtally", group="g", instance="n1"}'
+        values: '1x80'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyArchiveLag", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+  # A node that does not ship the log keeps counting what it has applied since
+  # the archive's end that it last saw, and says so: seen in the staged run, 19
+  # s on a follower while the leader that ships was 0.5 s behind. Not an alert.
+  - name: "a follower's log archive lag is not the archive's"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_archive_log_lag_seconds{job="hashtally", group="g", instance="n1"}'
+        values: '0.2x80'
+      - series: 'hashtally_archive_log_active{job="hashtally", group="g", instance="n1"}'
+        values: '1x80'
+      - series: 'hashtally_archive_log_lag_seconds{job="hashtally", group="g", instance="n2"}'
+        values: '120x80'
+      - series: 'hashtally_archive_log_active{job="hashtally", group="g", instance="n2"}'
+        values: '0x80'
     promql_expr_test:
       - expr: 'ALERTS{alertname="HashtallyArchiveLag", alertstate="firing"}'
         eval_time: 15m
