@@ -1,5 +1,6 @@
 //! The dialing side: connections to peers, and openraft's network over them.
 
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,10 +25,20 @@ use tokio::time::timeout;
 use super::append::{self, Window};
 use super::wire::{self, Frame, Out, PROTOCOL, Role, kind};
 use super::{IDLE, Net, Tasks, copy, keep_alive};
-use crate::raft::{Pinned, TypeConfig};
+use crate::raft::{Pinned, TypeConfig, Vote};
 
 /// The idle connections one peer keeps for the links that come next.
 const POOL: usize = 4;
+
+/// How long a request for a vote waits for its answer before the peer is asked
+/// again on another connection. On a network that loses packets TCP sends a lost
+/// one again only after a round trip and more, and holds back what follows it on
+/// that connection; a vote is asked for once an election, and an election that
+/// fails for want of an answer costs up to `--election-max-ms`.
+const ASK_AGAIN: Duration = Duration::from_millis(250);
+
+/// How often a peer is asked for one vote.
+const ASKS: usize = 3;
 
 /// A connection to a peer, open and past its hello: a writing task and a
 /// reading task, and the two ends of the channels to them.
@@ -235,11 +246,81 @@ pub(crate) struct Peer {
 }
 
 impl Peer {
+    /// An idle connection that can be trusted, the one used last first.
     fn take(&self) -> Option<Conn> {
-        self.idle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop()
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some(conn) = idle.pop() {
+            if conn.fresh() {
+                return Some(conn);
+            }
+        }
+        None
+    }
+
+    /// An idle connection that nobody used for `quiet`, broken or not.
+    fn take_quiet(&self, quiet: Duration) -> Option<Conn> {
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = idle.iter().position(|conn| conn.used.elapsed() >= quiet)?;
+        Some(idle.remove(at))
+    }
+
+    /// How many connections are idle, after the ones that failed are let go.
+    fn idle(&self) -> usize {
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        idle.retain(Conn::fresh);
+        idle.len()
+    }
+
+    /// See that `count` connections to the peer are idle, each of which has had
+    /// an answer within `quiet`: ask on those that have not, one at a time so
+    /// that an election finds the others, and dial what is missing.
+    pub(super) async fn keep_ready(
+        &self,
+        net: &Net,
+        count: usize,
+        quiet: Duration,
+    ) -> io::Result<()> {
+        for _ in 0..POOL {
+            let Some(mut conn) = self.take_quiet(quiet) else {
+                break;
+            };
+            // A pre-vote for no term changes nothing at the peer, whoever leads,
+            // and every node that votes answers one.
+            let nothing = VoteRequest::<TypeConfig> {
+                vote: Vote::new(0, 0),
+                last_log_id: None,
+                leadership_transfer_from: None,
+            };
+            let request = Out::json(kind::PRE_VOTE, &nothing)?;
+            let reply = kind::PRE_VOTE | kind::REPLY;
+            if conn.call(request, reply, net.options.timeout).await.is_ok() {
+                conn.touch();
+                self.put(conn);
+            }
+        }
+        while self.idle() < count {
+            self.put(Conn::open(net, &self.addr, Role::Replication).await?);
+        }
+        Ok(())
+    }
+
+    /// Ask the peer for its vote once, on an idle connection or a new one, which
+    /// is idle again after the answer.
+    async fn ask(
+        &self,
+        net: &Net,
+        request: Out,
+        reply: u8,
+        wait: Duration,
+    ) -> io::Result<VoteResponse<TypeConfig>> {
+        let mut conn = match self.take() {
+            Some(conn) => conn,
+            None => Conn::open(net, &self.addr, Role::Replication).await?,
+        };
+        let frame = conn.call(request, reply, wait).await?;
+        conn.touch();
+        self.put(conn);
+        serde_json::from_slice(&frame.body).map_err(wire::invalid)
     }
 
     fn put(&self, conn: Conn) {
@@ -250,39 +331,63 @@ impl Peer {
     }
 }
 
+/// The peers of a node by id, which openraft's links and the task that keeps
+/// connections [`ready`](super::ready) share.
+#[derive(Debug, Default)]
+pub(crate) struct Peers(Mutex<HashMap<u64, Arc<Peer>>>);
+
+impl Peers {
+    /// Node `id`, which is at `addr`. One that moved starts with no
+    /// connections: the old ones go with the old peer when the last link on it
+    /// does.
+    pub(super) fn at(&self, id: u64, addr: &str) -> Arc<Peer> {
+        let mut peers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match peers.get(&id) {
+            Some(peer) if peer.addr == addr => peer.clone(),
+            _ => {
+                let peer = Arc::new(Peer {
+                    addr: addr.to_owned(),
+                    idle: Mutex::new(Vec::new()),
+                });
+                peers.insert(id, peer.clone());
+                peer
+            }
+        }
+    }
+
+    /// The idle connections to node `id`.
+    #[cfg(test)]
+    pub(super) fn idle(&self, id: u64) -> usize {
+        let peers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        peers.get(&id).map_or(0, |peer| peer.idle())
+    }
+}
+
 /// openraft's network factory: a link for each client it asks for, over the
 /// peers' shared connections.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Factory {
     net: Arc<Net>,
-    peers: std::collections::HashMap<u64, Arc<Peer>>,
+    peers: Arc<Peers>,
 }
 
 impl Factory {
     pub(crate) fn new(net: Arc<Net>) -> Self {
         Self {
             net,
-            peers: std::collections::HashMap::new(),
+            peers: Arc::default(),
         }
     }
 
-    fn link(&mut self, target: u64, node: &BasicNode, role: Role) -> Link {
-        let peer = match self.peers.get(&target) {
-            Some(peer) if peer.addr == node.addr => peer.clone(),
-            // A node that moved starts with no connections: the old ones
-            // go with the old peer when the last link on it does.
-            _ => {
-                let peer = Arc::new(Peer {
-                    addr: node.addr.clone(),
-                    idle: Mutex::new(Vec::new()),
-                });
-                self.peers.insert(target, peer.clone());
-                peer
-            }
-        };
+    /// The peers the links are to.
+    pub(crate) fn peers(&self) -> Arc<Peers> {
+        self.peers.clone()
+    }
+
+    fn link(&self, target: u64, node: &BasicNode, role: Role) -> Link {
         Link {
             net: self.net.clone(),
-            peer,
+            peer: self.peers.at(target, &node.addr),
             role,
             conn: None,
         }
@@ -344,12 +449,10 @@ impl Link {
         {
             return Ok(conn);
         }
-        if self.role != Role::Snapshot {
-            while let Some(conn) = self.peer.take() {
-                if conn.fresh() {
-                    return Ok(conn);
-                }
-            }
+        if self.role != Role::Snapshot
+            && let Some(conn) = self.peer.take()
+        {
+            return Ok(conn);
         }
         Conn::open(&self.net, &self.peer.addr, self.role).await
     }
@@ -370,6 +473,48 @@ impl Link {
         let frame = conn.call(request, reply, wait).await?;
         self.keep(conn);
         Ok(frame)
+    }
+
+    /// Ask the peer for its vote: again, on another connection, each time
+    /// [`ASK_AGAIN`] passes without an answer, [`ASKS`] times at most. The first
+    /// answer counts. A node that is asked twice for one vote says the same
+    /// twice, or grants it once the lease of the last leader has run out.
+    ///
+    /// A question that is overtaken goes on until it is answered or `wait` has
+    /// passed: its connection is then idle again, and not lost with it.
+    async fn ask(
+        &self,
+        request: u8,
+        rpc: &VoteRequest<TypeConfig>,
+        wait: Duration,
+    ) -> io::Result<VoteResponse<TypeConfig>> {
+        let (answered, mut answers) = mpsc::channel(ASKS);
+        let mut waiting = 0;
+        let mut failed = io::Error::from(io::ErrorKind::NotConnected);
+        for asked in 1..=ASKS {
+            let frame = Out::json(request, rpc)?;
+            let (net, peer, answered) = (self.net.clone(), self.peer.clone(), answered.clone());
+            tokio::spawn(async move {
+                let answer = peer.ask(&net, frame, request | kind::REPLY, wait).await;
+                let _ = answered.send(answer).await;
+            });
+            waiting += 1;
+            let again = tokio::time::sleep(ASK_AGAIN);
+            tokio::pin!(again);
+            while waiting > 0 {
+                tokio::select! {
+                    Some(answer) = answers.recv() => match answer {
+                        Ok(answer) => return Ok(answer),
+                        Err(e) => {
+                            failed = e;
+                            waiting -= 1;
+                        }
+                    },
+                    () = &mut again, if asked < ASKS => break,
+                }
+            }
+        }
+        Err(failed)
     }
 
     /// A request that is JSON, answered with JSON.
@@ -459,7 +604,7 @@ impl RaftNetworkV2<TypeConfig> for Link {
         option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
         let wait = option.soft_ttl().max(AT_LEAST);
-        self.json(kind::VOTE, &rpc, wait)
+        self.ask(kind::VOTE, &rpc, wait)
             .await
             .map_err(|e| rpc_error(&e))
     }
@@ -470,7 +615,7 @@ impl RaftNetworkV2<TypeConfig> for Link {
         option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
         let wait = option.soft_ttl().max(AT_LEAST);
-        self.json(kind::PRE_VOTE, &rpc, wait)
+        self.ask(kind::PRE_VOTE, &rpc, wait)
             .await
             .map_err(|e| rpc_error(&e))
     }

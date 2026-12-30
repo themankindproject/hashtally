@@ -22,7 +22,8 @@ use openraft::entry::RaftEntry;
 use openraft::impls::BasicNode;
 use openraft::impls::EntryPayload;
 use openraft::impls::leader_id_adv::LeaderId;
-use openraft::raft::{AppendEntriesRequest, AppendError, ConflictHint};
+use openraft::network::{RPCOption, RaftNetworkFactory as _, RaftNetworkV2 as _};
+use openraft::raft::{AppendEntriesRequest, AppendError, ConflictHint, VoteRequest, VoteResponse};
 use openraft::storage::RaftLogStorage;
 use openraft::type_config::async_runtime::WatchReceiver;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -48,7 +49,7 @@ use crate::raft::machine_tests::{
 use crate::raft::tests::TempDir;
 use crate::raft::{
     Answer, Applied, Done, Entry, LogId, LogStore, Membership, Operation, Raft, Refusal,
-    StateMachine, Vote, Writes,
+    StateMachine, TypeConfig, Vote, Writes,
 };
 use crate::room::Room;
 use crate::wal;
@@ -338,6 +339,8 @@ struct Harness {
 struct Running {
     node: Node,
     net: Arc<Net>,
+    /// What openraft gets its links from.
+    factory: Factory,
     server: Server,
     /// Its disk, and its reference ids, of which there are enough unless a test
     /// says.
@@ -446,10 +449,11 @@ impl Harness {
         let reader = store.get_log_reader().await;
         let machine = StateMachine::open(&cluster::server_config(&store_dir, &log_dir), &store_dir)
             .expect("the state machine opens");
+        let factory = Factory::new(net.clone());
         let raft = Raft::new(
             id,
             self.config.clone(),
-            Factory::new(net.clone()),
+            factory.clone(),
             store,
             machine.clone(),
         )
@@ -487,6 +491,7 @@ impl Harness {
             Running {
                 node,
                 net,
+                factory,
                 server,
                 room: space,
                 writes,
@@ -3406,4 +3411,194 @@ async fn a_refusal_for_a_full_disk_is_the_same_after_the_wire() {
     let (id, answer) = decode_forward_reply(frame.body).expect("an answer");
     assert_eq!(id, 8);
     assert!(matches!(answer, Err(Refusal::NoRoom(text)) if text == "the disk is 97 percent full"));
+}
+
+// Votes, and the connections they are asked for on.
+
+/// A request for a vote in `term` by node 1.
+fn vote_request(term: u64) -> VoteRequest<TypeConfig> {
+    VoteRequest {
+        vote: vote(term, 1, false),
+        last_log_id: None,
+        leadership_transfer_from: None,
+    }
+}
+
+/// A peer that grants every vote asked for on a connection, but on the first
+/// `mute` of them says nothing after the hello; and how many it has taken.
+async fn hard_of_hearing(net: Arc<Net>, mute: u64) -> (SocketAddr, Arc<AtomicU64>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    let taken = Arc::new(AtomicU64::new(0));
+    let count = taken.clone();
+    let task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let nth = count.fetch_add(1, SeqCst);
+            let net = net.clone();
+            tokio::spawn(async move {
+                let tls = net.tls.acceptor.accept(tcp).await.expect("a handshake");
+                let (mut reader, mut writer) = tokio::io::split(tls);
+                let hello = read_frame(&mut reader).await.expect("read");
+                let (_, _, role) =
+                    wire::decode_hello(hello.expect("a hello").body).expect("a hello");
+                let mut answer = wire::encode_hello_reply(net.node, role);
+                loop {
+                    answer.write(&mut writer).await.expect("written");
+                    writer.flush().await.expect("flushed");
+                    let asked = loop {
+                        match read_frame(&mut reader).await {
+                            Ok(Some(_)) if nth < mute => {}
+                            Ok(Some(frame)) => break frame,
+                            _ => return,
+                        }
+                    };
+                    let request: VoteRequest<TypeConfig> =
+                        serde_json::from_slice(&asked.body).expect("a request");
+                    let granted = VoteResponse::<TypeConfig>::new(request.vote, None, true);
+                    answer = Out::json(asked.kind | kind::REPLY, &granted).expect("an answer");
+                }
+            });
+        }
+    });
+    (addr, taken, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vote_that_is_not_answered_is_asked_for_again_on_another_connection() {
+    let mut h = Harness::new(
+        "ask-again",
+        &[1, 2],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    let (net, peer) = (h.net(1), h.net(2));
+    let option = || RPCOption::new(Duration::from_millis(750));
+
+    // The first connection takes the question and says nothing.
+    let (addr, taken, task) = hard_of_hearing(peer.clone(), 1).await;
+    let mut factory = Factory::new(net.clone());
+    let node = BasicNode::new(addr.to_string());
+    for (nth, connections) in [(1, 2), (2, 2)] {
+        let started = std::time::Instant::now();
+        let answer = factory
+            .new_client(2, &node)
+            .await
+            .pre_vote(vote_request(nth), option())
+            .await
+            .expect("an answer");
+        assert!(answer.vote_granted);
+        assert_eq!(answer.vote, vote(nth, 1, false));
+        assert_eq!(taken.load(SeqCst), connections, "vote {nth}");
+        // The second vote goes to the connection that has answered.
+        assert_eq!(
+            started.elapsed() >= Duration::from_millis(250),
+            nth == 1,
+            "vote {nth} took {:?}",
+            started.elapsed()
+        );
+    }
+    assert_eq!(factory.peers().idle(2), 1, "the one that answered");
+    task.abort();
+
+    // A peer that never answers is asked three times, and then given up on.
+    let (addr, taken, task) = hard_of_hearing(peer, u64::MAX).await;
+    let refused = factory
+        .new_client(3, &BasicNode::new(addr.to_string()))
+        .await
+        .vote(vote_request(1), option())
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(taken.load(SeqCst), 3);
+    task.abort();
+
+    // One that refuses the connection is not waited for.
+    let started = std::time::Instant::now();
+    let refused = factory
+        .new_client(4, &BasicNode::new("127.0.0.1:1"))
+        .await
+        .vote(vote_request(1), option())
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(started.elapsed() < cluster::patience(Duration::from_millis(250)));
+    assert_eq!(counter(&net.stats.dial_failures), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voters_keep_connections_ready_to_one_another_and_a_vote_dials_nothing() {
+    let mut h = Harness::with_spares(
+        "ready",
+        &[1, 2, 3],
+        &[4],
+        cluster::raft_config(1_000, 100),
+        Options::default(),
+    )
+    .await;
+    h.start_all().await;
+    h.initialize().await;
+    let mut tasks: BTreeMap<u64, JoinHandle<()>> = h
+        .running
+        .iter()
+        .map(|(&id, r)| {
+            let peers = r.factory.peers();
+            (id, super::ready::keep(&r.node.raft, r.net.clone(), peers))
+        })
+        .collect();
+    let idle = |h: &Harness, from: u64, to: u64| h.running[&from].factory.peers().idle(to);
+    let all_ready =
+        |h: &Harness| (1..=3).all(|from| others(from).into_iter().all(|to| idle(h, from, to) >= 2));
+    eventually("every voter to have connections to every other", || {
+        all_ready(&h).then_some(())
+    })
+    .await;
+    for id in 1..=3 {
+        assert_eq!((idle(&h, id, 4), idle(&h, 4, id)), (0, 0), "4 is no voter");
+    }
+
+    // A vote goes over what is there, and gives it back.
+    let leader = leader_of(&h, &[1, 2, 3]).await;
+    let [asks, asked] = others(leader)[..] else {
+        unreachable!("two others");
+    };
+    let node = BasicNode::new(addr(&h, asked));
+    let dialed = counter(&h.stats(asks).dialed);
+    let mut factory = h.running[&asks].factory.clone();
+    for _ in 0..5 {
+        let answer = factory
+            .new_client(asked, &node)
+            .await
+            .pre_vote(vote_request(0), RPCOption::new(Duration::from_secs(30)))
+            .await
+            .expect("an answer");
+        assert!(!answer.vote_granted, "a leader is heard from");
+    }
+    assert_eq!(counter(&h.stats(asks).dialed), dialed);
+    assert!(idle(&h, asks, asked) >= 2);
+
+    // Connections that were quiet are tried and kept.
+    let (net, peer) = (
+        h.running[&asks].net.clone(),
+        factory.peers().at(asked, &node.addr),
+    );
+    peer.keep_ready(&net, 2, Duration::ZERO)
+        .await
+        .expect("connections");
+    assert_eq!(counter(&net.stats.dialed), dialed, "they were good");
+
+    // Those to a node that starts again are dead: they are found out and
+    // replaced, by the task as well.
+    h.stop(asked).await;
+    let task = tasks.remove(&asked).expect("its task");
+    task.await.expect("the task ends with its node");
+    assert!(peer.keep_ready(&net, 2, Duration::ZERO).await.is_err());
+    assert_eq!(idle(&h, asks, asked), 0);
+    h.start(asked).await;
+    eventually("the connections to be made again", || {
+        (idle(&h, asks, asked) >= 2).then_some(())
+    })
+    .await;
+    h.stop_all().await;
+    for task in tasks.into_values() {
+        task.await.expect("the task ends with its node");
+    }
 }

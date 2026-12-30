@@ -110,6 +110,22 @@ func wantKind(t *testing.T, r *Report, kind string) {
 	}
 }
 
+// What the driver says went wrong with the run is the driver's, and what it
+// saw the service do is a finding of its own kind.
+func TestWhatTheDriverSaw(t *testing.T) {
+	h, err := Parse(strings.NewReader(`{"e":"meta","version":1,"seed":1,"hash_base":1000,"vmax":100,"nodes":[1,2,3]}
+{"e":"problem","t":1000000,"msg":"no leader"}
+{"e":"finding","t":2000000,"kind":"forgotten-vote","msg":"node 2"}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Check(h, Options{Timeout: 10 * time.Second, Workers: 2})
+	if r.ByKind["driver"] != 1 || r.ByKind["forgotten-vote"] != 1 {
+		t.Fatalf("expected one of each, got [%s]: %+v", kinds(r), r.Anomalies)
+	}
+}
+
 func TestACleanHistory(t *testing.T) {
 	b := newBuilder()
 	b.write(1, 0, 10, "ok", up(1, 5, 1, "added", 10))

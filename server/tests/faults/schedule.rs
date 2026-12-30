@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::cluster::{Cluster, Netem, NodeView};
+use crate::failover::{How, Lost};
 use crate::rng::Rng;
 use crate::workload::Shared;
 
@@ -38,6 +39,10 @@ pub enum Script {
     Smoke,
     /// Drawn from the seed until the time is up.
     Random,
+    /// The leader lost this many times, with no rest (`failover.rs`).
+    Failover(u32),
+    /// The leader lost this many times, always in this way.
+    Losses(How, u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,9 +94,41 @@ pub fn draw(rng: &mut Rng) -> Fault {
     }
 }
 
-/// The netem of one node for a round.
-pub fn profile(rng: &mut Rng) -> Netem {
-    match rng.below(100) {
+/// How the netem of a run is chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Weather {
+    /// None, for a run that measures the group without it.
+    Clear,
+    /// Drawn for each node and round.
+    Drawn,
+    /// The worst that may be drawn, on every node in every round.
+    Worst,
+}
+
+impl Weather {
+    /// `FAULTS_NETEM`: 0, 1 or 2, in the order above.
+    pub fn from_number(n: u64) -> Self {
+        match n {
+            0 => Self::Clear,
+            1 => Self::Drawn,
+            _ => Self::Worst,
+        }
+    }
+
+    /// The netem of one node for a round. The same draws are made whatever it is.
+    pub fn netem(self, rng: &mut Rng) -> Netem {
+        let drawn = rng.below(100);
+        match self {
+            Self::Clear => Netem::none(),
+            Self::Drawn => profile(drawn),
+            Self::Worst => profile(99),
+        }
+    }
+}
+
+/// The netem of one node for a round, of a number below 100.
+fn profile(drawn: u64) -> Netem {
+    match drawn {
         0..30 => Netem::none(),
         30..55 => Netem {
             delay_ms: 5,
@@ -127,12 +164,16 @@ pub struct Done {
     /// was isolated, killed or paused, with which it was.
     pub takeovers_ms: Vec<(String, u64)>,
     pub replaced: u32,
+    /// The leaders lost in failover rounds.
+    pub lost: Vec<Lost>,
+    /// Bytes the power cuts took: what was written and not synced.
+    pub bytes_lost: u64,
 }
 
 /// The driver's view of the group while it makes faults in it.
 pub struct Scenario<'a> {
-    /// Netem on the peer traffic; off for a run that measures the group without it.
-    pub netem: bool,
+    /// The netem on the peer traffic.
+    pub weather: Weather,
     pub cluster: &'a Cluster,
     pub shared: &'a Shared,
     pub members: Vec<u64>,
@@ -147,7 +188,7 @@ pub struct Scenario<'a> {
 }
 
 impl Scenario<'_> {
-    fn log(&self, message: &str) {
+    pub(crate) fn log(&self, message: &str) {
         eprintln!(
             "[{:7.1}s] {message}",
             self.shared.history.now() as f64 / 1e9
@@ -264,8 +305,8 @@ impl Scenario<'_> {
     pub(crate) fn netem_round(&mut self) -> String {
         let mut said = Vec::new();
         for id in self.up_members() {
-            let netem = profile(&mut self.rng);
-            if !self.netem {
+            let netem = self.weather.netem(&mut self.rng);
+            if self.weather == Weather::Clear {
                 continue;
             }
             if let Err(e) = self.cluster.set_netem(id, netem) {
@@ -573,6 +614,17 @@ impl Scenario<'_> {
 
     /// Run the schedule: `script` for `seconds`.
     pub fn run(&mut self, script: Script, seconds: u64, replace: bool) {
+        match script {
+            Script::Smoke | Script::Random => {}
+            Script::Failover(rounds) => {
+                self.done.lost = self.failover_rounds(rounds, None);
+                return;
+            }
+            Script::Losses(how, rounds) => {
+                self.done.lost = self.failover_rounds(rounds, Some(how));
+                return;
+            }
+        }
         let started = Instant::now();
         let end = Duration::from_secs(seconds);
         let mut replace_at = replace.then(|| Duration::from_secs(seconds * 2 / 5));
@@ -587,7 +639,7 @@ impl Scenario<'_> {
                 (Fault::OneWay, 5),
                 (Fault::IsolateFollower, 5),
             ],
-            Script::Random => Vec::new(),
+            _ => Vec::new(),
         };
         let mut next = plan.into_iter();
         loop {
@@ -600,20 +652,19 @@ impl Scenario<'_> {
                 self.recover();
                 continue;
             }
-            let (fault, hold) = match script {
-                Script::Smoke => match next.next() {
+            let (fault, hold) = if script == Script::Smoke {
+                match next.next() {
                     Some(step) => step,
                     None => break,
-                },
-                Script::Random => {
-                    let fault = draw(&mut self.rng);
-                    let hold = match fault {
-                        Fault::IsolateLeader => self.rng.between(8, 14),
-                        Fault::Quiet => self.rng.between(2, 5),
-                        _ => self.rng.between(4, 10),
-                    };
-                    (fault, hold)
                 }
+            } else {
+                let fault = draw(&mut self.rng);
+                let hold = match fault {
+                    Fault::IsolateLeader => self.rng.between(8, 14),
+                    Fault::Quiet => self.rng.between(2, 5),
+                    _ => self.rng.between(4, 10),
+                };
+                (fault, hold)
             };
             self.round(fault, Duration::from_secs(hold));
             self.recover();
@@ -645,7 +696,7 @@ mod tests {
         let faults = |seed| {
             let mut rng = Rng::stream(seed, 7);
             (0..50)
-                .map(|_| (draw(&mut rng), profile(&mut rng)))
+                .map(|_| (draw(&mut rng), Weather::Drawn.netem(&mut rng)))
                 .collect::<Vec<_>>()
         };
         assert_eq!(faults(3), faults(3));

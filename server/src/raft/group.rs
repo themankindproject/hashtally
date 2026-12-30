@@ -88,6 +88,8 @@ pub(crate) struct Group {
     server: Mutex<Option<Server>>,
     /// The task that checkpoints on a clock and purges the log.
     upkeep: Mutex<Option<JoinHandle<()>>>,
+    /// The task that keeps connections ready to the other voters.
+    connections: JoinHandle<()>,
     counters: Arc<Counters>,
     peer_addr: SocketAddr,
     /// Tells a leader that is there from one that has gone.
@@ -183,10 +185,12 @@ impl Group {
             stats: super::net::Stats::default(),
             log: config.log.clone(),
         });
+        let factory = Factory::new(net.clone());
+        let peers = factory.peers();
         let raft = Raft::new(
             group.node_id,
             raft_config,
-            Factory::new(net.clone()),
+            factory,
             log_store,
             machine.clone(),
         )
@@ -231,6 +235,7 @@ impl Group {
         let admin = Admin::new(group.node_id, &raft, config.log.clone())
             .timed(group.election_min, group.election_max);
         failure::watch(&raft, ready.clone(), config.log.clone());
+        let connections = super::net::ready::keep(&raft, net.clone(), peers);
         let counters = Arc::new(Counters::default());
         let upkeep = upkeep::start(
             raft.clone(),
@@ -254,6 +259,7 @@ impl Group {
             admin,
             server: Mutex::new(Some(server)),
             upkeep: Mutex::new(Some(upkeep)),
+            connections,
             counters,
             peer_addr,
             contact,
@@ -549,6 +555,7 @@ impl Group {
         if let Some(upkeep) = upkeep {
             upkeep.abort();
         }
+        self.connections.abort();
         let server = self
             .server
             .lock()

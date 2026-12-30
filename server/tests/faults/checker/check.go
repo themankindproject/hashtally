@@ -81,7 +81,11 @@ func Check(h *History, opt Options) *Report {
 		r.add("harness", -1, "%s", p)
 	}
 	for _, p := range h.Problems {
-		r.add("driver", -1, "at %.3f s: %s", float64(p.T)/1e9, p.Msg)
+		kind := p.Kind
+		if kind == "" {
+			kind = "driver"
+		}
+		r.add(kind, -1, "at %.3f s: %s", float64(p.T)/1e9, p.Msg)
 	}
 	keys := map[int]bool{}
 	for _, l := range lg {

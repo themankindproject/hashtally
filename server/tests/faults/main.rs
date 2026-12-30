@@ -10,12 +10,14 @@
 //! and what came back. The history is then given to a checker (`checker/`, Go,
 //! on Porcupine) that says whether a correct service could have produced it.
 //! See the README's "Network faults" for the model and the faults, and
-//! `workload.rs`, `schedule.rs` and `membership.rs` for the parts.
+//! `workload.rs`, `schedule.rs`, `membership.rs` and `failover.rs` (the standing
+//! test of phase 4) for the parts.
 //!
 //! ```text
 //! cargo test --release --test faults -- --ignored --nocapture smoke      # about 2 minutes
 //! cargo test --release --test faults -- --ignored --nocapture full       # FAULTS_SECONDS (600)
-//! cargo test --release --test faults -- --ignored --nocapture mutant     # both mutants must be caught
+//! cargo test --release --test faults -- --ignored --nocapture mutant     # every mutant must be caught
+//! cargo test --release --test faults -- --ignored --nocapture failover_rounds    # FAILOVER_ROUNDS (1000)
 //! ```
 //!
 //! Needs Linux, `docker` (`NET_ADMIN` for the containers) and `go`.
@@ -40,8 +42,15 @@ mod credentials;
 mod rng;
 
 mod cluster;
+mod failover;
 mod history;
 mod membership;
+#[allow(
+    dead_code,
+    reason = "the parts of the crash tests' helper this test does not use"
+)]
+#[path = "../crash/power.rs"]
+mod power;
 mod schedule;
 mod workload;
 
@@ -53,9 +62,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use cluster::{Cluster, Plan};
+use cluster::{Cluster, Plan, Power};
+use failover::How;
 use history::History;
-use schedule::{Scenario, Script};
+use schedule::{Scenario, Script, Weather};
 use workload::{Nodes, ReadPool, Shared};
 
 /// A number from the environment.
@@ -84,6 +94,8 @@ pub struct Settings {
     pub dir: PathBuf,
     /// How long the others may take to elect a leader after the old one is cut off.
     pub takeover_limit: Duration,
+    /// Nodes that can lose their power, and their disks.
+    pub power: Option<Power>,
 }
 
 fn base_dir() -> PathBuf {
@@ -111,6 +123,7 @@ fn settings(name: &str, script: Script, seconds: u64, replace: bool, binary: Pat
         binary,
         dir: base_dir().join(format!("faults-{name}-{}", std::process::id())),
         takeover_limit: Duration::from_secs(number("FAULTS_TAKEOVER_S", 25)),
+        power: None,
     }
 }
 
@@ -122,6 +135,10 @@ pub struct Outcome {
     pub coverage: Vec<String>,
     pub summary: String,
     pub history: PathBuf,
+    /// The leaders lost in failover rounds.
+    pub lost: Vec<failover::Lost>,
+    /// How much slower than it should be the machine was (`Scenario::slow`).
+    pub slow: f64,
 }
 
 impl Outcome {
@@ -180,7 +197,13 @@ fn check(dir: &Path, history: &Path) -> Result<Value, String> {
 /// Wait for every node to apply what the others have, for good: the same leader
 /// and the same positions on two looks a second apart. The position.
 fn quiesce(scenario: &Scenario<'_>) -> Result<u64, String> {
-    let limit = Duration::from_secs(180);
+    // Nodes whose disks lied may have come to differ for good, and one that finds
+    // that out stops: they are not waited for as long.
+    let limit = Duration::from_secs(if scenario.cluster.disk_lies() {
+        30
+    } else {
+        180
+    });
     let snapshot = |c: &Cluster| -> Option<(u64, u64)> {
         let ids = scenario.members.clone();
         let views = c.views(&ids);
@@ -204,14 +227,14 @@ fn quiesce(scenario: &Scenario<'_>) -> Result<u64, String> {
             .cluster
             .wait(limit.saturating_sub(started.elapsed()), snapshot);
         let Some(first) = first else {
-            return Err("the nodes did not come to rest within 3 minutes".into());
+            return Err(format!("the nodes did not come to rest within {limit:?}"));
         };
         thread::sleep(Duration::from_millis(1200));
         if snapshot(scenario.cluster) == Some(first) {
             return Ok(first.0);
         }
         if started.elapsed() > limit {
-            return Err("the nodes did not stay at rest within 3 minutes".into());
+            return Err(format!("the nodes did not stay at rest within {limit:?}"));
         }
     }
 }
@@ -297,6 +320,7 @@ pub fn run(s: &Settings) -> Result<Outcome, String> {
             .map(|v| v.split_whitespace().map(str::to_owned).collect())
             .unwrap_or_default(),
         memory: "512m".into(),
+        power: s.power.clone(),
     };
     let members = [1u64, 2, 3];
     let cluster = Cluster::create(plan, &members)?;
@@ -314,7 +338,7 @@ pub fn run(s: &Settings) -> Result<Outcome, String> {
         cluster.add_node(id, i == 0, false)?;
     }
     let mut scenario = Scenario {
-        netem: number("FAULTS_NETEM", 1) != 0,
+        weather: Weather::from_number(number("FAULTS_NETEM", 1)),
         cluster: &cluster,
         shared: &shared,
         members: members.to_vec(),
@@ -440,19 +464,17 @@ pub fn run(s: &Settings) -> Result<Outcome, String> {
         );
         quiesce(&scenario)
     });
-    let lsn = match result {
-        Ok(lsn) => lsn,
-        Err(e) => {
-            shared.history.problem(&e);
+    let rest = result.and_then(|lsn| final_state(&scenario, &shared, lsn).map(|()| lsn));
+    if let Err(e) = &rest {
+        shared.history.problem(e);
+        // What a lying disk has cost is in what the clients were told, and the
+        // checker looks at that with the group at rest or not.
+        if !cluster.disk_lies() {
             shared.history.flush();
-            return Err(failed(&e, &cluster, &scenario.members, &s.dir));
+            return Err(failed(e, &cluster, &scenario.members, &s.dir));
         }
-    };
-    if let Err(e) = final_state(&scenario, &shared, lsn) {
-        shared.history.problem(&e);
-        shared.history.flush();
-        return Err(failed(&e, &cluster, &scenario.members, &s.dir));
     }
+    let lsn = rest.unwrap_or_default();
     shared.history.flush();
     let c = &shared.counters;
     eprintln!(
@@ -474,6 +496,7 @@ pub fn run(s: &Settings) -> Result<Outcome, String> {
         let _ = std::fs::write(s.dir.join(format!("node{id}.log")), cluster.logs(id));
     }
     let done = std::mem::take(&mut scenario.done);
+    let slow = scenario.slow;
     drop(scenario);
     cluster.cleanup(false);
 
@@ -486,6 +509,8 @@ pub fn run(s: &Settings) -> Result<Outcome, String> {
         anomalies,
         coverage,
         history: history_path,
+        lost: done.lost,
+        slow,
     })
 }
 
@@ -594,7 +619,16 @@ fn coverage(s: &Settings, report: &Value, done: &schedule::Done) -> Vec<String> 
         1,
         &mut missing,
     );
-    want("faults", n(&stats["faults"]["isolate"]), 1, &mut missing);
+    let (isolated, killed) = (&stats["faults"]["isolate"], &stats["faults"]["kill"]);
+    match s.script {
+        Script::Smoke | Script::Random => want("faults", n(isolated), 1, &mut missing),
+        Script::Failover(rounds) | Script::Losses(_, rounds) => want(
+            "leaders lost",
+            n(isolated) + n(killed),
+            u64::from(rounds),
+            &mut missing,
+        ),
+    }
     if s.script == Script::Smoke {
         for kind in [
             "isolate", "kill", "bridge", "pause", "oneway", "quiet", "transfer",
@@ -629,7 +663,7 @@ fn coverage(s: &Settings, report: &Value, done: &schedule::Done) -> Vec<String> 
 fn summary(report: &Value, done: &schedule::Done) -> String {
     let s = &report["stats"];
     format!(
-        "{} writes ({} answered, {} retried, {} never answered) in {} requests {}; reads answered {}, failed {}; {} keys; faults {}; takeovers {:?}; porcupine {} keys, {} operations, {} ms; {} anomalies {}",
+        "{} writes ({} answered, {} retried, {} never answered) in {} requests {}; reads answered {}, failed {}; {} keys; faults {}; takeovers {:?}; porcupine {} keys, {} operations, {} ms; {} bytes lost to power cuts; {} anomalies {}",
         s["writes"],
         s["writes_answered"],
         s["writes_retried"],
@@ -644,6 +678,7 @@ fn summary(report: &Value, done: &schedule::Done) -> String {
         s["partitions"],
         s["partition_ops"],
         s["linearize_ms"],
+        done.bytes_lost,
         report["anomalies"].as_array().map_or(0, Vec::len),
         report["by_kind"],
     )
@@ -698,6 +733,108 @@ fn full() {
     assert_clean(run(&s));
 }
 
+/// The leader lost `FAILOVER_ROUNDS` (1,000) times under the clients' writes, in
+/// groups of `FAILOVER_ROUNDS_PER_GROUP` (100), each with a history of its own to
+/// check: another node leads within `FAILOVER_LIMIT_MS` (5,000) every time, and
+/// no write that was answered is lost.
+#[test]
+#[ignore = "nightly: about six seconds a round"]
+fn failover_rounds() {
+    let rounds = number("FAILOVER_ROUNDS", 1_000) as u32;
+    let each = number("FAILOVER_ROUNDS_PER_GROUP", 100).max(1) as u32;
+    let limit = Duration::from_millis(number("FAILOVER_LIMIT_MS", 5_000));
+    let seed = number("FAULTS_SEED", 0x00FA_0175);
+    let only = std::env::var("FAILOVER_HOW").ok().map(|name| {
+        How::named(&name)
+            .unwrap_or_else(|| panic!("FAILOVER_HOW is no way to lose a leader: {name:?}"))
+    });
+    let (mut lost, mut late, mut group) = (Vec::new(), Vec::new(), 0);
+    while group * each < rounds {
+        let now = each.min(rounds - group * each);
+        let mut s = settings(
+            &format!("failover-{group}"),
+            only.map_or(Script::Failover(now), |how| Script::Losses(how, now)),
+            0,
+            false,
+            server(),
+        );
+        s.seed = seed + u64::from(group);
+        s.power = Some(Power::default());
+        let outcome = run(&s).unwrap_or_else(|e| panic!("group {group} failed: {e}"));
+        // A machine that is late with everything is late with an election.
+        let limit = limit.mul_f64(outcome.slow);
+        if outcome.slow > 1.0 {
+            println!("a slow machine: a leader is given {limit:?}");
+        }
+        late.extend(
+            failover::late(&outcome.lost, limit)
+                .into_iter()
+                .map(|l| format!("group {group}, seed {}: {l:?}", s.seed)),
+        );
+        lost.extend(outcome.lost.iter().cloned());
+        assert_clean(Ok(outcome));
+        println!(
+            "after {} of {rounds} rounds:\n{}",
+            lost.len(),
+            failover::report(&lost)
+        );
+        group += 1;
+    }
+    assert!(
+        late.is_empty(),
+        "{} of {rounds} rounds had no new leader within {limit:?}:\n{}",
+        late.len(),
+        late.join("\n")
+    );
+}
+
+/// A log that is answered before it is on the disk must be found out by the power
+/// cuts of a whole group: here by a disk that says it has synced the log and has
+/// not, which is the same to the group as a node that does not wait for it.
+#[test]
+#[ignore = "nightly: about a minute"]
+fn a_disk_that_lies_about_the_log_is_caught() {
+    let blackouts = |name: &str, lie: Option<&str>| {
+        let mut s = settings(name, Script::Losses(How::Blackout, 5), 0, false, server());
+        s.power = Some(Power {
+            lie: lie.map(str::to_owned),
+        });
+        run(&s)
+    };
+    // The same cuts and a disk that does not lie: nothing is lost.
+    assert_clean(blackouts("true-log", None));
+    assert_caught(
+        "a disk that lies about the log",
+        // The segments, not the vote or the purge record beside them: a node
+        // that finds one of those torn rightly does not start.
+        blackouts("lie-log", Some(".wal")),
+        &[
+            "not-linearizable",
+            "read-misses-write",
+            "duplicate-lsn",
+            "lsn-order",
+        ],
+    );
+}
+
+/// A node that answers a vote it never writes must be found out by the first power
+/// cut: it would be free to vote again in the same term. Only the leader's power
+/// is cut, since a group whose nodes have all forgotten elects nobody again.
+#[test]
+#[ignore = "nightly: builds the server a second time"]
+fn mutant_that_forgets_its_vote_is_caught() {
+    let binary = mutant_binary("FAULTS_MUTANT_VOTE_SERVER", "mutant-forget-vote");
+    let mut s = settings(
+        "mutant-vote",
+        Script::Losses(How::PowerCut, 3),
+        0,
+        false,
+        binary,
+    );
+    s.power = Some(Power::default());
+    assert_caught("mutant-forget-vote", run(&s), &["forgotten-vote"]);
+}
+
 /// A server built with a mutant feature: the one in `env`, or built here into a
 /// target directory of its own, which is kept for the next run.
 fn mutant_binary(env: &str, feature: &str) -> PathBuf {
@@ -734,6 +871,8 @@ const SERVICE: &[&str] = &[
     "version-backwards",
     "phantom-value",
     "content-mismatch",
+    "leader-order",
+    "forgotten-vote",
 ];
 
 /// A mutant must be found out, by something about the service.

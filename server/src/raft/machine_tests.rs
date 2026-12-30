@@ -15,6 +15,7 @@ use openraft::impls::leader_id_adv::LeaderId;
 use openraft::storage::{RaftLogReader, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::testing::log::{StoreBuilder, Suite};
 use openraft::type_config::TypeConfigExt;
+use openraft::type_config::async_runtime::WatchReceiver as _;
 
 use super::cluster::*;
 use super::log::to_wal;
@@ -976,16 +977,23 @@ async fn a_learner_seeded_from_a_checkpoint_joins_with_no_snapshot_sent() {
     // The checkpoint of a node, copied out of band to where the new node is.
     let leader = nodes.iter().find(|n| n.raft.is_leader()).expect("a leader");
     let applied = *answers.keys().max().unwrap();
-    leader.raft.trigger().snapshot().await.unwrap();
-    leader
+    // Asked for until it is there: openraft drops the request while it still makes
+    // the snapshot before.
+    let started = std::time::Instant::now();
+    while leader
         .raft
-        .wait(Some(super::cluster::patience(Duration::from_secs(60))))
-        .metrics(
-            |m| m.snapshot.is_some_and(|s| s.index >= applied),
-            "the leader snapshots what it applied",
-        )
-        .await
-        .expect("a snapshot");
+        .metrics()
+        .borrow_watched()
+        .snapshot
+        .is_none_or(|s| s.index < applied)
+    {
+        assert!(
+            started.elapsed() < super::cluster::patience(Duration::from_secs(60)),
+            "the leader snapshots what it applied"
+        );
+        leader.raft.trigger().snapshot().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let snapshot = leader
         .raft
         .get_snapshot()

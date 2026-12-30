@@ -14,6 +14,9 @@ name: Nightly
 # server containers, netem and iptables faults, histories of writes and
 # `x-min-lsn` searches checked with Porcupine (server/tests/faults).
 #
+# `failover-rounds`: the leader of such a group killed, cut off or without its
+# power, 1,000 times a night over four runners (server/tests/faults/failover.rs).
+#
 # `advisories`: the RustSec half of ci.yml's `deny` job, because an advisory is
 # published without a commit here.
 #
@@ -43,6 +46,9 @@ on:
       fault_seconds:
         description: "Seconds of network faults (the full run)"
         default: "1200"
+      failover_rounds:
+        description: "Leaders lost on each of the four runners"
+        default: "250"
 
 permissions:
   contents: read
@@ -193,12 +199,12 @@ jobs:
       # same crate with a feature, built one after the other into one target
       # directory (the dependencies are shared); every step names its binary,
       # so that none runs the one the last build left in target/release.
-      - name: Build the server and the two mutants
+      - name: Build the server and the three mutants
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
           cargo build --release --locked --bin hashtally-server
           cp target/release/hashtally-server "$RUNNER_TEMP/bin/server"
-          for f in mutant-ack-before-replication mutant-ignore-min-lsn; do
+          for f in mutant-ack-before-replication mutant-ignore-min-lsn mutant-forget-vote; do
             cargo build --release --locked --bin hashtally-server --features "$f"
             cp target/release/hashtally-server "$RUNNER_TEMP/bin/$f"
           done
@@ -218,7 +224,13 @@ jobs:
           FAULTS_DIR: ${{ runner.temp }}/faults
           FAULTS_MUTANT_ACK_SERVER: ${{ runner.temp }}/bin/mutant-ack-before-replication
           FAULTS_MUTANT_MINLSN_SERVER: ${{ runner.temp }}/bin/mutant-ignore-min-lsn
+          FAULTS_MUTANT_VOTE_SERVER: ${{ runner.temp }}/bin/mutant-forget-vote
         run: cargo test --release --locked --test faults -- --ignored --nocapture mutant
+      - name: A disk that lies must be caught
+        env:
+          FAULTS_SERVER: ${{ runner.temp }}/bin/server
+          FAULTS_DIR: ${{ runner.temp }}/faults
+        run: cargo test --release --locked --test faults -- --ignored --nocapture a_disk_that_lies
       # A failed run keeps its history, what the checker drew of the keys
       # that are not linearizable, and what the nodes logged.
       - name: Keep the history
@@ -226,6 +238,72 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: network-faults-history
+          path: |
+            ${{ runner.temp }}/faults/*/history.jsonl
+            ${{ runner.temp }}/faults/*/node*.log
+            ${{ runner.temp }}/faults/*/viz
+          retention-days: 14
+
+  # The gate of phase 4 (specification, "Phases and gates"): another node leads
+  # within 5 s of every loss, and no write that was answered is lost. A round
+  # takes about six seconds, so the thousand are shared out, each runner with
+  # rounds of its own. The set-up is `network-faults`'; change both together.
+  failover-rounds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    defaults:
+      run:
+        working-directory: server
+    env:
+      FAILOVER_ROUNDS: ${{ inputs.failover_rounds || '250' }}
+      FAILOVER_ROUNDS_PER_GROUP: "50"
+      FAULTS_WRITERS: "4"
+      FAULTS_READERS: "4"
+      FAULTS_WRITE_PACE_MIN_MS: "30"
+      FAULTS_WRITE_PACE_MAX_MS: "100"
+      FAULTS_READ_PACE_MIN_MS: "20"
+      FAULTS_READ_PACE_MAX_MS: "60"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/tests/faults/checker/go.mod
+          cache-dependency-path: server/tests/faults/checker/go.sum
+      # netem is a kernel module that the runner's kernel package may keep in
+      # its extra modules; the containers use the host's kernel.
+      - name: Load the kernel modules the faults use
+        working-directory: .
+        run: |
+          sudo modprobe sch_netem || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          }
+          sudo modprobe sch_prio cls_u32 xt_multiport nf_tables || true
+          lsmod | grep -E 'sch_netem|sch_prio|cls_u32'
+      - run: cargo build --release --locked --bin hashtally-server
+      # Each group of 50 takes the next seed, so a shard's are a thousand apart.
+      - name: Failover rounds
+        env:
+          SEED: ${{ inputs.seed || github.run_id }}
+          FAULTS_DIR: ${{ runner.temp }}/faults
+        run: |
+          export FAULTS_SERVER="$PWD/target/release/hashtally-server"
+          export FAULTS_SEED=$((SEED + 1000 * ${{ matrix.shard }}))
+          cargo test --release --locked --test faults -- --ignored --nocapture failover_rounds
+      - name: Keep the history
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failover-history-${{ matrix.shard }}
           path: |
             ${{ runner.temp }}/faults/*/history.jsonl
             ${{ runner.temp }}/faults/*/node*.log

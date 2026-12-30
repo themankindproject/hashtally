@@ -108,10 +108,13 @@ type Digest struct {
 	Lines []DigestLine `json:"lines"`
 }
 
-// Problem is something the driver saw that is not an operation.
+// Problem is something the driver saw that is not an operation. Kind is the
+// kind of finding it is, for what the service did wrong ("e": "finding"), and
+// empty for what went wrong with the run ("e": "problem").
 type Problem struct {
-	T   int64  `json:"t"`
-	Msg string `json:"msg"`
+	T    int64  `json:"t"`
+	Kind string `json:"kind"`
+	Msg  string `json:"msg"`
 }
 
 // History is a run.
@@ -219,7 +222,7 @@ func (h *History) add(raw []byte, seenMeta *bool) error {
 			return err
 		}
 		h.Digests = append(h.Digests, d)
-	case "problem":
+	case "problem", "finding":
 		p := &Problem{}
 		if err := json.Unmarshal(raw, p); err != nil {
 			return err

@@ -1351,6 +1351,62 @@ int main(int argc, char **argv) {
     /// `std` calls (`open64`, `fsync`, `fdatasync`, `ftruncate64`, `rename`,
     /// `unlink`, `unlinkat`) are journaled and are crash points like the C
     /// program's.
+    /// Once the switch is turned the program does nothing more to its files,
+    /// and waits: the calls before it stand, and none of them comes after.
+    #[test]
+    fn a_program_whose_power_is_off_does_nothing_more() {
+        let build = Scratch::new("off");
+        let shim = Shim::build(build.path()).expect("the shim");
+        let helper = compile_helper(build.path());
+        let (work, off) = (build.path().join("work"), build.path().join("off"));
+        fs::create_dir(&work).unwrap();
+        fs::write(&off, b"").unwrap();
+        let journal = build.path().join("journal.bin");
+        let mut child = Command::new(&helper)
+            .arg(&work)
+            .envs(shim.env(&journal, None))
+            .env("HTSHIM_OFF", &off)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("the program starts");
+        // It says it is at its first step, a sync, and stays there.
+        let first = work.join("step-1");
+        for _ in 0..500 {
+            if first.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let ended = child.try_wait().expect("its state");
+        let second = work.join("step-2").exists();
+        child.kill().expect("a kill");
+        child.wait().expect("its end");
+        assert!(first.exists() && !second && ended.is_none(), "{ended:?}");
+        assert_eq!(fs::read(&journal).expect("a journal"), b"");
+    }
+
+    /// A sync of a file the disk lies about answers well and is not journaled,
+    /// and the others are.
+    #[test]
+    fn a_disk_that_lies_answers_and_keeps_nothing() {
+        let build = Scratch::new("lie");
+        let shim = Shim::build(build.path()).expect("the shim");
+        let helper = compile_helper(build.path());
+        let ran = launch(&shim, None, &|work| {
+            let mut command = Command::new(&helper);
+            command.arg(work).env("HTSHIM_LIE", "/work/a");
+            command
+        });
+        assert!(ran.status.success(), "{}", ran.stderr);
+        let synced: Vec<(u64, u64)> = decode(&ran.journal)
+            .into_iter()
+            .filter(|r| r.0 == b'S')
+            .map(|r| (r.1, r.2))
+            .collect();
+        assert_eq!(synced, [ran.ids["b"], ran.ids["e"]]);
+    }
+
     #[test]
     fn a_rust_program_runs_under_the_shim() {
         if !have_cc() {

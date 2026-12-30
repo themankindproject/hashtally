@@ -31,7 +31,9 @@
 //! it dials. One that was left with a request unanswered, a request half
 //! written or a failure is closed, never reused. TCP keep-alive (Linux)
 //! finds a peer that vanished without a close in about 25 s; a connection no
-//! one used for a minute is closed rather than trusted.
+//! one used for a minute is closed rather than trusted. Every voter keeps two idle
+//! to each other voter, so that an election does not begin with a dial; see
+//! [`ready`].
 //!
 //! Each end splits a connection into a reading and a writing task, so that a
 //! request that is being written never stops its answers from being read
@@ -86,6 +88,7 @@ pub(crate) mod append;
 pub(crate) mod client;
 pub(crate) mod copy;
 pub(crate) mod forward;
+pub(crate) mod ready;
 pub(crate) mod server;
 pub(crate) mod tls;
 pub(crate) mod wire;
