@@ -1398,6 +1398,7 @@ async fn the_drill_holds_the_latest_point_to_a_live_node_and_a_random_point_to_i
     );
     let output = Command::new(BINARY)
         .arg("drill")
+        .arg("--no-record")
         .args(["--archive-dir", archived.to_str().unwrap()])
         .args(["--follower", &live.url(), "--ca", live.ca.to_str().unwrap()])
         .args(["--admin-token-file", admin.to_str().unwrap()])
@@ -1555,6 +1556,7 @@ async fn the_drill_fails_on_a_damaged_chunk_a_missing_checkpoint_a_digest_that_d
     );
     let output = Command::new(BINARY)
         .arg("drill")
+        .arg("--no-record")
         .args(["--archive-dir", damaged.to_str().unwrap()])
         .args(["--follower", &live.url(), "--ca", live.ca.to_str().unwrap()])
         .args(["--admin-token-file", admin.to_str().unwrap()])

@@ -59,7 +59,7 @@ impl Drop for TempDir {
 
 /// Every route of the server and the role of the token it takes. A route that
 /// takes none is open to whoever reaches the port, a statement worth a line.
-const ROUTES: [(&str, &str, Option<Role>); 16] = [
+const ROUTES: [(&str, &str, Option<Role>); 17] = [
     ("POST", "/v1/search", Some(Role::Search)),
     ("GET", "/v1/refs/{key}", Some(Role::Search)),
     ("PUT", "/v1/refs/{key}", Some(Role::Write)),
@@ -72,6 +72,7 @@ const ROUTES: [(&str, &str, Option<Role>); 16] = [
     ("POST", "/v1/admin/members/{id}/promote", Some(Role::Admin)),
     ("POST", "/v1/admin/transfer-leader", Some(Role::Admin)),
     ("POST", "/v1/admin/checkpoint", Some(Role::Admin)),
+    ("POST", "/v1/admin/finalize", Some(Role::Admin)),
     ("GET", "/healthz", None),
     ("GET", "/readyz", None),
     ("GET", "/status", None),

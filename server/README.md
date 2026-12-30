@@ -74,6 +74,8 @@ target/release/hashtally-server drill --archive-dir /mnt/archive --follower http
 | `--archive-log-ms` | 10000 | with an archive: ship the log (see [Log archive](#log-archive)) when a record that is not archived has waited this long |
 | `--archive-log-bytes` | 16777216 | with an archive: ship it at once when this many bytes wait; the most a chunk holds |
 | `--archive-keep-log-days`, `--archive-keep-daily-days`, `--archive-keep-monthly-months`, `--archive-collect-ms`, `--archive-collect-grace-ms` | 14, 35, 12, 3600000, 21600000 | with an archive: what the collector keeps and how often it runs (see [Retention and the collector](#retention-and-the-collector)) |
+| `--archive-drill-ms` | 300000 | with an archive: how often the node reads the record of the last restore drill, to report it (see [Observability](#observability)) |
+| `--sentry-dsn-file`, `--sentry-environment` | none, `production` | report the node's error events to Sentry: the file holds the project's DSN (a secret; never a flag or an environment variable), and the events call their environment as told. Without the file nothing is sent (see [Observability](#errors-to-sentry)) |
 | `--wal-segment-bytes` | 67108864 | with `--store`: close a log segment once the next batch would pass this; the log drops whole segments, so small ones are for tests |
 
 ## Configuration file
@@ -326,9 +328,11 @@ and every key is unknown to `GET /v1/refs/{key}`.
   (`membership`), whether a change of it is under way (`changing`), on the leader
   how far each other member is behind (`replication`), and the address of its peer
   port. A node that is not in a group has no `group`, and its answer is what it
-  was.
+  was. Every node adds `release`: the release it is, the one before it that it reads, the
+  level it writes at, whether the group is finalized, the formats it writes and reads and,
+  in a group, the release each peer last said (see [Upgrades](#upgrades)).
 - `GET /metrics` (a token of the `metrics` role): Prometheus text: searches by outcome, request and search
-  latency histograms, queued searches, reloads and their failures, sync
+  latency histograms for each preset (and the work of a search: see [Observability](#observability)), queued searches, reloads and their failures, sync
   failures, the searches that carried an `x-min-lsn` and found the node behind
   it (`hashtally_min_lsn_waits_total`, `hashtally_min_lsn_timeouts_total` and the
   `hashtally_min_lsn_wait_seconds` histogram of how long they waited, which count only
@@ -337,7 +341,9 @@ and every key is unknown to `GET /v1/refs/{key}`.
   [Write-path metrics](#write-path-metrics)), and with an archive the log
   archive's (see [Log archive](#log-archive)). Every node adds the refusals, the
   requests each token made, the reloads of the credentials and the TLS handshakes
-  (see [Security](#security)).
+  (see [Security](#security)), and `hashtally_release`, `hashtally_format_level` and
+  `hashtally_finalized` (a group adds `hashtally_peer_release{node}` and the hellos it refused,
+  see [Upgrades](#upgrades)).
 
 ### The contract
 
@@ -722,6 +728,161 @@ programs that embed a node, and the binary's flag has no such form. The only
 function that serves a router on a port is `serve_on`, which takes a TLS
 configuration.
 
+## Observability
+
+What the node reports for an operator to read, and what is built on it: the metrics the alerts need, errors to
+Sentry, the alerts as Prometheus rules, and a Grafana dashboard. The files are in
+[observability/](observability/). The log's lines are in [Logs](#logs); what the other parts count is in
+their own sections, and the alerts name them.
+
+### What a node reports, that it did not
+
+| Metric | |
+|---|---|
+| `hashtally_request_seconds{preset}`, `hashtally_search_seconds{preset}` | the two latency histograms, for each preset: arrival to answer, and the search on its thread (they were one series of each for the node; the old queries need `sum by (le)`). The bounds are 0.25 ms to 5 s and include 50 ms and 250 ms, the targets of the specification |
+| `hashtally_search_target_seconds{preset}`, `hashtally_search_over_target_total{preset}` | for a preset with a `target_ms` (1 to 60,000): the p99 it is to have, and the requests that took longer: the p99 is over the target when more than one in a hundred is, which needs no interpolation between buckets. A request cannot set a target |
+| `hashtally_search_query_rows{preset}`, `hashtally_search_candidates{preset}`, `hashtally_search_vote_bytes{preset}` | the work of a search: rows of the query, candidates found, the most bytes held for the votes of the survivors (8 a vote: what is left to count after the pass over the postings). Histograms in powers of four |
+| `hashtally_raft_quorum_ack_age_seconds` | on the leader: seconds since a majority of the voters last answered it; not said by a node that does not lead. A leader that no majority hears does not step down by itself, and keeps saying `hashtally_raft_leader 1` while it takes no write: this is what tells it from one that commits (found by the staged run: the two killed followers left a leader that no alert on the leader's own gauge could see) |
+| `hashtally_raft_replication_lag_seconds{node,role}` | on the leader: how long each other member has been behind its log, since the leader's log first went past what the member has; 0 for a member that has it all, so a group that is not written to is never behind. The leader samples its last position once a second into a ring of 128, and the ring is cleared when it stops leading |
+| `hashtally_tls_certificate_not_after_timestamp_seconds{certificate}` | when the `client` port's certificate, this node's `peer` certificate and the `peer_ca` authority (the first to end of its certificates) end, as Unix seconds, taken again at each reload. Read from the DER (`x509.rs`: the few elements before `notAfter`), so that no X.509 parser is in the build; a node that does not have one does not say it |
+| `hashtally_drill_last_run_timestamp_seconds`, `hashtally_drill_last_success_timestamp_seconds`, `hashtally_drill_last_failed`, `hashtally_drill_record_checked_timestamp_seconds`, `hashtally_drill_record_errors_total` | on a node with an archive: the last restore drill, as the archive's record of it says (below) |
+| `hashtally_sentry_events_total{outcome}` | on a node that reports to Sentry: what became of its error events |
+
+A scrape of a node of 3 presets is about 38 KB of text, made in the room the last one took (one allocation).
+
+### The last restore drill, and how its result reaches Prometheus
+
+The drill is a command that ends, run by a job on a runner that is not one of the nodes, and Prometheus scrapes
+things that stay. The choices were a push gateway (one more service to run and reach from the runner, whose series
+stay at the last value for ever: it needs a rule of its own to tell a stale one), a file for a node exporter on the
+host that runs it (the host is a runner that ends), an admin route on a node that the job calls (the node holds the
+result in memory, so a restart loses it, and a drill that cannot reach a node cannot say it failed), and a record in
+the archive. The last is what is built: **`hashtally-server drill` writes its verdict to `drills/last.json` in the archive it
+proved** (`--no-record` leaves it out; failing to write it is exit 1 after the verdict is printed), and every node
+that has an archive reads that key every five minutes (`--archive-drill-ms`) and reports it. The record lives with what it
+vouches for; it needs nothing the job and the nodes do not have already, and a node that is replaced says the same as
+the rest at once. It keeps the time of the last drill that passed across the ones that failed (`last_success`), which
+is what "none in 8 days" reads. The drill that failed is an error event on every node, once, so that it reaches Sentry.
+
+What it costs: the drill's credentials need the right to write that one key (`s3:PutObject` on `drills/last.json`; the
+rest of the drill only reads); and a group that never ran a drill alerts "none in 8 days" from the start (the
+alert is `HashtallyDrillMissing`; run a drill when the group is made). If no node can read the record, what the nodes say is
+what they last read, so `HashtallyDrillRecordUnreadable` fires when a node has not read it for 30 minutes.
+
+### Errors to Sentry
+
+Off unless a DSN is configured: `--sentry-dsn-file FILE` (`sentry_dsn_file`) names a file the deployment writes, as it
+writes the tokens (a DSN is a secret and is never a flag or an environment variable, and is never logged: its `Debug`
+says `Dsn(..)` and an error about the file does not quote it), and `--sentry-environment NAME` says what the events
+call their environment (`production`). A file that is not good stops the start. Every event the log writes at the
+level `error` is also sent: the node's own operations that failed (`node_failed`, `write_failed`, `archive_log_failed`,
+`checkpoint_archive_failed`, `archive_collect_dangling`, `drill_failed`, `credentials_reload_failed`, `ids_exhausted`,
+`search_panicked`, `failed` and the rest). An event is its name, its fields and the node's number; the text of a field is cut at
+1,024 bytes and loses any run of 32 letters, digits, `-` and `_`, which is the shape of a token, of a reference's key and
+of a digest; the node sends no host name or address of its own, though a line that is about a group member carries the member's peer address, as the log does
+(see [What it logs and counts](#what-it-logs-and-counts)), and none of these events carries a request's contents (the log's tests
+hold that). A fault that repeats is one issue: a kind of event may send 5 in a burst and then one in 10 s.
+
+**A Sentry that is slow or dead costs the node nothing.** An event is offered to a queue of 32 with `try_send` by the thread
+that logs it and a task of its own sends them, each request with 5 s; an event the queue has no room for, or the
+limit, or a 429 (Sentry's `Retry-After`, up to 15 minutes) holds back, is dropped and counted in
+`hashtally_sentry_events_total{outcome}` (`sent`, `failed`, `queue_full`, `rate_limited`, `paused`). A node that stops waits a second for
+the queue at the most, and only when it holds something. `HashtallySentryFailing` is the alert.
+
+**Why not the `sentry` crate.** With its default features it adds 70 crates to the 113 of the server, openssl, openssl-sys and
+native-tls among them; with `reqwest` and `rustls` it adds 64, with aws-lc-rs and aws-lc-sys. `deny.toml` bans all of them, the
+build's TLS is rustls on ring, and the node would carry a second HTTP client. What the crate does that this does not
+(stack traces of a panic, breadcrumbs, release health) is not what is wanted of a node whose errors are events already.
+`src/sentry.rs` is one file over the HTTPS client of the S3 backend and adds no dependency. It was tried against a fake
+endpoint on the loopback only (`http://` is taken only for such a host); no event was sent to Sentry's service.
+
+### Alerts
+
+[`observability/alerts.rules.yml`](observability/alerts.rules.yml) is a Prometheus rules file: 32 alerts, each with a `severity`
+(`critical` for what wakes somebody, `warning` for what can wait for the day, `info`), a `summary` of one line and a
+`description` that says what to look at first. Load it with `rule_files:` and route on `severity` in Alertmanager. It assumes
+a scrape job named `hashtally` (what the `up` and `absent()` rules read; `sed` it if yours is not), a `group` label on the
+targets of each group if you run more than one (without it the rules take all the nodes for one group), and a scrape every
+15 s with the `metrics` token: the no-leader alert is 10 s and cannot be seen sooner than one scrape.
+
+**The first deployment has no Prometheus today**, and alerts on its other services elsewhere, in rules of that product's own: the file is what the
+specification asks for and what the staged runs prove, and it needs a Prometheus, vmalert or a ruler that is fed by the scrape. Where it is evaluated, and so which of
+Alertmanager's routes carries it, is a decision of the owner. The expressions are the part that carries over to another rule engine.
+
+| Alert | Severity | Fires when |
+|---|---|---|
+| `HashtallyNoLeader`, `HashtallyLeaderWithoutQuorum` | critical | no node says it leads, for 10 s; a node says it does and no majority has answered it for 10 s (it does not step down by itself, so the first cannot see it) |
+| `HashtallyNodeBehind` | warning | the leader has been past a node's log for 30 s |
+| `HashtallyRaftFailed` | critical | a node stopped for a failure of its log or state machine |
+| `HashtallyNodeDown`, `HashtallyNoNodes`, `HashtallyNotReady` | warning, critical, warning | a node is not scraped for a minute; no scrape job named `hashtally` exists; a node is unready for 10 minutes |
+| `HashtallyDiskFilling`, `HashtallyDiskFull` | warning, critical | a disk is over 80 %; a node refuses writes at its line |
+| `HashtallyWalSyncSlow` | warning | the p99 of the log's sync is over 50 ms for 5 minutes |
+| `HashtallySearchOverTarget` | warning | more than 1 % of a preset's requests (at least 5) took longer than its target, over 5 minutes |
+| `HashtallyArchiveLag`, `HashtallyArchiveBlocked`, `HashtallyArchiveClockSkewed` | warning, critical, critical | the oldest record not archived has waited over 60 s (on the node that ships the log, the leader: a follower's figure is not the archive's, and was over 19 s in a calm group; it counts from the first look at it, also while the archiver is blocked or cannot read the archive); the archiver will not continue; S3 refuses for the clock |
+| `HashtallyNoArchivedCheckpoint` | critical | writes were applied and the newest archived checkpoint is 30 minutes old (or no node reports one) |
+| `HashtallyDrillFailed`, `HashtallyDrillMissing`, `HashtallyDrillRecordUnreadable` | critical, warning, warning | the last drill failed; none passed in 8 days (or none is known); the record cannot be read for 30 minutes |
+| `HashtallyCollectorDangling`, `HashtallyCollectorStale`, `HashtallyCollectorInactive` | critical, warning, warning | a kept checkpoint names an object the archive lacks; no pass finished in 2 hours; no node collects for an hour |
+| `HashtallyCredentialsReloadFailed`, `HashtallyCredentialsStale`, `HashtallyAuthDeniedClimbing` | warning | a rotation did not load; none taken in 100 days (a policy: set your own); more than 0.5 a second refused for an unknown or forbidden token |
+| `HashtallyCertificateExpiresSoon`, `HashtallyCertificateExpiresVerySoon` | warning, critical | a certificate ends in 14 days, in 3 |
+| `HashtallyReferenceIdsRunningOut`, `HashtallyReferenceIdsNearlyGone`, `HashtallyReferenceIdsMostlyGarbage`, `HashtallyWritesRefusedForIds` | warning, critical, warning, critical | the three expressions of [Reference ids that run out](#write-path-metrics) and the refusal itself |
+| `HashtallyLogLinesLost`, `HashtallySentryFailing` | warning, info | the log's reader fell behind; Sentry does not take the events |
+
+**A group that is written to least must not alert, and a node that is down must not silence.** The lag, checkpoint and sync alerts read the
+work done (a peer with everything is 0 seconds behind; a checkpoint is due only where the applied position is past the archived one;
+a histogram is read as a rate, so no writes is no value), and an alert that reads the group aggregates over the nodes that answer
+(`max by (group)`), so that a node that is gone does not take its series with it; the two that must hear of the archive from somebody
+(`HashtallyNoArchivedCheckpoint`, `HashtallyDrillMissing`) also fire when no node says anything of it. A deployment without an archive
+deletes the archive, drill and collector groups of the file, a single node the group's.
+
+**What proves them.** [`alerts.test.yml`](observability/alerts.test.yml) and
+[`alerts.days.test.yml`](observability/alerts.days.test.yml) are promtool's unit tests (43 cases), run by CI from the image of Prometheus 3.16.0 by its digest: for every
+alert a case that fires it, and the cases that must stay quiet (an idle group, a gone node, a value just under its line, one
+leader, a drill each week, a follower's archive lag). And `tests/faults/alerts.rs` (`staged_alerts`, in the nightly job: 7.5 minutes here, 30 at the most) fires **23 of the 32** in a real group of three
+containers on a network of their own, an archive on a small volume that all three share and a Prometheus in a container that scrapes them over TLS and loads the shipped rules (the pinned image), in this order:
+a calm of 30 seconds with writes going on, in which nothing may fire; wrong tokens; a node starved of CPU with a preset whose target is 1 ms; a node cut off; the leader's two followers killed
+(`LeaderWithoutQuorum`); the leader and a follower killed (`NoLeader`, `CollectorInactive`); a node told to stop (it drains: unready); the archive volume filled and emptied (`ArchiveLag`,
+`NoArchivedCheckpoint`, `SentryFailing`, pointed at a port that nothing listens at); the record of the drill garbled; a file of the newest checkpoint taken from the archive and a drill that fails of it; a disk
+filled to 85 %, 97 % and to the last byte (the node fails its log); a scrape job named otherwise; a tokens file that does not load; a certificate that ends in twenty minutes taken in. A node that is started again is checked
+to have its data (the volumes of the nodes are tmpfs and are held by a container of their own for the run: docker empties one when the last container that mounts it stops, which the first runs found out). **The windows are shortened**: the
+run loads the shipped file with the numbers of its durations and thresholds replaced (the table `SHORTER` in the test; each replacement must match the shipped rule exactly once, so a rule that changes breaks the test),
+every group evaluated each second; the expressions are the shipped ones. **The nine that are not staged**, and why: `WalSyncSlow` (volumes in memory have no sync to slow), `LogLinesLost` (docker does not fall behind a
+log), `ArchiveBlocked` (it takes an archive that holds another group's log), `ArchiveClockSkewed` (S3 only), `CollectorStale` (a leader whose passes fail while the archive
+answers), and the four reference-id alerts (the line is 4.28 billion ids): promtool's tests are their only proof. The test fails if a rule is in neither list. By hand: build the release server, then `FAULTS_SERVER=target/release/hashtally-server cargo test --release --test faults -- --ignored --nocapture staged_alerts` (docker, the kernel modules of [Network faults](#network-faults), and the release binary: the image is bookworm, and a debug build links a newer glibc). `FAULTS_HOLD=600`, or a file `hold` in `FAULTS_DIR`, keeps the group and the Prometheus up after a run that passed until a file `release` is made there, and writes where they are to `held`: the dashboard was checked that way. **What staging found**, and was changed: the archive lag
+alert read the follower's figure, which is not the archive's (`hashtally_archive_log_lag_seconds` was over 19 s on the followers of a calm group; the rule now reads the node that ships); a leader whose followers are gone keeps saying it leads, so "no leader" never
+fired (`LeaderWithoutQuorum` and its gauge); and the archive lag of a leader that cannot read or will not continue the archive was 0, which is fixed in the node (`archiver.rs`).
+
+### The dashboard
+
+[`observability/hashtally-dashboard.json`](observability/hashtally-dashboard.json) is a Grafana dashboard (import it, or provision it from a
+file; it asks for a Prometheus data source and takes a `group` variable). In order: **right now** (is there a leader; nodes up; writes committed a second and failing; the share of searches over their targets; the
+archive's lag; the age of the newest archived checkpoint and of the last drill that passed); **nodes** (up, leader and ready by node, how far behind
+each is in seconds, the position each has applied); **writes** (by status, p99, the log's sync with its line); **search** (p99 against the target of each preset, the share over, outcomes,
+queue, memory, and the work per search); **archive and drill** (lag, checkpoint age, drill age and its verdict, dangling checkpoints, errors); **disk and credentials**
+(used with the 80 % and 95 % lines, days left on each certificate, refusals by why). Status colours are the fixed ones of the data-viz palette and always carry a value or a word; the lines
+the alerts use are drawn on the panels. It was run for real: the shipped file, provisioned into Grafana 13.3.2 (by the digest of its image, `grafana/grafana:13.3.2@sha256:81556409…`), over the Prometheus of the staged run, which the run holds for the purpose, with the group at the end of its faults. Every one of the 33 panels' queries (36 in all, with the macros of Grafana's own backend) was asked through Grafana's query API and every one returned data, and the page was rendered by headless Chrome and read. Colours: the status panels use the fixed status colours (good #0aac23, warning #fbb315, serious #f18a59, critical #dc3c3d); a panel with several series takes Grafana's palette, in its order, and has a legend. The palette was not run through the data-viz validator, since it is Grafana's own and not chosen here. What the run could not show is a dashboard of a deployment's own scrape (a job not named `hashtally`, or a scrape every 60 s: the rate windows are `$__rate_interval`, so they follow it).
+
+### What it costs
+
+**On a search.** The counters are plain atomics, no lock and no allocation; a search adds the work counters, the preset's two histograms (it had one
+of each for the node) and the over-target count. Alone on one thread, the counters cost 80 ns a search where the two histograms of before cost 35 (a release build of
+`metrics::the_counters_of_a_search_cost`, the best of 5 runs of 2 million: `cargo test --release --lib the_counters_of_a_search -- --ignored --nocapture`). With 8 threads
+that do nothing but count into one preset the figures are 1.26 µs before and 2.85 µs now, a search: the cache lines move between cores. Searches of 150 µs and more are not met together like that (not measured end to end with more than one search thread). A search is 150 µs and more, so the share
+of a search is 0.04 % on its thread and 0.02 % of the node's CPU for it (the specification asks for 1 %). End to end,
+`examples/observe_cost.rs` (the same file builds in the base and in this tree; one search thread, 400 queries of 750 rows five times, 6 rounds, base and new alternating, release builds, a laptop that was
+doing other work) gave, as medians with the range of the rounds:
+
+| | base | this tree |
+|---|---|---|
+| CPU of the node's threads for a search | 355 µs [309-432] | 363 µs [322-456] |
+| the search on its thread, the node's own timing | 183 µs [159-218] | 185 µs [164-241] |
+| a request's round trip, p50 | 328 µs [283-421] | 341 µs [291-452] |
+
+The difference at the median is 2 %, and the rounds differ from each other by 40 %: the machine could not show less than that, and the counters
+alone, which are measured quietly above, are the part that the instrumentation adds. **A scrape** (2,000 of them, against a node with one preset that has a target): CPU 92 µs against 89 µs (less a
+request answered at once), 136 µs against 132 µs round trip at p50, a body of 29,390 bytes against 25,264. Each preset adds about 4 KB to the body and about 1 KB of counters to the node
+(`the scrape is made in one allocation: the buffer starts at the size of the last body`). **Sentry**: an error costs a pointer check when it is off; on, a try_send into a queue
+(not measured: an error is not a thing a search or a write does). The drill's record is read once in five minutes: one S3 GET of a few hundred bytes.
+
 ## Importing a catalog
 
 `hashtally-server import` builds a catalog directory offline from an export
@@ -942,6 +1103,8 @@ and `event`, then the fields of the event:
 | `credentials_reloaded` | info | new tokens or a new certificate are in force | `what` (`tokens` or `certificate`); for tokens, the number of tokens each role has |
 | `credentials_reload_failed` | error | the files changed and are not good: the ones in force stay; once for each message | `what`, `error` (what is wrong, never a token) |
 | `search_panicked` | error | a search thread panicked; the thread carries on | as `slow_search` |
+| `drill_passed` / `drill_failed` | info / error | on a node with an archive, once for each restore drill that its record names: the drill that failed is an error, and so goes to Sentry | `at` (Unix seconds), `seed`, `total_ms`, `failures`, `first_failure` |
+| `drill_recorded` / `drill_record_unreadable` | info / warn | the drill command wrote its verdict to the archive; a node could not read the record (once for each message) | `at`, `pass`; `error` |
 | `failed` | error | the server could not start, or stopped serving | `error` |
 
 ```json
@@ -2181,11 +2344,12 @@ hashtally-server drill --archive-s3-bucket B --archive-s3-prefix P --edges \
 | `--patience-seconds N`, `--attempts N` | how long to wait for the live node to reach the restored position (60), and how many times the latest point is restored again when the node went beyond it (3) |
 | `--config FILE`, `--preset NAME` | the live node's configuration file, for its presets and floors (what it says of its source, group, archive and credentials is not used), and the preset every search names: so that a search means the same on both sides |
 | `--threads N`, `--follower-threads N` | threads of the digest passes and of the searches (one per core), and of the live node's digest pass (1: it takes them from the node's searches) |
+| `--no-record` | do not put the verdict in the archive. By default the drill writes it to `drills/last.json`, where the nodes that have the archive read and report it (see [Observability](#the-last-restore-drill-and-how-its-result-reaches-prometheus)): the drill's credentials then need the right to write that key, which the rest of the drill does not |
 
 It prints lines of JSON on standard error (`drill_started`, `drill_restore_started`, each restore's `restore_*` events,
 `drill_restore_finished`, `drill_finished`) and the verdict, one line, on standard output. **Exit code** 0: every condition of every restore held.
 1: one did not, or the drill could not do what it was asked (the verdict's `failures` say which,
-each as one sentence an alert can carry). 2: a command line it cannot read. The verdict carries
+each as one sentence an alert can carry), or the verdict could not be recorded (it is printed first). 2: a command line it cannot read. The verdict carries
 `pass`, the seed, the archive's end, checkpoints and log floor, the live node's state, and for each
 restore its target, position, checkpoint, chunks and records, references and postings, its time by
 phase (`restore_ms`, `phases`), how long a node took to serve it (`serve_ms`), how long the comparison took
@@ -2267,6 +2431,12 @@ and wrong on one under load. Digests that carry the position
 they are of would let the comparison be made at the node's own position and are not done.
 
 ### Cost
+
+**Beside a live node.** The comparison runs a digest pass and fifty searches against the node named by `--follower`, and the digest pass takes that node's threads
+(`--follower-threads`, 1 by default). On a small machine this slows its searches for a moment: on an instance of 2 search threads and a catalog of 499 million rows, one drill
+made the node's p95 5.8 s once and one search a 504 at its 10 s deadline. So point `--follower` at a follower, not the leader, keep `--follower-threads` at 1, run the drill when the searches
+are few, and expect `HashtallySearchOverTarget` for a preset with a tight target to fire if it is run beside a busy one. The node's reading of the drill's record (every `--archive-drill-ms`)
+is one small object a read and costs it nothing worth counting.
 
 The restore's, and beside it: a pass of the verifier over the result; a node's start over the result (0.15 to 0.2 s here, a
 read-only open); the digest pass on each side (the live node's takes the node's threads, `--follower-threads`); a pass over the postings to derive
@@ -2724,8 +2894,10 @@ reply's kind is the request's with 0x80 set; kind 0xFF is an error with a messag
 after which the connection is closed. A frame's body is read into one buffer of the
 size its header says, so a header past the limit costs no memory. The first frame
 of a connection is a hello (protocol version, node id, what the connection is for);
-a node refuses a peer whose protocol is more than one from its own (the nodes of
-two releases are in a group while it is upgraded). Append requests and answers are
+the protocol version is the node's release (see [Upgrades](#upgrades)). A node refuses a
+peer whose protocol is more than one from its own (the nodes of two releases are in a
+group while it is upgraded), and, once its group is finalized, one below the group's level;
+the refusal is an error frame that names the rule. Append requests and answers are
 binary (the entries' payloads are written from the buffers they were read into and
 read as slices of the frame's buffer, with no copy); votes, a leadership transfer
 and a checkpoint's meta are JSON.
@@ -3128,6 +3300,7 @@ checkpoint, as any node that fell behind is.
 | `DELETE /v1/admin/members/{id}` | take the node out, voter or learner; the leader hands leadership off first (421 `leadership_handed_off`), and a voter is kept if the others would have no reachable majority | 200; 400; 409; 421; 503; 504 |
 | `POST /v1/admin/transfer-leader?to=ID` | hand leadership to a voter (the nearest one that answers without `to`); answered when it leads | 200; 400; 404; 409; 421; 503; 504 |
 | `POST /v1/admin/checkpoint` | make this node's checkpoint if none covers what it has applied | 200; 409; 503; 504 |
+| `POST /v1/admin/finalize` | after an upgrade, once every member runs this release: write the finalize entry, from which every node writes this release's formats (see [Upgrades](#upgrades)); it names a member that does not run it (409 `not_all_current`) | 200; 409; 421; 500; 503; 504 |
 
 A change answers when it is **committed**, with `changed` and the membership as the node then
 has it. Each is **idempotent**: what it asks for may be so already (a node at the address, a
@@ -3674,6 +3847,8 @@ was told to, must fail it.
 cargo test --release --test faults -- --ignored --nocapture smoke    # every fault once, about 2 minutes
 cargo test --release --test faults -- --ignored --nocapture full     # FAULTS_SECONDS (600) of random faults, a node replaced
 cargo test --release --test faults -- --ignored --nocapture mutant   # every broken node must be caught
+cargo test --release --test faults -- --ignored --nocapture rolling_upgrade   # an upgrade and a finalize, see Upgrades
+cargo test --release --test faults -- --ignored --nocapture rollback          # an upgrade and a rollback
 ```
 
 It needs Linux, `docker` (the containers take `NET_ADMIN`; the host needs the
@@ -3954,6 +4129,178 @@ cargo test --release --test faults -- --ignored --nocapture mutant_that_forgets
   The 1,000 rounds with them, on four runners of GitHub (250 rounds and a seed each): no
   write lost, and in the 958 where a node was left to take over, a leader after 2.7 to 2.8 s
   in the median of each runner and 4.5 s at most.
+
+## Upgrades
+
+A group is upgraded one node at a time while it takes writes. Until the group is *finalized*
+the upgrade is undone by installing the old release again; after it, only a restore from the
+archive goes back. The specification's "Upgrades" is the rule and `tests/faults/upgrade.rs`
+holds the nodes to it.
+
+### Releases
+
+- A **release** is a build whose peer protocol and file formats are frozen. Its number is
+  `release::RELEASE` (2 here), which the peer hello carries (`wire::PROTOCOL` is the same number)
+  and `/status` shows. A node takes a peer of its own release or one either side of it and refuses a
+  bigger gap with an error frame that names the rule (`peer_release_refused` in the log,
+  `hashtally_peer_hellos_refused_total{reason="gap"}`). Only two releases run together, and only while
+  an upgrade is under way: finalize each release before the next upgrade.
+- **Release 1 is commit `a5c7b2c`.** Nothing was deployed from it, but the upgrade tests build it from
+  git (`PREVIOUS_RELEASE` in `tests/faults/main.rs`; a tag once there is one) and run it beside this tree.
+  Between `f1122bb`, where the work on upgrades began, and `a5c7b2c` no byte of the peer protocol and no
+  file format changed: the diff holds a refusal renamed (`DiskFull` to `NoRoom`, still reply kind 6), when
+  the write queue flushes, the library's limits on ids and where `restore` starts. Reply kind 6 (a forwarded
+  write that found no room) is release 1's. `the_frames_roles_entries_and_answers_of_a_release_are_the_ones_it_was_frozen_with`
+  (`raft/net/tests.rs`) lists every frame, role, entry kind and reply of release 2 and fails if one is added
+  or changed while the number stays: a new kind is a new release.
+- openraft stays pinned (`=0.10.2`), so the protocol changes with this crate's code and not a dependency's.
+
+### The level and the finalize
+
+- **The level** is the release whose formats a group writes. A group that is not finalized is at
+  `release.oldest` (1) whatever its nodes run, so every file a node of release 2 writes is one release 1
+  reads: that is what makes the rollback a reinstall. `POST /v1/admin/finalize` raises it to 2 for the
+  whole group, once, and it never falls.
+- **The finalize is an entry of the log** (kind 5, the release as two bytes). Every node applies it in log
+  order, so the nodes change at the same position and none writes release 2's formats before it. A node
+  that starts again has the level from its log, from the checkpoint it starts at (format 3 records it,
+  format 2 is release 1's and records none) or from the checkpoint it was seeded with. So a node killed
+  after it applied the entry and before its next checkpoint comes back at level 2 by replaying its log; one that
+  holds an entry that was never committed stays at level 1; a learner seeded from a group that is not finalized
+  is at level 1, and from a finalized one at level 2 before it has heard from anybody; one of release 1
+  added after the finalize is refused and counted. `raft/net/tests.rs` runs each on three or four nodes in a process.
+- **A build that finds data it cannot read does not start and changes no file.** Release 1 over a finalized
+  node's files exits non-zero naming the format (the upgrade test compares the log's files before and after);
+  this release over data finalized at a later release says which to install, or that a finalized group is restored
+  from the archive (`release::check`).
+- **Formats.** The numbers are those `/status` shows under `release.formats`.
+
+  | File | Release 1 wrote | Not finalized: written | Finalized: written | This release reads |
+  |---|---|---|---|---|
+  | log segment (`wal/*.wal`) and an archived chunk of the log | 1 | 1 | 1 (2 in the build the upgrade test uses) | 1 (1 and 2 there) |
+  | a group's checkpoint metadata (in the manifest) | 2: position and membership | 2 | 3: position, level, membership | 2, 3 |
+  | a single node's checkpoint metadata | 1 | 1 | 1 | 1 |
+  | the library's manifest (`MANIFEST`) | 2 | 2 | 2 | 1, 2 |
+  | an archived checkpoint's description (JSON) | 1 | 1 | 1 | 1 |
+  | the record of the last drill in the archive (`drills/last.json`), new in release 2 | none | 1 | 1 | 1 |
+  | peer hello (the first 11 bytes), the vote file, the purge record | | | | unversioned |
+
+  A group that is not finalized archives only what release 1 reads (a chunk of the log is a segment with the
+  header of the level it was staged at: `archive/log.rs` tests it), so release 1 restores what it archived
+  and this release restores what release 1 archived. `tests/group/restore.rs` restores a group's archive to fifty positions on both
+  sides of a finalize: those before come out as format 2 with no level, the others as format 3 at level 2. The
+  only change release 2 makes is the group checkpoint's metadata, once finalized: format 3 is the first thing a
+  group writes that release 1 cannot read, which is the point of the finalize. The upgrade test needs a file that release 1
+  really refuses, so it runs a build with `--features next-formats`, which writes a finalized group's log
+  segments in a format 2 (for the test and nothing else).
+- **Peers.** A node of a finalized group also refuses a peer below the group's level (`below_level`), so release 1
+  left running cannot rejoin. A new kind of frame or reply is sent only to a peer that said it has it.
+- **`POST /v1/admin/finalize`** (admin role, to the leader; another node answers 421 and names it). The leader
+  asks every other member, voters and learners, which release it runs, over a connection made now, and writes the entry only
+  if all say this node's release. A member that says another, or does not answer, is named (409 `not_all_current`,
+  `nodes: [{node, release}]`, `release` null if it did not answer) and nothing is written. The answer is
+  `{changed, release, index, node}`; once the group is finalized, `changed: false` and `index: null`. Keep the `index`:
+  the position before it is where a restore goes to take the group back. If the leader is lost meanwhile, the entry is
+  in a quorum's log and the next leader commits it, or it is not and nothing is finalized; asked of the next
+  leader while the old one is down, a finalize names that node, so ask again once it is back (`changed: false` if the entry made it).
+
+### The procedure, and going back
+
+1. **Before.** Every node ready and caught up, a checkpoint on each (`POST /v1/admin/checkpoint`: it is what a
+   rollback starts from) and the archive current.
+2. **The followers, then the leader.** Stop a follower with SIGTERM and wait for exit 0 (it syncs and checkpoints), install
+   release 2, start it over the same volume with the same options, and wait for `/readyz` 200 and for `group.applied` to reach the leader's.
+   `/status` says `release.release` 2, `release.level` 1, `finalized` false. Then the other follower; then
+   `POST /v1/admin/transfer-leader?to=ID` to an upgraded node and the old leader. A group of three has no spare while a
+   node is down, so each must be caught up before the next is stopped.
+3. **Look.** All three say release 2 and `finalized` false (`release.peers` on the leader names what each last said). A
+   finalize now with a node on release 1 is refused and names it. Nothing release 2 wrote is unreadable to release 1, so the
+   group may stay here as long as it likes: this is the time to be unsure.
+4. **Finalize**: `POST /v1/admin/finalize` to the leader, and keep the `index`. Every node says `finalized` and writes release 2's formats
+   from the entry on. Do it before the next upgrade: a node of release 3 reads releases 2 and 3 only.
+- **Before the finalize** the group goes back the same way, installing release 1 over each volume: release 2 wrote
+  release 1's formats and a quorum is up throughout. A node replaced meanwhile (seeded from another's checkpoint) may run either release.
+- **After the finalize** release 1 cannot read the group. Run `hashtally-server restore --at-position P` of this release, with `P` the position before
+  the `index` (see "Restore"), and start release 1 over the result; what was written after `P` is lost, which is why to look at step 3 for as
+  long as the group can. Starting a build of release 1 over such a restore was not run.
+
+### What a node says
+
+`GET /status` has a `release` object on every node of this release (a node of release 1 has none): `release`, `version`, `oldest`, `level`,
+`finalized`, `formats` (what it writes and the ranges it reads) and, in a group, `peers` (the release each peer said and `seen_ms_ago`).
+`GET /metrics` has `hashtally_release`, `hashtally_format_level`, `hashtally_finalized` and, in a group, `hashtally_peer_release{node}` and
+`hashtally_peer_hellos_refused_total{reason="gap|below_level"}`. The log says `finalized` when the level rises, `finalize_committed` on the
+leader that wrote the entry and `peer_release_refused` for each hello refused.
+
+### Tests
+
+- `cargo test --lib release checkpoint wal::tests raft::net::tests raft::pins archive::log`: the formats and the level that never falls; a checkpoint
+  and a segment header of release 1's bytes read, and format 3 refused by a build that reads 2; a segment made in the format the level asks for when it
+  is made, and one in a format no build reads, which stops the node and is not cut as a torn tail; the frozen frames; a chunk of the archive staged
+  in the format of the level; and the nodes in a process described above, with one that says release 1: the finalize names it, is refused on a follower,
+  and, once all run this release, is written once and raises the level everywhere, and a node killed after it, a follower and the leader, comes back at level 2.
+- **The rolling upgrade and the rollback under load** (`tests/faults/upgrade.rs`, the harness of "Network faults", about two minutes each, `go` and
+  `docker` needed):
+
+  ```bash
+  cargo test --release --test faults -- --ignored --nocapture rolling_upgrade   # upgrade and finalize
+  cargo test --release --test faults -- --ignored --nocapture rollback          # upgrade, then back, no finalize
+  cargo test --release --test faults -- --ignored --nocapture mutant_that_writes_the_new_formats   # must be caught
+  ```
+
+  Two real builds run: release 1 (built from `PREVIOUS_RELEASE` into a target directory of its own, fetching the commit if the checkout is shallow, or
+  `FAULTS_PREVIOUS_SERVER`) and this release with `--features next-formats` (`FAULTS_NEXT_SERVER`). The group starts on release 1 with four writers and
+  four readers (`FAULTS_WRITERS`, `FAULTS_READERS`) and 256 KiB segments.
+  - *The upgrade*: every node has a checkpoint of release 1; a follower is stopped with SIGTERM (exit 0) and started on release 2; a node of release 1 is
+    replaced by a learner of release 2 seeded from a checkpoint of a node of release 2; leadership is handed over and the old leader upgraded. With one node
+    left on release 1 the finalize is refused and names it. Then it is asked of the leader, whose process is killed 0 to 60 ms later (before the entry is
+    written, while it is, or after it is committed); the next leader is asked (it names the dead node or says the group is finalized), the old leader is
+    started again and the finalize is asked until it is answered. Every node then says finalized, again is `changed: false`, and a follower killed at once
+    comes back finalized. Each node makes a segment of format 2 and a checkpoint of format 3 at level 2; a hello at each peer port is answered for its own
+    release, for release 1 only until the finalize, and with an error for a release two away; and release 1 over a finalized node's files fails naming the
+    format and changes no file.
+  - *The rollback*: every node is upgraded, a node is replaced by a learner of release 1 seeded from a checkpoint of release 2, and then each is put back on
+    release 1 (followers, hand-off, old leader) with the same checks of the formats between (all of them release 1's) and `/status` without `release` at the end.
+  - The history of each goes to the checker as any other run's (Porcupine, the positions, the digests of every node): 0 anomalies and every check above is
+    the pass, with at least three changes of a node, a hand-off and, for the upgrade, a finalize. A broken rule is a finding of its own kind
+    (`format-before-finalize`, `level-wrong`, `upgrade-rule`, `rollback-refused`).
+  - *The mutant*: `--features mutant-early-format` writes release 2's formats whatever the level; the rollback run on it must report `format-before-finalize`.
+  - `FAULTS_DRAIN=1` takes the clients off a node while it is stopped and started, as a balancer asking `/readyz` does. Each run prints the longest time
+    with no write answered over each change of a node, hand-off and finalize. The nightly runs all three.
+
+### What the runs showed
+
+On a laptop with eight cores and other jobs running (a load average of 10 to 14 for most fault runs, 2 to 4 for the cost measurements), three nodes in docker over one disk.
+
+- **The upgrade** (seeds 101, 202 and 303, twice: the second time with the finalize's leader lost inside the request) and **the rollback** (seeds 101, 202 and 303)
+  all pass: 5,300 to 8,400 writes answered in a run (11,700 in the longest), none lost, 15,500 to 19,800 operations checked, 0 anomalies and every check above held.
+  The finalize's leader was killed 38 and 15 ms into the request (it had answered, the entry was committed) and at once (no answer: the next leader found the entry committed
+  and said `changed: false`); a loss before the entry reaches a quorum did not come up in those three, and the in-process test makes it. **The mutant** is caught as
+  `format-before-finalize` at the first check after its nodes are upgraded (seed 101, twice).
+- **How long writes wait**, the longest time with no write answered over each change, from those six runs, with the clients sending to a node while it is changed:
+
+  | | changes | median | range |
+  |---|---|---|---|
+  | a node stopped and started on the other release: the group's writes | 24 | 1.0 s | 0.1 to 2.3 s |
+  | the same: the writes that were sent to that node | 24 | 1.9 s | 0.8 to 4.0 s |
+  | a hand-off of leadership | 9 | 0.17 s | 0.03 to 1.9 s |
+  | the finalize, its leader lost | 3 | 2.5 s | 2.5 to 2.6 s |
+
+  The two longest hand-offs are gaps that began at a node's change just before. The finalize is a failover: the leader's loss in "Failover rounds" takes 3.1 to 3.2 s in the
+  median (the limit is 5 s). The wait at a node's change is the clients': each of the four writers picks a node at random for its next write, a node that is stopping or has just started
+  holds it, and so all four soon wait on the same node. With `FAULTS_DRAIN=1` they leave the node while it is changed, and the group's own writes wait 0.03 to 0.06 s at every change
+  and hand-off of a rollback (seed 404) and 0.03 s at three of the four of an upgrade (seed 505). The first node of that upgrade shows 1.8 s (0.8 s in an earlier drained
+  upgrade, seed 404, which then failed on how it killed the leader): the two nodes that stay up answer no write from a third of a second after the stopped node's process is gone
+  until docker has finished taking its container down, they answer reads meanwhile, and nothing is in their logs. It is probably the host, three nodes and docker's teardown
+  sharing one disk, but that is not shown. Outside docker, four clients writing to the leader of a group of three as fast as it takes them while a follower was killed and started again (48 times,
+  on both builds and with the builds mixed) had their slowest write at 66 to 118 ms, and the restarted follower answered a forwarded write 24 to 96 ms after it listened.
+- **Cost.** The hot paths read one atomic, once per batch applied, per segment made and per checkpoint made. Seven rounds with the builds taking turns, on a quiet machine (three nodes with
+  TLS; one client of 4,150-row writes, and four of 40-row writes), release 1 (`a5c7b2c`) and this tree: 356 and 359 writes a second and 4,102 and 4,127; 2.36 and 2.34 ms and 0.93 and 0.91 ms
+  at the median, 8.20 and 8.08 ms and 1.57 and 1.57 ms at the 99th percentile; 1,371 and 1,347 µs and 488 and 482 µs of the leader's CPU a write. The leader's peak memory was 133 to 157 MiB
+  on release 1 and 145 to 157 MiB on this tree in six of the seven rounds (the first had 197 and 257 MiB). `wal_bench` and `raft_log_bench` took turns three and two times: a durable write of
+  33 KiB took 1.2 to 1.3 ms on both and 0.08 to 0.13 ms beyond its `fdatasync`. The 60 failover rounds (`FAULTS_NETEM=2 FAILOVER_HOW=isolate`, one seed, no write lost) took 3,199 ms (median),
+  3,448 (90th) and 3,560 (longest) to a leader and 4,453, 4,914 and 6,669 to a write; the same rounds on release 1 took 3,121, 3,435, 3,582 and 4,377, 4,753, 5,699 (the 6.7 s write is one round).
+  The smoke run passes.
 
 ## Container
 

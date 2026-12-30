@@ -128,6 +128,13 @@ const ROUTES: &[Route] = &[
         role: Some(Role::Admin),
         mount: |_| post(admin_api::checkpoint),
     },
+    #[cfg(unix)]
+    Route {
+        method: "POST",
+        path: "/v1/admin/finalize",
+        role: Some(Role::Admin),
+        mount: |_| post(admin_api::finalize),
+    },
     Route {
         method: "GET",
         path: "/healthz",
@@ -441,6 +448,9 @@ pub(crate) struct Accepted<'a> {
     pub(crate) preset: Preset,
     /// The name of that preset as the configuration has it.
     pub(crate) name: &'a str,
+    /// Its place among the configuration's presets, which is its place in
+    /// the metrics.
+    pub(crate) index: usize,
     /// The log position the request waits for the node to have applied
     /// (`x-min-lsn`), if it names one.
     pub(crate) min_lsn: Option<u64>,
@@ -504,9 +514,9 @@ pub(crate) fn accept<'a>(
         },
     };
     let presets = &config.presets;
-    let (name, preset) = match params.preset.as_deref() {
-        None => presets.default_preset(),
-        Some(name) => match presets.get(name) {
+    let (index, (name, preset)) = match params.preset.as_deref() {
+        None => (presets.default_index(), presets.default_preset()),
+        Some(name) => match presets.index_of(name).zip(presets.get(name)) {
             Some(found) => found,
             None => {
                 return Err((
@@ -526,6 +536,7 @@ pub(crate) fn accept<'a>(
         budget,
         preset,
         name,
+        index,
         min_lsn,
     })
 }
@@ -731,6 +742,7 @@ async fn search(
         budget,
         preset,
         name,
+        index,
         min_lsn,
     } = match accept(&app.config, params, &headers, body) {
         Ok(accepted) => accepted,
@@ -752,7 +764,7 @@ async fn search(
     {
         app.metrics.count(outcome);
         if matches!(outcome, Outcome::Expired) {
-            app.metrics.request.observe(arrived.elapsed());
+            app.metrics.preset(index).answered(arrived.elapsed());
         }
         return response;
     }
@@ -762,6 +774,7 @@ async fn search(
         max_times: preset.max_times,
         options,
         deadline,
+        preset: index,
         reply,
     };
     if !app.pool.submit(job) {
@@ -774,7 +787,7 @@ async fn search(
     );
     let took = arrived.elapsed();
     app.metrics.count(done.outcome);
-    app.metrics.request.observe(took);
+    app.metrics.preset(index).answered(took);
     note(&app, name, rows, &done, took);
     done.response
 }
@@ -941,6 +954,79 @@ struct Status {
     /// What the node knows of its group, on a node of one.
     #[serde(skip_serializing_if = "Option::is_none")]
     group: Option<GroupStatus>,
+    /// The release this node is, and the formats it writes and reads: what an
+    /// upgrade reads off every node (see `crate::release`).
+    release: ReleaseStatus,
+}
+
+/// What `/status` says of releases and formats.
+#[derive(Serialize)]
+struct ReleaseStatus {
+    /// This build's release number: what its peer hello says.
+    release: u16,
+    /// This build's version.
+    version: &'static str,
+    /// The oldest release this build runs beside and reads the formats of.
+    oldest: u16,
+    /// The release whose formats the node writes: `oldest` until the group is
+    /// finalized, then `release`.
+    level: u16,
+    /// The group has been finalized at this build's release.
+    finalized: bool,
+    /// The versions of the files the node writes now, and the range it reads.
+    formats: FormatsStatus,
+    /// On a node of a group: the release each peer last said, from the hellos
+    /// to and from this node.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    peers: Vec<crate::release::PeerRelease>,
+}
+
+#[derive(Serialize)]
+struct FormatsStatus {
+    /// The format of the WAL segments made now.
+    wal_segment: u16,
+    /// The format of the metadata of the checkpoints made now: 1 for a node that
+    /// leads its own log.
+    checkpoint: u16,
+    /// The WAL segment formats read, lowest and highest.
+    reads_wal_segment: [u16; 2],
+    /// The formats of a group's checkpoint metadata read, lowest and highest.
+    reads_checkpoint: [u16; 2],
+}
+
+fn release_status(app: &App) -> ReleaseStatus {
+    use crate::release::{CHECKPOINT_READS, OLDEST, RELEASE, WAL_SEGMENT_READS};
+    let formats = app.config.level.formats();
+    ReleaseStatus {
+        release: RELEASE,
+        version: env!("CARGO_PKG_VERSION"),
+        oldest: OLDEST,
+        level: app.config.level.get(),
+        finalized: app.config.level.finalized(),
+        formats: FormatsStatus {
+            wal_segment: formats.wal_segment,
+            checkpoint: if app.config.group.is_some() {
+                formats.checkpoint
+            } else {
+                1
+            },
+            reads_wal_segment: [*WAL_SEGMENT_READS.start(), *WAL_SEGMENT_READS.end()],
+            reads_checkpoint: [*CHECKPOINT_READS.start(), *CHECKPOINT_READS.end()],
+        },
+        peers: release_peers(app),
+    }
+}
+
+#[cfg(unix)]
+fn release_peers(app: &App) -> Vec<crate::release::PeerRelease> {
+    app.group
+        .as_ref()
+        .map_or_else(Vec::new, crate::raft::Group::peer_releases)
+}
+
+#[cfg(not(unix))]
+fn release_peers(_app: &App) -> Vec<crate::release::PeerRelease> {
+    Vec::new()
 }
 
 #[cfg(unix)]
@@ -980,6 +1066,7 @@ async fn status(State(app): State<Arc<App>>) -> Json<Status> {
         search_threads: app.config.search_threads,
         queued: app.metrics.queued.load(Relaxed),
         group: group_status(&app),
+        release: release_status(&app),
     })
 }
 
@@ -1096,6 +1183,21 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
             "hashtally_catalog_heap_bytes",
             "Heap bytes of the catalog; mapped postings are not counted.",
             catalog.heap_bytes() as f64,
+        ),
+        (
+            "hashtally_release",
+            "The release number of this build: what its peer hello says (see the upgrade rules).",
+            f64::from(crate::release::RELEASE),
+        ),
+        (
+            "hashtally_format_level",
+            "The release whose file formats this node writes: the previous release's until the group is finalized.",
+            f64::from(app.config.level.get()),
+        ),
+        (
+            "hashtally_finalized",
+            "1 when the group has been finalized at this build's release, 0 before.",
+            f64::from(u8::from(app.config.level.finalized())),
         ),
     ];
     gauges.extend(write_gauges(&app, loaded.lsn));

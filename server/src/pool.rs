@@ -35,6 +35,9 @@ pub(crate) struct Job {
     pub(crate) max_times: Option<usize>,
     pub(crate) options: SearchOptions,
     pub(crate) deadline: Instant,
+    /// The preset it runs with, by its place among the configuration's, for
+    /// the metrics.
+    pub(crate) preset: usize,
     pub(crate) reply: oneshot::Sender<Reply>,
 }
 
@@ -293,6 +296,8 @@ impl Worker {
         let started = Instant::now();
         let share = &mut self.share;
         let mut late = false;
+        // The most the search asked to hold for its votes.
+        let mut asked = 0;
         let searched = catch_unwind(AssertUnwindSafe(|| {
             run_query(
                 &loaded.catalog,
@@ -302,12 +307,21 @@ impl Worker {
                 scratch,
                 |bytes| {
                     late = given_up();
+                    asked = asked.max(bytes);
                     !late && share.grow_to(bytes)
                 },
             )
         }));
         let took = started.elapsed();
-        self.metrics.search.observe(took);
+        self.metrics.preset(job.preset).searched(
+            took,
+            job.body.len() / 8,
+            asked,
+            match &searched {
+                Ok(Ok(candidates)) => Some(candidates.len()),
+                _ => None,
+            },
+        );
         let answer = match searched {
             Ok(Ok(candidates)) => Answer::Done {
                 candidates,
@@ -378,6 +392,7 @@ mod tests {
             max_times: None,
             options,
             deadline: Instant::now() + Duration::from_secs(60),
+            preset: 0,
             reply,
         }));
         answer

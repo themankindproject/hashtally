@@ -15,7 +15,8 @@ use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
 use tokio::sync::Notify;
 
 use super::types::{
-    BLANK, Entry, LogId, MEMBERSHIP, Operation, TypeConfig, Vote, is_operation_tag,
+    BLANK, Entry, FINALIZE, LogId, MEMBERSHIP, Operation, TypeConfig, Vote, finalize_level,
+    is_normal_tag, is_operation_tag,
 };
 use super::vote;
 use crate::wal::{self, Error, Options, Record, Wal};
@@ -196,11 +197,18 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             match &entry.payload {
                 EntryPayload::Blank => {}
                 EntryPayload::Normal(operation) => {
-                    if !is_operation_tag(operation.tag()) {
+                    if !is_normal_tag(operation.tag()) {
                         return Err(invalid_input(format!(
                             "the entry at index {index} has tag {}, which is not an operation's",
                             operation.tag()
                         )));
+                    }
+                    // A finalize entry is read back by every node: one that
+                    // would not be is not written.
+                    if operation.tag() == FINALIZE {
+                        finalize_level(operation.payload()).map_err(|e| {
+                            invalid_input(format!("the finalize entry at index {index}: {e}"))
+                        })?;
                     }
                 }
                 EntryPayload::Membership(membership) => {
@@ -369,6 +377,10 @@ fn decode(record: wal::Entry) -> io::Result<Entry> {
         BLANK => return Err(corrupt("a blank entry with a payload")),
         MEMBERSHIP => {
             EntryPayload::Membership(serde_json::from_slice(&payload).map_err(invalid_data)?)
+        }
+        FINALIZE => {
+            finalize_level(&payload).map_err(|e| corrupt(&e))?;
+            EntryPayload::Normal(Operation::new(FINALIZE, payload))
         }
         kind if is_operation_tag(kind) => EntryPayload::Normal(Operation::new(kind, payload)),
         kind => return Err(corrupt(&format!("of kind {kind}, which no entry is"))),

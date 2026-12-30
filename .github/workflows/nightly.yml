@@ -12,10 +12,16 @@ name: Nightly
 #
 # `network-faults`: the replicated group's standing network test: three
 # server containers, netem and iptables faults, histories of writes and
-# `x-min-lsn` searches checked with Porcupine (server/tests/faults).
+# `x-min-lsn` searches checked with Porcupine (server/tests/faults); and the
+# upgrade tests, a rolling upgrade from the release before with a finalize, and a
+# rollback, under the same checks.
 #
 # `failover-rounds`: the leader of such a group killed, cut off or without its
 # power, 1,000 times a night over four runners (server/tests/faults/failover.rs).
+#
+# `staged-alerts`: the alert rules of server/observability loaded by a Prometheus
+# in a container, and each fired by a fault in a real group of three (and the
+# calm before the first, in which none may fire); server/tests/faults/alerts.rs.
 #
 # `advisories`: the RustSec half of ci.yml's `deny` job, because an advisory is
 # published without a commit here.
@@ -208,6 +214,26 @@ jobs:
             cargo build --release --locked --bin hashtally-server --features "$f"
             cp target/release/hashtally-server "$RUNNER_TEMP/bin/$f"
           done
+      # The upgrade tests (server/README.md, "Upgrades"): the release before,
+      # built from its commit into a target directory of its own; this release
+      # with the stand-in for a second format, which a finalized group's log is
+      # written in and the release before refuses; and the node that writes it
+      # before the group is finalized, which the rollback must find out.
+      - name: Build the release before and this release with the second format
+        run: |
+          rev=$(sed -n 's/^const PREVIOUS_RELEASE: &str = "\(.*\)";/\1/p' tests/faults/main.rs)
+          test -n "$rev"
+          # The checkout is shallow: fetch the one commit (tests/faults/main.rs,
+          # PREVIOUS_RELEASE).
+          git -C .. fetch --depth=1 origin "$rev"
+          mkdir -p "$RUNNER_TEMP/previous"
+          git -C .. archive "$rev" | tar -x -C "$RUNNER_TEMP/previous"
+          (cd "$RUNNER_TEMP/previous/server" && cargo build --release --locked --bin hashtally-server --target-dir "$RUNNER_TEMP/previous-target")
+          cp "$RUNNER_TEMP/previous-target/release/hashtally-server" "$RUNNER_TEMP/bin/previous"
+          cargo build --release --locked --bin hashtally-server --features next-formats
+          cp target/release/hashtally-server "$RUNNER_TEMP/bin/next-formats"
+          cargo build --release --locked --bin hashtally-server --features mutant-early-format
+          cp target/release/hashtally-server "$RUNNER_TEMP/bin/mutant-early-format"
       - name: Faults, smoke
         env:
           FAULTS_SERVER: ${{ runner.temp }}/bin/server
@@ -225,12 +251,21 @@ jobs:
           FAULTS_MUTANT_ACK_SERVER: ${{ runner.temp }}/bin/mutant-ack-before-replication
           FAULTS_MUTANT_MINLSN_SERVER: ${{ runner.temp }}/bin/mutant-ignore-min-lsn
           FAULTS_MUTANT_VOTE_SERVER: ${{ runner.temp }}/bin/mutant-forget-vote
+          FAULTS_MUTANT_FORMAT_SERVER: ${{ runner.temp }}/bin/mutant-early-format
+          FAULTS_PREVIOUS_SERVER: ${{ runner.temp }}/bin/previous
         run: cargo test --release --locked --test faults -- --ignored --nocapture mutant
       - name: A disk that lies must be caught
         env:
           FAULTS_SERVER: ${{ runner.temp }}/bin/server
           FAULTS_DIR: ${{ runner.temp }}/faults
         run: cargo test --release --locked --test faults -- --ignored --nocapture a_disk_that_lies
+      - name: A rolling upgrade, a finalize and a rollback
+        timeout-minutes: 30
+        env:
+          FAULTS_PREVIOUS_SERVER: ${{ runner.temp }}/bin/previous
+          FAULTS_NEXT_SERVER: ${{ runner.temp }}/bin/next-formats
+          FAULTS_DIR: ${{ runner.temp }}/faults
+        run: cargo test --release --locked --test faults -- --ignored --nocapture rolling_upgrade rollback
       # A failed run keeps its history, what the checker drew of the keys
       # that are not linearizable, and what the nodes logged.
       - name: Keep the history
@@ -309,6 +344,47 @@ jobs:
             ${{ runner.temp }}/faults/*/node*.log
             ${{ runner.temp }}/faults/*/viz
           retention-days: 14
+
+  # The alert rules (server/observability/alerts.rules.yml) against real nodes:
+  # a group of three with an archive, a Prometheus 3.16.0 (the digest of its
+  # image is in the test and in ci.yml) that scrapes them over TLS and loads the
+  # shipped rules with their windows shortened, and the faults that each alert
+  # is for. It fails when an alert of the list does not fire, or one fires in the
+  # calm before the first fault. The alerts that it cannot stage are named in
+  # the test, each with promtool's unit tests (ci.yml, `alerts`) in its place.
+  # About eight minutes with the build; the limit is a good deal more, for a slow
+  # runner.
+  staged-alerts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: server
+    env:
+      FAULTS_DIR: ${{ runner.temp }}/faults
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      # As in `network-faults`: the nodes' containers use the host's kernel.
+      - name: Load the kernel modules the faults use
+        working-directory: .
+        run: |
+          sudo modprobe sch_netem || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          }
+          sudo modprobe sch_prio cls_u32 xt_multiport nf_tables || true
+      - run: cargo build --release --locked --bin hashtally-server
+      - name: The rules' own tests
+        run: cargo test --locked --test faults -- alerts::tests
+      - name: Staged faults
+        env:
+          FAULTS_SERVER: ${{ github.workspace }}/server/target/release/hashtally-server
+        run: cargo test --release --locked --test faults -- --ignored --nocapture staged_alerts
 
   # The advisories of ci.yml's `deny` job, again: a new one is published
   # without a commit here, and a push is not what would find it. The steps are

@@ -129,11 +129,33 @@ impl Netem {
     }
 }
 
+/// Which build of the server a node runs, in a run that has two (a rolling
+/// upgrade): the release before this one, and this one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Release {
+    Previous,
+    Next,
+}
+
+impl Release {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Previous => "the release before",
+            Self::Next => "this release",
+        }
+    }
+}
+
 /// What the cluster is made of.
 #[derive(Debug)]
 pub struct Plan {
-    /// The server binary.
+    /// The server binary. With `previous` it is the release the run upgrades
+    /// to.
     pub binary: PathBuf,
+    /// The server binary of the release before, when the run has two: the
+    /// nodes first run it, and the driver changes a node from one to the
+    /// other (`Cluster::install`).
+    pub previous: Option<PathBuf>,
     /// The run's directory.
     pub dir: PathBuf,
     /// A name for what this run makes, unique on the machine.
@@ -145,6 +167,14 @@ pub struct Plan {
     /// Nodes that can lose their power; `None` for nodes over volumes, which
     /// can only be killed.
     pub power: Option<Power>,
+    /// More mounts of every node, as docker's `-v` takes them.
+    pub mounts: Vec<String>,
+    /// The size of every node's volume, as tmpfs takes it (`40m`): a disk that
+    /// can be filled. `None` for the host's. A tmpfs volume is unmounted, and
+    /// what it holds is gone, when the last container that mounts it stops, so
+    /// each is held by a container of its own (see [`Cluster::hold`]) for the
+    /// run: a node that is killed and started again finds its data.
+    pub volume_size: Option<String>,
 }
 
 /// Nodes over directories of the host, each under the shim of the crash tests
@@ -157,6 +187,10 @@ pub struct Power {
 }
 
 #[derive(Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "what a node is (up, paused) and how it was first run (bootstrap, joining) are four plain facts"
+)]
 struct NodeState {
     name: String,
     volume: String,
@@ -164,6 +198,11 @@ struct NodeState {
     paused: bool,
     /// The server's process on the host, of a node that can lose its power.
     pid: Option<u32>,
+    /// The image the node's container is made from, and the arguments it was
+    /// first made with (a build put in its place is run as it was).
+    release: Release,
+    bootstrap: bool,
+    joining: bool,
 }
 
 /// The cluster's containers and what is done to them.
@@ -171,6 +210,8 @@ struct NodeState {
 pub struct Cluster {
     pub plan: Plan,
     image: String,
+    /// The image of the release before, when the plan has one.
+    previous_image: Option<String>,
     network: String,
     base: [u8; 3],
     members: Vec<u64>,
@@ -180,6 +221,35 @@ pub struct Cluster {
     /// What was durable of each node's files when it last lost its power.
     durable: Mutex<BTreeMap<u64, Durable>>,
     cleaned: Mutex<bool>,
+    /// Containers replaced so far, for the names of the logs kept.
+    removed: std::sync::atomic::AtomicU32,
+}
+
+/// Build an image tagged `tag` from the server `binary` and the Dockerfile, in
+/// the context directory `dir/name`, labelled with the run.
+fn build_image(plan: &Plan, name: &str, binary: &Path, tag: &str) -> Result<(), String> {
+    let context = plan.dir.join(name);
+    std::fs::create_dir_all(&context).map_err(|e| e.to_string())?;
+    std::fs::copy(binary, context.join("hashtally-server"))
+        .map_err(|e| format!("copying {}: {e}", binary.display()))?;
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/faults/Dockerfile"),
+        context.join("Dockerfile"),
+    )
+    .map_err(|e| e.to_string())?;
+    docker_for(
+        &[
+            "build",
+            "-q",
+            "--label",
+            &format!("hashtally.faults={}", plan.run),
+            "-t",
+            tag,
+            &context.display().to_string(),
+        ],
+        Duration::from_secs(600),
+    )
+    .map(|_| ())
 }
 
 /// The certificates the nodes get: ids 1 to 8, in `dir/certs`.
@@ -208,29 +278,18 @@ impl Cluster {
             "min_floor = 1\ndefault_preset = \"probe\"\n\n[presets.probe]\nmin_total_votes = 1\nfanout = 0\n",
         )
         .map_err(|e| e.to_string())?;
-        // The image: the binary and what a fault needs.
-        let context = dir.join("image");
-        std::fs::create_dir_all(&context).map_err(|e| e.to_string())?;
-        std::fs::copy(&plan.binary, context.join("hashtally-server"))
-            .map_err(|e| format!("copying {}: {e}", plan.binary.display()))?;
-        std::fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/faults/Dockerfile"),
-            context.join("Dockerfile"),
-        )
-        .map_err(|e| e.to_string())?;
+        // The image: the binary and what a fault needs; and, for a run that
+        // upgrades, the same with the binary of the release before.
         let image = format!("hashtally-faults:{}", plan.run);
-        docker_for(
-            &[
-                "build",
-                "-q",
-                "--label",
-                &format!("hashtally.faults={}", plan.run),
-                "-t",
-                &image,
-                &context.display().to_string(),
-            ],
-            Duration::from_secs(600),
-        )?;
+        build_image(&plan, "image", &plan.binary, &image)?;
+        let previous_image = match &plan.previous {
+            None => None,
+            Some(previous) => {
+                let tag = format!("hashtally-faults:{}-previous", plan.run);
+                build_image(&plan, "image-previous", previous, &tag)?;
+                Some(tag)
+            }
+        };
         if plan.power.is_some() {
             Shim::build(&dir.join("shim"))?;
         }
@@ -260,6 +319,7 @@ impl Cluster {
         Ok(Self {
             plan,
             image,
+            previous_image,
             network,
             base,
             members: members.to_vec(),
@@ -268,6 +328,7 @@ impl Cluster {
             netem: Mutex::new(BTreeMap::new()),
             durable: Mutex::new(BTreeMap::new()),
             cleaned: Mutex::new(false),
+            removed: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -358,13 +419,34 @@ impl Cluster {
     pub fn add_node(&self, id: u64, bootstrap: bool, joining: bool) -> Result<(), String> {
         let name = self.name(id);
         let volume = format!("{name}-data");
-        docker(&[
-            "volume",
-            "create",
-            "--label",
-            &format!("hashtally.faults={}", self.plan.run),
-            &volume,
-        ])?;
+        let mut create = vec![
+            "volume".to_owned(),
+            "create".to_owned(),
+            "--label".to_owned(),
+            format!("hashtally.faults={}", self.plan.run),
+        ];
+        if let Some(size) = &self.plan.volume_size {
+            // A tmpfs the volume's own, with the room it is told; it is kept by
+            // `hold`, below, and not by the node's container, whose stop
+            // unmounts it.
+            create.extend(
+                ["--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt"]
+                    .map(str::to_owned)
+                    .into_iter()
+                    .chain([format!("o=size={size}")]),
+            );
+        }
+        create.push(volume.clone());
+        docker(&create.iter().map(String::as_str).collect::<Vec<_>>())?;
+        if self.plan.volume_size.is_some() {
+            self.hold(&volume)?;
+        }
+        // A run that has the release before starts on it.
+        let release = if self.previous_image.is_some() {
+            Release::Previous
+        } else {
+            Release::Next
+        };
         self.state(|nodes| {
             nodes.insert(
                 id,
@@ -374,15 +456,62 @@ impl Cluster {
                     started: false,
                     paused: false,
                     pid: None,
+                    release,
+                    bootstrap,
+                    joining,
                 },
             );
         });
         self.run_container(id, bootstrap, joining)
     }
 
+    /// Keep a volume mounted for the run, by a container that does nothing and
+    /// is labelled and removed as the rest are. Docker unmounts a tmpfs volume
+    /// when the last container using it stops, and its contents are gone.
+    pub fn hold(&self, volume: &str) -> Result<(), String> {
+        docker(&[
+            "run",
+            "-d",
+            "--name",
+            &format!("{volume}-hold"),
+            "--label",
+            &self.label(),
+            "--network",
+            "none",
+            "--memory",
+            "16m",
+            "--entrypoint",
+            "sleep",
+            "-v",
+            &format!("{volume}:/hold"),
+            &self.image,
+            "infinity",
+        ])
+        .map(|_| ())
+    }
+
     /// Start a container over a volume that is there (and may hold a seed).
     pub fn run_container(&self, id: u64, bootstrap: bool, joining: bool) -> Result<(), String> {
-        let (name, volume) = self.state(|n| (n[&id].name.clone(), n[&id].volume.clone()));
+        self.launch(id, bootstrap, joining)?;
+        self.state(|n| n.get_mut(&id).expect("a node").started = true);
+        self.prepare_net(id)
+    }
+
+    /// The image of a build.
+    pub fn image_of(&self, release: Release) -> &str {
+        match (release, &self.previous_image) {
+            (Release::Previous, Some(previous)) => previous,
+            _ => &self.image,
+        }
+    }
+
+    /// Make the node's container, from the image of the build it runs, and start
+    /// it. The network is not made: a node that is refused by its build ends
+    /// at once.
+    fn launch(&self, id: u64, bootstrap: bool, joining: bool) -> Result<(), String> {
+        let (name, volume, release) =
+            self.state(|n| (n[&id].name.clone(), n[&id].volume.clone(), n[&id].release));
+        let image = self.image_of(release).to_owned();
         let label = format!("hashtally.faults={}", self.plan.run);
         let ip = self.ip(id).to_string();
         let certs = format!("{}:/certs:ro", self.plan.dir.join("certs").display());
@@ -439,13 +568,118 @@ impl Cluster {
         .iter()
         .map(ToString::to_string)
         .collect();
+        for mount in &self.plan.mounts {
+            args.extend(["-v".to_owned(), mount.clone()]);
+        }
         args.extend(more);
-        args.push(self.image.clone());
+        args.push(image);
         args.extend(self.server_args(id, bootstrap, joining));
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        docker(&refs)?;
-        self.state(|n| n.get_mut(&id).expect("a node").started = true);
-        self.prepare_net(id)
+        docker(&refs).map(|_| ())
+    }
+
+    /// What the container of a node that is about to be replaced logged, kept
+    /// in the run's directory (the new container starts a log of its own).
+    fn keep_logs(&self, id: u64) {
+        let n = self
+            .removed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let release = self.release_of(id);
+        let _ = std::fs::write(
+            self.plan
+                .dir
+                .join(format!("node{id}-replaced-{n}-{release:?}.log")),
+            self.logs(id),
+        );
+    }
+
+    /// The build a node runs.
+    pub fn release_of(&self, id: u64) -> Release {
+        self.state(|n| n[&id].release)
+    }
+
+    /// Stop a node as an operator does (SIGTERM, then SIGKILL after `wait`):
+    /// its exit code. The container stays, stopped.
+    pub fn stop(&self, id: u64, wait: Duration) -> Result<i64, String> {
+        let name = self.state(|n| n[&id].name.clone());
+        docker_for(
+            &["stop", "-t", &wait.as_secs().to_string(), &name],
+            wait + Duration::from_secs(60),
+        )?;
+        self.state(|n| {
+            let s = n.get_mut(&id).expect("a node");
+            s.started = false;
+            s.paused = false;
+        });
+        docker(&["inspect", "-f", "{{.State.ExitCode}}", &name])?
+            .parse()
+            .map_err(|e| format!("the exit code of {name}: {e}"))
+    }
+
+    /// Put a build in the place of the one a stopped node ran: the container is
+    /// made again from the image of `release`, over the node's volume, at its
+    /// address, with the arguments it had.
+    pub fn install(&self, id: u64, release: Release) -> Result<(), String> {
+        let (name, bootstrap, joining) =
+            self.state(|n| (n[&id].name.clone(), n[&id].bootstrap, n[&id].joining));
+        self.keep_logs(id);
+        docker(&["rm", "-f", &name])?;
+        self.state(|n| n.get_mut(&id).expect("a node").release = release);
+        self.run_container(id, bootstrap, joining)
+    }
+
+    /// Put a build in the place of the one a stopped node ran, for a build that
+    /// is expected to refuse the node's files: how it ended, what it logged, and
+    /// the node left stopped. The container is removed, so that `install` puts
+    /// a build in its place after it.
+    pub fn install_refused(
+        &self,
+        id: u64,
+        release: Release,
+        limit: Duration,
+    ) -> Result<(i64, String), String> {
+        let (name, bootstrap, joining) =
+            self.state(|n| (n[&id].name.clone(), n[&id].bootstrap, n[&id].joining));
+        self.keep_logs(id);
+        docker(&["rm", "-f", &name])?;
+        self.state(|n| n.get_mut(&id).expect("a node").release = release);
+        self.launch(id, bootstrap, joining)?;
+        let ended = self.wait(limit, |_| (!self.is_running(id)).then_some(()));
+        let logs = self.logs(id);
+        if ended.is_none() {
+            let _ = docker(&["rm", "-f", &name]);
+            return Err(format!(
+                "{} did not refuse the node's files: it ran on for {} s, and logged: {logs}",
+                release.name(),
+                limit.as_secs()
+            ));
+        }
+        let code = docker(&["inspect", "-f", "{{.State.ExitCode}}", &name])?
+            .parse()
+            .map_err(|e| format!("the exit code of {name}: {e}"))?;
+        Ok((code, logs))
+    }
+
+    /// Run a shell script over a node's volume, read only, in the image of the
+    /// build the node last ran (the node may be stopped): what it printed.
+    pub fn read_volume(&self, id: u64, script: &str) -> Result<String, String> {
+        let (volume, release) = self.state(|n| (n[&id].volume.clone(), n[&id].release));
+        docker_for(
+            &[
+                "run",
+                "--rm",
+                "--memory",
+                "256m",
+                "--entrypoint",
+                "sh",
+                "-v",
+                &format!("{volume}:/data:ro"),
+                self.image_of(release),
+                "-c",
+                script,
+            ],
+            Duration::from_secs(120),
+        )
     }
 
     /// Make the node's network what a fault needs it to be: the qdiscs, the
@@ -464,7 +698,25 @@ impl Cluster {
             let pid = docker(&["inspect", "-f", "{{.State.Pid}}", &name])?;
             self.state(|n| n.get_mut(&id).expect("a node").pid = pid.parse().ok());
         }
-        self.exec(id, SETUP)?;
+        // A node that stopped at once says why in its log.
+        self.exec(id, SETUP).map_err(|e| {
+            let name = self.state(|n| n[&id].name.clone());
+            let state = docker(&[
+                "inspect",
+                "-f",
+                "{{.State.Status}} exit {{.State.ExitCode}} oom {{.State.OOMKilled}} {{.State.Error}}",
+                &name,
+            ])
+            .unwrap_or_default();
+            // Both of the node's streams: it says why it stopped on stderr.
+            let said = Command::new("sh")
+                .arg("-c")
+                .arg(format!("docker logs --tail 20 {name} 2>&1"))
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            format!("{e}\nthe container: {state}\nthe node says:\n{said}")
+        })?;
         let netem = self
             .netem
             .lock()
@@ -490,6 +742,11 @@ impl Cluster {
 
     /// Run a shell command in the node's container.
     pub fn exec(&self, id: u64, script: &str) -> Result<String, String> {
+        self.exec_for(id, script, Duration::from_secs(60))
+    }
+
+    /// [`Cluster::exec`], with a limit of the caller's.
+    pub fn exec_for(&self, id: u64, script: &str, limit: Duration) -> Result<String, String> {
         let name = self.state(|n| n[&id].name.clone());
         // As root, whoever the server runs as, and not under its shim.
         docker_for(
@@ -504,8 +761,39 @@ impl Cluster {
                 "-c",
                 script,
             ],
-            Duration::from_secs(60),
+            limit,
         )
+    }
+
+    /// The name of the network of the run, for a container that joins it.
+    pub fn network(&self) -> &str {
+        &self.network
+    }
+
+    /// An address of the network's subnet, by its last byte: the nodes have 10
+    /// and their ids, the gateway is 1.
+    pub fn host(&self, last: u8) -> Ipv4Addr {
+        Ipv4Addr::new(self.base[0], self.base[1], self.base[2], last)
+    }
+
+    /// The label everything of the run carries, as `--label` takes it.
+    pub fn label(&self) -> String {
+        format!("hashtally.faults={}", self.plan.run)
+    }
+
+    /// Send a signal to the node's process (`TERM`, `HUP`).
+    pub fn signal(&self, id: u64, signal: &str) -> Result<(), String> {
+        let name = self.state(|n| n[&id].name.clone());
+        docker(&["kill", "-s", signal, &name]).map(|_| ())
+    }
+
+    /// Change what a node's container may use: `docker update`'s arguments.
+    pub fn update(&self, id: u64, args: &[&str]) -> Result<(), String> {
+        let name = self.state(|n| n[&id].name.clone());
+        let mut full = vec!["update"];
+        full.extend_from_slice(args);
+        full.push(&name);
+        docker(&full).map(|_| ())
     }
 
     pub fn set_netem(&self, id: u64, netem: Netem) -> Result<(), String> {
@@ -635,6 +923,36 @@ impl Cluster {
             s.paused = false;
         });
         Ok(())
+    }
+
+    /// SIGKILL through docker's socket, which sends it within a millisecond or two:
+    /// the `docker kill` command takes longer to start than a finalize takes to
+    /// be answered. Falls back to the command when the socket cannot be spoken to.
+    pub fn kill_fast(&self, id: u64) -> Result<(), String> {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let name = self.state(|n| n[&id].name.clone());
+        let sent = (|| -> std::io::Result<bool> {
+            let mut socket = UnixStream::connect("/var/run/docker.sock")?;
+            socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+            write!(
+                socket,
+                "POST /containers/{name}/kill?signal=KILL HTTP/1.1\r\nHost: docker\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
+            let mut head = [0u8; 12];
+            socket.read_exact(&mut head)?;
+            Ok(&head == b"HTTP/1.1 204")
+        })();
+        if sent.unwrap_or(false) {
+            self.state(|n| {
+                let s = n.get_mut(&id).expect("a node");
+                (s.started, s.paused, s.pid) = (false, false, None);
+            });
+            Ok(())
+        } else {
+            self.kill(id)
+        }
     }
 
     /// Where a node that can lose its power has its files, on the host.
@@ -773,6 +1091,7 @@ impl Cluster {
     pub fn remove(&self, id: u64) {
         if let Some(s) = self.state(|n| n.remove(&id)) {
             let _ = docker(&["rm", "-f", &s.name]);
+            let _ = docker(&["rm", "-f", &format!("{}-hold", s.volume)]);
             let _ = docker(&["volume", "rm", "-f", &s.volume]);
         }
         self.netem
@@ -785,9 +1104,10 @@ impl Cluster {
             .retain(|(a, b)| *a != id && *b != id);
     }
 
-    /// Make a node's volume and run a command over it, for a seed: the volume
-    /// is the node's to start from.
-    pub fn volume_job(&self, id: u64, args: &[&str]) -> Result<String, String> {
+    /// Make the volume of a node that is to run `release` and run a command over
+    /// it, for a seed: the volume is the node's to start from, and the node is
+    /// one that joins a group.
+    pub fn volume_job(&self, id: u64, release: Release, args: &[&str]) -> Result<String, String> {
         let name = self.name(id);
         let volume = format!("{name}-data");
         docker(&[
@@ -806,6 +1126,9 @@ impl Cluster {
                     started: false,
                     paused: false,
                     pid: None,
+                    release,
+                    bootstrap: false,
+                    joining: true,
                 },
             );
         });
@@ -823,11 +1146,6 @@ impl Cluster {
         full.extend(args.iter().map(ToString::to_string));
         let refs: Vec<&str> = full.iter().map(String::as_str).collect();
         docker_for(&refs, Duration::from_secs(120))
-    }
-
-    /// The image the job runs from.
-    pub fn image(&self) -> &str {
-        &self.image
     }
 
     /// Copy a directory out of a node's container.
@@ -963,6 +1281,9 @@ impl Cluster {
         let _ = docker(&["network", "rm", &self.network]);
         if !keep_image {
             let _ = docker(&["rmi", "-f", &self.image]);
+            if let Some(previous) = &self.previous_image {
+                let _ = docker(&["rmi", "-f", previous]);
+            }
         }
     }
 }

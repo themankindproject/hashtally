@@ -32,7 +32,7 @@ use super::{BINARY, Group, TempDir, credentials, start_group, uuid};
 
 /// Flags for a group that ships its log every 300 ms, takes a checkpoint every 20
 /// entries, archives one each second, and collects every 300 ms.
-const FLAGS: [&str; 20] = [
+const FLAGS: [&str; 22] = [
     "--heartbeat-ms",
     "50",
     "--election-min-ms",
@@ -53,6 +53,8 @@ const FLAGS: [&str; 20] = [
     "300",
     "--archive-collect-grace-ms",
     "100",
+    "--archive-drill-ms",
+    "200",
 ];
 
 fn knob(name: &str, default: usize) -> usize {
@@ -229,6 +231,38 @@ fn the_drill_passes_on_a_group_whose_archive_has_aged_and_been_collected_and_its
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr);
     stage("the drill is done");
+    // The verdict is in the archive, and the nodes that have the archive report
+    // it: the drill that passed, and no other.
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(Path::new(&path).join("drills/last.json")).unwrap())
+            .expect("the record");
+    assert_eq!(record["pass"], true, "{record}");
+    let at = record["at"].as_u64().unwrap();
+    assert_eq!(record["last_success"], at);
+    group.wait("the nodes report the drill", |group| {
+        let ours = |id| {
+            group.counter(id, "hashtally_drill_last_success_timestamp_seconds") == at
+                && group.counter(id, "hashtally_drill_last_failed") == 0
+        };
+        [1u64, 2, 3].into_iter().all(ours).then_some(())
+    });
+    // Only the leader says how long ago a majority answered it, and it was just now.
+    let ages: Vec<f64> = [1u64, 2, 3]
+        .into_iter()
+        .filter_map(|id| {
+            let text = String::from_utf8(group.get(id, "/metrics").body).expect("text");
+            text.lines().find_map(|line| {
+                line.strip_prefix("hashtally_raft_quorum_ack_age_seconds ")?
+                    .parse()
+                    .ok()
+            })
+        })
+        .collect();
+    assert_eq!(ages.len(), 1, "one node leads and says so: {ages:?}");
+    assert!(
+        ages[0] < 5.0,
+        "a majority answered the leader lately: {ages:?}"
+    );
     if let Ok(file) = std::env::var("DRILL_VERDICT") {
         std::fs::write(file, &stdout).expect("the verdict is kept");
     }

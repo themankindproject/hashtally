@@ -19,13 +19,40 @@ pub const BLANK: u8 = 3;
 /// release readable by the next.
 pub const MEMBERSHIP: u8 = 4;
 
-/// Whether a record of this `kind` can be an [`Operation`]: not the zero of
-/// a record that was never written, and not a tag [`crate::ops`] reserves
-/// for the replication layer (3 to 15, of which [`BLANK`] and [`MEMBERSHIP`]
-/// are in use).
+/// The `kind` of the log record of a **finalize** entry: the payload is the
+/// release the group is finalized at, a `u16`, little-endian. It is the first
+/// entry of the log a release before 2 cannot read, so it is written only by the
+/// leader's `POST /v1/admin/finalize`, when every node runs release 2 or later
+/// (see [`crate::release`]); applying it changes nothing in the catalog and
+/// raises the node's level, so that it writes the formats of that release.
+pub const FINALIZE: u8 = 5;
+
+/// Whether a record of this `kind` can be an [`Operation`] of a write: not the
+/// zero of a record that was never written, and not a tag [`crate::ops`]
+/// reserves for the replication layer (3 to 15, of which [`BLANK`],
+/// [`MEMBERSHIP`] and [`FINALIZE`] are in use).
 #[must_use]
 pub const fn is_operation_tag(tag: u8) -> bool {
     !matches!(tag, 0 | 3..=15)
+}
+
+/// Whether a record of this `kind` is the payload of a `Normal` entry: a write's
+/// operation or a finalize.
+#[must_use]
+pub const fn is_normal_tag(tag: u8) -> bool {
+    is_operation_tag(tag) || tag == FINALIZE
+}
+
+/// The release a finalize entry's payload names, or why it is not one.
+///
+/// # Errors
+///
+/// A payload that is not two bytes.
+pub fn finalize_level(payload: &[u8]) -> Result<u16, String> {
+    let bytes: [u8; 2] = payload
+        .try_into()
+        .map_err(|_| format!("a finalize entry of {} bytes, not 2", payload.len()))?;
+    Ok(u16::from_le_bytes(bytes))
 }
 
 /// One operation the group replicates: the tag and the payload of an
@@ -47,10 +74,16 @@ pub struct Operation {
 }
 
 impl Operation {
+    /// The finalize entry for a group that is finalized at release `level`.
+    #[must_use]
+    pub fn finalize(level: u16) -> Self {
+        Self::new(FINALIZE, Bytes::copy_from_slice(&level.to_le_bytes()))
+    }
+
     /// An operation of this tag and payload.
     ///
     /// The log refuses to append one whose tag is not an
-    /// [operation tag](is_operation_tag).
+    /// [operation tag](is_operation_tag) or [`FINALIZE`].
     pub fn new(tag: u8, payload: impl Into<Bytes>) -> Self {
         Self {
             tag,

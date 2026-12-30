@@ -48,6 +48,9 @@ options:
   --threads N                  threads of the digest passes and the searches (one per core)
   --follower-threads N         threads the live node's digest pass may take (1): they are its searches'
   --keep                       leave the restored directories
+  --no-record                  do not put the verdict in the archive. By default it does, under
+                               drills/last.json, and the nodes of the group report it in /metrics
+                               (hashtally_drill_*): the drill needs the right to write that one key
 
 It restores the latest point and one random point of the window with the restore command's own code, and
 holds each to the five conditions of the specification: the directory verifier is clean; the position equals
@@ -56,7 +59,8 @@ takes under 30 minutes. The random point cannot be compared with a node that has
 twice, from two checkpoints, and the two are compared. It prints one line of JSON, the verdict, on standard
 output, and lines of progress on standard error.
 
-Exit code 0: every condition held. 1: one did not (the verdict names it). 2: a command line it cannot read.
+Exit code 0: every condition held, and the verdict is in the archive. 1: one did not (the verdict names it),
+or the verdict could not be recorded. 2: a command line it cannot read.
 The live node must be still while the latest point is compared: at the restored position, for the minute or
 so the comparison takes.
 ";
@@ -93,7 +97,7 @@ impl Config {
         let mut follower_threads = None;
         let (mut max_restore, mut patience) = (None, None);
         let (mut node_config, mut preset) = (None, None);
-        let (mut edges, mut keep) = (false, false);
+        let (mut edges, mut keep, mut no_record) = (false, false, false);
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -115,6 +119,7 @@ impl Config {
                 "--scratch" => scratch = Some(PathBuf::from(value()?)),
                 "--edges" => edges = true,
                 "--keep" => keep = true,
+                "--no-record" => no_record = true,
                 "--seed" => seed = Some(parse::<u64>(&flag, &value()?)?),
                 "--position" => position = Some(parse::<u64>(&flag, &value()?)?),
                 "--searches" => searches = Some(at_least_one::<usize>(&flag, &value()?)?),
@@ -161,6 +166,7 @@ impl Config {
         config.log = Log::to(std::io::stderr());
         config.edges = edges;
         config.keep = keep;
+        config.record = !no_record;
         config.position = position;
         config.node_config = node_config;
         config.preset = preset;
@@ -264,6 +270,14 @@ mod tests {
         assert_eq!((config.searches, config.attempts), (50, 3));
         assert_eq!(config.max_restore, Duration::from_mins(30));
         assert!(!config.edges && !config.keep && config.position.is_none());
+        assert!(
+            config.record,
+            "the verdict is recorded unless it is told not"
+        );
+        let config = args(&files, &format!("{BASE} --no-record"))
+            .unwrap()
+            .unwrap();
+        assert!(!config.record);
         assert!(args(&files, "--help").unwrap().is_none());
     }
 

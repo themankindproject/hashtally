@@ -1,7 +1,7 @@
 //! The membership routes: `GET /v1/admin/members`, `PUT` and `DELETE
 //! /v1/admin/members/{id}` and `POST /v1/admin/members/{id}/promote`; and the
-//! two operations that go with them, `POST /v1/admin/transfer-leader` and `POST
-//! /v1/admin/checkpoint`.
+//! three operations that go with them, `POST /v1/admin/transfer-leader`, `POST
+//! /v1/admin/checkpoint` and `POST /v1/admin/finalize`.
 //!
 //! What they do is [`raft::Admin`](crate::raft)'s: a node is added as a
 //! learner, promoted to a voter once it has caught up, and removed, one change
@@ -29,6 +29,11 @@
 //! while another change is under way, and the answer comes once the node leads.
 //! **Checkpoint** is the node's own: any node may be asked, and it is made
 //! where the request lands.
+//! **Finalize** is the group's, so the leader's: 421 on a node that does not lead
+//! (naming the leader), 409 `not_all_current` (with the members that do not
+//! run the release, and the release each said) until every member does, and
+//! `changed: false` when the group is finalized already. It is the upgrade's
+//! last step (see `release`).
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -43,7 +48,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::App;
 use crate::http::{error, unavailable};
-use crate::raft::{Group, MembershipRefusal as Refused, Roster};
+use crate::raft::{Behind, Group, MembershipRefusal as Refused, Roster};
 
 /// The longest body a `PUT` takes: an address in a JSON object.
 pub(crate) const MAX_BODY: usize = 4096;
@@ -97,6 +102,10 @@ struct Refusal {
     reachable: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     needed: Option<usize>,
+    /// For `not_all_current`: the members that do not run this release, and the
+    /// release each said (none for one that did not answer).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nodes: Option<Vec<Behind>>,
 }
 
 fn refusal(status: StatusCode, reason: &'static str, error: impl Into<String>) -> Response {
@@ -110,6 +119,7 @@ fn refusal(status: StatusCode, reason: &'static str, error: impl Into<String>) -
             max_lag: None,
             reachable: None,
             needed: None,
+            nodes: None,
         }),
     )
         .into_response()
@@ -143,6 +153,7 @@ fn answer(app: &App, refused: Refused, id: u64) -> Response {
                 max_lag: None,
                 reachable: None,
                 needed: None,
+                nodes: None,
             }),
         )
             .into_response(),
@@ -193,6 +204,7 @@ fn answer(app: &App, refused: Refused, id: u64) -> Response {
                 max_lag: Some(max_lag),
                 reachable: None,
                 needed: None,
+                nodes: None,
             }),
         )
             .into_response(),
@@ -292,6 +304,7 @@ fn answer(app: &App, refused: Refused, id: u64) -> Response {
                 max_lag: None,
                 reachable: Some(reachable),
                 needed: Some(needed),
+                nodes: None,
             }),
         )
             .into_response(),
@@ -308,6 +321,7 @@ fn answer(app: &App, refused: Refused, id: u64) -> Response {
                 max_lag: None,
                 reachable: None,
                 needed: None,
+                nodes: None,
             }),
         )
             .into_response(),
@@ -316,6 +330,37 @@ fn answer(app: &App, refused: Refused, id: u64) -> Response {
             "checkpoint_pending",
             "the checkpoint is not finished: it goes on, and the node's \
              hashtally_raft_snapshot_index says when it is",
+        ),
+        Refused::Releases(behind) => (
+            StatusCode::CONFLICT,
+            Json(Refusal {
+                error: format!(
+                    "the group is finalized when every member runs release {}: {}",
+                    crate::release::RELEASE,
+                    behind
+                        .iter()
+                        .map(|b| match b.release {
+                            Some(release) => format!("node {} runs release {release}", b.node),
+                            None => format!("node {} did not answer", b.node),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                reason: "not_all_current",
+                leader: None,
+                lag: None,
+                max_lag: None,
+                reachable: None,
+                needed: None,
+                nodes: Some(behind),
+            }),
+        )
+            .into_response(),
+        Refused::NoTransport => refusal(
+            StatusCode::CONFLICT,
+            "no_group",
+            "this node is not a member of a group: start it with --node-id and the group's \
+             other options",
         ),
     }
 }
@@ -517,6 +562,20 @@ pub(crate) async fn checkpoint(State(app): State<Arc<App>>) -> Response {
         Err(response) => return response,
     };
     match group.checkpoint().await {
+        Ok(done) => Json(done).into_response(),
+        Err(refused) => answer(&app, refused, 0),
+    }
+}
+
+/// `POST /v1/admin/finalize`: write the finalize entry, if every member runs
+/// this release and the group is not finalized at it already. Answered when the
+/// entry is applied on this node, which leads.
+pub(crate) async fn finalize(State(app): State<Arc<App>>) -> Response {
+    let group = match usable(&app) {
+        Ok(group) => group,
+        Err(response) => return response,
+    };
+    match group.finalize().await {
         Ok(done) => Json(done).into_response(),
         Err(refused) => answer(&app, refused, 0),
     }

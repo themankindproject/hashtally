@@ -23,6 +23,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::sentry::Reporter;
+
 /// The most bytes of lines that wait to be written: about 5,000 lines, more
 /// than an hour of a node's usual log. The queue and the lines being written are
 /// two buffers of it at most, which grow only when the reader is behind.
@@ -248,12 +250,16 @@ impl Queue {
 #[derive(Clone, Default)]
 pub struct Log {
     sink: Option<Arc<Sink>>,
+    /// Where the events of level error are reported too, if anywhere (see
+    /// [`crate::sentry`]).
+    errors: Option<Arc<Reporter>>,
 }
 
 impl std::fmt::Debug for Log {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Log")
             .field("on", &self.sink.is_some())
+            .field("reporting", &self.errors.is_some())
             .finish()
     }
 }
@@ -276,6 +282,7 @@ impl Log {
                 out: Box::new(out),
                 line: Vec::with_capacity(512),
             })))),
+            errors: None,
         }
     }
 
@@ -299,6 +306,7 @@ impl Log {
             .spawn(move || writer.write_to(out))?;
         Ok(Self {
             sink: Some(Arc::new(Sink::Queued(Queued(queue)))),
+            errors: None,
         })
     }
 
@@ -327,12 +335,27 @@ impl Log {
             "# HELP hashtally_log_lines_lost_total Log lines not written: whoever reads the standard output was behind or gone.\n# TYPE hashtally_log_lines_lost_total counter\nhashtally_log_lines_lost_total {}",
             self.lost()
         );
+        if let Some(errors) = &self.errors {
+            errors.render(out);
+        }
     }
 
     /// A log that writes nothing.
     #[must_use]
     pub fn off() -> Self {
-        Self { sink: None }
+        Self {
+            sink: None,
+            errors: None,
+        }
+    }
+
+    /// This log, that also reports each event of level error to `errors`.
+    #[must_use]
+    pub(crate) fn with_errors(self, errors: Arc<Reporter>) -> Self {
+        Self {
+            errors: Some(errors),
+            ..self
+        }
     }
 
     pub(crate) fn info(&self, event: &'static str, fields: &[Field<'_>]) {
@@ -347,8 +370,14 @@ impl Log {
         self.emit(Level::Error, event, fields);
     }
 
-    /// Write one line, or have it written.
+    /// Write one line, or have it written; and report it, if it is an error and
+    /// there is somewhere to.
     pub(crate) fn emit(&self, level: Level, event: &'static str, fields: &[Field<'_>]) {
+        if level == Level::Error
+            && let Some(errors) = &self.errors
+        {
+            errors.report(event, fields);
+        }
         match self.sink.as_deref() {
             None => {}
             Some(Sink::Queued(queued)) => queued.0.push(level, event, fields),

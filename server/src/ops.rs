@@ -20,7 +20,8 @@
 //!
 //! Tag 0 is never an operation, so a record of zeros is not one; the tags
 //! from 3 to 15 are left for the entries of the replication layer that are
-//! not operations: `raft::BLANK` = 3 and `raft::MEMBERSHIP` = 4 are in use.
+//! not operations: `raft::BLANK` = 3, `raft::MEMBERSHIP` = 4 and `raft::FINALIZE` = 5
+//! are in use.
 //! The count of a payload says how long it is, so a payload that is shorter
 //! or longer than its count is refused, in a batch and when a record of the
 //! log is applied.

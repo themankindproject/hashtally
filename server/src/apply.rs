@@ -82,6 +82,9 @@ pub(crate) enum ApplyError {
     Diverged(Recorded),
     /// The store reports an outcome of an upsert this build does not know.
     Outcome(String),
+    /// A finalize entry names a release this build does not write the formats
+    /// of (see [`crate::release`]).
+    Release(String),
 }
 
 impl fmt::Display for ApplyError {
@@ -99,6 +102,7 @@ impl fmt::Display for ApplyError {
                 f,
                 "an outcome of an upsert this build does not know: {what}"
             ),
+            Self::Release(what) => write!(f, "a finalize entry this build cannot take: {what}"),
         }
     }
 }
@@ -108,7 +112,7 @@ impl std::error::Error for ApplyError {
         match self {
             Self::Decode(e) => Some(e),
             Self::Store(e) => Some(e),
-            Self::Order { .. } | Self::Diverged(_) | Self::Outcome(_) => None,
+            Self::Order { .. } | Self::Diverged(_) | Self::Outcome(_) | Self::Release(_) => None,
         }
     }
 }

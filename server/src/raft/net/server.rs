@@ -14,7 +14,7 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
-use super::wire::{self, Out, PROTOCOL, Role, kind};
+use super::wire::{self, Out, Role, kind};
 use super::{HANDSHAKE, Net, SERVER_IDLE, copy, forward, keep_alive};
 use crate::raft::{Raft, StateMachine, TypeConfig};
 
@@ -180,12 +180,22 @@ async fn accepted(net: &Net, tcp: TcpStream) -> io::Result<Accepted> {
         )));
     }
     let (protocol, peer, role) = wire::decode_hello(first.body)?;
-    if protocol.abs_diff(PROTOCOL) > 1 {
-        let message = format!("protocol {protocol} is more than one from this node's {PROTOCOL}");
+    if let Err(refusal) = net.versions.admit(peer, protocol) {
+        let message = refusal.describe(net.versions.release, protocol);
+        net.log.warn(
+            "peer_release_refused",
+            &[
+                ("node", peer.into()),
+                ("peer_release", protocol.into()),
+                ("release", net.versions.release.into()),
+                ("level", net.versions.level.get().into()),
+                ("dialed", false.into()),
+            ],
+        );
         Out::error(&message).write(&mut writer).await?;
-        return Err(wire::invalid(message));
+        return Err(wire::invalid(format!("node {peer}: {message}")));
     }
-    wire::encode_hello_reply(net.node, role)
+    wire::encode_hello_reply_as(net.versions.release, net.node, role)
         .write(&mut writer)
         .await?;
     writer.flush().await?;

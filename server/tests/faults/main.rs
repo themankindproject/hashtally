@@ -18,6 +18,7 @@
 //! cargo test --release --test faults -- --ignored --nocapture full       # FAULTS_SECONDS (600)
 //! cargo test --release --test faults -- --ignored --nocapture mutant     # every mutant must be caught
 //! cargo test --release --test faults -- --ignored --nocapture failover_rounds    # FAILOVER_ROUNDS (1000)
+//! cargo test --release --test faults -- --ignored --nocapture rolling_upgrade rollback  # upgrades
 //! ```
 //!
 //! Needs Linux, `docker` (`NET_ADMIN` for the containers) and `go`.
@@ -41,6 +42,7 @@ mod credentials;
 #[path = "../crash/rng.rs"]
 mod rng;
 
+mod alerts;
 mod cluster;
 mod failover;
 mod history;
@@ -52,6 +54,7 @@ mod membership;
 #[path = "../crash/power.rs"]
 mod power;
 mod schedule;
+mod upgrade;
 mod workload;
 
 use std::path::{Path, PathBuf};
@@ -91,6 +94,10 @@ pub struct Settings {
     /// Replace a node during the run.
     pub replace: bool,
     pub binary: PathBuf,
+    /// The server of the release before, for a run that upgrades from it.
+    pub previous: Option<PathBuf>,
+    /// More flags for every node of this run, before `FAULTS_NODE_FLAGS`.
+    pub flags: Vec<String>,
     pub dir: PathBuf,
     /// How long the others may take to elect a leader after the old one is cut off.
     pub takeover_limit: Duration,
@@ -121,6 +128,8 @@ fn settings(name: &str, script: Script, seconds: u64, replace: bool, binary: Pat
         vmax: number("FAULTS_VMAX", 100),
         replace,
         binary,
+        previous: None,
+        flags: Vec::new(),
         dir: base_dir().join(format!("faults-{name}-{}", std::process::id())),
         takeover_limit: Duration::from_secs(number("FAULTS_TAKEOVER_S", 25)),
         power: None,
@@ -312,15 +321,25 @@ pub fn run(s: &Settings) -> Result<Outcome, String> {
     let started = Instant::now();
     let plan = Plan {
         binary: s.binary.clone(),
+        previous: s.previous.clone(),
         dir: s.dir.clone(),
         run: format!("{}-{}", std::process::id(), s.name),
         // `FAULTS_NODE_FLAGS`: more options for every node, as one string (the
         // timers of an earlier build, to measure it as this one is).
-        flags: std::env::var("FAULTS_NODE_FLAGS")
-            .map(|v| v.split_whitespace().map(str::to_owned).collect())
-            .unwrap_or_default(),
+        flags: s
+            .flags
+            .iter()
+            .cloned()
+            .chain(
+                std::env::var("FAULTS_NODE_FLAGS")
+                    .map(|v| v.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            )
+            .collect(),
         memory: "512m".into(),
         power: s.power.clone(),
+        mounts: Vec::new(),
+        volume_size: None,
     };
     let members = [1u64, 2, 3];
     let cluster = Cluster::create(plan, &members)?;
@@ -338,7 +357,13 @@ pub fn run(s: &Settings) -> Result<Outcome, String> {
         cluster.add_node(id, i == 0, false)?;
     }
     let mut scenario = Scenario {
-        weather: Weather::from_number(number("FAULTS_NETEM", 1)),
+        // An upgrade is told by what the nodes do to each other's files and
+        // hellos, not by the weather between them.
+        weather: if matches!(s.script, Script::Upgrade | Script::Rollback) {
+            Weather::Clear
+        } else {
+            Weather::from_number(number("FAULTS_NETEM", 1))
+        },
         cluster: &cluster,
         shared: &shared,
         members: members.to_vec(),
@@ -491,6 +516,11 @@ pub fn run(s: &Settings) -> Result<Outcome, String> {
         scenario.done.takeovers_ms,
         scenario.done.replaced,
     );
+    if matches!(s.script, Script::Upgrade | Script::Rollback) {
+        for line in upgrade::stalls(&history_path) {
+            eprintln!("{line}");
+        }
+    }
     // What the nodes logged, for whoever reads a failure.
     for &id in &scenario.members {
         let _ = std::fs::write(s.dir.join(format!("node{id}.log")), cluster.logs(id));
@@ -574,6 +604,10 @@ fn isolation_progress(isolations: &[Value]) -> (Vec<String>, Vec<String>) {
 
 /// What a run covered; what it did not is listed. A run that found nothing
 /// because it did nothing is not a pass.
+#[allow(
+    clippy::too_many_lines,
+    reason = "a list of what a run must have done, one line to a thing"
+)]
 fn coverage(s: &Settings, report: &Value, done: &schedule::Done) -> Vec<String> {
     let stats = &report["stats"];
     let mut missing = Vec::new();
@@ -628,6 +662,44 @@ fn coverage(s: &Settings, report: &Value, done: &schedule::Done) -> Vec<String> 
             u64::from(rounds),
             &mut missing,
         ),
+        Script::Upgrade | Script::Rollback => {
+            // What an upgrade does is its own: every node changed to the new
+            // build (and back), leadership handed over, and, for the upgrade,
+            // the finalize.
+            let nodes = if s.script == Script::Upgrade {
+                "upgrade"
+            } else {
+                "rollback"
+            };
+            // A node put back by replacing it with one of the release before
+            // is a rollback of that node too.
+            let replaced = if s.script == Script::Rollback {
+                n(&stats["faults"]["replace"])
+            } else {
+                0
+            };
+            want(
+                &format!("{nodes}s of a node"),
+                n(&stats["faults"][nodes]) + replaced,
+                3,
+                &mut missing,
+            );
+            want(
+                "hand-offs of leadership",
+                n(&stats["faults"]["transfer"]),
+                1,
+                &mut missing,
+            );
+            if s.script == Script::Upgrade {
+                want(
+                    "finalizes",
+                    n(&stats["faults"]["finalize"]),
+                    1,
+                    &mut missing,
+                );
+            }
+            return missing;
+        }
     }
     if s.script == Script::Smoke {
         for kind in [
@@ -823,7 +895,7 @@ fn a_disk_that_lies_about_the_log_is_caught() {
 #[test]
 #[ignore = "nightly: builds the server a second time"]
 fn mutant_that_forgets_its_vote_is_caught() {
-    let binary = mutant_binary("FAULTS_MUTANT_VOTE_SERVER", "mutant-forget-vote");
+    let binary = feature_binary("FAULTS_MUTANT_VOTE_SERVER", "mutant-forget-vote");
     let mut s = settings(
         "mutant-vote",
         Script::Losses(How::PowerCut, 3),
@@ -835,13 +907,13 @@ fn mutant_that_forgets_its_vote_is_caught() {
     assert_caught("mutant-forget-vote", run(&s), &["forgotten-vote"]);
 }
 
-/// A server built with a mutant feature: the one in `env`, or built here into a
-/// target directory of its own, which is kept for the next run.
-fn mutant_binary(env: &str, feature: &str) -> PathBuf {
+/// A server built with a feature: the one in `env`, or built here into a target
+/// directory of its own, which is kept for the next run.
+fn feature_binary(env: &str, feature: &str) -> PathBuf {
     if let Some(path) = std::env::var_os(env) {
         return PathBuf::from(path);
     }
-    let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("mutant-{feature}"));
+    let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("feature-{feature}"));
     let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
         .args([
             "build",
@@ -855,8 +927,79 @@ fn mutant_binary(env: &str, feature: &str) -> PathBuf {
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .status()
         .expect("cargo runs");
-    assert!(status.success(), "the mutant {feature} did not build");
+    assert!(status.success(), "the server with {feature} did not build");
     target.join("release/hashtally-server")
+}
+
+/// The commit of the release before this one, which a rolling upgrade starts
+/// from: the last of `main` before release numbers, the merge of the failover
+/// rounds. Release 1 is the tree of this commit (nothing was deployed before it),
+/// and the tree that follows is release 2. The whole hash, so that a checkout
+/// that has not got it can fetch it. When a release is tagged, name its tag
+/// here instead; `FAULTS_PREVIOUS_REV` names any other (a release built by hand
+/// is `FAULTS_PREVIOUS_SERVER`).
+const PREVIOUS_RELEASE: &str = "a5c7b2cce67e14154f862efd2df73d0f56383cdc";
+
+/// The server of the release before: `FAULTS_PREVIOUS_SERVER`, or the commit
+/// `PREVIOUS_RELEASE` (or `FAULTS_PREVIOUS_REV`), taken out of the repository
+/// (fetched first, alone, if a shallow checkout lacks it) and built here into a
+/// target directory of its own, which is kept for the next run.
+fn previous_server() -> PathBuf {
+    if let Some(path) = std::env::var_os("FAULTS_PREVIOUS_SERVER") {
+        return PathBuf::from(path);
+    }
+    let rev = std::env::var("FAULTS_PREVIOUS_REV").unwrap_or_else(|_| PREVIOUS_RELEASE.into());
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("previous-{rev}"));
+    let source = base.join("source");
+    if !source.join("server/Cargo.toml").exists() {
+        let _ = std::fs::remove_dir_all(&source);
+        std::fs::create_dir_all(&source).expect("a directory");
+        let status = Command::new("sh")
+            .args([
+                "-c",
+                // The repository's root, where the library is: `server` is a directory of it.
+                "git -C \"$1/..\" cat-file -e \"$2^{commit}\" 2>/dev/null \
+                    || git -C \"$1/..\" fetch --quiet --depth=1 origin \"$2\"; \
+                    git -C \"$1/..\" archive \"$2\" | tar -x -C \"$3\"",
+                "sh",
+                env!("CARGO_MANIFEST_DIR"),
+                &rev,
+            ])
+            .arg(&source)
+            .status()
+            .expect("sh runs");
+        assert!(
+            status.success(),
+            "the commit {rev} could not be taken out of the repository"
+        );
+    }
+    let target = base.join("target");
+    let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "--bin",
+            "hashtally-server",
+        ])
+        .arg("--target-dir")
+        .arg(&target)
+        .current_dir(source.join("server"))
+        .status()
+        .expect("cargo runs");
+    assert!(status.success(), "the release before ({rev}) did not build");
+    target.join("release/hashtally-server")
+}
+
+/// What a run of an upgrade is: the release before first, this release built
+/// with the stand-in for a second format, and a log that makes a new segment
+/// every 256 KiB, so that what is written after the finalize is soon in one.
+fn upgrade_settings(name: &str, script: Script) -> Settings {
+    let next = feature_binary("FAULTS_NEXT_SERVER", "next-formats");
+    let mut s = settings(name, script, 0, false, next);
+    s.previous = Some(previous_server());
+    s.flags = vec!["--wal-segment-bytes".into(), "262144".into()];
+    s
 }
 
 /// The kinds of finding that are the service's, not the driver's.
@@ -873,6 +1016,10 @@ const SERVICE: &[&str] = &[
     "content-mismatch",
     "leader-order",
     "forgotten-vote",
+    "format-before-finalize",
+    "level-wrong",
+    "upgrade-rule",
+    "rollback-refused",
 ];
 
 /// A mutant must be found out, by something about the service.
@@ -897,13 +1044,45 @@ fn assert_caught(name: &str, outcome: Result<Outcome, String>, expect: &[&str]) 
     }
 }
 
+/// A rolling upgrade from the release before, under load: the followers, then
+/// leadership handed over and the old leader; a finalize that is refused while
+/// a node is on the release before and made when none is; the new formats
+/// written after it, and the release before refused by the files of a finalized
+/// node. The history is checked as any other.
+#[test]
+#[ignore = "needs docker and go, and builds two servers: about four minutes"]
+fn rolling_upgrade_and_finalize() {
+    assert_clean(run(&upgrade_settings("upgrade", Script::Upgrade)));
+}
+
+/// An upgrade of every node and a rollback of every node to the release before,
+/// with no finalize between: the release before reads what this release wrote.
+#[test]
+#[ignore = "needs docker and go, and builds two servers: about four minutes"]
+fn rollback_before_finalize() {
+    assert_clean(run(&upgrade_settings("rollback", Script::Rollback)));
+}
+
+/// A node that writes the formats of the new release before the group is
+/// finalized must be found out: the release before cannot read what it writes,
+/// and the rollback that an upgrade promises until the finalize is not one.
+#[test]
+#[ignore = "nightly: builds the server a second time, and about two minutes"]
+fn mutant_that_writes_the_new_formats_early_is_caught() {
+    let next = feature_binary("FAULTS_MUTANT_FORMAT_SERVER", "mutant-early-format");
+    let mut s = settings("mutant-format", Script::Rollback, 0, false, next);
+    s.previous = Some(previous_server());
+    s.flags = vec!["--wal-segment-bytes".into(), "262144".into()];
+    assert_caught("mutant-early-format", run(&s), &["format-before-finalize"]);
+}
+
 /// A leader that answers a write that has not been committed (after 100 ms it
 /// stops waiting for the followers) must be found out: the isolated leader
 /// answers writes it then loses.
 #[test]
 #[ignore = "nightly: builds the server a second time"]
 fn mutant_that_acks_before_replication_is_caught() {
-    let binary = mutant_binary("FAULTS_MUTANT_ACK_SERVER", "mutant-ack-before-replication");
+    let binary = feature_binary("FAULTS_MUTANT_ACK_SERVER", "mutant-ack-before-replication");
     let s = settings("mutant-ack", Script::Smoke, 0, false, binary);
     assert_caught(
         "mutant-ack-before-replication",
@@ -923,7 +1102,7 @@ fn mutant_that_acks_before_replication_is_caught() {
 #[test]
 #[ignore = "nightly: builds the server a second time"]
 fn mutant_that_ignores_min_lsn_is_caught() {
-    let binary = mutant_binary("FAULTS_MUTANT_MINLSN_SERVER", "mutant-ignore-min-lsn");
+    let binary = feature_binary("FAULTS_MUTANT_MINLSN_SERVER", "mutant-ignore-min-lsn");
     let s = settings("mutant-minlsn", Script::Smoke, 0, false, binary);
     assert_caught(
         "mutant-ignore-min-lsn",

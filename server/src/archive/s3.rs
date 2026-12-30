@@ -10,7 +10,7 @@
 //! pauses; one that cannot (a 403, a 404) is not.
 
 mod credentials;
-mod http;
+pub(super) mod http;
 mod sigv4;
 mod time;
 mod xml;
