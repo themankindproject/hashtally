@@ -75,6 +75,7 @@ target/release/hashtally-server drill --archive-dir /mnt/archive --follower http
 | `--archive-log-bytes` | 16777216 | with an archive: ship it at once when this many bytes wait; the most a chunk holds |
 | `--archive-keep-log-days`, `--archive-keep-daily-days`, `--archive-keep-monthly-months`, `--archive-collect-ms`, `--archive-collect-grace-ms` | 14, 35, 12, 3600000, 21600000 | with an archive: what the collector keeps and how often it runs (see [Retention and the collector](#retention-and-the-collector)) |
 | `--archive-drill-ms` | 300000 | with an archive: how often the node reads the record of the last restore drill, to report it (see [Observability](#observability)) |
+| `--sentry-dsn-file`, `--sentry-environment` | none, `production` | report the node's error events to Sentry: the file holds the project's DSN (a secret; never a flag or an environment variable), and the events call their environment as told. Without the file nothing is sent (see [Observability](#errors-to-sentry)) |
 | `--wal-segment-bytes` | 67108864 | with `--store`: close a log segment once the next batch would pass this; the log drops whole segments, so small ones are for tests |
 
 ## Configuration file
@@ -329,7 +330,7 @@ and every key is unknown to `GET /v1/refs/{key}`.
   port. A node that is not in a group has no `group`, and its answer is what it
   was.
 - `GET /metrics` (a token of the `metrics` role): Prometheus text: searches by outcome, request and search
-  latency histograms, queued searches, reloads and their failures, sync
+  latency histograms for each preset (and the work of a search: see [Observability](#observability)), queued searches, reloads and their failures, sync
   failures, the searches that carried an `x-min-lsn` and found the node behind
   it (`hashtally_min_lsn_waits_total`, `hashtally_min_lsn_timeouts_total` and the
   `hashtally_min_lsn_wait_seconds` histogram of how long they waited, which count only
@@ -723,6 +724,161 @@ programs that embed a node, and the binary's flag has no such form. The only
 function that serves a router on a port is `serve_on`, which takes a TLS
 configuration.
 
+## Observability
+
+What the node reports for an operator to read, and what is built on it: the metrics the alerts need, errors to
+Sentry, the alerts as Prometheus rules, and a Grafana dashboard. The files are in
+[observability/](observability/). The log's lines are in [Logs](#logs); what the other parts count is in
+their own sections, and the alerts name them.
+
+### What a node reports, that it did not
+
+| Metric | |
+|---|---|
+| `hashtally_request_seconds{preset}`, `hashtally_search_seconds{preset}` | the two latency histograms, for each preset: arrival to answer, and the search on its thread (they were one series of each for the node; the old queries need `sum by (le)`). The bounds are 0.25 ms to 5 s and include 50 ms and 250 ms, the targets of the specification |
+| `hashtally_search_target_seconds{preset}`, `hashtally_search_over_target_total{preset}` | for a preset with a `target_ms` (1 to 60,000): the p99 it is to have, and the requests that took longer: the p99 is over the target when more than one in a hundred is, which needs no interpolation between buckets. A request cannot set a target |
+| `hashtally_search_query_rows{preset}`, `hashtally_search_candidates{preset}`, `hashtally_search_vote_bytes{preset}` | the work of a search: rows of the query, candidates found, the most bytes held for the votes of the survivors (8 a vote: what is left to count after the pass over the postings). Histograms in powers of four |
+| `hashtally_raft_quorum_ack_age_seconds` | on the leader: seconds since a majority of the voters last answered it; not said by a node that does not lead. A leader that no majority hears does not step down by itself, and keeps saying `hashtally_raft_leader 1` while it takes no write: this is what tells it from one that commits (found by the staged run: the two killed followers left a leader that no alert on the leader's own gauge could see) |
+| `hashtally_raft_replication_lag_seconds{node,role}` | on the leader: how long each other member has been behind its log, since the leader's log first went past what the member has; 0 for a member that has it all, so a group that is not written to is never behind. The leader samples its last position once a second into a ring of 128, and the ring is cleared when it stops leading |
+| `hashtally_tls_certificate_not_after_timestamp_seconds{certificate}` | when the `client` port's certificate, this node's `peer` certificate and the `peer_ca` authority (the first to end of its certificates) end, as Unix seconds, taken again at each reload. Read from the DER (`x509.rs`: the few elements before `notAfter`), so that no X.509 parser is in the build; a node that does not have one does not say it |
+| `hashtally_drill_last_run_timestamp_seconds`, `hashtally_drill_last_success_timestamp_seconds`, `hashtally_drill_last_failed`, `hashtally_drill_record_checked_timestamp_seconds`, `hashtally_drill_record_errors_total` | on a node with an archive: the last restore drill, as the archive's record of it says (below) |
+| `hashtally_sentry_events_total{outcome}` | on a node that reports to Sentry: what became of its error events |
+
+A scrape of a node of 3 presets is about 38 KB of text, made in the room the last one took (one allocation).
+
+### The last restore drill, and how its result reaches Prometheus
+
+The drill is a command that ends, run by a job on a runner that is not one of the nodes, and Prometheus scrapes
+things that stay. The choices were a push gateway (one more service to run and reach from the runner, whose series
+stay at the last value for ever: it needs a rule of its own to tell a stale one), a file for a node exporter on the
+host that runs it (the host is a runner that ends), an admin route on a node that the job calls (the node holds the
+result in memory, so a restart loses it, and a drill that cannot reach a node cannot say it failed), and a record in
+the archive. The last is what is built: **`hashtally-server drill` writes its verdict to `drills/last.json` in the archive it
+proved** (`--no-record` leaves it out; failing to write it is exit 1 after the verdict is printed), and every node
+that has an archive reads that key every five minutes (`--archive-drill-ms`) and reports it. The record lives with what it
+vouches for; it needs nothing the job and the nodes do not have already, and a node that is replaced says the same as
+the rest at once. It keeps the time of the last drill that passed across the ones that failed (`last_success`), which
+is what "none in 8 days" reads. The drill that failed is an error event on every node, once, so that it reaches Sentry.
+
+What it costs: the drill's credentials need the right to write that one key (`s3:PutObject` on `drills/last.json`; the
+rest of the drill only reads); and a group that never ran a drill alerts "none in 8 days" from the start (the
+alert is `HashtallyDrillMissing`; run a drill when the group is made). If no node can read the record, what the nodes say is
+what they last read, so `HashtallyDrillRecordUnreadable` fires when a node has not read it for 30 minutes.
+
+### Errors to Sentry
+
+Off unless a DSN is configured: `--sentry-dsn-file FILE` (`sentry_dsn_file`) names a file the deployment writes, as it
+writes the tokens (a DSN is a secret and is never a flag or an environment variable, and is never logged: its `Debug`
+says `Dsn(..)` and an error about the file does not quote it), and `--sentry-environment NAME` says what the events
+call their environment (`production`). A file that is not good stops the start. Every event the log writes at the
+level `error` is also sent: the node's own operations that failed (`node_failed`, `write_failed`, `archive_log_failed`,
+`checkpoint_archive_failed`, `archive_collect_dangling`, `drill_failed`, `credentials_reload_failed`, `ids_exhausted`,
+`search_panicked`, `failed` and the rest). An event is its name, its fields and the node's number; the text of a field is cut at
+1,024 bytes and loses any run of 32 letters, digits, `-` and `_`, which is the shape of a token, of a reference's key and
+of a digest; the node sends no host name or address of its own, though a line that is about a group member carries the member's peer address, as the log does
+(see [What it logs and counts](#what-it-logs-and-counts)), and none of these events carries a request's contents (the log's tests
+hold that). A fault that repeats is one issue: a kind of event may send 5 in a burst and then one in 10 s.
+
+**A Sentry that is slow or dead costs the node nothing.** An event is offered to a queue of 32 with `try_send` by the thread
+that logs it and a task of its own sends them, each request with 5 s; an event the queue has no room for, or the
+limit, or a 429 (Sentry's `Retry-After`, up to 15 minutes) holds back, is dropped and counted in
+`hashtally_sentry_events_total{outcome}` (`sent`, `failed`, `queue_full`, `rate_limited`, `paused`). A node that stops waits a second for
+the queue at the most, and only when it holds something. `HashtallySentryFailing` is the alert.
+
+**Why not the `sentry` crate.** With its default features it adds 70 crates to the 113 of the server, openssl, openssl-sys and
+native-tls among them; with `reqwest` and `rustls` it adds 64, with aws-lc-rs and aws-lc-sys. `deny.toml` bans all of them, the
+build's TLS is rustls on ring, and the node would carry a second HTTP client. What the crate does that this does not
+(stack traces of a panic, breadcrumbs, release health) is not what is wanted of a node whose errors are events already.
+`src/sentry.rs` is one file over the HTTPS client of the S3 backend and adds no dependency. It was tried against a fake
+endpoint on the loopback only (`http://` is taken only for such a host); no event was sent to Sentry's service.
+
+### Alerts
+
+[`observability/alerts.rules.yml`](observability/alerts.rules.yml) is a Prometheus rules file: 32 alerts, each with a `severity`
+(`critical` for what wakes somebody, `warning` for what can wait for the day, `info`), a `summary` of one line and a
+`description` that says what to look at first. Load it with `rule_files:` and route on `severity` in Alertmanager. It assumes
+a scrape job named `hashtally` (what the `up` and `absent()` rules read; `sed` it if yours is not), a `group` label on the
+targets of each group if you run more than one (without it the rules take all the nodes for one group), and a scrape every
+15 s with the `metrics` token: the no-leader alert is 10 s and cannot be seen sooner than one scrape.
+
+**The first deployment has no Prometheus today**, and alerts on its other services elsewhere, in rules of that product's own: the file is what the
+specification asks for and what the staged runs prove, and it needs a Prometheus, vmalert or a ruler that is fed by the scrape. Where it is evaluated, and so which of
+Alertmanager's routes carries it, is a decision of the owner. The expressions are the part that carries over to another rule engine.
+
+| Alert | Severity | Fires when |
+|---|---|---|
+| `HashtallyNoLeader`, `HashtallyLeaderWithoutQuorum` | critical | no node says it leads, for 10 s; a node says it does and no majority has answered it for 10 s (it does not step down by itself, so the first cannot see it) |
+| `HashtallyNodeBehind` | warning | the leader has been past a node's log for 30 s |
+| `HashtallyRaftFailed` | critical | a node stopped for a failure of its log or state machine |
+| `HashtallyNodeDown`, `HashtallyNoNodes`, `HashtallyNotReady` | warning, critical, warning | a node is not scraped for a minute; no scrape job named `hashtally` exists; a node is unready for 10 minutes |
+| `HashtallyDiskFilling`, `HashtallyDiskFull` | warning, critical | a disk is over 80 %; a node refuses writes at its line |
+| `HashtallyWalSyncSlow` | warning | the p99 of the log's sync is over 50 ms for 5 minutes |
+| `HashtallySearchOverTarget` | warning | more than 1 % of a preset's requests (at least 5) took longer than its target, over 5 minutes |
+| `HashtallyArchiveLag`, `HashtallyArchiveBlocked`, `HashtallyArchiveClockSkewed` | warning, critical, critical | the oldest record not archived has waited over 60 s (on the node that ships the log, the leader: a follower's figure is not the archive's, and was over 19 s in a calm group; it counts from the first look at it, also while the archiver is blocked or cannot read the archive); the archiver will not continue; S3 refuses for the clock |
+| `HashtallyNoArchivedCheckpoint` | critical | writes were applied and the newest archived checkpoint is 30 minutes old (or no node reports one) |
+| `HashtallyDrillFailed`, `HashtallyDrillMissing`, `HashtallyDrillRecordUnreadable` | critical, warning, warning | the last drill failed; none passed in 8 days (or none is known); the record cannot be read for 30 minutes |
+| `HashtallyCollectorDangling`, `HashtallyCollectorStale`, `HashtallyCollectorInactive` | critical, warning, warning | a kept checkpoint names an object the archive lacks; no pass finished in 2 hours; no node collects for an hour |
+| `HashtallyCredentialsReloadFailed`, `HashtallyCredentialsStale`, `HashtallyAuthDeniedClimbing` | warning | a rotation did not load; none taken in 100 days (a policy: set your own); more than 0.5 a second refused for an unknown or forbidden token |
+| `HashtallyCertificateExpiresSoon`, `HashtallyCertificateExpiresVerySoon` | warning, critical | a certificate ends in 14 days, in 3 |
+| `HashtallyReferenceIdsRunningOut`, `HashtallyReferenceIdsNearlyGone`, `HashtallyReferenceIdsMostlyGarbage`, `HashtallyWritesRefusedForIds` | warning, critical, warning, critical | the three expressions of [Reference ids that run out](#write-path-metrics) and the refusal itself |
+| `HashtallyLogLinesLost`, `HashtallySentryFailing` | warning, info | the log's reader fell behind; Sentry does not take the events |
+
+**A group that is written to least must not alert, and a node that is down must not silence.** The lag, checkpoint and sync alerts read the
+work done (a peer with everything is 0 seconds behind; a checkpoint is due only where the applied position is past the archived one;
+a histogram is read as a rate, so no writes is no value), and an alert that reads the group aggregates over the nodes that answer
+(`max by (group)`), so that a node that is gone does not take its series with it; the two that must hear of the archive from somebody
+(`HashtallyNoArchivedCheckpoint`, `HashtallyDrillMissing`) also fire when no node says anything of it. A deployment without an archive
+deletes the archive, drill and collector groups of the file, a single node the group's.
+
+**What proves them.** [`alerts.test.yml`](observability/alerts.test.yml) and
+[`alerts.days.test.yml`](observability/alerts.days.test.yml) are promtool's unit tests (43 cases), run by CI from the image of Prometheus 3.16.0 by its digest: for every
+alert a case that fires it, and the cases that must stay quiet (an idle group, a gone node, a value just under its line, one
+leader, a drill each week, a follower's archive lag). And `tests/faults/alerts.rs` (`staged_alerts`, in the nightly job: 7.5 minutes here, 30 at the most) fires **23 of the 32** in a real group of three
+containers on a network of their own, an archive on a small volume that all three share and a Prometheus in a container that scrapes them over TLS and loads the shipped rules (the pinned image), in this order:
+a calm of 30 seconds with writes going on, in which nothing may fire; wrong tokens; a node starved of CPU with a preset whose target is 1 ms; a node cut off; the leader's two followers killed
+(`LeaderWithoutQuorum`); the leader and a follower killed (`NoLeader`, `CollectorInactive`); a node told to stop (it drains: unready); the archive volume filled and emptied (`ArchiveLag`,
+`NoArchivedCheckpoint`, `SentryFailing`, pointed at a port that nothing listens at); the record of the drill garbled; a file of the newest checkpoint taken from the archive and a drill that fails of it; a disk
+filled to 85 %, 97 % and to the last byte (the node fails its log); a scrape job named otherwise; a tokens file that does not load; a certificate that ends in twenty minutes taken in. A node that is started again is checked
+to have its data (the volumes of the nodes are tmpfs and are held by a container of their own for the run: docker empties one when the last container that mounts it stops, which the first runs found out). **The windows are shortened**: the
+run loads the shipped file with the numbers of its durations and thresholds replaced (the table `SHORTER` in the test; each replacement must match the shipped rule exactly once, so a rule that changes breaks the test),
+every group evaluated each second; the expressions are the shipped ones. **The nine that are not staged**, and why: `WalSyncSlow` (volumes in memory have no sync to slow), `LogLinesLost` (docker does not fall behind a
+log), `ArchiveBlocked` (it takes an archive that holds another group's log), `ArchiveClockSkewed` (S3 only), `CollectorStale` (a leader whose passes fail while the archive
+answers), and the four reference-id alerts (the line is 4.28 billion ids): promtool's tests are their only proof. The test fails if a rule is in neither list. By hand: build the release server, then `FAULTS_SERVER=target/release/hashtally-server cargo test --release --test faults -- --ignored --nocapture staged_alerts` (docker, the kernel modules of [Network faults](#network-faults), and the release binary: the image is bookworm, and a debug build links a newer glibc). `FAULTS_HOLD=600`, or a file `hold` in `FAULTS_DIR`, keeps the group and the Prometheus up after a run that passed until a file `release` is made there, and writes where they are to `held`: the dashboard was checked that way. **What staging found**, and was changed: the archive lag
+alert read the follower's figure, which is not the archive's (`hashtally_archive_log_lag_seconds` was over 19 s on the followers of a calm group; the rule now reads the node that ships); a leader whose followers are gone keeps saying it leads, so "no leader" never
+fired (`LeaderWithoutQuorum` and its gauge); and the archive lag of a leader that cannot read or will not continue the archive was 0, which is fixed in the node (`archiver.rs`).
+
+### The dashboard
+
+[`observability/hashtally-dashboard.json`](observability/hashtally-dashboard.json) is a Grafana dashboard (import it, or provision it from a
+file; it asks for a Prometheus data source and takes a `group` variable). In order: **right now** (is there a leader; nodes up; writes committed a second and failing; the share of searches over their targets; the
+archive's lag; the age of the newest archived checkpoint and of the last drill that passed); **nodes** (up, leader and ready by node, how far behind
+each is in seconds, the position each has applied); **writes** (by status, p99, the log's sync with its line); **search** (p99 against the target of each preset, the share over, outcomes,
+queue, memory, and the work per search); **archive and drill** (lag, checkpoint age, drill age and its verdict, dangling checkpoints, errors); **disk and credentials**
+(used with the 80 % and 95 % lines, days left on each certificate, refusals by why). Status colours are the fixed ones of the data-viz palette and always carry a value or a word; the lines
+the alerts use are drawn on the panels. It was run for real: the shipped file, provisioned into Grafana 13.3.2 (by the digest of its image, `grafana/grafana:13.3.2@sha256:81556409…`), over the Prometheus of the staged run, which the run holds for the purpose, with the group at the end of its faults. Every one of the 33 panels' queries (36 in all, with the macros of Grafana's own backend) was asked through Grafana's query API and every one returned data, and the page was rendered by headless Chrome and read. Colours: the status panels use the fixed status colours (good #0aac23, warning #fbb315, serious #f18a59, critical #dc3c3d); a panel with several series takes Grafana's palette, in its order, and has a legend. The palette was not run through the data-viz validator, since it is Grafana's own and not chosen here. What the run could not show is a dashboard of a deployment's own scrape (a job not named `hashtally`, or a scrape every 60 s: the rate windows are `$__rate_interval`, so they follow it).
+
+### What it costs
+
+**On a search.** The counters are plain atomics, no lock and no allocation; a search adds the work counters, the preset's two histograms (it had one
+of each for the node) and the over-target count. Alone on one thread, the counters cost 80 ns a search where the two histograms of before cost 35 (a release build of
+`metrics::the_counters_of_a_search_cost`, the best of 5 runs of 2 million: `cargo test --release --lib the_counters_of_a_search -- --ignored --nocapture`). With 8 threads
+that do nothing but count into one preset the figures are 1.26 µs before and 2.85 µs now, a search: the cache lines move between cores. Searches of 150 µs and more are not met together like that (not measured end to end with more than one search thread). A search is 150 µs and more, so the share
+of a search is 0.04 % on its thread and 0.02 % of the node's CPU for it (the specification asks for 1 %). End to end,
+`examples/observe_cost.rs` (the same file builds in the base and in this tree; one search thread, 400 queries of 750 rows five times, 6 rounds, base and new alternating, release builds, a laptop that was
+doing other work) gave, as medians with the range of the rounds:
+
+| | base | this tree |
+|---|---|---|
+| CPU of the node's threads for a search | 355 µs [309-432] | 363 µs [322-456] |
+| the search on its thread, the node's own timing | 183 µs [159-218] | 185 µs [164-241] |
+| a request's round trip, p50 | 328 µs [283-421] | 341 µs [291-452] |
+
+The difference at the median is 2 %, and the rounds differ from each other by 40 %: the machine could not show less than that, and the counters
+alone, which are measured quietly above, are the part that the instrumentation adds. **A scrape** (2,000 of them, against a node with one preset that has a target): CPU 92 µs against 89 µs (less a
+request answered at once), 136 µs against 132 µs round trip at p50, a body of 29,390 bytes against 25,264. Each preset adds about 4 KB to the body and about 1 KB of counters to the node
+(`the scrape is made in one allocation: the buffer starts at the size of the last body`). **Sentry**: an error costs a pointer check when it is off; on, a try_send into a queue
+(not measured: an error is not a thing a search or a write does). The drill's record is read once in five minutes: one S3 GET of a few hundred bytes.
+
 ## Importing a catalog
 
 `hashtally-server import` builds a catalog directory offline from an export
@@ -943,6 +1099,8 @@ and `event`, then the fields of the event:
 | `credentials_reloaded` | info | new tokens or a new certificate are in force | `what` (`tokens` or `certificate`); for tokens, the number of tokens each role has |
 | `credentials_reload_failed` | error | the files changed and are not good: the ones in force stay; once for each message | `what`, `error` (what is wrong, never a token) |
 | `search_panicked` | error | a search thread panicked; the thread carries on | as `slow_search` |
+| `drill_passed` / `drill_failed` | info / error | on a node with an archive, once for each restore drill that its record names: the drill that failed is an error, and so goes to Sentry | `at` (Unix seconds), `seed`, `total_ms`, `failures`, `first_failure` |
+| `drill_recorded` / `drill_record_unreadable` | info / warn | the drill command wrote its verdict to the archive; a node could not read the record (once for each message) | `at`, `pass`; `error` |
 | `failed` | error | the server could not start, or stopped serving | `error` |
 
 ```json
@@ -2182,11 +2340,12 @@ hashtally-server drill --archive-s3-bucket B --archive-s3-prefix P --edges \
 | `--patience-seconds N`, `--attempts N` | how long to wait for the live node to reach the restored position (60), and how many times the latest point is restored again when the node went beyond it (3) |
 | `--config FILE`, `--preset NAME` | the live node's configuration file, for its presets and floors (what it says of its source, group, archive and credentials is not used), and the preset every search names: so that a search means the same on both sides |
 | `--threads N`, `--follower-threads N` | threads of the digest passes and of the searches (one per core), and of the live node's digest pass (1: it takes them from the node's searches) |
+| `--no-record` | do not put the verdict in the archive. By default the drill writes it to `drills/last.json`, where the nodes that have the archive read and report it (see [Observability](#the-last-restore-drill-and-how-its-result-reaches-prometheus)): the drill's credentials then need the right to write that key, which the rest of the drill does not |
 
 It prints lines of JSON on standard error (`drill_started`, `drill_restore_started`, each restore's `restore_*` events,
 `drill_restore_finished`, `drill_finished`) and the verdict, one line, on standard output. **Exit code** 0: every condition of every restore held.
 1: one did not, or the drill could not do what it was asked (the verdict's `failures` say which,
-each as one sentence an alert can carry). 2: a command line it cannot read. The verdict carries
+each as one sentence an alert can carry), or the verdict could not be recorded (it is printed first). 2: a command line it cannot read. The verdict carries
 `pass`, the seed, the archive's end, checkpoints and log floor, the live node's state, and for each
 restore its target, position, checkpoint, chunks and records, references and postings, its time by
 phase (`restore_ms`, `phases`), how long a node took to serve it (`serve_ms`), how long the comparison took
@@ -2268,6 +2427,12 @@ and wrong on one under load. Digests that carry the position
 they are of would let the comparison be made at the node's own position and are not done.
 
 ### Cost
+
+**Beside a live node.** The comparison runs a digest pass and fifty searches against the node named by `--follower`, and the digest pass takes that node's threads
+(`--follower-threads`, 1 by default). On a small machine this slows its searches for a moment: on an instance of 2 search threads and a catalog of 499 million rows, one drill
+made the node's p95 5.8 s once and one search a 504 at its 10 s deadline. So point `--follower` at a follower, not the leader, keep `--follower-threads` at 1, run the drill when the searches
+are few, and expect `HashtallySearchOverTarget` for a preset with a tight target to fire if it is run beside a busy one. The node's reading of the drill's record (every `--archive-drill-ms`)
+is one small object a read and costs it nothing worth counting.
 
 The restore's, and beside it: a pass of the verifier over the result; a node's start over the result (0.15 to 0.2 s here, a
 read-only open); the digest pass on each side (the live node's takes the node's threads, `--follower-threads`); a pass over the postings to derive
