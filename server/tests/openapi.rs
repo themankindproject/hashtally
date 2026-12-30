@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -33,6 +33,8 @@ use tower::ServiceExt;
 mod certs;
 #[path = "group/credentials.rs"]
 mod credentials;
+#[path = "group/ports.rs"]
+mod ports;
 
 /// The committed document.
 const DOCUMENT: &str = include_str!("../openapi.json");
@@ -264,15 +266,6 @@ enum Which {
 /// The id of the node of `Which::Group`.
 const GROUP_NODE: u64 = 1;
 
-/// A free port on loopback.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("a port")
-        .local_addr()
-        .expect("an address")
-        .port()
-}
-
 struct Rig {
     _scratch: TempDir,
     nodes: [Node; 5],
@@ -327,7 +320,7 @@ impl Rig {
             "node",
             &["hashtally-peer"],
         );
-        let peer = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let peer = SocketAddr::from(([127, 0, 0, 1], ports::free_port()));
         let (store, wal) = (scratch.0.join("group-store"), scratch.0.join("group-wal"));
         let mut grouped = config(&store);
         grouped.source = Source::Store { path: store, wal };

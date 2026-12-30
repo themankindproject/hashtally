@@ -22,11 +22,12 @@ mod certs;
 mod client;
 mod credentials;
 mod drill;
+mod ports;
 mod restore;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -34,6 +35,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use client::Client;
+use ports::free_port;
 use serde_json::Value;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_hashtally-server");
@@ -190,16 +192,6 @@ impl Drop for Proc {
     fn drop(&mut self) {
         self.kill();
     }
-}
-
-/// A free port on loopback. Another process could take it before it is used;
-/// on loopback, in a test, that is rare enough.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("a port")
-        .local_addr()
-        .expect("an address")
-        .port()
 }
 
 /// The flags of a node with no group, over the directories `store` and `wal`
