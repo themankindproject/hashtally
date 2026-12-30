@@ -96,6 +96,7 @@ mod refs;
 pub mod restore;
 #[cfg(unix)]
 mod room;
+mod sentry;
 mod serve;
 mod source;
 mod tls;
@@ -105,14 +106,15 @@ pub mod wal;
 #[cfg(unix)]
 mod write;
 mod write_api;
-
 mod x509;
+
 pub use archive_config::{ArchiveBackend, ArchiveConfig};
 pub use auth::{MAX_PER_ROLE, MAX_TOKEN, MIN_TOKEN, Role, Tokens};
 pub use config::{Config, GroupConfig, Source, TokenSource, USAGE};
 pub use http::routes;
 pub use log::Log;
 pub use preset::{DEFAULT_PRESET, Floor, Preset, Presets};
+pub use sentry::SentryConfig;
 pub use tls::ClientTls;
 
 use auth::Auth;
@@ -183,12 +185,12 @@ pub struct Node {
     /// the node has an archive.
     #[cfg(unix)]
     collector: Mutex<Option<collector::Handle>>,
-}
-
     /// The task that reads the record of the last restore drill from the
     /// archive, if the node has one.
     #[cfg(unix)]
     drill_watch: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
 impl Node {
     /// Load the catalog (after a first sync when the directory copies
     /// another), start the search threads and the reload task. Fails when
@@ -235,9 +237,9 @@ impl Node {
                 )?;
                 let archiver = checkpoint_archive::start_for_group(&config, &started, &metrics)?;
                 let collecting = collector::start_for(&config, started.lead(), &metrics)?;
+                let watching = drill::watch::start_for(&config, &metrics)?;
                 let node = Self::serving(
                     config,
-                let watching = drill::watch::start_for(&config, &metrics)?;
                     (current, Some(started.progress())),
                     ready,
                     metrics,
@@ -248,9 +250,9 @@ impl Node {
                 )?;
                 node.set_archiver(archiver);
                 node.set_collector(collecting);
+                node.set_drill_watch(watching);
                 return Ok(node);
             }
-                node.set_drill_watch(watching);
             let (store, path, wal, opening) =
                 (path.clone(), path.clone(), wal.clone(), config.clone());
             let counting = metrics.clone();
@@ -310,9 +312,9 @@ impl Node {
             .map_err(|e| format!("write threads: {e}"))?;
             let archiver = checkpoint_archive::start_for_store(&config, &store, &metrics)?;
             let collecting = collector::start_for(&config, Arc::new(|| true), &metrics)?;
+            let watching = drill::watch::start_for(&config, &metrics)?;
             let node = Self::serving(
                 config,
-            let watching = drill::watch::start_for(&config, &metrics)?;
                 (current, Some(progress)),
                 ready,
                 metrics,
@@ -323,9 +325,9 @@ impl Node {
             )?;
             node.set_archiver(archiver);
             node.set_collector(collecting);
+            node.set_drill_watch(watching);
             return Ok(node);
         }
-            node.set_drill_watch(watching);
         #[cfg(not(unix))]
         if matches!(config.source, Source::Store { .. }) {
             return Err("a node that writes its store needs a Unix host".into());
@@ -433,13 +435,11 @@ impl Node {
             archiver: Mutex::new(None),
             #[cfg(unix)]
             collector: Mutex::new(None),
-        })
-    }
             #[cfg(unix)]
             drill_watch: Mutex::new(None),
+        })
+    }
 
-    /// Give the node the thread that archives its checkpoints.
-    #[cfg(unix)]
     /// Give the node the task that reads the record of the last drill.
     #[cfg(unix)]
     fn set_drill_watch(&self, watch: Option<tokio::task::JoinHandle<()>>) {
@@ -449,6 +449,8 @@ impl Node {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = watch;
     }
 
+    /// Give the node the thread that archives its checkpoints.
+    #[cfg(unix)]
     fn set_archiver(&self, archiver: Option<checkpoint_archive::Archiver>) {
         *self
             .archiver
@@ -509,8 +511,6 @@ impl Node {
         if let Some(reload) = reload {
             let _ = reload.await;
         }
-        // The log is shipped while the node still leads and every answered write
-        // is applied: what a restart would find in its log is in the archive too.
         #[cfg(unix)]
         {
             let watch = self
@@ -522,6 +522,8 @@ impl Node {
                 watch.abort();
             }
         }
+        // The log is shipped while the node still leads and every answered write
+        // is applied: what a restart would find in its log is in the archive too.
         #[cfg(unix)]
         if let Some(archiver) = &self.log_archiver {
             archiver.stop().await;
@@ -642,11 +644,33 @@ pub fn split_cpus(config: &Config) -> Result<(), String> {
 /// # Errors
 ///
 /// What the node could not start or keep serving for, as a message.
-pub async fn run(config: Config) -> Result<(), String> {
+pub async fn run(mut config: Config) -> Result<(), String> {
     let log = config.log.clone();
+    // Errors go to Sentry too, when the node is told where (see `sentry`).
+    let reporter = match &config.sentry {
+        None => None,
+        Some(sentry) => {
+            let node = config.group.as_ref().map(|group| group.node_id);
+            match sentry::Reporter::start(sentry, node) {
+                Ok(reporter) => Some(reporter),
+                Err(e) => {
+                    log.error("failed", &[("error", e.as_str().into())]);
+                    return Err(e);
+                }
+            }
+        }
+    };
+    if let Some(reporter) = &reporter {
+        config.log = config.log.with_errors(reporter.clone());
+    }
+    let reporting = config.log.clone();
     let served = serve(config).await;
     if let Err(e) = &served {
-        log.error("failed", &[("error", e.as_str().into())]);
+        reporting.error("failed", &[("error", e.as_str().into())]);
+    }
+    if let Some(reporter) = reporter {
+        // What is queued, for a second at most, and only if something is.
+        reporter.flush(sentry::FLUSH).await;
     }
     served
 }
@@ -669,6 +693,11 @@ async fn serve(config: Config) -> Result<(), String> {
     Auth::new(&config)?;
     let open_files = limits::raise_open_files();
     let node = Node::start(config).await?;
+    node.app
+        .metrics
+        .certificates
+        .client
+        .store(tls.not_after(), Relaxed);
     let tcp = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|e| format!("listen on {listen}: {e}"))?;
@@ -693,11 +722,6 @@ async fn serve(config: Config) -> Result<(), String> {
             "draining",
             &[(
                 "drain_ms",
-    node.app
-        .metrics
-        .certificates
-        .client
-        .store(tls.not_after(), Relaxed);
                 u64::try_from(drain.as_millis()).unwrap_or(u64::MAX).into(),
             )],
         );

@@ -35,12 +35,12 @@ const CHUNK: usize = 256 * 1024;
 const CHUNKS_AHEAD: usize = 4;
 
 /// What every request carries as its body.
-pub(super) type Client = HyperClient<HttpsConnector<HttpConnector>, ReqBody>;
+pub(crate) type Client = HyperClient<HttpsConnector<HttpConnector>, ReqBody>;
 
 /// A client for HTTPS (with the bundled root certificates; no system
 /// libraries) and for plain HTTP, which a local server and the instance
 /// metadata service speak.
-pub(super) fn client() -> Client {
+pub(crate) fn client() -> Client {
     let mut http = HttpConnector::new();
     // The TLS connector wraps this one, and needs it to take `https` URLs.
     http.enforce_http(false);
@@ -59,7 +59,7 @@ pub(super) fn client() -> Client {
 /// A request body: nothing, some bytes, or a range of a file read as the
 /// socket takes it.
 #[derive(Debug)]
-pub(super) enum ReqBody {
+pub(crate) enum ReqBody {
     Empty,
     Whole(Bytes),
     File {
