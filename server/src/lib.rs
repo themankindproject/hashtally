@@ -106,6 +106,7 @@ pub mod wal;
 mod write;
 mod write_api;
 
+mod x509;
 pub use archive_config::{ArchiveBackend, ArchiveConfig};
 pub use auth::{MAX_PER_ROLE, MAX_TOKEN, MIN_TOKEN, Role, Tokens};
 pub use config::{Config, GroupConfig, Source, TokenSource, USAGE};
@@ -184,6 +185,10 @@ pub struct Node {
     collector: Mutex<Option<collector::Handle>>,
 }
 
+    /// The task that reads the record of the last restore drill from the
+    /// archive, if the node has one.
+    #[cfg(unix)]
+    drill_watch: Mutex<Option<tokio::task::JoinHandle<()>>>,
 impl Node {
     /// Load the catalog (after a first sync when the directory copies
     /// another), start the search threads and the reload task. Fails when
@@ -191,7 +196,7 @@ impl Node {
     #[allow(clippy::too_many_lines, reason = "one start for each kind of node")]
     pub async fn start(config: Config) -> Result<Self, String> {
         let ready = Arc::new(AtomicBool::new(false));
-        let metrics = Arc::new(Metrics::default());
+        let metrics = Arc::new(Metrics::new(&config.presets));
         #[cfg(unix)]
         if let Source::Store { path, wal } = &config.source {
             // Process-wide: merges, here or on the merge thread, leave the
@@ -232,6 +237,7 @@ impl Node {
                 let collecting = collector::start_for(&config, started.lead(), &metrics)?;
                 let node = Self::serving(
                     config,
+                let watching = drill::watch::start_for(&config, &metrics)?;
                     (current, Some(started.progress())),
                     ready,
                     metrics,
@@ -244,6 +250,7 @@ impl Node {
                 node.set_collector(collecting);
                 return Ok(node);
             }
+                node.set_drill_watch(watching);
             let (store, path, wal, opening) =
                 (path.clone(), path.clone(), wal.clone(), config.clone());
             let counting = metrics.clone();
@@ -305,6 +312,7 @@ impl Node {
             let collecting = collector::start_for(&config, Arc::new(|| true), &metrics)?;
             let node = Self::serving(
                 config,
+            let watching = drill::watch::start_for(&config, &metrics)?;
                 (current, Some(progress)),
                 ready,
                 metrics,
@@ -317,6 +325,7 @@ impl Node {
             node.set_collector(collecting);
             return Ok(node);
         }
+            node.set_drill_watch(watching);
         #[cfg(not(unix))]
         if matches!(config.source, Source::Store { .. }) {
             return Err("a node that writes its store needs a Unix host".into());
@@ -426,9 +435,20 @@ impl Node {
             collector: Mutex::new(None),
         })
     }
+            #[cfg(unix)]
+            drill_watch: Mutex::new(None),
 
     /// Give the node the thread that archives its checkpoints.
     #[cfg(unix)]
+    /// Give the node the task that reads the record of the last drill.
+    #[cfg(unix)]
+    fn set_drill_watch(&self, watch: Option<tokio::task::JoinHandle<()>>) {
+        *self
+            .drill_watch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = watch;
+    }
+
     fn set_archiver(&self, archiver: Option<checkpoint_archive::Archiver>) {
         *self
             .archiver
@@ -491,6 +511,17 @@ impl Node {
         }
         // The log is shipped while the node still leads and every answered write
         // is applied: what a restart would find in its log is in the archive too.
+        #[cfg(unix)]
+        {
+            let watch = self
+                .drill_watch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(watch) = watch {
+                watch.abort();
+            }
+        }
         #[cfg(unix)]
         if let Some(archiver) = &self.log_archiver {
             archiver.stop().await;
@@ -662,6 +693,11 @@ async fn serve(config: Config) -> Result<(), String> {
             "draining",
             &[(
                 "drain_ms",
+    node.app
+        .metrics
+        .certificates
+        .client
+        .store(tls.not_after(), Relaxed);
                 u64::try_from(drain.as_millis()).unwrap_or(u64::MAX).into(),
             )],
         );
@@ -739,7 +775,12 @@ fn watch_credentials(
             let _ = tokio::task::spawn_blocking(move || {
                 // A failure is logged and counted where it happens.
                 let _ = app.auth.reload();
-                let _ = tls.reload(&app.auth);
+                if tls.reload(&app.auth) == Ok(true) {
+                    app.metrics
+                        .certificates
+                        .client
+                        .store(tls.not_after(), Relaxed);
+                }
             })
             .await;
         }

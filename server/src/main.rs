@@ -175,6 +175,9 @@ fn run_drill(args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let began = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
     let verdict = runtime.block_on(drill::run(&config));
     match serde_json::to_string(&verdict) {
         Ok(line) => println!("{line}"),
@@ -183,7 +186,16 @@ fn run_drill(args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    if verdict.pass {
+    // The verdict is out first: a failure to record it does not hide it.
+    let recorded = if config.record {
+        runtime.block_on(drill::publish(&config, &verdict, began))
+    } else {
+        Ok(())
+    };
+    if let Err(e) = &recorded {
+        eprintln!("hashtally-server drill: recording the verdict in the archive: {e}");
+    }
+    if verdict.pass && recorded.is_ok() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

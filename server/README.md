@@ -74,6 +74,7 @@ target/release/hashtally-server drill --archive-dir /mnt/archive --follower http
 | `--archive-log-ms` | 10000 | with an archive: ship the log (see [Log archive](#log-archive)) when a record that is not archived has waited this long |
 | `--archive-log-bytes` | 16777216 | with an archive: ship it at once when this many bytes wait; the most a chunk holds |
 | `--archive-keep-log-days`, `--archive-keep-daily-days`, `--archive-keep-monthly-months`, `--archive-collect-ms`, `--archive-collect-grace-ms` | 14, 35, 12, 3600000, 21600000 | with an archive: what the collector keeps and how often it runs (see [Retention and the collector](#retention-and-the-collector)) |
+| `--archive-drill-ms` | 300000 | with an archive: how often the node reads the record of the last restore drill, to report it (see [Observability](#observability)) |
 | `--wal-segment-bytes` | 67108864 | with `--store`: close a log segment once the next batch would pass this; the log drops whole segments, so small ones are for tests |
 
 ## Configuration file

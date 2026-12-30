@@ -1,6 +1,7 @@
 //! Presets: named sets of search options.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use hashtally::{SearchOptions, vote_floor};
 use serde::Deserialize;
@@ -14,6 +15,10 @@ const FLOOR_BASE: u32 = 16;
 
 /// The density of the default floor: votes per query row.
 const FLOOR_DENSITY: f64 = 0.02;
+
+/// The largest target of a preset, in milliseconds: no request is let take
+/// more than a minute.
+const MAX_TARGET_MS: u64 = 60_000;
 
 /// How a search's floor on total votes is chosen.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,6 +60,10 @@ pub struct Preset {
     pub near_bins: Option<u32>,
     /// `SearchOptions::second_peak`: report each candidate's second peak.
     pub second_peak: bool,
+    /// The p99 the preset's searches are to have, arrival to answer. Nothing
+    /// in the search depends on it: `/metrics` says it, and counts the
+    /// requests that took longer, for an alert. A request cannot set it.
+    pub target: Option<Duration>,
 }
 
 impl Default for Preset {
@@ -74,6 +83,7 @@ impl Default for Preset {
             max_times: Some(64),
             near_bins: library.near_bins,
             second_peak: library.second_peak,
+            target: None,
         }
     }
 }
@@ -98,6 +108,9 @@ pub(crate) struct Settings {
     pub(crate) max_times: Option<usize>,
     pub(crate) near_bins: Option<u32>,
     pub(crate) second_peak: Option<bool>,
+    /// The p99 target of the preset's searches, in milliseconds (the file
+    /// only: a request does not set it).
+    pub(crate) target_ms: Option<u64>,
 }
 
 impl Preset {
@@ -119,8 +132,16 @@ impl Preset {
                 "floor_density is votes per query row, not negative or infinite: {density}"
             ));
         }
+        if let Some(ms) = settings.target_ms
+            && !(1..=MAX_TARGET_MS).contains(&ms)
+        {
+            return Err(format!(
+                "target_ms is the p99 the preset's searches are to have, 1 to {MAX_TARGET_MS} milliseconds: {ms}"
+            ));
+        }
         let mut preset = Self::default();
         preset.apply(settings);
+        preset.target = settings.target_ms.map(Duration::from_millis);
         Ok(preset)
     }
 
@@ -223,6 +244,26 @@ impl Presets {
     /// The names of the presets, in order.
     pub fn names(&self) -> impl ExactSizeIterator<Item = &str> {
         self.list.iter().map(|(name, _)| name.as_str())
+    }
+
+    /// The presets with their names, in order: the order of
+    /// [`Presets::index_of`].
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &Preset)> {
+        self.list
+            .iter()
+            .map(|(name, preset)| (name.as_str(), preset))
+    }
+
+    /// The place of the preset called `name` in [`Presets::iter`].
+    #[must_use]
+    pub fn index_of(&self, name: &str) -> Option<usize> {
+        self.list.iter().position(|(preset, _)| preset == name)
+    }
+
+    /// The place of the default preset in [`Presets::iter`].
+    #[must_use]
+    pub fn default_index(&self) -> usize {
+        self.default
     }
 
     /// The presets `named` defines, besides the built-in `default` unless
@@ -384,6 +425,30 @@ mod tests {
         let presets = Presets::from_settings(&named).unwrap();
         assert_eq!(presets.names().len(), 1);
         assert_eq!(presets.default_preset().1.max_times, Some(8));
+    }
+
+    #[test]
+    fn a_preset_may_have_a_target_a_request_cannot_set() {
+        let strict = Preset::from_settings(&settings("target_ms = 50")).unwrap();
+        assert_eq!(strict.target, Some(Duration::from_millis(50)));
+        assert_eq!(Preset::default().target, None);
+        // A request's options are the preset's with its own on top, and keep the target.
+        let mut asked = strict;
+        asked.apply(&settings("fanout = 3"));
+        assert_eq!(asked.target, Some(Duration::from_millis(50)));
+        for text in ["target_ms = 0", "target_ms = 60001"] {
+            let error = Preset::from_settings(&settings(text)).unwrap_err();
+            assert!(error.contains("target_ms"), "{error}");
+        }
+        let named: BTreeMap<String, Settings> = toml::from_str("[b]\n[a]\n").unwrap();
+        let presets = Presets::from_settings(&named).unwrap();
+        assert_eq!(
+            presets.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            ["a", "b", "default"]
+        );
+        assert_eq!(presets.index_of("b"), Some(1));
+        assert_eq!(presets.default_index(), 2);
+        assert_eq!(presets.index_of("nope"), None);
     }
 
     #[test]

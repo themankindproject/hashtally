@@ -33,6 +33,8 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -97,6 +99,16 @@ pub(crate) fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, 
     Ok(found)
 }
 
+/// When the leaf of a certificate chain ends, in Unix seconds; 0 if it is not
+/// one that can be read.
+fn ends(certified: &CertifiedKey) -> u64 {
+    certified
+        .cert
+        .first()
+        .and_then(|leaf| crate::x509::not_after(leaf))
+        .unwrap_or(0)
+}
+
 /// The certificate in force: what every handshake is answered with.
 struct Current(ArcSwap<CertifiedKey>);
 
@@ -120,6 +132,9 @@ pub struct ClientTls {
     cert: PathBuf,
     key: PathBuf,
     watch: Watch,
+    /// When the certificate in force ends, in Unix seconds; 0 if it cannot be
+    /// read.
+    not_after: AtomicU64,
 }
 
 impl fmt::Debug for ClientTls {
@@ -159,9 +174,9 @@ impl ClientTls {
     /// should, or a key that is not the certificate's.
     pub fn load(cert: &Path, key: &Path) -> Result<Self, String> {
         let files = read_files(cert, key)?;
-        let current = Arc::new(Current(ArcSwap::from_pointee(certified(
-            cert, &files[0], key, &files[1],
-        )?)));
+        let certified = certified(cert, &files[0], key, &files[1])?;
+        let not_after = ends(&certified);
+        let current = Arc::new(Current(ArcSwap::from_pointee(certified)));
         let mut config = ServerConfig::builder_with_provider(provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| e.to_string())?
@@ -174,7 +189,14 @@ impl ClientTls {
             cert: cert.to_owned(),
             key: key.to_owned(),
             watch: Watch::new(&files),
+            not_after: AtomicU64::new(not_after),
         })
+    }
+
+    /// When the certificate in force ends, in Unix seconds; 0 if it cannot be
+    /// read.
+    pub(crate) fn not_after(&self) -> u64 {
+        self.not_after.load(Relaxed)
     }
 
     /// Read the files again; if they are not what was last read, serve the
@@ -193,6 +215,7 @@ impl ClientTls {
             || read_files(&self.cert, &self.key),
             |files| certified(&self.cert, &files[0], &self.key, &files[1]),
             |certified| {
+                self.not_after.store(ends(&certified), Relaxed);
                 self.current.0.store(Arc::new(certified));
                 Vec::new()
             },

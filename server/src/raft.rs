@@ -122,6 +122,7 @@ pub(crate) mod archive;
 mod archive_log_tests;
 #[cfg(test)]
 mod archive_tests;
+mod behind;
 #[cfg(test)]
 mod cluster;
 mod contact;

@@ -33,10 +33,12 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
+use openraft::ServerState;
 use openraft::type_config::async_runtime::WatchReceiver;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::behind::Behind;
 use super::{Raft, Writes};
 use crate::archiver::Archived;
 use crate::log::Log;
@@ -120,28 +122,35 @@ fn held(upto: u64, archived: Option<&Archived>) -> Option<u64> {
 
 /// Start the task. `age` is how old the snapshot the node starts with is, and
 /// `archived` is what the log archiver of a node with an archive reports.
+#[allow(clippy::too_many_arguments, reason = "what the task is given to watch")]
 pub(super) fn start(
     raft: Raft,
     writes: Arc<Writes>,
     policy: Policy,
     age: Option<Duration>,
     counters: Arc<Counters>,
+    behind: Arc<Behind>,
     log: Log,
     archived: Option<Arc<Archived>>,
 ) -> JoinHandle<()> {
-    tokio::spawn(run(raft, writes, policy, age, counters, log, archived))
+    tokio::spawn(run(
+        raft, writes, policy, age, counters, behind, log, archived,
+    ))
 }
 
+#[allow(clippy::too_many_arguments, reason = "what the task is given to watch")]
 async fn run(
     raft: Raft,
     writes: Arc<Writes>,
     policy: Policy,
     age: Option<Duration>,
     counters: Arc<Counters>,
+    behind: Arc<Behind>,
     log: Log,
     archived: Option<Arc<Archived>>,
 ) {
     let data = raft.data_metrics();
+    let metrics = raft.metrics();
     let started = Instant::now();
     let mut history = History::default();
     let mut age = age;
@@ -164,6 +173,15 @@ async fn run(
         }
         // A connection to a node that leads no more ends what waits on it.
         writes.follow();
+
+        // The end of the log, as a leader's peers are measured against it.
+        {
+            let metrics = metrics.borrow_watched();
+            match metrics.last_log_index {
+                Some(last) if metrics.state == ServerState::Leader => behind.note(now.into(), last),
+                _ => behind.clear(),
+            }
+        }
 
         let (applied, snapshot) = {
             let data = data.borrow_watched();

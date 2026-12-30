@@ -16,6 +16,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use openraft::errors::{InitializeError, RaftError};
@@ -28,6 +29,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use super::admin::{self, Admin, Checkpointed, Handoff, Refused, Replica, Roster, changing};
+use super::behind::Behind;
 use super::contact::Contact;
 use super::failure;
 use super::net::server::{MAX_FORWARDS, Server, Shared};
@@ -91,6 +93,8 @@ pub(crate) struct Group {
     /// The task that keeps connections ready to the other voters.
     connections: JoinHandle<()>,
     counters: Arc<Counters>,
+    /// How long the leader's peers have been behind it.
+    behind: Arc<Behind>,
     peer_addr: SocketAddr,
     /// Tells a leader that is there from one that has gone.
     contact: Contact,
@@ -153,6 +157,11 @@ impl Group {
             return Err("a group needs --store and --wal".into());
         };
         let tls = Tls::load(&group.ca, &group.cert, &group.key, &group.tls_name)?;
+        metrics.certificates.peer.store(tls.not_after, Relaxed);
+        metrics
+            .certificates
+            .peer_ca
+            .store(tls.ca_not_after, Relaxed);
         let raft_config = raft_config(config, group)?;
         let listener = TcpListener::bind(group.peer_listen)
             .await
@@ -237,6 +246,7 @@ impl Group {
         failure::watch(&raft, ready.clone(), config.log.clone());
         let connections = super::net::ready::keep(&raft, net.clone(), peers);
         let counters = Arc::new(Counters::default());
+        let behind = Arc::new(Behind::default());
         let upkeep = upkeep::start(
             raft.clone(),
             writes.clone(),
@@ -247,6 +257,7 @@ impl Group {
             },
             machine.snapshot_age(),
             counters.clone(),
+            behind.clone(),
             config.log.clone(),
             archived,
         );
@@ -261,6 +272,7 @@ impl Group {
             upkeep: Mutex::new(Some(upkeep)),
             connections,
             counters,
+            behind,
             peer_addr,
             contact,
             node: group.node_id,
@@ -539,6 +551,23 @@ impl Group {
             let _ = writeln!(
                 out,
                 "hashtally_raft_replication_lag{{node=\"{node}\",role=\"{role}\"}} {lag}"
+            );
+        }
+        out.push_str(
+            "# HELP hashtally_raft_replication_lag_seconds How long the peer has been behind the leader's log: since the leader's log first went past what the peer has; 0 for a peer that has it all.\n# TYPE hashtally_raft_replication_lag_seconds gauge\n",
+        );
+        let now = Instant::now();
+        for Replica {
+            node,
+            role,
+            matched,
+            ..
+        } in &replicas
+        {
+            let seconds = self.behind.seconds(now, *matched);
+            let _ = writeln!(
+                out,
+                "hashtally_raft_replication_lag_seconds{{node=\"{node}\",role=\"{role}\"}} {seconds}"
             );
         }
     }

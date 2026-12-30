@@ -709,6 +709,7 @@ impl Config {
 struct Sources {
     dir: Option<PathBuf>,
     snapshot: Option<PathBuf>,
+                    drill_every: file.archive_drill_ms.map(Duration::from_millis),
     store: Option<PathBuf>,
     wal: Option<PathBuf>,
     sync_from: Option<PathBuf>,
@@ -891,6 +892,7 @@ impl GroupParts {
             _ => return Ok(false),
         }
         Ok(true)
+    archive_drill_ms: Option<u64>,
     }
 
     /// What `self`, the file's, says as `flags` change it: each option the
@@ -1286,6 +1288,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(
+  --archive-drill-ms N  read the record of the last restore drill in the archive every N ms, to report
+                        it in /metrics (300000)
             &config.source,
             Source::Dir { path, sync_from: Some(from) } if path == &PathBuf::from("/c") && from == &PathBuf::from("/w")
         ));
@@ -1820,3 +1824,17 @@ mod tests {
         assert!(args(&too_much.arg()).is_err());
     }
 }
+    #[test]
+    fn a_preset_names_its_target_in_the_file() {
+        let file = TempFile::new(
+            "dir = \"/c\"\n[presets.strict]\ntarget_ms = 50\n[presets.loose]\ntarget_ms = 250\n",
+        );
+        let config = args(&file.arg()).unwrap().unwrap();
+        let target = |name: &str| config.presets.get(name).unwrap().1.target;
+        assert_eq!(target("strict"), Some(Duration::from_millis(50)));
+        assert_eq!(target("loose"), Some(Duration::from_millis(250)));
+        assert_eq!(target("default"), None);
+        let bad = TempFile::new("dir = \"/c\"\n[presets.x]\ntarget_ms = 0\n");
+        assert!(args(&bad.arg()).unwrap_err().contains("target_ms"));
+    }
+
