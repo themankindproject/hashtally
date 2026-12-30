@@ -1105,6 +1105,80 @@
         }
       }
     },
+    "/v1/admin/finalize": {
+      "post": {
+        "operationId": "finalizeGroup",
+        "security": [
+          {
+            "admin": []
+          }
+        ],
+        "summary": "Finalize the group after an upgrade",
+        "description": "The last step of a rolling upgrade: once all three nodes run the new release, the group is finalized, and from then on every node writes the file formats of that release. The leader asks every member, voters and learners, which release it runs, over a connection made now, and writes the finalize entry in the log only if every one of them runs the release of this node (`not_all_current` otherwise, with the members that do not and the release each said, or none for one that did not answer). Every node applies the entry in log order and raises the level it writes at, so no node writes the new formats before the entry, and a node of the release before cannot take part once it is in the log: its connections are refused, and what it cannot read is what the group now writes. Before it, reinstalling the release before is the rollback; after it, the way back is a restore from the archive to a position before `index`.\n\nIdempotent: a group that is finalized at this release already is left as it is (`changed` false, `index` null). Only the leader finalizes, and one admin change at a time (`change_in_progress` while a membership change or another is under way); another node answers 421 and names the leader. An admin route: it takes a token of the `admin` role, as `/v1/admin/digests` does.",
+        "responses": {
+          "200": {
+            "description": "The group is finalized at the release in `release`: written now (`changed` true, `index` the log position of the entry) or finalized already.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Finalized"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "Not finalized: the node is not a member of a group (`no_group`), a change is under way (`change_in_progress`), the membership is a joint one (`joint`), or a member does not run this node's release or did not answer (`not_all_current`, with `nodes`). Nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "421": {
+            "$ref": "#/components/responses/NotLeader"
+          },
+          "500": {
+            "description": "The entry could not be written (`failed`): see the node's log.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "the change could not be made (see the log)",
+                  "reason": "failed"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "description": "The entry is in the log and no quorum has answered it yet (`not_committed`): it takes effect when one does. Sending the request again is safe.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "the change is in the log and a quorum has not answered it yet: it takes effect when one does (GET /v1/admin/members says `settled`), and until then no other change is made",
+                  "reason": "not_committed"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/healthz": {
       "get": {
         "operationId": "getHealth",
@@ -1287,9 +1361,10 @@
               "not_transferred",
               "quorum_unreachable",
               "leadership_handed_off",
-              "checkpoint_pending"
+              "checkpoint_pending",
+              "not_all_current"
             ],
-            "description": "Only on the membership routes, `transfer-leader` and `checkpoint`: why the request was not made. `no_group`: the node is not a member of a group. `not_leader`: send the change to the node in `leader`. `no_leader`: none is known, try again. `change_in_progress`: a change is under way, wait for `settled` and send it again. `joint`: the membership is a joint one, which these routes never make. `leader_not_ready`: the leader was elected a moment ago, try again. `not_a_member`: the node is not a member. `not_caught_up`: the learner is more than `max_lag` entries behind (`lag`). `last_voter`: it would leave the group no voter. `address_taken`: another member has that address. `leader_changed`: leadership moved as the change was made, and whether it landed is not known. `not_committed`: the change is in the log and no quorum has answered it yet. `stopping`: the node is stopping. `failed`: the change could not be made. `not_a_voter`: the node asked to lead is a learner. `unreachable`: the node asked to lead has not answered the leader within an election timeout. `no_successor`: no other voter answers the leader and is near enough to its log to take over. `not_transferred`: the node asked did not take leadership within the wait (the old leader may lead on). `quorum_unreachable`: the voters that would remain are not answering by a majority (`reachable` of `needed`). `leadership_handed_off`: the leader removed itself by handing leadership to `leader`, which leads now: send the removal there. `checkpoint_pending`: the checkpoint is not finished, and goes on."
+            "description": "Only on the membership routes, `transfer-leader`, `checkpoint` and `finalize`: why the request was not made. `no_group`: the node is not a member of a group. `not_leader`: send the change to the node in `leader`. `no_leader`: none is known, try again. `change_in_progress`: a change is under way, wait for `settled` and send it again. `joint`: the membership is a joint one, which these routes never make. `leader_not_ready`: the leader was elected a moment ago, try again. `not_a_member`: the node is not a member. `not_caught_up`: the learner is more than `max_lag` entries behind (`lag`). `last_voter`: it would leave the group no voter. `address_taken`: another member has that address. `leader_changed`: leadership moved as the change was made, and whether it landed is not known. `not_committed`: the change is in the log and no quorum has answered it yet. `stopping`: the node is stopping. `failed`: the change could not be made. `not_a_voter`: the node asked to lead is a learner. `unreachable`: the node asked to lead has not answered the leader within an election timeout. `no_successor`: no other voter answers the leader and is near enough to its log to take over. `not_transferred`: the node asked did not take leadership within the wait (the old leader may lead on). `quorum_unreachable`: the voters that would remain are not answering by a majority (`reachable` of `needed`). `leadership_handed_off`: the leader removed itself by handing leadership to `leader`, which leads now: send the removal there. `checkpoint_pending`: the checkpoint is not finished, and goes on. `not_all_current`: a member does not run the release being finalized, or did not answer (`nodes`)."
           },
           "leader": {
             "type": "integer",
@@ -1320,6 +1395,31 @@
             "minimum": 0,
             "maximum": 18446744073709551615,
             "description": "With `quorum_unreachable`: how many of them a quorum is."
+          },
+          "nodes": {
+            "type": "array",
+            "description": "With `not_all_current`: the members that do not run the release being finalized.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "node",
+                "release"
+              ],
+              "properties": {
+                "node": {
+                  "$ref": "#/components/schemas/U64"
+                },
+                "release": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "description": "The release the member said it runs; null when it did not answer."
+                }
+              }
+            }
           }
         },
         "example": {
@@ -1571,7 +1671,8 @@
           "segments",
           "heap_bytes",
           "search_threads",
-          "queued"
+          "queued",
+          "release"
         ],
         "properties": {
           "ready": {
@@ -1616,6 +1717,104 @@
           },
           "group": {
             "$ref": "#/components/schemas/GroupStatus"
+          },
+          "release": {
+            "$ref": "#/components/schemas/ReleaseStatus"
+          }
+        }
+      },
+      "ReleaseStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Which release the node is, and the formats it writes and reads: what an upgrade reads off each node.",
+        "required": [
+          "release",
+          "version",
+          "oldest",
+          "level",
+          "finalized",
+          "formats"
+        ],
+        "properties": {
+          "release": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "version": {
+            "type": "string",
+            "description": "The build's version."
+          },
+          "oldest": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "level": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "finalized": {
+            "type": "boolean",
+            "description": "The group has been finalized at this build's release: the node writes its formats. Before, it writes those of the release before (`level` is `oldest`), which that release reads."
+          },
+          "formats": {
+            "$ref": "#/components/schemas/FormatsStatus"
+          },
+          "peers": {
+            "type": "array",
+            "description": "On a node of a group: the release each peer last said in a hello to or from this node, which is how an upgrade sees which nodes run which release. Absent until a peer has connected.",
+            "items": {
+              "$ref": "#/components/schemas/PeerRelease"
+            }
+          }
+        }
+      },
+      "FormatsStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The versions of the files the node writes now and the range it reads.",
+        "required": [
+          "wal_segment",
+          "checkpoint",
+          "reads_wal_segment",
+          "reads_checkpoint"
+        ],
+        "properties": {
+          "wal_segment": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "checkpoint": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "reads_wal_segment": {
+            "type": "array",
+            "description": "The lowest and the highest format of a WAL segment the node reads.",
+            "items": {
+              "$ref": "#/components/schemas/Count"
+            }
+          },
+          "reads_checkpoint": {
+            "type": "array",
+            "description": "The lowest and the highest format of a group's checkpoint metadata the node reads.",
+            "items": {
+              "$ref": "#/components/schemas/Count"
+            }
+          }
+        }
+      },
+      "PeerRelease": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "node",
+          "release",
+          "seen_ms_ago"
+        ],
+        "properties": {
+          "node": {
+            "$ref": "#/components/schemas/U64"
+          },
+          "release": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "seen_ms_ago": {
+            "$ref": "#/components/schemas/Count"
           }
         }
       },
@@ -2022,6 +2221,38 @@
             "minimum": 0,
             "maximum": 18446744073709551615,
             "description": "The log position the node had applied when it was asked; null if it had applied nothing."
+          }
+        }
+      },
+      "Finalized": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "changed",
+          "release",
+          "index",
+          "node"
+        ],
+        "description": "The answer to a finalize.",
+        "properties": {
+          "changed": {
+            "type": "boolean",
+            "description": "True when the entry was written by this request: the group was not finalized at this release."
+          },
+          "release": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "index": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "The log position of the finalize entry; null when the group was finalized already. Restoring to the position before it is how a group goes back to the release before."
+          },
+          "node": {
+            "$ref": "#/components/schemas/U64"
           }
         }
       },

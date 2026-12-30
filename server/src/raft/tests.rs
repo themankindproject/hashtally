@@ -177,6 +177,10 @@ async fn settle(what: &str, mut ready: impl FnMut() -> bool) {
 async fn blank_operation_and_membership_entries_are_read_back_as_written() {
     let dir = TempDir::new("kinds");
     let mut store = LogStore::open(dir.path(), Options::default()).unwrap();
+    let finalize = Entry::new(
+        id(1, 7),
+        EntryPayload::Normal(Operation::finalize(crate::release::RELEASE)),
+    );
     let entries = vec![
         blank(1),
         operation(2, 1, 4_150 * 8 + 28),
@@ -184,15 +188,21 @@ async fn blank_operation_and_membership_entries_are_read_back_as_written() {
         operation(4, 16, 0),
         membership(5),
         blank(6),
+        finalize,
     ];
     append_durable(&mut store, entries.clone()).await;
     assert_eq!(read_all(&mut store).await, entries);
 
     // What a record holds: an operation's tag is its kind and its payload is
     // the payload as it came, so the apply path reads either the same way.
-    let records = store.wal().read(1..7, usize::MAX).unwrap();
+    let records = store.wal().read(1..8, usize::MAX).unwrap();
     let kinds: Vec<u8> = records.iter().map(|r| r.kind).collect();
-    assert_eq!(kinds, [BLANK, 1, 2, 16, MEMBERSHIP, BLANK]);
+    assert_eq!(kinds, [BLANK, 1, 2, 16, MEMBERSHIP, BLANK, FINALIZE]);
+    // A finalize entry's payload is the release, two bytes.
+    assert_eq!(
+        records[6].payload,
+        crate::release::RELEASE.to_le_bytes().as_slice()
+    );
     assert_eq!(records[1].payload.len(), 4_150 * 8 + 28);
     assert!(records[0].payload.is_empty());
     assert!(
@@ -212,7 +222,7 @@ async fn blank_operation_and_membership_entries_are_read_back_as_written() {
     let mut store = LogStore::open(dir.path(), Options::default()).unwrap();
     assert_eq!(read_all(&mut store).await, entries);
     let state = store.get_log_state().await.unwrap();
-    assert_eq!(state.last_log_id, Some(id(1, 6)));
+    assert_eq!(state.last_log_id, Some(id(1, 7)));
     assert_eq!(state.last_purged_log_id, None);
 }
 
@@ -239,7 +249,7 @@ async fn the_operations_of_a_read_are_slices_of_its_buffer() {
 async fn an_entry_that_is_no_operation_is_refused_before_anything_is_written() {
     let dir = TempDir::new("tags");
     let mut store = LogStore::open(dir.path(), Options::default()).unwrap();
-    for tag in [0, BLANK, MEMBERSHIP, 5, 15] {
+    for tag in [0, BLANK, MEMBERSHIP, 6, 15] {
         let refused = append(&mut store, vec![blank(1), operation(2, tag, 10)])
             .await
             .map(drop)
@@ -251,12 +261,27 @@ async fn an_entry_that_is_no_operation_is_refused_before_anything_is_written() {
         "the blank entry before it was not written either"
     );
     assert_empty(read_all(&mut store).await);
+    // A finalize entry is no operation, and is written when its payload is a
+    // release, and only then.
+    for payload in [vec![], vec![2], vec![2, 0, 0]] {
+        let bad = Entry::new(
+            id(1, 2),
+            EntryPayload::Normal(Operation::new(FINALIZE, payload)),
+        );
+        let refused = append(&mut store, vec![blank(1), bad])
+            .await
+            .map(drop)
+            .unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+    }
+    assert!(store.wal().last_id().is_none());
     for tag in [1, 2, 16, 255] {
         assert!(is_operation_tag(tag));
     }
-    for tag in [0, 3, 4, 15] {
+    for tag in [0, 3, 4, 5, 15] {
         assert!(!is_operation_tag(tag));
     }
+    assert!(is_normal_tag(FINALIZE) && !is_normal_tag(6));
 }
 
 #[tokio::test]
@@ -289,12 +314,14 @@ async fn a_record_that_is_no_entry_is_an_error_when_read_not_something_to_skip()
         payload,
     };
     // A zero kind, a kind the replication layer has not given a meaning to, a
-    // blank entry with a payload, a membership that is not JSON.
+    // blank entry with a payload, a membership that is not JSON, a finalize
+    // entry that does not name a release.
     wal.append(&[
         record(0, b""),
         record(9, b""),
         record(BLANK, b"x"),
         record(MEMBERSHIP, b"{"),
+        record(FINALIZE, b"x"),
     ])
     .unwrap()
     .await
@@ -303,7 +330,7 @@ async fn a_record_that_is_no_entry_is_an_error_when_read_not_something_to_skip()
         let mut store = store;
         store.get_log_reader().await
     };
-    for index in 1..=4u64 {
+    for index in 1..=5u64 {
         let e = reader.try_get_log_entries(index..=index).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData, "index {index}: {e}");
     }

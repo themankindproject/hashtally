@@ -35,6 +35,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::release;
 use crate::wal::LogId;
 
 /// The start of a checkpoint's metadata.
@@ -44,9 +45,20 @@ const MAGIC: [u8; 4] = *b"HTCP";
 /// its own log: the position and nothing else.
 const FORMAT: u16 = 1;
 
-/// The format of a replicated node's: the position, then the group's
-/// membership as of it (see [`encode_group`]).
+/// The format of a replicated node's, release 1's: the position, then the
+/// group's membership as of it (see [`encode_group`]).
 const GROUP_FORMAT: u16 = 2;
+
+/// The format of a replicated node's checkpoint once its group is finalized
+/// (release 2's): the position, then the group's level, a `u16`, then the
+/// membership. A node of release 1 refuses it by its number, which is the point:
+/// a checkpoint of this format is the first thing a group writes that a release
+/// before it cannot read (see [`crate::release`]).
+const LEVELLED_FORMAT: u16 = 3;
+
+/// The level of a checkpoint of format 1 or 2: release 1's formats, whatever
+/// build wrote them.
+const FIRST_LEVEL: u16 = 1;
 
 /// The length of a position: magic, format, two bytes of zeros, and the term,
 /// node and index of the log id.
@@ -142,15 +154,20 @@ pub(crate) fn encode(position: LogId) -> Vec<u8> {
 }
 
 /// The metadata of a checkpoint of a replicated node at `position`: the
-/// position as [`encode`] writes it, in format 2, then `membership`, the
-/// group's membership as of the position (the JSON of openraft's stored
-/// membership: rare, and a text format keeps a checkpoint written by one
-/// release readable by the next, as for the membership entries of the log).
-/// The group needs it to start from the checkpoint: the log it keeps may not
-/// hold the membership entry any more.
-pub(crate) fn encode_group(position: LogId, membership: &[u8]) -> Vec<u8> {
+/// position as [`encode`] writes it, in the format a node at `level` writes
+/// (release 1's, 2, below the group's finalize, release 2's, 3, above it, which
+/// adds the level), then `membership`, the group's membership as of the
+/// position (the JSON of openraft's stored membership: rare, and a text format
+/// keeps a checkpoint written by one release readable by the next, as for the
+/// membership entries of the log). The group needs it to start from the
+/// checkpoint: the log it keeps may not hold the membership entry any more.
+pub(crate) fn encode_group(position: LogId, membership: &[u8], level: u16) -> Vec<u8> {
+    let format = release::checkpoint_at(level);
     let mut bytes = encode(position);
-    bytes[4..6].copy_from_slice(&GROUP_FORMAT.to_le_bytes());
+    bytes[4..6].copy_from_slice(&format.to_le_bytes());
+    if format >= LEVELLED_FORMAT {
+        bytes.extend_from_slice(&level.to_le_bytes());
+    }
     bytes.extend_from_slice(membership);
     bytes
 }
@@ -163,6 +180,10 @@ pub(crate) struct Recorded<'a> {
     /// The group's membership as of the position, as [`encode_group`] took
     /// it: `None` for a node that leads its own log.
     pub(crate) membership: Option<&'a [u8]>,
+    /// The level the group had written at when the checkpoint was made: the
+    /// release whose formats it writes. A checkpoint of format 1 or 2 is of
+    /// release 1's.
+    pub(crate) level: u16,
 }
 
 /// What `metadata` records, of either format, or `None` for a store no
@@ -183,18 +204,29 @@ pub(crate) fn read(metadata: &[u8]) -> Result<Option<Recorded<'_>>, String> {
         return Err("the store's metadata is not a checkpoint's position".into());
     }
     let format = u16::from_le_bytes([head[4], head[5]]);
-    let membership = match format {
-        FORMAT if rest.is_empty() => None,
+    let (membership, level) = match format {
+        FORMAT if rest.is_empty() => (None, FIRST_LEVEL),
         FORMAT => {
             return Err(format!(
                 "the store's metadata is {} bytes, not the {LEN} of a checkpoint's position",
                 metadata.len()
             ));
         }
-        GROUP_FORMAT => Some(rest),
+        GROUP_FORMAT => (Some(rest), FIRST_LEVEL),
+        LEVELLED_FORMAT if release::CHECKPOINT_READS.contains(&format) => {
+            let Some((level, membership)) = rest.split_first_chunk::<2>() else {
+                return Err(format!(
+                    "the store's metadata is {} bytes, too short for the level of a checkpoint of format {format}",
+                    metadata.len()
+                ));
+            };
+            (Some(membership), u16::from_le_bytes(*level))
+        }
         _ => {
             return Err(format!(
-                "the store's checkpoint position is of format {format}, which this build does not read"
+                "the store's checkpoint position is of format {format}, which this build does not read \
+                 (it reads 1, and a group's 2 to {}): written by a release after this one",
+                release::CHECKPOINT_READS.end()
             ));
         }
     };
@@ -207,6 +239,7 @@ pub(crate) fn read(metadata: &[u8]) -> Result<Option<Recorded<'_>>, String> {
             index: word(2),
         },
         membership,
+        level,
     }))
 }
 
@@ -219,6 +252,7 @@ pub(crate) fn decode(metadata: &[u8]) -> Result<Option<LogId>, String> {
         Some(Recorded {
             position,
             membership: None,
+            ..
         }) => Ok(Some(position)),
         Some(_) => Err("the store's checkpoint was written by a node of a group".into()),
     }
@@ -337,8 +371,8 @@ mod tests {
         magic[0] ^= 1;
         assert!(decode(&magic).is_err());
         let mut format = good.clone();
-        format[4] = 3;
-        assert!(decode(&format).unwrap_err().contains("format 3"));
+        format[4] = 9;
+        assert!(decode(&format).unwrap_err().contains("format 9"));
         let mut longer = good;
         longer.push(0);
         assert!(decode(&longer).is_err(), "a position has nothing after it");
@@ -351,12 +385,13 @@ mod tests {
             node: 2,
             index: 1234,
         };
-        let bytes = encode_group(position, br#"{"log_id":null}"#);
+        let bytes = encode_group(position, br#"{"log_id":null}"#, release::OLDEST);
         assert_eq!(
             read(&bytes),
             Ok(Some(Recorded {
                 position,
                 membership: Some(br#"{"log_id":null}"#),
+                level: FIRST_LEVEL,
             }))
         );
         assert_eq!(
@@ -364,13 +399,72 @@ mod tests {
             Ok(Some(Recorded {
                 position,
                 membership: None,
+                level: FIRST_LEVEL,
             })),
             "a node that leads its own log records none"
         );
         // Its store is a group's: a node of its own log does not take it up.
         assert!(decode(&bytes).unwrap_err().contains("group"));
-        let empty = encode_group(position, b"");
+        let empty = encode_group(position, b"", release::OLDEST);
         assert_eq!(read(&empty).unwrap().unwrap().membership, Some(&b""[..]));
+    }
+
+    /// The bytes release 1 wrote for a group's checkpoint at term 4, node 2,
+    /// index 1234 with the membership `{}`: magic, format 2, two zeros, the
+    /// position, the membership.
+    const RELEASE_1_BYTES: [u8; 34] = [
+        b'H', b'T', b'C', b'P', 2, 0, 0, 0, // magic, format, zeros
+        4, 0, 0, 0, 0, 0, 0, 0, // term
+        2, 0, 0, 0, 0, 0, 0, 0, // node
+        0xd2, 0x04, 0, 0, 0, 0, 0, 0, // index
+        b'{', b'}', // membership
+    ];
+
+    #[test]
+    fn a_checkpoint_of_the_release_before_is_read_and_one_not_yet_finalized_is_written_as_it_was() {
+        let position = LogId {
+            term: 4,
+            node: 2,
+            index: 1234,
+        };
+        let before = &RELEASE_1_BYTES[..];
+        let recorded = read(before).unwrap().unwrap();
+        assert_eq!(
+            (recorded.position, recorded.membership, recorded.level),
+            (position, Some(&b"{}"[..]), FIRST_LEVEL)
+        );
+        // A node of release 2 whose group is not finalized writes the same bytes.
+        assert_eq!(encode_group(position, b"{}", release::OLDEST), before);
+    }
+
+    #[test]
+    fn a_finalized_groups_checkpoint_records_its_level_in_a_format_the_release_before_refuses() {
+        let position = LogId {
+            term: 4,
+            node: 2,
+            index: 1234,
+        };
+        let finalized = encode_group(position, br#"{"a":1}"#, release::RELEASE);
+        assert_eq!(finalized[4..6], LEVELLED_FORMAT.to_le_bytes());
+        assert_eq!(
+            read(&finalized),
+            Ok(Some(Recorded {
+                position,
+                membership: Some(br#"{"a":1}"#),
+                level: release::RELEASE,
+            }))
+        );
+        // Release 1's reader took formats 1 and 2 only: it names the format it
+        // does not read, and does not guess.
+        let mut as_release_1 = finalized.clone();
+        as_release_1[4] = 9;
+        assert!(read(&as_release_1).unwrap_err().contains("does not read"));
+        // Cut before the level ends, it is damaged, not another format.
+        let short = &finalized[..=LEN];
+        assert!(read(short).unwrap_err().contains("too short"));
+        // A level is carried through an empty membership too.
+        let bare = encode_group(position, b"", release::RELEASE);
+        assert_eq!(read(&bare).unwrap().unwrap().level, release::RELEASE);
     }
 
     #[test]

@@ -95,6 +95,16 @@ mutant-ignore-min-lsn = []
 # answers a vote it has not written down. Never build a node that serves with
 # it.
 mutant-forget-vote = []
+# A stand-in for a release that changes the WAL's format, for the upgrade test
+# (tests/faults/upgrade.rs) and for nothing else: once a group is finalized the
+# log makes its segments in format 2, which this build reads beside format 1, and
+# which the release before it refuses. Never build a node that serves with it.
+next-formats = []
+# A broken node for the same test: it writes the formats of this release before
+# its group is finalized, which the release before cannot read, so that a
+# rollback is not one. The test must find it out. Never build a node that serves
+# with it.
+mutant-early-format = ["next-formats"]
 
 # Its own workspace, so the library's builds, lockfile and minimum Rust
 # version never see the server's dependencies. The fuzz targets are another one

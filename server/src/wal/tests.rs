@@ -11,6 +11,7 @@ use std::time::Duration;
 use super::record::HEAD_LEN;
 use super::segment::{HEADER_LEN, file_name};
 use super::*;
+use crate::release;
 
 /// A directory removed at the end of the test.
 struct TempDir(PathBuf);
@@ -556,7 +557,7 @@ fn leftovers_of_an_interrupted_write_are_cleaned_up() {
     drop(wal);
     // A purge record being replaced, and a segment created and never given a record.
     fs::write(dir.path().join("purged.tmp"), b"half").unwrap();
-    fs::write(dir.path().join(file_name(3)), segment::encode_header(3)).unwrap();
+    fs::write(dir.path().join(file_name(3)), segment::encode_header(3, 1)).unwrap();
     let wal = open(dir.path());
     assert!(!dir.path().join("purged.tmp").exists());
     assert!(!dir.path().join(file_name(3)).exists());
@@ -1599,9 +1600,121 @@ fn reads_stay_whole_while_the_log_is_appended_cut_and_purged() {
     assert!(reads > 0);
 }
 
+/// The format byte of the segment file that starts at `first`.
+fn format_of(dir: &Path, first: u64) -> u16 {
+    let bytes = fs::read(dir.join(file_name(first))).unwrap();
+    u16::from_le_bytes([bytes[4], bytes[5]])
+}
+
+#[test]
+fn a_segment_is_made_in_the_format_the_level_asks_for_when_it_is_made() {
+    let dir = TempDir::new("levels");
+    let level = Level::default();
+    let options = Options {
+        segment_bytes: 200,
+        level: level.clone(),
+        ..Options::default()
+    };
+    let wal = Wal::open(dir.path(), options.clone()).unwrap();
+    let specs: Vec<Spec> = (0..6).map(|i| Spec::new(i, 60)).collect();
+    for spec in &specs[..3] {
+        wal.append(&[spec.record()]).unwrap().wait().unwrap();
+    }
+    // Not finalized: release 1's format, the one a node of release 1 reads.
+    assert_eq!(wal.segment_format(), 1);
+    let before = recover::list(dir.path()).unwrap();
+    assert!(before.len() >= 2, "the records roll: {before:?}");
+    for first in &before {
+        assert_eq!(format_of(dir.path(), *first), 1, "segment {first}");
+    }
+    // Finalized: the segments made from here on are in this release's format,
+    // and the ones that are there stay as they were.
+    level.raise(release::RELEASE);
+    assert_eq!(
+        wal.segment_format(),
+        release::formats_at(release::RELEASE).wal_segment
+    );
+    for spec in &specs[3..] {
+        wal.append(&[spec.record()]).unwrap().wait().unwrap();
+    }
+    let after = recover::list(dir.path()).unwrap();
+    assert!(after.len() > before.len(), "{after:?}");
+    for first in &before {
+        assert_eq!(
+            format_of(dir.path(), *first),
+            1,
+            "segment {first} is as it was"
+        );
+    }
+    let wrote = release::formats_at(release::RELEASE).wal_segment;
+    for first in &after[before.len()..] {
+        assert_eq!(format_of(dir.path(), *first), wrote, "segment {first}");
+    }
+    // A log of both reads whole, from a node that has not heard of the
+    // finalize yet and from one that has.
+    drop(wal);
+    for opened in [Level::default(), Level::new(release::RELEASE)] {
+        let wal = Wal::open(
+            dir.path(),
+            Options {
+                level: opened,
+                ..options.clone()
+            },
+        )
+        .unwrap();
+        assert_holds(&wal, 1, &specs);
+    }
+}
+
+#[test]
+fn a_segment_in_a_format_no_build_reads_stops_the_node_and_is_not_cut_as_a_torn_tail() {
+    // What a release after this one's last segment looks like to this build,
+    // or what this build's looks like to the release before: a good header of
+    // a format that is not read. The node must stop, with the file whole.
+    let dir = TempDir::new("unread-format");
+    {
+        let wal = open(dir.path());
+        wal.append(&[Spec::new(0, 40).record()])
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+    let path = dir.path().join(file_name(1));
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[4..6].copy_from_slice(&9u16.to_le_bytes());
+    let crc = crc32c::crc32c(&bytes[..16]);
+    bytes[16..20].copy_from_slice(&crc.to_le_bytes());
+    fs::write(&path, &bytes).unwrap();
+    let error = Wal::open(dir.path(), Options::default()).unwrap_err();
+    assert!(
+        matches!(&error, Error::Corrupt { reason, .. } if reason.contains("format this version does not read")),
+        "{error:?}"
+    );
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        bytes,
+        "the segment is left as it was"
+    );
+}
+
+/// The header of a segment of format 1 whose first record is 77, as release 1
+/// wrote it (magic, format, two zeros, the index, the checksum): the format a
+/// group writes until it is finalized, and the one the release before reads.
+const RELEASE_1_HEADER: [u8; 20] = [
+    b'H', b'T', b'W', b'L', 1, 0, 0, 0, // magic, format, zeros
+    77, 0, 0, 0, 0, 0, 0, 0, // the first index
+    219, 238, 54, 0, // the checksum of the sixteen before
+];
+
+#[test]
+fn a_segment_header_of_format_1_is_what_release_1_wrote_and_is_read() {
+    assert_eq!(segment::encode_header(77, 1), RELEASE_1_HEADER);
+    assert_eq!(segment::decode_header(&RELEASE_1_HEADER), Ok(77));
+}
+
 #[test]
 fn a_header_names_the_first_index_it_was_made_for() {
-    let header = segment::encode_header(77);
+    let header = segment::encode_header(77, 1);
     assert_eq!(segment::decode_header(&header), Ok(77));
     for at in 0..header.len() {
         let mut bad = header;

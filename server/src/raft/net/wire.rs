@@ -25,13 +25,16 @@
 //! append ok   0 | log id                                          (acknowledged up to it, or nothing)
 //! conflict    1 | log id | hint u8 | ids u32 | log id...          (the request's prev log id; the hint's ids)
 //! higher vote 2 | vote
-//! hello       protocol u16 | node u64 | role u8
+//! hello       protocol u16 | node u64 | role u8                    (frozen: see `PROTOCOL`)
 //! forward     id u64 | batch                                      (the body of `POST /v1/refs:batch`)
 //! forwarded   id u64 | 0 | count u32 | (status u8 | lsn u64)...   (every operation's answer)
 //!             id u64 | 1 or 2 | known u8 | node u64               (not the leader; the entry was dropped)
 //!             id u64 | 3 or 4 | text                              (stopped; failed)
 //!             id u64 | 5 | too large u8 | text                    (the leader refuses the batch)
 //! ```
+//!
+//! A finalize entry (kind 5, release 2) is an entry whose payload is the release
+//! finalized at, a `u16`.
 //!
 //! An entry's `kind` and payload are those of its log record (see the
 //! [module](crate::raft) documentation), so a leader sends the bytes it reads
@@ -51,13 +54,24 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::raft::{
-    Answer, Applied, BLANK, Done, Entry, LogId, MEMBERSHIP, Operation, Refusal, TypeConfig, Vote,
-    is_operation_tag,
+    Answer, Applied, BLANK, Done, Entry, FINALIZE, LogId, MEMBERSHIP, Operation, Refusal,
+    TypeConfig, Vote, finalize_level, is_operation_tag,
 };
 
-/// The version of this protocol. A node refuses a peer whose version is more
-/// than one away from its own: the upgrade rules of the specification.
-pub(crate) const PROTOCOL: u16 = 1;
+/// The version of this protocol, which is the release's number (see
+/// [`crate::release`]): a release that changes what a peer sends or reads
+/// is one higher. A node refuses a peer whose version is more than one away from
+/// its own, and, once its group is finalized, one below the group's level: the
+/// upgrade rules of the specification.
+///
+/// Release 2 added the finalize entry to the append frame (below). It is sent
+/// only after the group is finalized, when no node of release 1 is a member, so
+/// no release 1 node is ever sent what it cannot read. What the release before
+/// sends, this one reads (reply kind 6 of a forwarded write, the disk's refusal,
+/// is release 1's: no build that lacked it ever ran outside a test). A new
+/// frame or reply kind, from here on, is a new release and is sent only to a peer
+/// that said it is that release.
+pub(crate) const PROTOCOL: u16 = crate::release::RELEASE;
 
 /// The largest frame, header excluded: 64 MiB. The most a request carries is
 /// a log read of a megabyte or so, or one entry of 8 MB.
@@ -502,6 +516,10 @@ pub(crate) fn decode_append(body: Bytes) -> io::Result<AppendEntriesRequest<Type
             MEMBERSHIP => {
                 EntryPayload::Membership(serde_json::from_slice(&payload).map_err(invalid)?)
             }
+            FINALIZE => {
+                finalize_level(&payload).map_err(invalid)?;
+                EntryPayload::Normal(Operation::new(FINALIZE, payload))
+            }
             tag if is_operation_tag(tag) => EntryPayload::Normal(Operation::new(tag, payload)),
             tag => return Err(invalid(format!("an entry of kind {tag}"))),
         };
@@ -585,18 +603,28 @@ pub(crate) fn decode_append_result(body: Bytes) -> io::Result<AppendResult<TypeC
 }
 
 /// The hello: the protocol version, the node and what the connection is for.
+///
+/// The hello is the first frame both ways on a connection, before either end
+/// knows the other's release, so its layout is the same in every release: a
+/// longer one would be refused by the release before.
 pub(crate) fn encode_hello(node: u64, role: Role) -> Out {
-    hello(kind::HELLO, node, role)
+    hello(kind::HELLO, PROTOCOL, node, role)
 }
 
-/// The answer to a hello: the same, from the other end.
-pub(crate) fn encode_hello_reply(node: u64, role: Role) -> Out {
-    hello(kind::HELLO | kind::REPLY, node, role)
+/// The hello of a node that says it is of release `protocol`.
+pub(crate) fn encode_hello_as(protocol: u16, node: u64, role: Role) -> Out {
+    hello(kind::HELLO, protocol, node, role)
 }
 
-fn hello(kind: u8, node: u64, role: Role) -> Out {
+/// The answer to a hello: the same, from the other end, which says it is of
+/// release `protocol`.
+pub(crate) fn encode_hello_reply_as(protocol: u16, node: u64, role: Role) -> Out {
+    hello(kind::HELLO | kind::REPLY, protocol, node, role)
+}
+
+fn hello(kind: u8, protocol: u16, node: u64, role: Role) -> Out {
     let mut out = Out::new(kind, 11);
-    out.put_slice(&PROTOCOL.to_le_bytes());
+    out.put_slice(&protocol.to_le_bytes());
     out.put_u64(node);
     out.put_u8(role as u8);
     out

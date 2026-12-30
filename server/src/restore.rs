@@ -132,9 +132,11 @@ use crate::checkpoint;
 use crate::log::{Field, Log, Value};
 use crate::raft::seed;
 use crate::raft::{
-    self, BLANK, MEMBERSHIP, Membership, StateMachine, StoredMembership, is_operation_tag,
+    self, BLANK, FINALIZE, MEMBERSHIP, Membership, StateMachine, StoredMembership, finalize_level,
+    is_operation_tag,
 };
 use crate::refs::Refs;
+use crate::release;
 use crate::wal::{Entry, LogId, Wal};
 use crate::{ArchiveBackend, archive::log};
 
@@ -603,12 +605,23 @@ pub async fn restore<A: Archive>(archive: &A, config: &Config) -> Result<Summary
     // A thread verifies the checkpoint, opens it and applies what it is handed,
     // while the chunks are downloaded here, the next as the last is applied.
     let (send, batches) = mpsc::channel::<Vec<Entry>>(READ_AHEAD);
+    // The level the checkpoint records: a checkpoint of a group finalized at a
+    // release this build does not read is refused, here as a node refuses it.
+    let level = {
+        let at = |e: &dyn fmt::Display| Error::Replay(format!("{}: {e}", catalog.path().display()));
+        let manifest = hashtally::Manifest::read(catalog.path()).map_err(|e| at(&e))?;
+        let recorded = checkpoint::read(manifest.metadata()).map_err(|e| at(&e))?;
+        let level = recorded.map_or(1, |recorded| recorded.level);
+        release::check(level).map_err(|e| at(&e))?;
+        level
+    };
     let job = Replay {
         dir: catalog.path().to_owned(),
         checkpoint: checkpoint_position,
         target: plan.position,
         group,
         membership,
+        level,
         buffer_postings: crate::Config::new(crate::Source::Store {
             path: PathBuf::new(),
             wal: PathBuf::new(),
@@ -1057,6 +1070,8 @@ struct Replay {
     group: bool,
     /// For a group: the membership the checkpoint records.
     membership: Option<StoredMembership>,
+    /// The level the checkpoint records (see [`crate::release`]).
+    level: u16,
     buffer_postings: usize,
 }
 
@@ -1065,6 +1080,9 @@ struct Replayed {
     applier: Applier,
     /// The membership as of the position.
     membership: Option<StoredMembership>,
+    /// The level the group had written at by the position: the checkpoint's,
+    /// or a finalize entry's since.
+    level: u16,
     position: LogId,
     /// The highest term of the checkpoint and the records read.
     max_term: u64,
@@ -1081,6 +1099,7 @@ struct Taking {
     checkpoint: LogId,
     group: bool,
     membership: Option<StoredMembership>,
+    level: u16,
     max_term: u64,
     entries: u64,
     operations: u64,
@@ -1116,6 +1135,7 @@ impl Replay {
             checkpoint: self.checkpoint,
             group: self.group,
             membership: self.membership,
+            level: self.level,
             max_term: self.checkpoint.term,
             entries: 0,
             operations: 0,
@@ -1142,6 +1162,7 @@ impl Replay {
         Ok(Replayed {
             applier,
             membership: taking.membership,
+            level: taking.level,
             position,
             max_term: taking.max_term,
             entries: taking.entries,
@@ -1191,7 +1212,7 @@ impl Taking {
             ))
         };
         match entry.kind {
-            BLANK | MEMBERSHIP if !self.group => {
+            BLANK | MEMBERSHIP | FINALIZE if !self.group => {
                 return Err(Error::Replay(format!(
                     "the archive is a single node's, and its record at position {} is an entry of \
                      a group",
@@ -1204,6 +1225,12 @@ impl Taking {
                 let members: Membership =
                     serde_json::from_slice(&entry.payload).map_err(|e| at(&e))?;
                 self.membership = Some(StoredMembership::new(Some(to_raft(id)), members));
+            }
+            FINALIZE => {
+                let finalized = finalize_level(&entry.payload).map_err(|e| at(&e))?;
+                release::check(finalized).map_err(|e| at(&e))?;
+                applier.advance(id).map_err(|e| at(&e))?;
+                self.level = self.level.max(finalized);
             }
             kind if is_operation_tag(kind) => {
                 applier
@@ -1241,13 +1268,14 @@ fn save(
     membership: Option<&StoredMembership>,
     dir: &Path,
 ) -> Result<Counts, Error> {
+    let level = replayed.level;
     let fail =
         |what: &str, e: &dyn fmt::Display| Error::Replay(format!("{}: {what}: {e}", dir.display()));
     let position = replayed.position;
     let metadata = match membership {
         Some(membership) => {
             let json = serde_json::to_vec(membership).map_err(|e| fail("the membership", &e))?;
-            checkpoint::encode_group(position, &json)
+            checkpoint::encode_group(position, &json, level)
         }
         None => checkpoint::encode(position),
     };

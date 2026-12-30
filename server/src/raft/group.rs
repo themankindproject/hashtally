@@ -27,7 +27,9 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use super::admin::{self, Admin, Checkpointed, Handoff, Refused, Replica, Roster, changing};
+use super::admin::{
+    self, Admin, Checkpointed, Finalized, Handoff, Refused, Replica, Roster, changing,
+};
 use super::contact::Contact;
 use super::failure;
 use super::net::server::{MAX_FORWARDS, Server, Shared};
@@ -39,6 +41,7 @@ use crate::archiver::{Applied, Archived, Lead};
 use crate::config::{Config, GroupConfig, Source};
 use crate::metrics::Metrics;
 use crate::ops::Batch;
+use crate::release::PeerRelease;
 use crate::source::Loaded;
 use crate::wal;
 
@@ -161,6 +164,7 @@ impl Group {
         let options = wal::Options {
             observer: Some(metrics.sync_observer()),
             segment_bytes: config.wal_segment_bytes,
+            level: config.level.clone(),
             ..wal::Options::default()
         };
         let log_dir = log_dir.clone();
@@ -183,6 +187,7 @@ impl Group {
             tls,
             options: Options::of(group),
             stats: super::net::Stats::default(),
+            versions: super::net::Versions::new(config.level.clone()),
             log: config.log.clone(),
         });
         let factory = Factory::new(net.clone());
@@ -233,7 +238,8 @@ impl Group {
             Writes::new(group.node_id, &raft, net.clone(), contact).with_room(metrics.room.clone()),
         );
         let admin = Admin::new(group.node_id, &raft, config.log.clone())
-            .timed(group.election_min, group.election_max);
+            .timed(group.election_min, group.election_max)
+            .asking(net.clone());
         failure::watch(&raft, ready.clone(), config.log.clone());
         let connections = super::net::ready::keep(&raft, net.clone(), peers);
         let counters = Arc::new(Counters::default());
@@ -356,6 +362,17 @@ impl Group {
         self.admin.checkpoint(admin::CHECKPOINT_WAIT).await
     }
 
+    /// Finalize the group at this release: see [`Admin::finalize`].
+    pub(crate) async fn finalize(&self) -> Result<Finalized, Refused> {
+        self.admin.finalize().await
+    }
+
+    /// The release each peer last said, as this node's hellos to and from it
+    /// told it.
+    pub(crate) fn peer_releases(&self) -> Vec<PeerRelease> {
+        self.net.versions.peers()
+    }
+
     /// What this node knows of the group.
     pub(crate) fn status(&self) -> GroupStatus {
         let metrics = self.raft.metrics();
@@ -473,6 +490,7 @@ impl Group {
     /// each follower's place in the leader's log, in the text of `/metrics`.
     pub(crate) fn render_metrics(&self, out: &mut String) {
         self.net.stats.render(out);
+        self.net.versions.render(out);
         for (name, help, value) in [
             (
                 "hashtally_raft_leader_changes_total",

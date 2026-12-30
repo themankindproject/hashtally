@@ -146,13 +146,14 @@ use tokio::sync::{oneshot, watch};
 
 use super::log::{from_wal, to_wal};
 use super::pins::{self, Pins, SnapshotMeta, StoredMembership, storage_error};
-use super::types::{Applied, Entry, LogId, TypeConfig};
+use super::types::{Applied, Entry, FINALIZE, LogId, TypeConfig, finalize_level};
 use crate::apply::{Applier, ApplyError, Status};
 use crate::checkpoint::{self, Lull, Queue};
 use crate::config::Config;
 use crate::metrics::Metrics;
 use crate::priority;
 use crate::recover;
+use crate::release::{self, Level};
 use crate::source::Loaded;
 use crate::wal;
 
@@ -314,6 +315,14 @@ impl StateMachine {
         let (store, generation) = open_live(config, &dir)?;
         let store = recover::prepare(config, store)?;
         let meta = pins::meta_of(store.metadata()).map_err(|e| fail("the checkpoint", &e))?;
+        // The level the group had written at when the checkpoint was made: a node
+        // whose store was finalized at a release this build does not read does not
+        // start, and one that reads it writes at that level from the first entry.
+        if let Some(stored) =
+            pins::level_of(store.metadata()).map_err(|e| fail("the checkpoint", &e))?
+        {
+            config.level.raise(stored);
+        }
         let position = meta.last_log_id.map(to_wal);
         let (mut applier, counting) = recover::take_over(store, position);
         // openraft's first entry is at position 0.
@@ -442,6 +451,7 @@ impl StateMachine {
                 "the checkpoint was not written by a node of a group: it records no membership",
             ));
         }
+        pins::level_of(manifest.metadata())?;
         let meta = pins::meta_of(manifest.metadata())?;
         Ok(Seeded {
             position: meta.last_log_id,
@@ -854,6 +864,7 @@ impl Machine {
         let started = Instant::now();
         let (mut taken, mut operations) = (0, 0);
         let mut failure = None;
+        let level_before = self.inner.config.level.get();
         self.answers.clear();
         let Some(job) = self.jobs.front_mut() else {
             return;
@@ -867,6 +878,7 @@ impl Machine {
                 &mut self.applier,
                 &mut self.membership,
                 &mut self.membership_changed,
+                &self.inner.config.level,
                 entry,
             ) {
                 Ok(applied) => {
@@ -891,6 +903,16 @@ impl Machine {
             }
         }
         let exhausted = job.entries.len() == 0;
+        let level = self.inner.config.level.get();
+        if level > level_before {
+            self.inner.config.log.info(
+                "finalized",
+                &[
+                    ("release", level.into()),
+                    ("lsn", self.applier.applied().into()),
+                ],
+            );
+        }
         // What was applied is published before it is answered: a request that
         // is told its write is applied finds it in a search that follows.
         if operations > 0 {
@@ -1014,9 +1036,10 @@ impl Machine {
             }
         };
         let started = Instant::now();
+        let level = self.inner.config.level.get();
         let frozen = self
             .applier
-            .checkpoint_with(|position| checkpoint::encode_group(position, &membership));
+            .checkpoint_with(|position| checkpoint::encode_group(position, &membership, level));
         let freeze = started.elapsed();
         self.inner.metrics.writes.checkpoint_freeze.observe(freeze);
         match frozen {
@@ -1254,6 +1277,7 @@ fn apply_entry(
     applier: &mut Applier,
     membership: &mut StoredMembership,
     membership_changed: &mut bool,
+    level: &Level,
     entry: Entry,
 ) -> Result<Applied, ApplyError> {
     let log_id = entry.log_id;
@@ -1267,6 +1291,15 @@ fn apply_entry(
             applier.advance(id)?;
             *membership = StoredMembership::new(Some(log_id), members);
             *membership_changed = true;
+            Ok(Applied::NoOperation)
+        }
+        // The group is finalized: nothing changes in the catalog, and from here on
+        // this node writes the formats of the release (see `crate::release`).
+        EntryPayload::Normal(operation) if operation.tag() == FINALIZE => {
+            let finalized = finalize_level(operation.payload()).map_err(ApplyError::Release)?;
+            release::check(finalized).map_err(ApplyError::Release)?;
+            applier.advance(id)?;
+            level.raise(finalized);
             Ok(Applied::NoOperation)
         }
         EntryPayload::Normal(operation) => {
@@ -1517,6 +1550,11 @@ fn prepare(
         return Err(invalid(format!("the checkpoint is damaged: {fault:?}")));
     }
     let verified = started.elapsed();
+    // A checkpoint of a group that is finalized says so: this node writes at its
+    // level from here on, and one that cannot read its release refuses it.
+    if let Some(stored) = pins::read_level(data.path())? {
+        inner.config.level.raise(stored);
+    }
     let position = meta.last_log_id.map(to_wal);
     // A directory that is not among the pins is pinned: the snapshot the node
     // keeps must be in the pins' directory, on the file system of the store.

@@ -76,6 +76,7 @@
 //! whatever it answers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -88,7 +89,8 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use super::contact::Contact;
-use super::{LogId, Raft, TypeConfig};
+use super::net::{Net, client};
+use super::{LogId, Operation, Raft, TypeConfig};
 use crate::auth::Role;
 use crate::log::Log;
 
@@ -210,6 +212,12 @@ pub(crate) enum Refused {
     HandedOff(u64),
     /// The checkpoint did not finish within the wait: it goes on.
     CheckpointPending,
+    /// Members that do not run this release (or did not answer): the group is
+    /// finalized when every member does.
+    Releases(Vec<Behind>),
+    /// The node has no way to ask the others their release: it is not a node of
+    /// a group that runs the peer transport.
+    NoTransport,
 }
 
 /// What a hand-off did.
@@ -219,6 +227,30 @@ pub(crate) struct Handoff {
     pub(crate) to: u64,
     /// Leadership moved: it did not lead already.
     pub(crate) moved: bool,
+}
+
+/// A member the leader found not to run the release that is being finalized:
+/// the release it said, or none if it did not answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Behind {
+    pub(crate) node: u64,
+    /// The release the member said it is of; `null` when it did not answer.
+    pub(crate) release: Option<u16>,
+}
+
+/// What a finalize did.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Finalized {
+    /// The entry was written now: the group was not finalized at this release.
+    pub(crate) changed: bool,
+    /// The release the group is finalized at.
+    pub(crate) release: u16,
+    /// The log position of the entry (the position before it is the last the
+    /// release before can restore to); `null` when the group was finalized
+    /// already.
+    pub(crate) index: Option<u64>,
+    /// The node that answered, which led.
+    pub(crate) node: u64,
 }
 
 /// What a checkpoint asked for did.
@@ -433,6 +465,8 @@ pub(crate) struct Admin {
     transfer_wait: Duration,
     /// Tells a leader that is there from one that has gone.
     contact: Contact,
+    /// The transport, which a finalize asks the members their release over.
+    net: Option<Arc<Net>>,
     log: Log,
 }
 
@@ -461,8 +495,16 @@ impl Admin {
             reach: REACH,
             transfer_wait: TRANSFER_WAIT,
             contact: Contact::new(TRANSFER_WAIT / 2),
+            net: None,
             log,
         }
+    }
+
+    /// The same, with the transport a finalize asks the members their release
+    /// over.
+    pub(crate) fn asking(mut self, net: Arc<Net>) -> Self {
+        self.net = Some(net);
+        self
     }
 
     /// The same, with the node's election timers: a node that answered the
@@ -774,6 +816,88 @@ impl Admin {
         Err(Refused::NotTransferred(
             self.raft.metrics().borrow_watched().current_leader,
         ))
+    }
+
+    /// Finalize the group at this node's release: every node writes the formats
+    /// of the release from the entry on, and a node of the release before can no
+    /// longer take part (see [`crate::release`]). Only the leader may, and only
+    /// when every member, voters and learners, answers a hello of its own saying it
+    /// runs this release: the members are asked now, over fresh connections, and
+    /// not what an earlier connection said. `changed: false` when the group is
+    /// finalized already.
+    pub(crate) async fn finalize(&self) -> Result<Finalized, Refused> {
+        let net = self.net.as_ref().ok_or(Refused::NoTransport)?;
+        let _busy = self.busy.try_lock().map_err(|_| Refused::InProgress)?;
+        let view = self.settled()?;
+        let (level, release) = (&net.versions.level, net.versions.release);
+        if level.get() >= release {
+            return Ok(Finalized {
+                changed: false,
+                release: level.get(),
+                index: None,
+                node: self.node,
+            });
+        }
+        let asked =
+            view.nodes
+                .iter()
+                .filter(|&(&id, _)| id != self.node)
+                .map(|(&id, addr)| async move {
+                    let said = client::probe(net, addr).await;
+                    (id, addr.as_str(), said)
+                });
+        let mut behind = Vec::new();
+        for (id, addr, said) in futures_util::future::join_all(asked).await {
+            match said {
+                Ok((node, said)) if node == id && said == release => {}
+                Ok((node, said)) if node == id => behind.push(Behind {
+                    node: id,
+                    release: Some(said),
+                }),
+                other => {
+                    // What went wrong names an address: for the log.
+                    self.log.warn(
+                        "finalize_member_not_asked",
+                        &[
+                            ("member", id.into()),
+                            ("error", format!("{addr}: {other:?}").as_str().into()),
+                        ],
+                    );
+                    behind.push(Behind {
+                        node: id,
+                        release: None,
+                    });
+                }
+            }
+        }
+        if !behind.is_empty() {
+            return Err(Refused::Releases(behind));
+        }
+        let wrote = tokio::time::timeout(
+            self.wait,
+            self.raft.client_write(Operation::finalize(release)),
+        )
+        .await;
+        let done = match wrote {
+            Err(_) => return Err(Refused::Timeout),
+            Ok(Err(e)) => return Err(refused(e)),
+            Ok(Ok(done)) => done,
+        };
+        let index = done.log_id.index;
+        self.log.info(
+            "finalize_committed",
+            &[
+                ("role", Role::Admin.name().into()),
+                ("release", release.into()),
+                ("index", index.into()),
+            ],
+        );
+        Ok(Finalized {
+            changed: true,
+            release: level.get(),
+            index: Some(index),
+            node: self.node,
+        })
     }
 
     /// Make a checkpoint of what this node has applied, if none covers it,

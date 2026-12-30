@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::append::{self, Window};
-use super::wire::{self, Frame, Out, PROTOCOL, Role, kind};
+use super::wire::{self, Frame, Out, Role, kind};
 use super::{IDLE, Net, Tasks, copy, keep_alive};
 use crate::raft::{Pinned, TypeConfig, Vote};
 
@@ -52,7 +52,23 @@ pub(crate) struct Conn {
     broken: Arc<AtomicBool>,
     /// When it was last used, for [`IDLE`].
     used: Instant,
+    /// The node that answered the hello and the release it said it is of.
+    peer: (u64, u16),
     _tasks: Tasks,
+}
+
+/// Ask the peer at `addr` which node it is and which release: a connection
+/// of a kind every release takes, opened and closed, so that the answer is the
+/// peer's now and not what an earlier connection said (a node restarted as
+/// another release has no connection of the one before). A peer whose release
+/// this node does not take is an error, and is noted all the same.
+///
+/// # Errors
+///
+/// The peer cannot be reached within the connect timeout, or is refused.
+pub(crate) async fn probe(net: &Net, addr: &str) -> io::Result<(u64, u16)> {
+    let conn = Conn::open(net, addr, Role::Heartbeat).await?;
+    Ok(conn.peer())
 }
 
 impl Conn {
@@ -85,7 +101,7 @@ impl Conn {
         keep_alive(&tcp);
         let tls = net.tls.connector.connect(net.tls.name.clone(), tcp).await?;
         let (mut reader, mut writer) = split(tls);
-        wire::encode_hello(net.node, role)
+        wire::encode_hello_as(net.versions.release, net.node, role)
             .write(&mut writer)
             .await?;
         writer.flush().await?;
@@ -94,14 +110,24 @@ impl Conn {
         let reply = wire::read_frame(&mut reader)
             .await?
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-        match reply.kind {
+        let peer = match reply.kind {
             k if k == kind::HELLO | kind::REPLY => {
-                let (protocol, ..) = wire::decode_hello(reply.body)?;
-                if protocol.abs_diff(PROTOCOL) > 1 {
-                    return Err(wire::invalid(format!(
-                        "the peer speaks protocol {protocol}, this node {PROTOCOL}: more than one apart"
-                    )));
+                let (protocol, node, _) = wire::decode_hello(reply.body)?;
+                if let Err(refusal) = net.versions.admit(node, protocol) {
+                    let said = refusal.describe(net.versions.release, protocol);
+                    net.log.warn(
+                        "peer_release_refused",
+                        &[
+                            ("node", node.into()),
+                            ("peer_release", protocol.into()),
+                            ("release", net.versions.release.into()),
+                            ("level", net.versions.level.get().into()),
+                            ("dialed", true.into()),
+                        ],
+                    );
+                    return Err(wire::invalid(format!("node {node}: {said}")));
                 }
+                (node, protocol)
             }
             kind::ERROR => {
                 return Err(io::Error::other(
@@ -109,7 +135,7 @@ impl Conn {
                 ));
             }
             other => return Err(wire::invalid(format!("a hello answered with kind {other}"))),
-        }
+        };
 
         let broken = Arc::new(AtomicBool::new(false));
         let (out, mut queue) = mpsc::channel::<Out>(4);
@@ -152,8 +178,15 @@ impl Conn {
             frames,
             broken,
             used: Instant::now(),
+            peer,
             _tasks: tasks,
         })
+    }
+
+    /// The node on the other end and the release it said it is of: what its
+    /// hello answered.
+    pub(crate) fn peer(&self) -> (u64, u16) {
+        self.peer
     }
 
     /// Whether the connection can be trusted with a request: it has not

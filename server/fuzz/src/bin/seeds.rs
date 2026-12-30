@@ -218,6 +218,13 @@ fn main() {
         4,
         br#"{"configs":[[1,2,3]],"nodes":{"1":{"addr":"a:7000"},"2":{"addr":"b:7000"},"3":{"addr":"c:7000"}}}"#,
     );
+    // The finalize entry of release 2: a group is finalized at release 2.
+    let mut finalizing = Vec::new();
+    vote(&mut finalizing, 3, 1, true);
+    log_id(&mut finalizing, Some((3, 1, 40)));
+    log_id(&mut finalizing, None);
+    finalizing.extend_from_slice(&1u32.to_le_bytes());
+    entry(&mut finalizing, 41, 5, &2u16.to_le_bytes());
     let mut forward = 77u64.to_le_bytes().to_vec();
     forward.extend_from_slice(&many);
     let mut answer = 77u64.to_le_bytes().to_vec();
@@ -261,6 +268,7 @@ fn main() {
     for (name, bytes) in [
         ("heartbeat", frame(2, &heartbeat)),
         ("append", frame(2, &appending)),
+        ("append-finalize", frame(2, &finalizing)),
         ("append-ok", frame(0x82, &matched)),
         ("append-conflict", frame(0x82, &conflict)),
         ("append-higher-vote", frame(0x82, &higher)),

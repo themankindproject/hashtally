@@ -457,7 +457,7 @@ pub(crate) fn stage(wal: &Wal, span: wal::Span, path: &Path) -> Result<Staged, S
     /// The bytes one read of the log brings in.
     const READ: usize = 1 << 20;
     let mut out = BufWriter::with_capacity(1 << 20, File::create(path)?);
-    out.write_all(&encode_header(span.first))?;
+    out.write_all(&encode_header(span.first, wal.segment_format()))?;
     let mut next = span.first;
     let mut last = None;
     let mut tail = 0;
@@ -866,6 +866,54 @@ mod tests {
             std::fs::metadata(dir.path("stage/chunk")).unwrap().len(),
             staged.bytes
         );
+    }
+
+    #[tokio::test]
+    async fn a_chunk_is_staged_in_the_segment_format_of_the_level_the_log_writes_at() {
+        let dir = TempDir::new("chunk-level");
+        let level = crate::release::Level::default();
+        let wal = Wal::open(
+            dir.path("wal"),
+            Options {
+                level: level.clone(),
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        let body = vec![5u8; 40];
+        let records: Vec<Record<'_>> = (0..4)
+            .map(|_| Record {
+                term: 1,
+                node: 1,
+                kind: 1,
+                payload: &body,
+            })
+            .collect();
+        wal.append(&records).unwrap().await.unwrap();
+        std::fs::create_dir_all(dir.path("stage")).unwrap();
+        // The format is the two bytes after the magic: of a group that is not
+        // finalized, the one the release before reads, so that what the archive
+        // holds can be restored by the release a rollback goes back to.
+        let format_of = |name: &str| {
+            let bytes = std::fs::read(dir.path(name)).unwrap();
+            u16::from_le_bytes([bytes[4], bytes[5]])
+        };
+        stage(&wal, span(&wal, 1, 5), &dir.path("stage/before")).unwrap();
+        assert_eq!(format_of("stage/before"), 1);
+        level.raise(crate::release::RELEASE);
+        stage(&wal, span(&wal, 1, 5), &dir.path("stage/after")).unwrap();
+        assert_eq!(
+            format_of("stage/after"),
+            crate::release::formats_at(crate::release::RELEASE).wal_segment
+        );
+        for name in ["stage/before", "stage/after"] {
+            let bytes = std::fs::read(dir.path(name)).unwrap();
+            assert_eq!(
+                decode_header(bytes[..HEADER_LEN as usize].try_into().unwrap()),
+                Ok(1),
+                "{name} is read back by this release"
+            );
+        }
     }
 
     #[tokio::test]
