@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::cluster::Release;
 use crate::schedule::{Scenario, addr_body, text};
 
 impl Scenario<'_> {
@@ -78,7 +79,7 @@ impl Scenario<'_> {
     }
 
     /// The newest checkpoint of a node, copied out to `to`.
-    fn newest_pin(&self, donor: u64, to: &std::path::Path) -> Result<(), String> {
+    pub(crate) fn newest_pin(&self, donor: u64, to: &std::path::Path) -> Result<(), String> {
         let started = Instant::now();
         loop {
             let pin = self
@@ -110,6 +111,18 @@ impl Scenario<'_> {
 
     /// Replace one node of the group by a new one.
     pub fn replace_node(&mut self) {
+        self.replace_node_on(Release::Next);
+    }
+
+    /// Replace one node of the group by a new one that runs `release`, seeded
+    /// from a checkpoint of whichever build the donor runs.
+    pub fn replace_node_on(&mut self, release: Release) {
+        self.replace_chosen(release, None, None);
+    }
+
+    /// The same, for the node that goes and the node whose checkpoint the new
+    /// one is seeded from, when they are named: drawn from the seed otherwise.
+    pub fn replace_chosen(&mut self, release: Release, out: Option<u64>, donor: Option<u64>) {
         let history = &self.shared.history;
         let started = history.now();
         let Some(leader) = self.wait_leader_for_membership() else {
@@ -117,18 +130,22 @@ impl Scenario<'_> {
             return;
         };
         let up = self.members.clone();
-        let victim = if self.rng.chance(34) {
-            leader.id
-        } else {
-            let others: Vec<u64> = up.iter().copied().filter(|&id| id != leader.id).collect();
-            *self.rng.pick(&others)
-        };
-        let donor = *self.rng.pick(
-            &up.iter()
-                .copied()
-                .filter(|&id| id != victim)
-                .collect::<Vec<_>>(),
-        );
+        let victim = out.unwrap_or_else(|| {
+            if self.rng.chance(34) {
+                leader.id
+            } else {
+                let others: Vec<u64> = up.iter().copied().filter(|&id| id != leader.id).collect();
+                *self.rng.pick(&others)
+            }
+        });
+        let donor = donor.unwrap_or_else(|| {
+            *self.rng.pick(
+                &up.iter()
+                    .copied()
+                    .filter(|&id| id != victim)
+                    .collect::<Vec<_>>(),
+            )
+        });
         let new = self.cluster.ids().into_iter().max().unwrap_or(0) + 1;
         eprintln!(
             "replacing node {victim} (leader: {}) by node {new}, seeded from node {donor}",
@@ -137,7 +154,7 @@ impl Scenario<'_> {
         let netem = self.netem_round();
         eprintln!("  netem {netem}");
 
-        match self.replace(victim, donor, new) {
+        match self.replace(victim, donor, new, release) {
             Ok(detail) => {
                 self.done.replaced += 1;
                 history.fault("replace", started, history.now(), &[victim, new], &detail);
@@ -164,7 +181,13 @@ impl Scenario<'_> {
             })
     }
 
-    fn replace(&mut self, victim: u64, donor: u64, new: u64) -> Result<String, String> {
+    fn replace(
+        &mut self,
+        victim: u64,
+        donor: u64,
+        new: u64,
+        release: Release,
+    ) -> Result<String, String> {
         let history = &self.shared.history;
         let began = Instant::now();
         // The node is lost, and its disk with it.
@@ -181,9 +204,10 @@ impl Scenario<'_> {
              --store /data/store --wal /data/wal --node-id {new}"
         );
         let mount = format!("{}:/incoming:ro", pin.display());
-        let image = self.cluster.image().to_owned();
+        let image = self.cluster.image_of(release).to_owned();
         let seeded = self.cluster.volume_job(
             new,
+            release,
             &["-v", &mount, "--entrypoint", "sh", &image, "-c", &script],
         )?;
         let seed_ms = began.elapsed().as_millis();
@@ -259,7 +283,7 @@ impl Scenario<'_> {
     }
 
     /// Tell the clients which nodes there are.
-    fn publish_nodes(&self, add: Option<u64>, remove: Option<u64>) {
+    pub(crate) fn publish_nodes(&self, add: Option<u64>, remove: Option<u64>) {
         let mut ids = self.members.clone();
         if let Some(add) = add {
             ids.push(add);

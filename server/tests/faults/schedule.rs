@@ -43,6 +43,10 @@ pub enum Script {
     Failover(u32),
     /// The leader lost this many times, always in this way.
     Losses(How, u32),
+    /// A rolling upgrade from the release before and a finalize (`upgrade.rs`).
+    Upgrade,
+    /// An upgrade and a rollback to the release before, with no finalize.
+    Rollback,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -622,6 +626,10 @@ impl Scenario<'_> {
             }
             Script::Losses(how, rounds) => {
                 self.done.lost = self.failover_rounds(rounds, Some(how));
+                return;
+            }
+            Script::Upgrade | Script::Rollback => {
+                self.upgrade(script);
                 return;
             }
         }
