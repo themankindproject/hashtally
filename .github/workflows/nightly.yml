@@ -19,6 +19,10 @@ name: Nightly
 # `failover-rounds`: the leader of such a group killed, cut off or without its
 # power, 1,000 times a night over four runners (server/tests/faults/failover.rs).
 #
+# `staged-alerts`: the alert rules of server/observability loaded by a Prometheus
+# in a container, and each fired by a fault in a real group of three (and the
+# calm before the first, in which none may fire); server/tests/faults/alerts.rs.
+#
 # `advisories`: the RustSec half of ci.yml's `deny` job, because an advisory is
 # published without a commit here.
 #
@@ -340,6 +344,47 @@ jobs:
             ${{ runner.temp }}/faults/*/node*.log
             ${{ runner.temp }}/faults/*/viz
           retention-days: 14
+
+  # The alert rules (server/observability/alerts.rules.yml) against real nodes:
+  # a group of three with an archive, a Prometheus 3.16.0 (the digest of its
+  # image is in the test and in ci.yml) that scrapes them over TLS and loads the
+  # shipped rules with their windows shortened, and the faults that each alert
+  # is for. It fails when an alert of the list does not fire, or one fires in the
+  # calm before the first fault. The alerts that it cannot stage are named in
+  # the test, each with promtool's unit tests (ci.yml, `alerts`) in its place.
+  # About eight minutes with the build; the limit is a good deal more, for a slow
+  # runner.
+  staged-alerts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: server
+    env:
+      FAULTS_DIR: ${{ runner.temp }}/faults
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      # As in `network-faults`: the nodes' containers use the host's kernel.
+      - name: Load the kernel modules the faults use
+        working-directory: .
+        run: |
+          sudo modprobe sch_netem || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          }
+          sudo modprobe sch_prio cls_u32 xt_multiport nf_tables || true
+      - run: cargo build --release --locked --bin hashtally-server
+      - name: The rules' own tests
+        run: cargo test --locked --test faults -- alerts::tests
+      - name: Staged faults
+        env:
+          FAULTS_SERVER: ${{ github.workspace }}/server/target/release/hashtally-server
+        run: cargo test --release --locked --test faults -- --ignored --nocapture staged_alerts
 
   # The advisories of ci.yml's `deny` job, again: a new one is published
   # without a commit here, and a push is not what would find it. The steps are

@@ -42,6 +42,7 @@ mod credentials;
 #[path = "../crash/rng.rs"]
 mod rng;
 
+mod alerts;
 mod cluster;
 mod failover;
 mod history;
@@ -337,6 +338,8 @@ pub fn run(s: &Settings) -> Result<Outcome, String> {
             .collect(),
         memory: "512m".into(),
         power: s.power.clone(),
+        mounts: Vec::new(),
+        volume_size: None,
     };
     let members = [1u64, 2, 3];
     let cluster = Cluster::create(plan, &members)?;

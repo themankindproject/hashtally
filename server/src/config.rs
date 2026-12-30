@@ -18,6 +18,7 @@ use crate::ops;
 use crate::preset::{Presets, Settings};
 use crate::priority;
 use crate::release::Level;
+use crate::sentry::SentryConfig;
 
 /// Where the catalog comes from, and whether this node writes it.
 ///
@@ -214,6 +215,10 @@ pub struct Config {
     /// the length each says it has: 256 MiB. A request that would pass it is
     /// answered 503 before its body is read.
     pub max_inflight_bytes: usize,
+    /// Where the node reports its errors to Sentry, if anywhere: the file that
+    /// holds its DSN, and what the events say of their environment. Nothing is
+    /// reported without it.
+    pub sentry: Option<SentryConfig>,
 }
 
 /// What a node of a replicated group is told besides what a single node is:
@@ -366,6 +371,7 @@ impl Config {
             write_timeout: Duration::from_secs(60),
             max_connections: 1024,
             max_inflight_bytes: 256 << 20,
+            sentry: None,
         }
     }
 
@@ -392,15 +398,17 @@ impl Config {
         let mut from_file = Sources::default();
         let mut group_file = GroupParts::default();
         let mut archive_file = ArchiveParts::default();
+        let mut sentry_file = SentryParts::default();
         if let Some(path) = config_flag(&args)? {
             let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            (from_file, group_file, archive_file) = config
+            (from_file, group_file, archive_file, sentry_file) = config
                 .apply_file(&text)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
         let mut flags = Sources::default();
         let mut group_flags = GroupParts::default();
         let mut archive_flags = ArchiveParts::default();
+        let mut sentry = SentryParts::default();
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -453,6 +461,8 @@ impl Config {
                 "--write-timeout-ms" => config.write_timeout = millis(&flag, &value()?)?,
                 "--max-connections" => config.max_connections = parse(&flag, &value()?)?,
                 "--max-inflight-bytes" => config.max_inflight_bytes = parse(&flag, &value()?)?,
+                "--sentry-dsn-file" => sentry.dsn_file = Some(PathBuf::from(value()?)),
+                "--sentry-environment" => sentry.environment = Some(value()?),
                 other => {
                     if !group_flags.flag(other, &mut value)?
                         && !archive_flags.flag(other, &mut value)?
@@ -474,6 +484,7 @@ impl Config {
         config.source = sources.into_source()?;
         config.group = group_file.over(group_flags).finish()?;
         config.archive = archive_file.over(archive_flags).finish()?;
+        config.sentry = sentry.over(sentry_file).finish()?;
         config.check()?;
         Ok(Some(config))
     }
@@ -599,7 +610,10 @@ impl Config {
         clippy::too_many_lines,
         reason = "one field of the file for each option"
     )]
-    fn apply_file(&mut self, text: &str) -> Result<(Sources, GroupParts, ArchiveParts), String> {
+    fn apply_file(
+        &mut self,
+        text: &str,
+    ) -> Result<(Sources, GroupParts, ArchiveParts, SentryParts), String> {
         let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
         set(&mut self.listen, file.listen);
         set(&mut self.verify, file.verify);
@@ -702,10 +716,55 @@ impl Config {
                     keep_monthly_months: file.archive_keep_monthly_months,
                     collect_every: file.archive_collect_ms.map(Duration::from_millis),
                     collect_grace: file.archive_collect_grace_ms.map(Duration::from_millis),
+                    drill_every: file.archive_drill_ms.map(Duration::from_millis),
+                },
+                SentryParts {
+                    dsn_file: file.sentry_dsn_file,
+                    environment: file.sentry_environment,
                 },
             ))
         } else {
             Err(errors.join("\n"))
+        }
+    }
+}
+
+/// The Sentry options a file or a command line gives, before they are put
+/// together and checked.
+#[derive(Debug, Default)]
+struct SentryParts {
+    dsn_file: Option<PathBuf>,
+    environment: Option<String>,
+}
+
+impl SentryParts {
+    /// What the flags say over what the file says.
+    fn over(self, file: Self) -> Self {
+        Self {
+            dsn_file: self.dsn_file.or(file.dsn_file),
+            environment: self.environment.or(file.environment),
+        }
+    }
+
+    /// The configuration, none when nothing asks for Sentry.
+    fn finish(self) -> Result<Option<SentryConfig>, String> {
+        match (self.dsn_file, self.environment) {
+            (None, None) => Ok(None),
+            (None, Some(_)) => Err("--sentry-environment goes with --sentry-dsn-file".into()),
+            (Some(dsn_file), environment) => {
+                let environment = environment.unwrap_or_else(|| "production".to_owned());
+                let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+                if environment.is_empty()
+                    || environment.len() > 64
+                    || !environment.chars().all(word)
+                {
+                    return Err("--sentry-environment is 1 to 64 letters, digits, - _ and .".into());
+                }
+                Ok(Some(SentryConfig {
+                    dsn_file,
+                    environment,
+                }))
+            }
         }
     }
 }
@@ -840,6 +899,10 @@ struct File {
     archive_keep_monthly_months: Option<u32>,
     archive_collect_ms: Option<u64>,
     archive_collect_grace_ms: Option<u64>,
+    archive_drill_ms: Option<u64>,
+    #[allow(clippy::struct_field_names, reason = "the key is named after the flag")]
+    sentry_dsn_file: Option<PathBuf>,
+    sentry_environment: Option<String>,
     #[serde(default)]
     presets: BTreeMap<String, Settings>,
 }
@@ -1232,6 +1295,17 @@ in the README)
                         an object that no checkpoint names must be this old, and a checkpoint that
                         retention dropped is kept this long, before anything is deleted: longer than
                         any upload (21600000)
+  --archive-drill-ms N  read the record of the last restore drill in the archive every N ms, to report
+                        it in /metrics (300000)
+
+errors
+  --sentry-dsn-file FILE
+                        report the node's error events to Sentry: FILE holds the project's DSN (a
+                        secret: a file the deployment writes, like the tokens, never a flag or the
+                        environment). A file that is not good stops the start. Without it nothing
+                        is sent. A slow or dead Sentry costs the node nothing: see the README
+  --sentry-environment NAME
+                        the environment the events say they come from (production)
 
 search
   --default-preset NAME the preset of searches that name none (default)
@@ -1796,6 +1870,68 @@ mod tests {
         let bad =
             TempFile::new("store = \"/s\"\nwal = \"/w\"\npeers = [\"nonsense\"]\nnode_id = 1\n");
         assert!(args(&bad.arg()).is_err());
+    }
+
+    #[test]
+    fn errors_go_to_sentry_only_where_a_dsn_file_says() {
+        assert_eq!(args("--dir /c").unwrap().unwrap().sentry, None);
+        let config = args("--dir /c --sentry-dsn-file /run/dsn")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            config.sentry,
+            Some(SentryConfig {
+                dsn_file: "/run/dsn".into(),
+                environment: "production".into(),
+            })
+        );
+        let config = args("--dir /c --sentry-dsn-file /run/dsn --sentry-environment staging")
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.sentry.unwrap().environment, "staging");
+        // The file names them under the flags' names, and a flag is over the file.
+        let file = TempFile::new(
+            "dir = \"/c\"\nsentry_dsn_file = \"/from/file\"\nsentry_environment = \"qa\"\n",
+        );
+        let config = args(&file.arg()).unwrap().unwrap().sentry.unwrap();
+        assert_eq!(
+            (config.dsn_file, config.environment),
+            ("/from/file".into(), "qa".to_owned())
+        );
+        let config = args(&format!("{} --sentry-environment staging", file.arg()))
+            .unwrap()
+            .unwrap()
+            .sentry
+            .unwrap();
+        assert_eq!(config.environment, "staging");
+        for (line, wanted) in [
+            ("--sentry-environment staging", "goes with"),
+            (
+                "--sentry-dsn-file /d --sentry-environment ",
+                "needs a value",
+            ),
+            ("--sentry-dsn-file /d --sentry-environment a/b", "letters"),
+            ("--sentry-dsn-file", "needs a value"),
+        ] {
+            let error = args(&format!("--dir /c {line}")).unwrap_err();
+            assert!(error.contains(wanted), "{line}: {error}");
+        }
+        // The DSN is in the file, never on the line: there is no flag that takes it.
+        assert!(args("--dir /c --sentry-dsn https://k@h/1").is_err());
+    }
+
+    #[test]
+    fn a_preset_names_its_target_in_the_file() {
+        let file = TempFile::new(
+            "dir = \"/c\"\n[presets.strict]\ntarget_ms = 50\n[presets.loose]\ntarget_ms = 250\n",
+        );
+        let config = args(&file.arg()).unwrap().unwrap();
+        let target = |name: &str| config.presets.get(name).unwrap().1.target;
+        assert_eq!(target("strict"), Some(Duration::from_millis(50)));
+        assert_eq!(target("loose"), Some(Duration::from_millis(250)));
+        assert_eq!(target("default"), None);
+        let bad = TempFile::new("dir = \"/c\"\n[presets.x]\ntarget_ms = 0\n");
+        assert!(args(&bad.arg()).unwrap_err().contains("target_ms"));
     }
 
     #[test]

@@ -293,15 +293,18 @@ fn server_mean(conn: &mut BufReader<TcpStream>, searches: usize) -> f64 {
     );
     let (_, text) = exchange(conn, request.as_bytes());
     let text = String::from_utf8(text).unwrap();
+    // The series has a preset label since the counters are kept by preset: sum
+    // the one preset a node has here, and an older node's one without labels.
     let sum: f64 = text
         .lines()
-        .find_map(|l| {
+        .filter_map(|l| {
             l.strip_prefix("hashtally_search_seconds_sum")?
-                .trim()
-                .parse()
+                .rsplit_once(' ')?
+                .1
+                .parse::<f64>()
                 .ok()
         })
-        .unwrap_or(0.0);
+        .sum();
     sum * 1e6 / searches as f64
 }
 

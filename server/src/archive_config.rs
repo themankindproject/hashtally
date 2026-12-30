@@ -31,6 +31,10 @@ pub const DEFAULT_LOG_BYTES: u64 = 16 << 20;
 /// The time between two passes of the collector: an hour.
 pub const DEFAULT_COLLECT_EVERY: Duration = Duration::from_hours(1);
 
+/// The time between two reads of the record of the last restore drill: five
+/// minutes.
+pub const DEFAULT_DRILL_EVERY: Duration = Duration::from_mins(5);
+
 /// The most days a retention option may name: a hundred years.
 const MAX_DAYS: u64 = 36_500;
 
@@ -124,6 +128,9 @@ pub struct ArchiveConfig {
     /// out of the retention this often. Zero turns collecting off on this
     /// node. Default an hour.
     pub collect_every: Duration,
+    /// The node reads the record of the last restore drill in the archive
+    /// (see `drill::record`) this often, to report it. Default five minutes.
+    pub drill_every: Duration,
 }
 
 impl ArchiveConfig {
@@ -138,6 +145,7 @@ impl ArchiveConfig {
             log_bytes: DEFAULT_LOG_BYTES,
             retention: Policy::DEFAULT,
             collect_every: DEFAULT_COLLECT_EVERY,
+            drill_every: DEFAULT_DRILL_EVERY,
         }
     }
 }
@@ -160,6 +168,7 @@ pub(crate) struct ArchiveParts {
     pub(crate) keep_monthly_months: Option<u32>,
     pub(crate) collect_every: Option<Duration>,
     pub(crate) collect_grace: Option<Duration>,
+    pub(crate) drill_every: Option<Duration>,
 }
 
 impl ArchiveParts {
@@ -195,6 +204,9 @@ impl ArchiveParts {
             "--archive-collect-grace-ms" => {
                 self.collect_grace = Some(Duration::from_millis(parse(flag, &value()?)?));
             }
+            "--archive-drill-ms" => {
+                self.drill_every = Some(Duration::from_millis(parse(flag, &value()?)?));
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -218,6 +230,7 @@ impl ArchiveParts {
             keep_monthly_months: flags.keep_monthly_months.or(self.keep_monthly_months),
             collect_every: flags.collect_every.or(self.collect_every),
             collect_grace: flags.collect_grace.or(self.collect_grace),
+            drill_every: flags.drill_every.or(self.drill_every),
         }
     }
 
@@ -239,6 +252,7 @@ impl ArchiveParts {
             keep_monthly_months,
             collect_every,
             collect_grace,
+            drill_every,
         } = self;
         let retention_set = keep_log_days.is_some()
             || keep_daily_days.is_some()
@@ -271,6 +285,7 @@ impl ArchiveParts {
                     || checkpoint_rate.is_some()
                     || log_every.is_some()
                     || log_bytes.is_some()
+                    || drill_every.is_some()
                     || retention_set
                 {
                     Err("an archive option is set without an archive: give --archive-dir or --archive-s3-bucket".into())
@@ -304,6 +319,12 @@ impl ArchiveParts {
         )?;
         if let Some(every) = collect_every {
             config.collect_every = every;
+        }
+        if let Some(every) = drill_every {
+            if every.is_zero() {
+                return Err("--archive-drill-ms must be at least 1".into());
+            }
+            config.drill_every = every;
         }
         Ok(Some(config))
     }
@@ -371,6 +392,7 @@ mod tests {
                 log_bytes: 16 << 20,
                 retention: Policy::DEFAULT,
                 collect_every: Duration::from_hours(1),
+                drill_every: Duration::from_mins(5),
             })
         );
     }

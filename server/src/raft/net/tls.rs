@@ -31,6 +31,11 @@ pub(crate) struct Tls {
     pub(crate) acceptor: TlsAcceptor,
     pub(crate) connector: TlsConnector,
     pub(crate) name: ServerName<'static>,
+    /// When this node's certificate ends, in Unix seconds; 0 if it cannot be
+    /// read.
+    pub(crate) not_after: u64,
+    /// When the first of the authority's certificates ends, as `not_after`.
+    pub(crate) ca_not_after: u64,
 }
 
 impl std::fmt::Debug for Tls {
@@ -57,8 +62,17 @@ impl Tls {
                 .add(root)
                 .map_err(|e| format!("{}: {e}", ca.display()))?;
         }
+        let ca_not_after = certificates(ca)?
+            .iter()
+            .filter_map(|root| crate::x509::not_after(root))
+            .min()
+            .unwrap_or(0);
         let roots = Arc::new(roots);
         let chain = certificates(cert)?;
+        let not_after = chain
+            .first()
+            .and_then(|leaf| crate::x509::not_after(leaf))
+            .unwrap_or(0);
         let key =
             PrivateKeyDer::from_pem_file(key).map_err(|e| format!("{}: {e}", key.display()))?;
         let provider = provider();
@@ -85,6 +99,8 @@ impl Tls {
             acceptor: TlsAcceptor::from(Arc::new(server)),
             connector: TlsConnector::from(Arc::new(client)),
             name,
+            not_after,
+            ca_not_after,
         })
     }
 }

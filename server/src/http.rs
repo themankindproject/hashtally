@@ -448,6 +448,9 @@ pub(crate) struct Accepted<'a> {
     pub(crate) preset: Preset,
     /// The name of that preset as the configuration has it.
     pub(crate) name: &'a str,
+    /// Its place among the configuration's presets, which is its place in
+    /// the metrics.
+    pub(crate) index: usize,
     /// The log position the request waits for the node to have applied
     /// (`x-min-lsn`), if it names one.
     pub(crate) min_lsn: Option<u64>,
@@ -511,9 +514,9 @@ pub(crate) fn accept<'a>(
         },
     };
     let presets = &config.presets;
-    let (name, preset) = match params.preset.as_deref() {
-        None => presets.default_preset(),
-        Some(name) => match presets.get(name) {
+    let (index, (name, preset)) = match params.preset.as_deref() {
+        None => (presets.default_index(), presets.default_preset()),
+        Some(name) => match presets.index_of(name).zip(presets.get(name)) {
             Some(found) => found,
             None => {
                 return Err((
@@ -533,6 +536,7 @@ pub(crate) fn accept<'a>(
         budget,
         preset,
         name,
+        index,
         min_lsn,
     })
 }
@@ -738,6 +742,7 @@ async fn search(
         budget,
         preset,
         name,
+        index,
         min_lsn,
     } = match accept(&app.config, params, &headers, body) {
         Ok(accepted) => accepted,
@@ -759,7 +764,7 @@ async fn search(
     {
         app.metrics.count(outcome);
         if matches!(outcome, Outcome::Expired) {
-            app.metrics.request.observe(arrived.elapsed());
+            app.metrics.preset(index).answered(arrived.elapsed());
         }
         return response;
     }
@@ -769,6 +774,7 @@ async fn search(
         max_times: preset.max_times,
         options,
         deadline,
+        preset: index,
         reply,
     };
     if !app.pool.submit(job) {
@@ -781,7 +787,7 @@ async fn search(
     );
     let took = arrived.elapsed();
     app.metrics.count(done.outcome);
-    app.metrics.request.observe(took);
+    app.metrics.preset(index).answered(took);
     note(&app, name, rows, &done, took);
     done.response
 }

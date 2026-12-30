@@ -83,7 +83,9 @@ mod compare;
 mod follower;
 mod local;
 mod queries;
+pub mod record;
 mod report;
+pub(crate) mod watch;
 
 use std::fs;
 use std::path::PathBuf;
@@ -150,6 +152,10 @@ pub struct Config {
     pub follower_threads: usize,
     /// Leave the restored directories.
     pub keep: bool,
+    /// Put the verdict in the archive, for the nodes to report (see
+    /// [`record`]): the command does, a test that holds the archive as it is
+    /// does not. [`publish`] does it.
+    pub record: bool,
     /// Where progress is told, as lines of JSON.
     pub log: Log,
 }
@@ -176,6 +182,7 @@ impl Config {
             threads: std::thread::available_parallelism().map_or(2, usize::from),
             follower_threads: 1,
             keep: false,
+            record: true,
             log: Log::off(),
         }
     }
@@ -323,6 +330,39 @@ pub async fn run(config: &Config) -> Verdict {
         ],
     );
     verdict
+}
+
+/// Put the verdict of the drill that began at `at` (Unix seconds) in the archive,
+/// in the record the nodes read (see [`record`]): after the record that was there,
+/// whose time of the last drill that passed it keeps.
+///
+/// # Errors
+///
+/// The archive could not be opened or written: the message says which.
+pub async fn publish(config: &Config, verdict: &Verdict, at: u64) -> Result<(), String> {
+    let archive = config.archive.open(0)?;
+    fs::create_dir_all(&config.scratch)
+        .map_err(|e| format!("{}: {e}", config.scratch.display()))?;
+    let scratch = config
+        .scratch
+        .join(format!("record-{at}-{}.json", std::process::id()));
+    // A record that cannot be read is not a reason to leave no record: the
+    // drill that was just made is the news.
+    let before = record::read(&archive, &scratch)
+        .await
+        .unwrap_or_else(|why| {
+            config
+                .log
+                .warn("drill_record_unreadable", &[("error", why.as_str().into())]);
+            None
+        });
+    let record = record::Record::of(verdict, at, before.as_ref());
+    record::write(&archive, &scratch, &record).await?;
+    config.log.info(
+        "drill_recorded",
+        &[("at", at.into()), ("pass", record.pass.into())],
+    );
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines, reason = "the drill's steps, in order")]

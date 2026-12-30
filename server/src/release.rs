@@ -55,12 +55,14 @@
 //! | Catalog manifest (the library's) | `hashtally` | 1, 2 | 2 | 2 |
 //! | Archive: a log chunk | `archive/log.rs`, a WAL segment | as a segment | as a segment | as a segment |
 //! | Archive: a checkpoint's description | `archive/checkpoints.rs`, JSON | 1 | 1 | 1 |
+//! | Archive: the last drill's record | `drill/record.rs`, JSON | 1 | 1 | 1 |
 //!
 //! The archive has no formats of its own beyond these: a chunk of the log is a
 //! WAL segment with the header of the level it was staged at, and the description of
 //! a checkpoint (and the checkpoint's metadata inside it) is the checkpoint's. A group
 //! that is not finalized archives only what release *N*−1 reads, so that a restore
-//! by either release of what was archived works.
+//! by either release of what was archived works. The drill's record is new in
+//! release 2, which writes it at either level: release 1 never looks at its key.
 //!
 //! The `next-formats` feature is for the upgrade test (`tests/faults/upgrade.rs`)
 //! and for nothing else: it stands in for a release that changes the WAL's

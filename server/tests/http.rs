@@ -425,7 +425,7 @@ async fn bad_input_is_a_400() {
     assert!(text.lines().any(|l| l == line), "{line} in\n{text}");
     assert!(
         text.lines()
-            .any(|l| l == "hashtally_search_seconds_count 0"),
+            .any(|l| l == "hashtally_search_seconds_count{preset=\"default\"} 0"),
         "{text}"
     );
     node.stop().await;

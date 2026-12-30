@@ -83,6 +83,9 @@ use std::time::SystemTime;
 pub use dir::DirArchive;
 pub(crate) use pace::Pace;
 pub use s3::{Credentials, S3Archive, S3Config};
+// The HTTPS client of the S3 backend, for the other thing the node sends over
+// HTTPS (see `crate::sentry`).
+pub(crate) use s3::http::{Client as HttpClient, ReqBody, client as https_client};
 
 /// The longest key, in bytes. S3 allows 1,024; the rest is for the
 /// configured key prefix.
