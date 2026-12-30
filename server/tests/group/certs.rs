@@ -46,6 +46,11 @@ impl Authority {
     /// A certificate and its key (PEM) for a node that answers to the DNS
     /// names `names`, usable to serve and to dial.
     pub fn issue(&self, names: &[&str]) -> (String, String) {
+        self.issue_until(names, None)
+    }
+
+    /// [`Authority::issue`], ending at `not_after` (Unix seconds) if it is given.
+    pub fn issue_until(&self, names: &[&str], not_after: Option<i64>) -> (String, String) {
         let mut params =
             CertificateParams::new(names.iter().map(ToString::to_string).collect::<Vec<_>>())
                 .expect("parameters");
@@ -57,6 +62,9 @@ impl Authority {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
+        if let Some(end) = not_after {
+            params.not_after = time::OffsetDateTime::from_unix_timestamp(end).expect("a time");
+        }
         let key = KeyPair::generate().expect("a key");
         let cert = params
             .signed_by(&key, &*self.issuer)

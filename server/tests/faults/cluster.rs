@@ -145,6 +145,14 @@ pub struct Plan {
     /// Nodes that can lose their power; `None` for nodes over volumes, which
     /// can only be killed.
     pub power: Option<Power>,
+    /// More mounts of every node, as docker's `-v` takes them.
+    pub mounts: Vec<String>,
+    /// The size of every node's volume, as tmpfs takes it (`40m`): a disk that
+    /// can be filled. `None` for the host's. A tmpfs volume is unmounted, and
+    /// what it holds is gone, when the last container that mounts it stops, so
+    /// each is held by a container of its own (see [`Cluster::hold`]) for the
+    /// run: a node that is killed and started again finds its data.
+    pub volume_size: Option<String>,
 }
 
 /// Nodes over directories of the host, each under the shim of the crash tests
@@ -358,13 +366,28 @@ impl Cluster {
     pub fn add_node(&self, id: u64, bootstrap: bool, joining: bool) -> Result<(), String> {
         let name = self.name(id);
         let volume = format!("{name}-data");
-        docker(&[
-            "volume",
-            "create",
-            "--label",
-            &format!("hashtally.faults={}", self.plan.run),
-            &volume,
-        ])?;
+        let mut create = vec![
+            "volume".to_owned(),
+            "create".to_owned(),
+            "--label".to_owned(),
+            format!("hashtally.faults={}", self.plan.run),
+        ];
+        if let Some(size) = &self.plan.volume_size {
+            // A tmpfs the volume's own, with the room it is told; it is kept by
+            // `hold`, below, and not by the node's container, whose stop
+            // unmounts it.
+            create.extend(
+                ["--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt"]
+                    .map(str::to_owned)
+                    .into_iter()
+                    .chain([format!("o=size={size}")]),
+            );
+        }
+        create.push(volume.clone());
+        docker(&create.iter().map(String::as_str).collect::<Vec<_>>())?;
+        if self.plan.volume_size.is_some() {
+            self.hold(&volume)?;
+        }
         self.state(|nodes| {
             nodes.insert(
                 id,
@@ -378,6 +401,31 @@ impl Cluster {
             );
         });
         self.run_container(id, bootstrap, joining)
+    }
+
+    /// Keep a volume mounted for the run, by a container that does nothing and
+    /// is labelled and removed as the rest are. Docker unmounts a tmpfs volume
+    /// when the last container using it stops, and its contents are gone.
+    pub fn hold(&self, volume: &str) -> Result<(), String> {
+        docker(&[
+            "run",
+            "-d",
+            "--name",
+            &format!("{volume}-hold"),
+            "--label",
+            &self.label(),
+            "--network",
+            "none",
+            "--memory",
+            "16m",
+            "--entrypoint",
+            "sleep",
+            "-v",
+            &format!("{volume}:/hold"),
+            &self.image,
+            "infinity",
+        ])
+        .map(|_| ())
     }
 
     /// Start a container over a volume that is there (and may hold a seed).
@@ -439,6 +487,9 @@ impl Cluster {
         .iter()
         .map(ToString::to_string)
         .collect();
+        for mount in &self.plan.mounts {
+            args.extend(["-v".to_owned(), mount.clone()]);
+        }
         args.extend(more);
         args.push(self.image.clone());
         args.extend(self.server_args(id, bootstrap, joining));
@@ -464,7 +515,25 @@ impl Cluster {
             let pid = docker(&["inspect", "-f", "{{.State.Pid}}", &name])?;
             self.state(|n| n.get_mut(&id).expect("a node").pid = pid.parse().ok());
         }
-        self.exec(id, SETUP)?;
+        // A node that stopped at once says why in its log.
+        self.exec(id, SETUP).map_err(|e| {
+            let name = self.state(|n| n[&id].name.clone());
+            let state = docker(&[
+                "inspect",
+                "-f",
+                "{{.State.Status}} exit {{.State.ExitCode}} oom {{.State.OOMKilled}} {{.State.Error}}",
+                &name,
+            ])
+            .unwrap_or_default();
+            // Both of the node's streams: it says why it stopped on stderr.
+            let said = Command::new("sh")
+                .arg("-c")
+                .arg(format!("docker logs --tail 20 {name} 2>&1"))
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            format!("{e}\nthe container: {state}\nthe node says:\n{said}")
+        })?;
         let netem = self
             .netem
             .lock()
@@ -490,6 +559,11 @@ impl Cluster {
 
     /// Run a shell command in the node's container.
     pub fn exec(&self, id: u64, script: &str) -> Result<String, String> {
+        self.exec_for(id, script, Duration::from_secs(60))
+    }
+
+    /// [`Cluster::exec`], with a limit of the caller's.
+    pub fn exec_for(&self, id: u64, script: &str, limit: Duration) -> Result<String, String> {
         let name = self.state(|n| n[&id].name.clone());
         // As root, whoever the server runs as, and not under its shim.
         docker_for(
@@ -504,8 +578,39 @@ impl Cluster {
                 "-c",
                 script,
             ],
-            Duration::from_secs(60),
+            limit,
         )
+    }
+
+    /// The name of the network of the run, for a container that joins it.
+    pub fn network(&self) -> &str {
+        &self.network
+    }
+
+    /// An address of the network's subnet, by its last byte: the nodes have 10
+    /// and their ids, the gateway is 1.
+    pub fn host(&self, last: u8) -> Ipv4Addr {
+        Ipv4Addr::new(self.base[0], self.base[1], self.base[2], last)
+    }
+
+    /// The label everything of the run carries, as `--label` takes it.
+    pub fn label(&self) -> String {
+        format!("hashtally.faults={}", self.plan.run)
+    }
+
+    /// Send a signal to the node's process (`TERM`, `HUP`).
+    pub fn signal(&self, id: u64, signal: &str) -> Result<(), String> {
+        let name = self.state(|n| n[&id].name.clone());
+        docker(&["kill", "-s", signal, &name]).map(|_| ())
+    }
+
+    /// Change what a node's container may use: `docker update`'s arguments.
+    pub fn update(&self, id: u64, args: &[&str]) -> Result<(), String> {
+        let name = self.state(|n| n[&id].name.clone());
+        let mut full = vec!["update"];
+        full.extend_from_slice(args);
+        full.push(&name);
+        docker(&full).map(|_| ())
     }
 
     pub fn set_netem(&self, id: u64, netem: Netem) -> Result<(), String> {
@@ -773,6 +878,7 @@ impl Cluster {
     pub fn remove(&self, id: u64) {
         if let Some(s) = self.state(|n| n.remove(&id)) {
             let _ = docker(&["rm", "-f", &s.name]);
+            let _ = docker(&["rm", "-f", &format!("{}-hold", s.volume)]);
             let _ = docker(&["volume", "rm", "-f", &s.volume]);
         }
         self.netem

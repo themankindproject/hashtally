@@ -79,6 +79,8 @@ tower          = { version = "0.5", features = ["util"] }
 # tests, made at run time (ring, as the transport itself uses; nothing of it is
 # in a release build).
 rcgen          = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+# The time a certificate of those ends at (tests/faults/alerts.rs); rcgen's own.
+time           = { version = "0.3", default-features = false }
 
 [features]
 # A broken log, for the crash loops' mutation check (tests/crash) and for
