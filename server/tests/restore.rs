@@ -888,12 +888,17 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
         .iter()
         .find(|p| p.index > target.last)
         .expect("a checkpoint after the gap");
-    restore_into(&gap, Target::Position(past.index + 2), &out)
+    let past = (past.index + 2).min(last);
+    restore_into(&gap, Target::Position(past), &out)
         .await
         .expect("from the checkpoint past the gap");
-    assert_eq!(held(&out.join("store")), model_at(written, past.index + 2));
+    assert_eq!(held(&out.join("store")), model_at(written, past));
     std::fs::remove_dir_all(&out).unwrap();
     std::fs::create_dir_all(&out).unwrap();
+
+    // A chunk that a restore to its last position has to read. Where a checkpoint
+    // is at that position the restore is the checkpoint, and reads no log.
+    let is_read = |chunk: &Chunk| points.iter().all(|p| p.index != chunk.last);
 
     // A diverged history: a second chunk ends where one does, with another last
     // record (the checksum in the key).
@@ -903,7 +908,7 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
         .iter()
         .find_map(|o| {
             Chunk::parse(&o.key)
-                .filter(|c| c.first > oldest + 2 && c.last < last - 2)
+                .filter(|c| c.first > oldest + 2 && c.last < last - 2 && is_read(c))
                 .map(|c| (o.key.clone(), c))
         })
         .expect("a chunk");
@@ -913,7 +918,7 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
         .map(|(head, tail)| format!("{head}-{:08x}", u32::from_str_radix(tail, 16).unwrap() ^ 1))
         .unwrap();
     std::fs::copy(diverged.join(&key), diverged.join(&twin)).unwrap();
-    let error = restore_into(&diverged, Target::Position(chunk.last + 1), &out)
+    let error = restore_into(&diverged, Target::Position(chunk.last), &out)
         .await
         .expect_err("diverged");
     assert!(matches!(error, Error::Diverged(_)), "{error}");
@@ -933,7 +938,7 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
         index: point.index,
     });
     std::fs::copy(two.join(&point.key), two.join(other)).unwrap();
-    let error = restore_into(&two, Target::Position(point.index + 1), &out)
+    let error = restore_into(&two, Target::Position(point.index), &out)
         .await
         .expect_err("two terms");
     assert!(matches!(error, Error::Diverged(_)), "{error}");
@@ -943,12 +948,13 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
     // is found, and nothing is restored from it.
     let damaged = fixture.dir.path("damaged");
     copy_archive(&fixture.archive, &damaged);
-    // The chunk that holds the position after the oldest checkpoint's, however many
-    // records the archive's chunks came to hold.
+    // The first chunk past the oldest checkpoint that is read, however many records
+    // the archive's chunks came to hold.
     let (chunk_key, chunk_last) = listed
         .iter()
-        .filter_map(|o| Some((o.key.clone(), Chunk::parse(&o.key)?.last)))
-        .filter(|(_, last)| *last > oldest)
+        .filter_map(|o| Some((o.key.clone(), Chunk::parse(&o.key)?)))
+        .filter(|(_, chunk)| chunk.last > oldest && is_read(chunk))
+        .map(|(key, chunk)| (key, chunk.last))
         .min_by_key(|(_, last)| *last)
         .expect("a chunk just after the oldest checkpoint");
     let mut bytes = std::fs::read(damaged.join(&chunk_key)).unwrap();
