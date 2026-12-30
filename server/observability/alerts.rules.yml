@@ -1,0 +1,494 @@
+# Alerts for a hashtally group, as Prometheus rules.
+#
+# Load it with rule_files: in prometheus.yml. The expressions assume that
+#   - the nodes are one scrape job named "hashtally" (the up and absent() rules
+#     read it; rename it with sed if yours has another name), scraped with the
+#     metrics token, every 15 s (the no-leader alert is 10 s: a slower scrape
+#     cannot see it sooner than one scrape);
+#   - the nodes of a group carry a "group" label on their targets, if you run
+#     more than one group. Without it the rules take all the nodes for one group.
+# A deployment with no archive deletes the "hashtally-archive" and
+# "hashtally-collector" groups; a single node, with no raft, the "hashtally-group" one.
+#
+# Every alert has a severity (critical: wake somebody; warning: look within the
+# day), a one-line summary and a description that says what to look at first. A
+# group that is not written to does not alert: the lag, checkpoint and sync
+# rules read the work that is done, not the time. A node that is down does not
+# silence what it would have said: the group's rules aggregate over the nodes
+# that answer, and the ones that must hear from somebody say so when nobody does.
+# What each metric is, and why each line is where it is: server/README.md,
+# "Observability".
+
+groups:
+  - name: hashtally-group
+    interval: 15s
+    rules:
+      - alert: HashtallyNoLeader
+        expr: sum by (group) (hashtally_raft_leader) == 0
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "The hashtally group {{ $labels.group }} has no leader: it takes no write"
+          description: >-
+            No node of the group says it leads. Searches are still answered by
+            the nodes that have the catalog; writes are refused. Look first at
+            how many nodes are up (HashtallyNodeDown): a group needs a majority
+            of its voters to elect. Then at hashtally_raft_current_leader and
+            hashtally_raft_term on each node (a term that keeps rising is an
+            election that does not finish: the peers cannot reach each other),
+            and at the peer_connection_failed and node_failed events.
+
+      - alert: HashtallyNodeBehind
+        expr: max by (group, node) (hashtally_raft_replication_lag_seconds) > 30
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Node {{ $labels.node }} of the hashtally group {{ $labels.group }} is {{ $value | humanizeDuration }} behind the leader"
+          description: >-
+            The leader's log has been past what node {{ $labels.node }} has for
+            that long. Look first at that node: is it up, is its disk slow
+            (hashtally_wal_fdatasync_seconds), is the network between it and the
+            leader cut or slow (hashtally_peer_dial_failures_total, the leader's
+            hashtally_raft_replication_lag for the entries). A node that is
+            installing a checkpoint is behind until it has it
+            (hashtally_peer_snapshots_installed_total).
+
+      - alert: HashtallyRaftFailed
+        expr: max by (group, instance) (hashtally_raft_failed) == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} stopped for a failure of its log or its state machine"
+          description: >-
+            The node takes nothing until it is restarted. Read its log for the
+            node_failed event (it names the cause: the disk, the log, the state
+            machine) before restarting it; a node that fails again at once has
+            a disk or a log that cannot be trusted, and is to be replaced from
+            the group, not restarted.
+
+  - name: hashtally-node
+    interval: 15s
+    rules:
+      - alert: HashtallyNodeDown
+        expr: up{job="hashtally"} == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} cannot be scraped"
+          description: >-
+            Prometheus gets no answer from the node: it is down, its metrics
+            token or certificate changed, or the network is cut. Look first at
+            whether the process runs and /healthz answers; if it does, the scrape's
+            error in Prometheus' targets page says which.
+
+      - alert: HashtallyNoNodes
+        expr: absent(up{job="hashtally"})
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Prometheus has no scrape job named hashtally"
+          description: >-
+            The other rules of this file read the nodes' metrics and say nothing
+            when there are none. No target is named hashtally: the job was
+            renamed, or removed. Fix the scrape configuration before trusting
+            their silence.
+
+      - alert: HashtallyNotReady
+        expr: max by (group, instance) (hashtally_ready) == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} has been unready for 10 minutes"
+          description: >-
+            The node answers /metrics but not /readyz: it has no catalog loaded,
+            or it is draining. Look first at its log for the loaded and
+            reload_failed events; a restart that loads a large catalog takes
+            minutes, a node that is stuck loading does not end.
+
+      - alert: HashtallyDiskFilling
+        expr: max by (group, instance, path) (hashtally_disk_used_ratio) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: the {{ $labels.path }} disk is {{ $value | humanizePercentage }} full"
+          description: >-
+            The node refuses writes at the line (--disk-full-pct, 95 by default).
+            Look first at what grows: the log (hashtally_wal_bytes: it is kept
+            until the archive has it and a checkpoint covers it, so an archive
+            that is behind keeps it), the checkpoints, or the catalog.
+
+      - alert: HashtallyDiskFull
+        expr: max by (group, instance) (hashtally_disk_full) == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} refuses writes: a disk is at its line"
+          description: >-
+            Writes get 503 through this node (through every node of a group, for
+            the leader's refusal is forwarded). Look first at which disk
+            (hashtally_disk_used_ratio by path) and what holds it; the node lifts
+            the line itself when the disk is two points under it.
+
+      - alert: HashtallyWalSyncSlow
+        expr: >-
+          histogram_quantile(0.99, sum by (group, instance, le)
+          (rate(hashtally_wal_fdatasync_seconds_bucket[5m]))) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: the p99 of the log's sync is {{ $value | humanizeDuration }}"
+          description: >-
+            A write waits for this sync. Look first at the disk of the log
+            (--wal): shared with something that writes, throttled (a burst
+            balance, provisioned IOPS), or failing. hashtally_wal_sync_batches
+            says how many writes each sync covers; the node coalesces, so a slow
+            disk shows as a long sync and few batches.
+
+      - alert: HashtallyLogLinesLost
+        expr: increase(hashtally_log_lines_lost_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} lost log lines: whoever reads its log is behind or gone"
+          description: >-
+            The node does not wait for its log's reader, so it drops lines. Error
+            events among them reach Sentry still, but the log is not whole. Look
+            first at the log driver or the agent that reads the node's output.
+
+      - alert: HashtallySentryFailing
+        expr: sum by (group, instance) (increase(hashtally_sentry_events_total{outcome=~"failed|queue_full"}[15m])) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.instance }} cannot report its errors to Sentry"
+          description: >-
+            Error events were not taken by Sentry (outcome failed: it answered an
+            error or not at all) or found the node's queue full. The node is not
+            slowed by it; the errors are in its log. Look first at the DSN file
+            and at whether the node can reach the Sentry host.
+
+  - name: hashtally-search
+    interval: 30s
+    rules:
+      # The p99 of a preset is over its target when more than one request in a
+      # hundred took longer than the target. hashtally_search_over_target_total
+      # counts exactly those (with no interpolation between histogram buckets),
+      # for the presets that set target_ms. Five slow requests at least, so that
+      # a node that answers a hundred requests an hour does not page on one.
+      - alert: HashtallySearchOverTarget
+        expr: >-
+          (
+            sum by (group, instance, preset) (increase(hashtally_search_over_target_total[5m]))
+              /
+            sum by (group, instance, preset) (increase(hashtally_request_seconds_count[5m]))
+          ) > 0.01
+          and
+          sum by (group, instance, preset) (increase(hashtally_search_over_target_total[5m])) >= 5
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: the p99 of the {{ $labels.preset }} searches is over its target"
+          description: >-
+            More than 1 % of the {{ $labels.preset }} requests took longer than
+            the preset's target (hashtally_search_target_seconds), arrival to
+            answer. Look first at the queue (hashtally_queued_searches: more
+            load than threads), then at the search itself
+            (hashtally_search_seconds against hashtally_request_seconds: the
+            difference is the wait), the work per search
+            (hashtally_search_query_rows, hashtally_search_candidates,
+            hashtally_search_vote_bytes) and whether a checkpoint or a merge
+            runs on the same cores.
+
+  - name: hashtally-archive
+    interval: 30s
+    rules:
+      - alert: HashtallyArchiveLag
+        expr: max by (group) (hashtally_archive_log_lag_seconds) > 60
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The log archive of the hashtally group {{ $labels.group }} is {{ $value | humanizeDuration }} behind"
+          description: >-
+            The oldest committed record that is not in the archive has waited
+            that long: it is the age of what losing the leader's disks would lose.
+            Look first at the leader's archive_log_failed events and
+            hashtally_archive_log_errors_total (credentials, the bucket, the
+            network), then hashtally_archive_log_blocked and
+            hashtally_archive_log_clock_skewed.
+
+      - alert: HashtallyArchiveBlocked
+        expr: max by (group, instance) (hashtally_archive_log_blocked) == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} will not continue the log archive"
+          description: >-
+            The archive holds a log that this node's does not reach back to, or
+            another group's. The node ships nothing until it is told what to do;
+            the archive falls behind without a sound otherwise. Read the
+            archive_log_blocked event: it names the two positions. Do not point
+            two groups at one archive.
+
+      - alert: HashtallyArchiveClockSkewed
+        expr: max by (group, instance) ({__name__=~"hashtally_archive_(log_)?clock_skewed"}) == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }}: the archive refuses its requests for its clock"
+          description: >-
+            S3 refuses a request signed more than 15 minutes from its own clock,
+            and the node does not retry it. Look first at the node's time
+            synchronization (chrony, or the cloud's time service); the archive
+            does not advance until it is right.
+
+      - alert: HashtallyNoArchivedCheckpoint
+        # 20 minutes of a checkpoint that is not newer, for 10 minutes: no
+        # checkpoint archived in 30. Ten minutes is also the time a new group
+        # has to archive its first (they are made 5 minutes after the last).
+        expr: >-
+          (
+            time() - max by (group) (hashtally_archive_checkpoint_newest_timestamp_seconds) > 1200
+            and
+            max by (group) (hashtally_applied_lsn) > max by (group) (hashtally_archive_checkpoint_newest_lsn)
+          )
+          or
+          absent(hashtally_archive_checkpoint_newest_timestamp_seconds{job="hashtally"})
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No checkpoint of the hashtally group {{ $labels.group }} reached the archive in 30 minutes"
+          description: >-
+            Writes were applied and the newest checkpoint in the archive is
+            older than 30 minutes (or no node reports one at all). A group
+            that is not written to makes none, and does not alert. Look first at
+            hashtally_archive_checkpoint_errors_total and the leader's
+            checkpoint_archive_failed events, then hashtally_checkpoint_errors_total
+            (the checkpoint itself failing), then the nodes: any of them may
+            archive.
+
+      - alert: HashtallyDrillFailed
+        expr: max by (group) (hashtally_drill_last_failed) == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The last restore drill of the hashtally group {{ $labels.group }} failed"
+          description: >-
+            A restore from the archive did not give what the group serves: the
+            archive may not restore. The drill_failed event and the record
+            (drills/last.json in the archive) name the first failures; run the
+            drill again by hand with the same --seed, and look at the archive
+            before the next checkpoint is collected over it.
+
+      - alert: HashtallyDrillMissing
+        # 8 days: the drill is weekly. A group that never ran one alerts too.
+        expr: >-
+          time() - max by (group) (hashtally_drill_last_success_timestamp_seconds) > 8 * 86400
+          or
+          absent(hashtally_drill_last_success_timestamp_seconds{job="hashtally"})
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No restore drill of the hashtally group {{ $labels.group }} has passed in 8 days"
+          description: >-
+            The weekly drill did not run, or has not passed since. An archive no
+            restore was tried from is a hope. Look first at the drill's job (the
+            weekly workflow, or whatever runs "hashtally-server drill"): did it
+            run, can it write drills/last.json (it needs s3:PutObject on that
+            key), and did the record's time go stale
+            (hashtally_drill_record_checked_timestamp_seconds).
+
+      - alert: HashtallyDrillRecordUnreadable
+        expr: time() - max by (group, instance) (hashtally_drill_record_checked_timestamp_seconds) > 1800
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} cannot read the record of the last restore drill"
+          description: >-
+            What the node says of the drill is what it last read, so a failed
+            drill could be hidden behind a record that cannot be read. Look
+            first at hashtally_drill_record_errors_total and the
+            drill_record_unreadable event: it names the archive's error.
+
+  - name: hashtally-collector
+    interval: 60s
+    rules:
+      - alert: HashtallyCollectorDangling
+        expr: max by (group) (hashtally_archive_collector_dangling_checkpoints) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The archive of the hashtally group {{ $labels.group }} has {{ $value }} checkpoint(s) that name an object it lacks"
+          description: >-
+            A kept checkpoint is missing a file, so a restore cannot use it.
+            Look first at the collector's archive_collect_dangling event: it
+            names the checkpoint and the object. Something deleted from the
+            archive besides the collector (a lifecycle rule on the bucket, a
+            person), or a write that was lost; do not run the drill against that
+            checkpoint until it is understood.
+
+      - alert: HashtallyCollectorStale
+        expr: >-
+          time() - max by (group) (hashtally_archive_collector_last_success_timestamp_seconds) > 7200
+          and
+          max by (group) (hashtally_archive_collector_active) == 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The collector of the hashtally group {{ $labels.group }} has not finished a pass in 2 hours"
+          description: >-
+            It runs hourly on the leader. Look first at
+            hashtally_archive_collector_errors_total and the archive_collect_failed
+            events: the archive's errors, or a pass that takes longer than the
+            interval (hashtally_archive_collector_last_pass_milliseconds).
+
+      - alert: HashtallyCollectorInactive
+        expr: sum by (group) (hashtally_archive_collector_active) == 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "No node of the hashtally group {{ $labels.group }} collects its archive"
+          description: >-
+            The collector runs on the leader, so this is a group that has had no
+            leader for an hour (HashtallyNoLeader), or a node that was started
+            without --archive-collect-ms (0 turns it off). The archive is not
+            pruned while it is so: it grows.
+
+  - name: hashtally-credentials
+    interval: 60s
+    rules:
+      - alert: HashtallyCredentialsReloadFailed
+        expr: sum by (group, instance, what) (increase(hashtally_credentials_reloads_total{outcome="failed"}[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} could not load its new {{ $labels.what }}"
+          description: >-
+            A rotation did not happen: the node keeps the old one. Look first
+            at the credentials_reload_failed event: it names the file and why
+            (unreadable, not a valid file, a key that does not match the
+            certificate). Fix the file and signal the node (SIGHUP).
+
+      - alert: HashtallyCredentialsStale
+        # 100 days: a rotation every 90 at the latest. Set it to your own.
+        expr: time() - min by (group, instance, what) (hashtally_credentials_loaded_timestamp_seconds) > 100 * 86400
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} has not taken a new {{ $labels.what }} in 100 days"
+          description: >-
+            The renewal that should have arrived did not (the timestamp is when
+            the node last loaded one). Look first at whatever writes the file
+            (the secrets agent, the certificate's renewal job) on the node.
+
+      - alert: HashtallyAuthDeniedClimbing
+        expr: sum by (group, instance, reason) (rate(hashtally_auth_denied_total{reason=~"unknown|forbidden"}[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} refuses {{ $value | humanize }} requests a second for a token it does not know or may not use"
+          description: >-
+            A caller with a token the node does not have (a rotation that left
+            one behind, or a wrong environment), a token of the wrong role, or
+            somebody guessing. The denied log events name the role asked for
+            and the one presented, and never the token. Look first at what
+            changed in the callers' configuration.
+
+      - alert: HashtallyCertificateExpiresSoon
+        expr: min by (group, instance, certificate) (hashtally_tls_certificate_not_after_timestamp_seconds) - time() < 14 * 86400
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The {{ $labels.certificate }} certificate of {{ $labels.instance }} ends in {{ $value | humanizeDuration }}"
+          description: >-
+            Callers (or the peers) will refuse the node when it ends. Look first
+            at the renewal that should have replaced it: the node takes a new
+            file at once when its path changes or it is signalled (SIGHUP).
+
+      - alert: HashtallyCertificateExpiresVerySoon
+        expr: min by (group, instance, certificate) (hashtally_tls_certificate_not_after_timestamp_seconds) - time() < 3 * 86400
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The {{ $labels.certificate }} certificate of {{ $labels.instance }} ends in {{ $value | humanizeDuration }}"
+          description: >-
+            Past that, callers (or the peers: the group loses its quorum when
+            enough nodes do) refuse the node. Replace the file now and signal
+            the node (SIGHUP).
+
+  - name: hashtally-ids
+    interval: 60s
+    rules:
+      - alert: HashtallyReferenceIdsRunningOut
+        expr: max by (group, instance) (hashtally_catalog_references / hashtally_catalog_reference_limit) > 0.25
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} has given a quarter of its reference ids"
+          description: >-
+            Every upsert and removal takes an id, and none is given twice; at
+            the line writes are refused until the store is built anew from its
+            source. Work out the date from the rate
+            (hashtally_catalog_references) and plan the rebuild, long before.
+
+      - alert: HashtallyReferenceIdsNearlyGone
+        expr: max by (group, instance) (hashtally_catalog_references / hashtally_catalog_reference_limit) > 0.5
+        for: 1h
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} has given half of its reference ids"
+          description: >-
+            Rebuild the store from its source before the line (writes are
+            refused at it, through every node of the group). See "Reference ids
+            that run out" in server/README.md.
+
+      - alert: HashtallyReferenceIdsMostlyGarbage
+        expr: >-
+          max by (group, instance) (hashtally_catalog_references) > 1e7
+          and
+          max by (group, instance) (hashtally_catalog_references / hashtally_catalog_live_references) > 16
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: most of the reference ids it has given are of references that are gone"
+          description: >-
+            Memory and checkpoints pay for each id given, live or not
+            (about 73 bytes). Plan to build the store anew from its source,
+            which numbers the references from 0.
+
+      - alert: HashtallyWritesRefusedForIds
+        expr: increase(hashtally_ids_writes_refused_total[5m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} refuses writes: the reference ids are used"
+          description: >-
+            Waiting does not lift it. Build the store anew from its source,
+            which numbers the references from 0; reads and replication go on
+            meanwhile.

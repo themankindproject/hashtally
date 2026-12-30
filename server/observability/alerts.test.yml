@@ -1,0 +1,709 @@
+# Alerts that count in seconds and minutes: one evaluation every 15 s.
+# Tests of alerts.rules.yml, run by promtool (see server/README.md, "Observability"):
+#   promtool test rules alerts.test.yml
+# Each alert fires in a case made for it, and is quiet in the cases that must not
+# alert: a group with no writes, a node that is gone, a value just under its line.
+# They read the alerts as the ALERTS series, which holds their labels and state, so
+# that rewording an annotation does not break them.
+
+evaluation_interval: 15s
+rule_files:
+  - alerts.rules.yml
+
+tests:
+  - name: "no leader: fires after 10 s, not before; a leader keeps it quiet; a dead leader does not silence it"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_raft_leader{job="hashtally", group="g", instance="n1"}'
+        values: '0x40'
+      - series: 'hashtally_raft_leader{job="hashtally", group="g", instance="n2"}'
+        values: '0x40'
+      - series: 'hashtally_raft_leader{job="hashtally", group="g", instance="n3"}'
+        values: '0x40'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyNoLeader", alertstate="firing"}'
+        eval_time: 0s
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyNoLeader", alertstate="firing"}'
+        eval_time: 5s
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyNoLeader", alertstate="firing"}'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyNoLeader", alertstate="firing", group="g", severity="critical"}'
+            value: 1
+  - name: "no leader: one node leads"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_raft_leader{job="hashtally", group="g", instance="n1"}'
+        values: '1x80'
+      - series: 'hashtally_raft_leader{job="hashtally", group="g", instance="n2"}'
+        values: '0x80'
+      - series: 'hashtally_raft_leader{job="hashtally", group="g", instance="n3"}'
+        values: '0x80'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyNoLeader", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+  - name: "no leader: the leader dies and its series go; the others say none leads"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_raft_leader{job="hashtally", group="g", instance="n1"}'
+        values: '1x8 stale'
+      - series: 'hashtally_raft_leader{job="hashtally", group="g", instance="n2"}'
+        values: '0x80'
+      - series: 'hashtally_raft_leader{job="hashtally", group="g", instance="n3"}'
+        values: '0x80'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyNoLeader", alertstate="firing"}'
+        eval_time: 60s
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyNoLeader", alertstate="firing"}'
+        eval_time: 3m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyNoLeader", alertstate="firing", group="g", severity="critical"}'
+            value: 1
+  - name: "no leader: a leader that changes inside the 10 s does not alert"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_raft_leader{job="hashtally", group="g", instance="n1"}'
+        values: '1x8 0x2 0x70'
+      - series: 'hashtally_raft_leader{job="hashtally", group="g", instance="n2"}'
+        values: '0x8 0 1x70'
+      - series: 'hashtally_raft_leader{job="hashtally", group="g", instance="n3"}'
+        values: '0x80'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyNoLeader", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+  - name: "a node behind"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_raft_replication_lag_seconds{job="hashtally", group="g", instance="n1", node="3", role="voter"}'
+        values: '0x4 31x60'
+      - series: 'hashtally_raft_replication_lag_seconds{job="hashtally", group="g", instance="n1", node="2", role="voter"}'
+        values: '0x64'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyNodeBehind", alertstate="firing"}'
+        eval_time: 90s
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyNodeBehind", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyNodeBehind", alertstate="firing", group="g", node="3", severity="warning"}'
+            value: 1
+  - name: "a node behind: the leader changes while the node is behind, and the alert goes on"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_raft_replication_lag_seconds{job="hashtally", group="g", instance="n1", node="3", role="voter"}'
+        values: '40x20 stale'
+      - series: 'hashtally_raft_replication_lag_seconds{job="hashtally", group="g", instance="n2", node="3", role="voter"}'
+        values: '_x21 45x40'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyNodeBehind", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyNodeBehind", alertstate="firing", group="g", node="3", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="HashtallyNodeBehind", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyNodeBehind", alertstate="firing", group="g", node="3", severity="warning"}'
+            value: 1
+  - name: "a node behind: 20 s is not, and a group that is not written to is never"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_raft_replication_lag_seconds{job="hashtally", group="g", instance="n1", node="3", role="voter"}'
+        values: '20x80'
+      - series: 'hashtally_raft_replication_lag_seconds{job="hashtally", group="g", instance="n1", node="2", role="voter"}'
+        values: '0x80'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyNodeBehind", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+  - name: "raft failed"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_raft_failed{job="hashtally", group="g", instance="n1"}'
+        values: '0x4 1x40'
+      - series: 'hashtally_raft_failed{job="hashtally", group="g", instance="n2"}'
+        values: '0x44'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyRaftFailed", alertstate="firing"}'
+        eval_time: 90s
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyRaftFailed", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyRaftFailed", alertstate="firing", group="g", instance="n1", severity="critical"}'
+            value: 1
+  - name: "a node down, and no node at all"
+    interval: 15s
+    input_series:
+      - series: 'up{job="hashtally", group="g", instance="n1"}'
+        values: '1x4 0x40'
+      - series: 'up{job="hashtally", group="g", instance="n2"}'
+        values: '1x44'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyNodeDown", alertstate="firing"}'
+        eval_time: 90s
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyNodeDown", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyNodeDown", alertstate="firing", job="hashtally", group="g", instance="n1", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="HashtallyNoNodes", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+  - name: "no hashtally job: the rules say that they are blind"
+    interval: 15s
+    input_series:
+      - series: 'up{job="something_else", instance="x"}'
+        values: '1x80'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyNoNodes", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyNoNodes", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyNoNodes", alertstate="firing", job="hashtally", severity="critical"}'
+            value: 1
+  - name: "a node unready"
+    interval: 1m
+    input_series:
+      - series: 'hashtally_ready{job="hashtally", group="g", instance="n1"}'
+        values: '1x2 0x30'
+      - series: 'hashtally_ready{job="hashtally", group="g", instance="n2"}'
+        values: '1x32'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyNotReady", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyNotReady", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyNotReady", alertstate="firing", group="g", instance="n1", severity="warning"}'
+            value: 1
+  - name: "a disk filling and full"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_disk_used_ratio{job="hashtally", group="g", instance="n1", path="store"}'
+        values: '0.85x80'
+      - series: 'hashtally_disk_used_ratio{job="hashtally", group="g", instance="n1", path="wal"}'
+        values: '0.5x80'
+      - series: 'hashtally_disk_used_ratio{job="hashtally", group="g", instance="n2", path="store"}'
+        values: '0.79x80'
+      - series: 'hashtally_disk_full{job="hashtally", group="g", instance="n1"}'
+        values: '0x8 1x70'
+      - series: 'hashtally_disk_full{job="hashtally", group="g", instance="n2"}'
+        values: '0x80'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyDiskFilling", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyDiskFilling", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyDiskFilling", alertstate="firing", group="g", instance="n1", path="store", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="HashtallyDiskFull", alertstate="firing"}'
+        eval_time: 60s
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyDiskFull", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyDiskFull", alertstate="firing", group="g", instance="n1", severity="critical"}'
+            value: 1
+  - name: "a slow log sync (p99 over 50 ms) alerts; a fast one, and an idle one, do not"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_wal_fdatasync_seconds_bucket{job="hashtally", group="g", instance="n1", le="0.005"}'
+        values: '0+90x80'
+      - series: 'hashtally_wal_fdatasync_seconds_bucket{job="hashtally", group="g", instance="n1", le="0.05"}'
+        values: '0+95x80'
+      - series: 'hashtally_wal_fdatasync_seconds_bucket{job="hashtally", group="g", instance="n1", le="0.1"}'
+        values: '0+100x80'
+      - series: 'hashtally_wal_fdatasync_seconds_bucket{job="hashtally", group="g", instance="n1", le="+Inf"}'
+        values: '0+100x80'
+      - series: 'hashtally_wal_fdatasync_seconds_bucket{job="hashtally", group="g", instance="n2", le="0.005"}'
+        values: '0+100x80'
+      - series: 'hashtally_wal_fdatasync_seconds_bucket{job="hashtally", group="g", instance="n2", le="0.05"}'
+        values: '0+100x80'
+      - series: 'hashtally_wal_fdatasync_seconds_bucket{job="hashtally", group="g", instance="n2", le="0.1"}'
+        values: '0+100x80'
+      - series: 'hashtally_wal_fdatasync_seconds_bucket{job="hashtally", group="g", instance="n2", le="+Inf"}'
+        values: '0+100x80'
+      - series: 'hashtally_wal_fdatasync_seconds_bucket{job="hashtally", group="g", instance="n3", le="0.005"}'
+        values: '500x80'
+      - series: 'hashtally_wal_fdatasync_seconds_bucket{job="hashtally", group="g", instance="n3", le="0.05"}'
+        values: '500x80'
+      - series: 'hashtally_wal_fdatasync_seconds_bucket{job="hashtally", group="g", instance="n3", le="0.1"}'
+        values: '500x80'
+      - series: 'hashtally_wal_fdatasync_seconds_bucket{job="hashtally", group="g", instance="n3", le="+Inf"}'
+        values: '500x80'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyWalSyncSlow", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyWalSyncSlow", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyWalSyncSlow", alertstate="firing", group="g", instance="n1", severity="warning"}'
+            value: 1
+  - name: "a slow log sync: a p99 of 40 ms is not over 50"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_wal_fdatasync_seconds_bucket{job="hashtally", group="g", instance="n1", le="0.005"}'
+        values: '0+0x80'
+      - series: 'hashtally_wal_fdatasync_seconds_bucket{job="hashtally", group="g", instance="n1", le="0.025"}'
+        values: '0+0x80'
+      - series: 'hashtally_wal_fdatasync_seconds_bucket{job="hashtally", group="g", instance="n1", le="0.05"}'
+        values: '0+100x80'
+      - series: 'hashtally_wal_fdatasync_seconds_bucket{job="hashtally", group="g", instance="n1", le="0.1"}'
+        values: '0+100x80'
+      - series: 'hashtally_wal_fdatasync_seconds_bucket{job="hashtally", group="g", instance="n1", le="+Inf"}'
+        values: '0+100x80'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyWalSyncSlow", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+  - name: "the log reader lost lines; sentry could not be reached"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_log_lines_lost_total{job="hashtally", group="g", instance="n1"}'
+        values: '0x8 5x60'
+      - series: 'hashtally_log_lines_lost_total{job="hashtally", group="g", instance="n2"}'
+        values: '0x68'
+      - series: 'hashtally_sentry_events_total{job="hashtally", group="g", instance="n1", outcome="failed"}'
+        values: '0x8 3x60'
+      - series: 'hashtally_sentry_events_total{job="hashtally", group="g", instance="n1", outcome="sent"}'
+        values: '0+1x68'
+      - series: 'hashtally_sentry_events_total{job="hashtally", group="g", instance="n2", outcome="sent"}'
+        values: '0+1x68'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyLogLinesLost", alertstate="firing"}'
+        eval_time: 3m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyLogLinesLost", alertstate="firing", job="hashtally", group="g", instance="n1", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="HashtallyLogLinesLost", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallySentryFailing", alertstate="firing"}'
+        eval_time: 3m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallySentryFailing", alertstate="firing", group="g", instance="n1", severity="info"}'
+            value: 1
+  - name: "searches over their target: 2 % over fires, 0.5 % does not, few do not, no traffic does not"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_search_over_target_total{job="hashtally", group="g", instance="n1", preset="strict"}'
+        values: '0+2x120'
+      - series: 'hashtally_request_seconds_count{job="hashtally", group="g", instance="n1", preset="strict"}'
+        values: '0+100x120'
+      - series: 'hashtally_search_over_target_total{job="hashtally", group="g", instance="n2", preset="strict"}'
+        values: '0+0.5x120'
+      - series: 'hashtally_request_seconds_count{job="hashtally", group="g", instance="n2", preset="strict"}'
+        values: '0+100x120'
+      - series: 'hashtally_search_over_target_total{job="hashtally", group="g", instance="n3", preset="strict"}'
+        values: '0x20 1x100'
+      - series: 'hashtally_request_seconds_count{job="hashtally", group="g", instance="n3", preset="strict"}'
+        values: '0+0.5x120'
+      - series: 'hashtally_search_over_target_total{job="hashtally", group="g", instance="n4", preset="strict"}'
+        values: '7x120'
+      - series: 'hashtally_request_seconds_count{job="hashtally", group="g", instance="n4", preset="strict"}'
+        values: '700x120'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallySearchOverTarget", alertstate="firing"}'
+        eval_time: 45s
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallySearchOverTarget", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallySearchOverTarget", alertstate="firing", group="g", instance="n1", preset="strict", severity="warning"}'
+            value: 1
+  - name: "the log archive lags: 61 s fires, 59 s and none do"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_archive_log_lag_seconds{job="hashtally", group="g", instance="n1"}'
+        values: '0x4 61x60'
+      - series: 'hashtally_archive_log_lag_seconds{job="hashtally", group="g", instance="n2"}'
+        values: '0x64'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyArchiveLag", alertstate="firing"}'
+        eval_time: 60s
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyArchiveLag", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyArchiveLag", alertstate="firing", group="g", severity="warning"}'
+            value: 1
+  - name: "the log archive lags: 59 s is not"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_archive_log_lag_seconds{job="hashtally", group="g", instance="n1"}'
+        values: '59x80'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyArchiveLag", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+  - name: "the archive is blocked, or refuses the clock"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_archive_log_blocked{job="hashtally", group="g", instance="n1"}'
+        values: '0x4 1x80'
+      - series: 'hashtally_archive_log_blocked{job="hashtally", group="g", instance="n2"}'
+        values: '0x84'
+      - series: 'hashtally_archive_clock_skewed{job="hashtally", group="g", instance="n2"}'
+        values: '0x4 1x80'
+      - series: 'hashtally_archive_log_clock_skewed{job="hashtally", group="g", instance="n3"}'
+        values: '0x4 1x80'
+      - series: 'hashtally_archive_clock_skewed{job="hashtally", group="g", instance="n3"}'
+        values: '0x84'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyArchiveBlocked", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyArchiveBlocked", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyArchiveBlocked", alertstate="firing", group="g", instance="n1", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="HashtallyArchiveClockSkewed", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyArchiveClockSkewed", alertstate="firing", group="g", instance="n2", severity="critical"}'
+            value: 1
+          - labels: 'ALERTS{alertname="HashtallyArchiveClockSkewed", alertstate="firing", group="g", instance="n3", severity="critical"}'
+            value: 1
+  - name: "no checkpoint archived: writes go on and the newest checkpoint is 40 minutes old"
+    interval: 1m
+    input_series:
+      - series: 'hashtally_applied_lsn{job="hashtally", group="g", instance="n1"}'
+        values: '1000x120'
+      - series: 'hashtally_archive_checkpoint_newest_lsn{job="hashtally", group="g", instance="n1"}'
+        values: '500x120'
+      - series: 'hashtally_archive_checkpoint_newest_timestamp_seconds{job="hashtally", group="g", instance="n1"}'
+        values: '600x120'
+      - series: 'hashtally_applied_lsn{job="hashtally", group="g", instance="n2"}'
+        values: '1000x120'
+      - series: 'hashtally_archive_checkpoint_newest_lsn{job="hashtally", group="g", instance="n2"}'
+        values: '500x120'
+      - series: 'hashtally_archive_checkpoint_newest_timestamp_seconds{job="hashtally", group="g", instance="n2"}'
+        values: '600x120'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyNoArchivedCheckpoint", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyNoArchivedCheckpoint", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyNoArchivedCheckpoint", alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyNoArchivedCheckpoint", alertstate="firing", group="g", severity="critical"}'
+            value: 1
+  - name: "no checkpoint archived: nothing was written, so none is due"
+    interval: 1m
+    input_series:
+      - series: 'hashtally_applied_lsn{job="hashtally", group="g", instance="n1"}'
+        values: '500x120'
+      - series: 'hashtally_archive_checkpoint_newest_lsn{job="hashtally", group="g", instance="n1"}'
+        values: '500x120'
+      - series: 'hashtally_archive_checkpoint_newest_timestamp_seconds{job="hashtally", group="g", instance="n1"}'
+        values: '600x120'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyNoArchivedCheckpoint", alertstate="firing"}'
+        eval_time: 90m
+        exp_samples: []
+  - name: "no checkpoint archived: they come every 5 minutes"
+    interval: 1m
+    input_series:
+      - series: 'hashtally_applied_lsn{job="hashtally", group="g", instance="n1"}'
+        values: '1000+10x120'
+      - series: 'hashtally_archive_checkpoint_newest_lsn{job="hashtally", group="g", instance="n1"}'
+        values: '0+10x120'
+      - series: 'hashtally_archive_checkpoint_newest_timestamp_seconds{job="hashtally", group="g", instance="n1"}'
+        values: '0+60x120'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyNoArchivedCheckpoint", alertstate="firing"}'
+        eval_time: 90m
+        exp_samples: []
+  - name: "no checkpoint archived: the node that archived is down, the others see the archive"
+    interval: 1m
+    input_series:
+      - series: 'hashtally_applied_lsn{job="hashtally", group="g", instance="n1"}'
+        values: '1000+10x30 stale'
+      - series: 'hashtally_archive_checkpoint_newest_lsn{job="hashtally", group="g", instance="n1"}'
+        values: '0+10x30 stale'
+      - series: 'hashtally_archive_checkpoint_newest_timestamp_seconds{job="hashtally", group="g", instance="n1"}'
+        values: '0+60x30 stale'
+      - series: 'hashtally_applied_lsn{job="hashtally", group="g", instance="n2"}'
+        values: '1000+10x120'
+      - series: 'hashtally_archive_checkpoint_newest_lsn{job="hashtally", group="g", instance="n2"}'
+        values: '0+10x30 295x90'
+      - series: 'hashtally_archive_checkpoint_newest_timestamp_seconds{job="hashtally", group="g", instance="n2"}'
+        values: '0+60x30 1740x90'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyNoArchivedCheckpoint", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyNoArchivedCheckpoint", alertstate="firing"}'
+        eval_time: 110m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyNoArchivedCheckpoint", alertstate="firing", group="g", severity="critical"}'
+            value: 1
+  - name: "no checkpoint archived: no node says anything of the archive, and that is said"
+    interval: 1m
+    input_series:
+      - series: 'up{job="hashtally", group="g", instance="n1"}'
+        values: '1x120'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyNoArchivedCheckpoint", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyNoArchivedCheckpoint", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyNoArchivedCheckpoint", alertstate="firing", job="hashtally", severity="critical"}'
+            value: 1
+  - name: "the drill: failed fires, passed does not"
+    interval: 1m
+    input_series:
+      - series: 'hashtally_drill_last_failed{job="hashtally", group="g", instance="n1"}'
+        values: '0x4 1x60'
+      - series: 'hashtally_drill_last_failed{job="hashtally", group="g", instance="n2"}'
+        values: '0x64'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyDrillFailed", alertstate="firing"}'
+        eval_time: 3m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyDrillFailed", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyDrillFailed", alertstate="firing", group="g", severity="critical"}'
+            value: 1
+  - name: "the drill: a failed one that follows a passed one still fires, with the passed one recent"
+    interval: 1m
+    input_series:
+      - series: 'hashtally_drill_last_failed{job="hashtally", group="g", instance="n1"}'
+        values: '1x60'
+      - series: 'hashtally_drill_last_success_timestamp_seconds{job="hashtally", group="g", instance="n1"}'
+        values: '0+60x60'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyDrillFailed", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyDrillFailed", alertstate="firing", group="g", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="HashtallyDrillMissing", alertstate="firing"}'
+        eval_time: 50m
+        exp_samples: []
+  - name: "the drill record cannot be read"
+    interval: 1m
+    input_series:
+      - series: 'hashtally_drill_record_checked_timestamp_seconds{job="hashtally", group="g", instance="n1"}'
+        values: '0+60x120'
+      - series: 'hashtally_drill_record_checked_timestamp_seconds{job="hashtally", group="g", instance="n2"}'
+        values: '0+60x10 600x110'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyDrillRecordUnreadable", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyDrillRecordUnreadable", alertstate="firing"}'
+        eval_time: 60m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyDrillRecordUnreadable", alertstate="firing", group="g", instance="n2", severity="warning"}'
+            value: 1
+  - name: "the collector: dangling checkpoints, a stale pass, no collector"
+    interval: 1m
+    input_series:
+      - series: 'hashtally_archive_collector_dangling_checkpoints{job="hashtally", group="g", instance="n1"}'
+        values: '0x4 2x200'
+      - series: 'hashtally_archive_collector_dangling_checkpoints{job="hashtally", group="g", instance="n2"}'
+        values: '0x200'
+      - series: 'hashtally_archive_collector_active{job="hashtally", group="g", instance="n1"}'
+        values: '1x200'
+      - series: 'hashtally_archive_collector_active{job="hashtally", group="g", instance="n2"}'
+        values: '0x200'
+      - series: 'hashtally_archive_collector_last_success_timestamp_seconds{job="hashtally", group="g", instance="n1"}'
+        values: '0x200'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyCollectorDangling", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyCollectorDangling", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyCollectorDangling", alertstate="firing", group="g", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="HashtallyCollectorStale", alertstate="firing"}'
+        eval_time: 100m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyCollectorStale", alertstate="firing"}'
+        eval_time: 140m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyCollectorStale", alertstate="firing", group="g", severity="warning"}'
+            value: 1
+  - name: "the collector: a pass an hour is fine, and a group with no leader has none active"
+    interval: 1m
+    input_series:
+      - series: 'hashtally_archive_collector_active{job="hashtally", group="g", instance="n1"}'
+        values: '0x200'
+      - series: 'hashtally_archive_collector_active{job="hashtally", group="g", instance="n2"}'
+        values: '0x200'
+      - series: 'hashtally_archive_collector_last_success_timestamp_seconds{job="hashtally", group="g", instance="n1"}'
+        values: '0+60x200'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyCollectorStale", alertstate="firing"}'
+        eval_time: 2h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyCollectorInactive", alertstate="firing"}'
+        eval_time: 50m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyCollectorInactive", alertstate="firing"}'
+        eval_time: 90m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyCollectorInactive", alertstate="firing", group="g", severity="warning"}'
+            value: 1
+  - name: "the collector: a leader that passes every hour is quiet"
+    interval: 1m
+    input_series:
+      - series: 'hashtally_archive_collector_active{job="hashtally", group="g", instance="n1"}'
+        values: '1x200'
+      - series: 'hashtally_archive_collector_active{job="hashtally", group="g", instance="n2"}'
+        values: '0x200'
+      - series: 'hashtally_archive_collector_last_success_timestamp_seconds{job="hashtally", group="g", instance="n1"}'
+        values: '0x59 3600x60 7200x60 10800x30'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyCollectorStale", alertstate="firing"}'
+        eval_time: 3h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyCollectorInactive", alertstate="firing"}'
+        eval_time: 3h
+        exp_samples: []
+  - name: "credentials: a reload that failed, and one that did not"
+    interval: 1m
+    input_series:
+      - series: 'hashtally_credentials_reloads_total{job="hashtally", group="g", instance="n1", what="tokens", outcome="failed"}'
+        values: '0x4 1x120'
+      - series: 'hashtally_credentials_reloads_total{job="hashtally", group="g", instance="n1", what="certificate", outcome="failed"}'
+        values: '0x124'
+      - series: 'hashtally_credentials_reloads_total{job="hashtally", group="g", instance="n1", what="certificate", outcome="ok"}'
+        values: '0x4 1x120'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyCredentialsReloadFailed", alertstate="firing"}'
+        eval_time: 6m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyCredentialsReloadFailed", alertstate="firing", group="g", instance="n1", what="tokens", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="HashtallyCredentialsReloadFailed", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+  - name: "auth denied: unknown tokens at 0.67 a second alert, 0.07 do not, and a missing header never does"
+    interval: 15s
+    input_series:
+      - series: 'hashtally_auth_denied_total{job="hashtally", group="g", instance="n1", reason="unknown"}'
+        values: '0+10x200'
+      - series: 'hashtally_auth_denied_total{job="hashtally", group="g", instance="n2", reason="unknown"}'
+        values: '0+1x200'
+      - series: 'hashtally_auth_denied_total{job="hashtally", group="g", instance="n3", reason="missing"}'
+        values: '0+100x200'
+      - series: 'hashtally_auth_denied_total{job="hashtally", group="g", instance="n4", reason="forbidden"}'
+        values: '0+10x200'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyAuthDeniedClimbing", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyAuthDeniedClimbing", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyAuthDeniedClimbing", alertstate="firing", group="g", instance="n1", reason="unknown", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="HashtallyAuthDeniedClimbing", alertstate="firing", group="g", instance="n4", reason="forbidden", severity="warning"}'
+            value: 1
+  - name: "reference ids: a quarter used warns, half pages, a tenth is quiet"
+    interval: 1m
+    input_series:
+      - series: 'hashtally_catalog_references{job="hashtally", group="g", instance="n1"}'
+        values: '1283457024x200'
+      - series: 'hashtally_catalog_reference_limit{job="hashtally", group="g", instance="n1"}'
+        values: '4278190079x200'
+      - series: 'hashtally_catalog_live_references{job="hashtally", group="g", instance="n1"}'
+        values: '1283457024x200'
+      - series: 'hashtally_catalog_references{job="hashtally", group="g", instance="n2"}'
+        values: '2566914047x200'
+      - series: 'hashtally_catalog_reference_limit{job="hashtally", group="g", instance="n2"}'
+        values: '4278190079x200'
+      - series: 'hashtally_catalog_live_references{job="hashtally", group="g", instance="n2"}'
+        values: '2566914047x200'
+      - series: 'hashtally_catalog_references{job="hashtally", group="g", instance="n3"}'
+        values: '427819008x200'
+      - series: 'hashtally_catalog_reference_limit{job="hashtally", group="g", instance="n3"}'
+        values: '4278190079x200'
+      - series: 'hashtally_catalog_live_references{job="hashtally", group="g", instance="n3"}'
+        values: '427819008x200'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyReferenceIdsRunningOut", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyReferenceIdsRunningOut", alertstate="firing"}'
+        eval_time: 90m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyReferenceIdsRunningOut", alertstate="firing", group="g", instance="n1", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="HashtallyReferenceIdsRunningOut", alertstate="firing", group="g", instance="n2", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="HashtallyReferenceIdsNearlyGone", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyReferenceIdsNearlyGone", alertstate="firing"}'
+        eval_time: 90m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyReferenceIdsNearlyGone", alertstate="firing", group="g", instance="n2", severity="critical"}'
+            value: 1
+  - name: "reference ids: most of them given to references that are gone"
+    interval: 1m
+    input_series:
+      - series: 'hashtally_catalog_references{job="hashtally", group="g", instance="n1"}'
+        values: '20000000x200'
+      - series: 'hashtally_catalog_live_references{job="hashtally", group="g", instance="n1"}'
+        values: '1000000x200'
+      - series: 'hashtally_catalog_references{job="hashtally", group="g", instance="n2"}'
+        values: '20000000x200'
+      - series: 'hashtally_catalog_live_references{job="hashtally", group="g", instance="n2"}'
+        values: '19000000x200'
+      - series: 'hashtally_catalog_references{job="hashtally", group="g", instance="n3"}'
+        values: '5000000x200'
+      - series: 'hashtally_catalog_live_references{job="hashtally", group="g", instance="n3"}'
+        values: '1x200'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyReferenceIdsMostlyGarbage", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyReferenceIdsMostlyGarbage", alertstate="firing"}'
+        eval_time: 90m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyReferenceIdsMostlyGarbage", alertstate="firing", group="g", instance="n1", severity="warning"}'
+            value: 1
+  - name: "reference ids: writes refused"
+    interval: 1m
+    input_series:
+      - series: 'hashtally_ids_writes_refused_total{job="hashtally", group="g", instance="n1"}'
+        values: '0x4 3x60'
+      - series: 'hashtally_ids_writes_refused_total{job="hashtally", group="g", instance="n2"}'
+        values: '0x64'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyWritesRefusedForIds", alertstate="firing"}'
+        eval_time: 3m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyWritesRefusedForIds", alertstate="firing"}'
+        eval_time: 6m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyWritesRefusedForIds", alertstate="firing", job="hashtally", group="g", instance="n1", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="HashtallyWritesRefusedForIds", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []

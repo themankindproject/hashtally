@@ -226,6 +226,30 @@ jobs:
           arguments: ${{ matrix.arguments }}
           rust-version: stable
 
+  # The alert rules (server/observability/alerts.rules.yml): promtool of
+  # Prometheus 3.16.0, by the digest of its image, checks them and runs their unit
+  # tests (a case that makes each fire and cases that keep it quiet: a group that
+  # is not written to, a node that is gone, a value just under its line). The
+  # nightly run (nightly.yml, staged_alerts) fires them in a staged fault.
+  alerts:
+    name: alert rules (promtool)
+    runs-on: ubuntu-latest
+    env:
+      PROMETHEUS: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the rules
+        run: docker run --rm -v "$PWD/server/observability:/w:ro" --entrypoint promtool "$PROMETHEUS" check rules /w/alerts.rules.yml
+      - name: Test the rules
+        run: |
+          for f in alerts.test.yml alerts.days.test.yml; do
+            docker run --rm -v "$PWD/server/observability:/w:ro" -w /w --entrypoint promtool "$PROMETHEUS" test rules "$f"
+          done
+      - name: Every alert has a test that fires it
+        run: |
+          for a in $(grep -oP '^\s*- alert: \K\w+' server/observability/alerts.rules.yml); do
+            grep -q "alertname=\"$a\"" server/observability/alerts.test.yml server/observability/alerts.days.test.yml || { echo "no test of $a"; exit 1; }
+          done
   # The history checker of the network fault test (Go, server/tests/faults/
   # checker), with the Go version of its go.mod. The fault test runs nightly
   # (nightly.yml); a checker that is wrong would pass or fail its histories

@@ -1,0 +1,114 @@
+# Alerts that count in days: one evaluation an hour, or a test would evaluate 600,000 times.
+# Tests of alerts.rules.yml, run by promtool (see server/README.md, "Observability"):
+#   promtool test rules alerts.days.test.yml
+# Each alert fires in a case made for it, and is quiet in the cases that must not
+# alert: a group with no writes, a node that is gone, a value just under its line.
+# They read the alerts as the ALERTS series, which holds their labels and state, so
+# that rewording an annotation does not break them.
+
+evaluation_interval: 1h
+rule_files:
+  - alerts.rules.yml
+
+tests:
+  - name: "the drill: none in 8 days, then one passes"
+    interval: 1h
+    input_series:
+      - series: 'hashtally_drill_last_success_timestamp_seconds{job="hashtally", group="g", instance="n1"}'
+        values: '0x239 864000x400'
+      - series: 'hashtally_drill_last_success_timestamp_seconds{job="hashtally", group="g", instance="n2"}'
+        values: '0x239 864000x400'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyDrillMissing", alertstate="firing"}'
+        eval_time: 7d
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyDrillMissing", alertstate="firing"}'
+        eval_time: 9d
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyDrillMissing", alertstate="firing", group="g", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="HashtallyDrillMissing", alertstate="firing"}'
+        eval_time: 16d
+        exp_samples: []
+  - name: "the drill: one a week is enough"
+    interval: 1h
+    input_series:
+      - series: 'hashtally_drill_last_success_timestamp_seconds{job="hashtally", group="g", instance="n1"}'
+        values: '0x167 604800x167 1209600x167 1814400x167 2419200x400'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyDrillMissing", alertstate="firing"}'
+        eval_time: 20d
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyDrillMissing", alertstate="firing"}'
+        eval_time: 27d
+        exp_samples: []
+  - name: "the drill: no node says anything of one"
+    interval: 1h
+    input_series:
+      - series: 'up{job="hashtally", group="g", instance="n1"}'
+        values: '1x300'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyDrillMissing", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyDrillMissing", alertstate="firing"}'
+        eval_time: 2d
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyDrillMissing", alertstate="firing", job="hashtally", severity="warning"}'
+            value: 1
+  - name: "credentials: not taken in 100 days"
+    interval: 1h
+    input_series:
+      - series: 'hashtally_credentials_loaded_timestamp_seconds{job="hashtally", group="g", instance="n1", what="tokens"}'
+        values: '0x2900'
+      - series: 'hashtally_credentials_loaded_timestamp_seconds{job="hashtally", group="g", instance="n1", what="certificate"}'
+        values: '0+3600x2900'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyCredentialsStale", alertstate="firing"}'
+        eval_time: 90d
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyCredentialsStale", alertstate="firing"}'
+        eval_time: 105d
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyCredentialsStale", alertstate="firing", group="g", instance="n1", what="tokens", severity="warning"}'
+            value: 1
+  - name: "certificates: 13 days left warns, 2 days left pages too, 30 days is quiet, and an ended one pages"
+    interval: 1h
+    input_series:
+      - series: 'hashtally_tls_certificate_not_after_timestamp_seconds{job="hashtally", group="g", instance="n1", certificate="client"}'
+        values: '1123200x100'
+      - series: 'hashtally_tls_certificate_not_after_timestamp_seconds{job="hashtally", group="g", instance="n2", certificate="client"}'
+        values: '172800x100'
+      - series: 'hashtally_tls_certificate_not_after_timestamp_seconds{job="hashtally", group="g", instance="n3", certificate="client"}'
+        values: '3000000x100'
+      - series: 'hashtally_tls_certificate_not_after_timestamp_seconds{job="hashtally", group="g", instance="n4", certificate="peer"}'
+        values: '1000x100'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyCertificateExpiresSoon", alertstate="firing"}'
+        eval_time: 2h
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyCertificateExpiresSoon", alertstate="firing", group="g", instance="n1", certificate="client", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="HashtallyCertificateExpiresSoon", alertstate="firing", group="g", instance="n2", certificate="client", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="HashtallyCertificateExpiresSoon", alertstate="firing", group="g", instance="n4", certificate="peer", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="HashtallyCertificateExpiresVerySoon", alertstate="firing"}'
+        eval_time: 2h
+        exp_samples:
+          - labels: 'ALERTS{alertname="HashtallyCertificateExpiresVerySoon", alertstate="firing", group="g", instance="n2", certificate="client", severity="critical"}'
+            value: 1
+          - labels: 'ALERTS{alertname="HashtallyCertificateExpiresVerySoon", alertstate="firing", group="g", instance="n4", certificate="peer", severity="critical"}'
+            value: 1
+  - name: "certificates: far from the end, nothing"
+    interval: 1h
+    input_series:
+      - series: 'hashtally_tls_certificate_not_after_timestamp_seconds{job="hashtally", group="g", instance="n3", certificate="client"}'
+        values: '3000000x100'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HashtallyCertificateExpiresSoon", alertstate="firing"}'
+        eval_time: 2h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HashtallyCertificateExpiresVerySoon", alertstate="firing"}'
+        eval_time: 2h
+        exp_samples: []
