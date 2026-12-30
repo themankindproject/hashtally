@@ -74,8 +74,10 @@
 //! # Metrics
 //!
 //! `hashtally_archive_log_lag_seconds` is how long the oldest record that is
-//! committed and not archived has been waiting (0 when there is none), which is
-//! the age of what a loss of the node's disk would lose; the spec's alert is on
+//! committed and not archived has been waiting (0 when there is none), counted
+//! from the first look at it, also while the archiver cannot read the archive
+//! or will not continue it; it is the age of what a loss of the node's disk would
+//! lose; the spec's alert is on
 //! more than 60 s, on the node that has `hashtally_archive_log_active`. See
 //! [`Archived::render`] for the rest.
 
@@ -609,6 +611,11 @@ impl<A: Archive + 'static> Task<A> {
             self.blocked = None;
             self.state.blocked.store(false, Relaxed);
         }
+        // What waits is counted from the first look at it, whatever the round
+        // below comes to: a node that cannot read the archive, or will not
+        // continue it, is not 0 s behind, and a retry that is not yet due is no
+        // reason to stop counting.
+        self.note_waiting();
         let now = Instant::now();
         if self.retry_at.is_some_and(|at| now < at) {
             return;
@@ -1651,6 +1658,112 @@ pub(crate) mod tests {
         );
         assert_eq!(rig.metric("hashtally_archive_log_lag_entries"), 0.0);
         assert_eq!(rig.metric("hashtally_archive_log_lsn"), 7.0);
+        rig.stop().await;
+    }
+
+    /// A node whose archiver cannot go on has records that wait, and says how
+    /// long: not 0 for as long as it cannot go on.
+    #[tokio::test]
+    async fn the_lag_counts_while_the_archiver_is_blocked() {
+        // The archive of another history: the archiver will not continue it.
+        let theirs = Rig::new("lag-blocked-theirs");
+        let payloads: Vec<Vec<u8>> = (1..=10u64).map(|i| payload(i + 1000)).collect();
+        let records: Vec<Record<'_>> = payloads
+            .iter()
+            .map(|p| Record {
+                term: 1,
+                node: 1,
+                kind: 1,
+                payload: p,
+            })
+            .collect();
+        theirs.wal.append(&records).unwrap().await.unwrap();
+        theirs.ship_by_hand(1, 11).await;
+
+        let mut ours = Rig::new("lag-blocked-ours");
+        ours.archive = Flaky {
+            inner: theirs.archive.inner.clone(),
+            script: Arc::default(),
+        };
+        ours.append(10).await;
+        ours.start(settings(Duration::from_millis(100), 1 << 20));
+        until!(
+            "it is blocked",
+            ours.metric("hashtally_archive_log_blocked") == 1.0
+        );
+        // Nothing waits: the log ends where the archive does. (What was
+        // counted while the archive had not yet been read is over.)
+        until!(
+            "no lag",
+            ours.metric("hashtally_archive_log_lag_seconds") == 0.0
+        );
+        ours.append(5).await;
+        until!(
+            "the lag grows",
+            ours.metric("hashtally_archive_log_lag_seconds") >= 0.3
+        );
+        assert_eq!(ours.metric("hashtally_archive_log_lag_entries"), 5.0);
+        assert_eq!(ours.metric("hashtally_archive_log_blocked"), 1.0);
+        ours.stop().await;
+    }
+
+    /// The same where the first look at the archive fails: it is not known
+    /// that anything is there, and what the log holds waits.
+    #[tokio::test]
+    async fn the_lag_counts_while_the_first_read_of_the_archive_fails() {
+        let mut rig = Rig::new("lag-first-read");
+        rig.archive.script().fail_lists = u32::MAX;
+        rig.append(3).await;
+        rig.start(settings(Duration::from_millis(50), 1 << 20));
+        until!(
+            "the lag grows",
+            rig.metric("hashtally_archive_log_lag_seconds") >= 0.3
+        );
+        assert_eq!(rig.metric("hashtally_archive_log_lag_entries"), 3.0);
+        assert_eq!(rig.chunks().await, []);
+        // The archive answers: what waits is shipped and the lag is over.
+        rig.archive.script().fail_lists = 0;
+        until!(
+            "it is shipped",
+            rig.chunks().await.last().is_some_and(|c| c.last == 3)
+        );
+        until!(
+            "no lag",
+            rig.metric("hashtally_archive_log_lag_seconds") == 0.0
+        );
+        assert_eq!(rig.metric("hashtally_archive_log_lag_entries"), 0.0);
+        rig.stop().await;
+    }
+
+    /// A node that was watching and is elected goes on counting from when it
+    /// first saw what waits.
+    #[tokio::test]
+    async fn a_node_that_leads_after_watching_keeps_the_time_it_had_waited() {
+        let mut rig = Rig::new("lag-elected");
+        rig.lead.store(false, Relaxed);
+        rig.archive.script().hold_puts = true;
+        rig.append(4).await;
+        rig.start(settings(Duration::from_millis(50), 1 << 20));
+        until!(
+            "it counts as a follower",
+            rig.metric("hashtally_archive_log_lag_seconds") >= 0.3
+        );
+        let before = rig.metric("hashtally_archive_log_lag_seconds");
+        rig.lead.store(true, Relaxed);
+        until!("it leads", rig.metric("hashtally_archive_log_active") == 1.0);
+        assert!(
+            rig.metric("hashtally_archive_log_lag_seconds") >= before,
+            "the time already waited is not lost on being elected"
+        );
+        rig.archive.script().hold_puts = false;
+        until!(
+            "it is shipped",
+            rig.chunks().await.last().is_some_and(|c| c.last == 4)
+        );
+        until!(
+            "no lag",
+            rig.metric("hashtally_archive_log_lag_seconds") == 0.0
+        );
         rig.stop().await;
     }
 
