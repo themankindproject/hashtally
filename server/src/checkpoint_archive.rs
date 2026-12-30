@@ -90,7 +90,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hashtally::{Manifest, replica};
+use hashtally::{Manifest, StorageError, replica};
 use tokio::sync::watch;
 
 use crate::archive::checkpoints::{self, Outcome, Uploader};
@@ -279,12 +279,18 @@ impl Host for StoreHost {
 }
 
 /// The log position the manifest of `store` records: `None` for a store no
-/// checkpoint wrote (an empty one, or the import's), which has nothing to
-/// archive yet: the first write to it will be checkpointed.
+/// checkpoint wrote (an empty one, which has no manifest, or the import's), which
+/// has nothing to archive yet: the first write to it will be checkpointed. A
+/// store whose directory is gone is a failure.
 fn recorded_index(store: &Path) -> Result<Option<u64>, String> {
     let manifest_path = store.join(Manifest::FILE_NAME);
-    let manifest =
-        Manifest::read(store).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let manifest = match Manifest::read(store) {
+        Ok(manifest) => manifest,
+        Err(StorageError::Io(e)) if e.kind() == io::ErrorKind::NotFound && store.is_dir() => {
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("{}: {e}", manifest_path.display())),
+    };
     Ok(checkpoint::read(manifest.metadata())?.map(|recorded| recorded.position.index))
 }
 
@@ -1544,5 +1550,58 @@ mod tests {
         CatalogStore::create(&plain).unwrap().save().unwrap();
         let host = StoreHost::new(&plain).unwrap();
         assert!(host.newest(None).await.unwrap().is_none());
+    }
+
+    /// A node that was just made has a store with no manifest: nothing is saved
+    /// yet. It has nothing to archive, which is no failure, and its first
+    /// checkpoint is archived as any other.
+    #[tokio::test]
+    async fn a_store_with_no_checkpoint_yet_is_no_failure_and_its_first_is_archived() {
+        let dir = TempDir::new("no-checkpoint-yet");
+        let path = dir.sub("store");
+        let archive = MemArchive::default();
+        let metrics = Arc::new(Metrics::default());
+        let lines = Lines::default();
+        let archiver = start(
+            archive.clone(),
+            StoreHost::new(&path).expect("a host"),
+            EVERY,
+            &[],
+            Log::to(lines.clone()),
+            metrics.clone(),
+        )
+        .unwrap();
+        tokio::time::sleep(EVERY).await;
+        assert_eq!(
+            sample(&metrics, "hashtally_archive_checkpoint_errors_total"),
+            0,
+            "{}",
+            lines.text()
+        );
+        assert!(!lines.text().contains("error"), "{}", lines.text());
+
+        checkpoint_at(&dir, "store", 0..5, 7);
+        until("the first checkpoint is archived", || {
+            sample(&metrics, "hashtally_archive_checkpoints_total") == 1
+        })
+        .await;
+        assert_eq!(points(&archive).await.last().map(|p| p.index), Some(7));
+        tokio::task::spawn_blocking(move || archiver.stop())
+            .await
+            .unwrap();
+    }
+
+    /// Only a manifest that is not there yet is no checkpoint: one that cannot
+    /// be read, and a store that is gone (a disk that was unmounted), are failures.
+    #[tokio::test]
+    async fn a_store_that_is_gone_or_damaged_is_a_failure() {
+        let dir = TempDir::new("gone");
+        let path = checkpoint_at(&dir, "store", 0..5, 7);
+        let host = StoreHost::new(&path).expect("a host");
+        assert_eq!(host.newest_index().await, Ok(Some(7)));
+        fs::write(path.join(Manifest::FILE_NAME), b"not a manifest").unwrap();
+        assert!(host.newest_index().await.is_err());
+        fs::remove_dir_all(&path).unwrap();
+        assert!(host.newest_index().await.is_err());
     }
 }
