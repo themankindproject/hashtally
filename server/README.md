@@ -326,7 +326,9 @@ and every key is unknown to `GET /v1/refs/{key}`.
   (`membership`), whether a change of it is under way (`changing`), on the leader
   how far each other member is behind (`replication`), and the address of its peer
   port. A node that is not in a group has no `group`, and its answer is what it
-  was.
+  was. Every node adds `release`: the release it is, the one before it that it reads, the
+  level it writes at, whether the group is finalized, the formats it writes and reads and,
+  in a group, the release each peer last said (see [Upgrades](#upgrades)).
 - `GET /metrics` (a token of the `metrics` role): Prometheus text: searches by outcome, request and search
   latency histograms, queued searches, reloads and their failures, sync
   failures, the searches that carried an `x-min-lsn` and found the node behind
@@ -337,7 +339,9 @@ and every key is unknown to `GET /v1/refs/{key}`.
   [Write-path metrics](#write-path-metrics)), and with an archive the log
   archive's (see [Log archive](#log-archive)). Every node adds the refusals, the
   requests each token made, the reloads of the credentials and the TLS handshakes
-  (see [Security](#security)).
+  (see [Security](#security)), and `hashtally_release`, `hashtally_format_level` and
+  `hashtally_finalized` (a group adds `hashtally_peer_release{node}` and the hellos it refused,
+  see [Upgrades](#upgrades)).
 
 ### The contract
 
@@ -2724,8 +2728,10 @@ reply's kind is the request's with 0x80 set; kind 0xFF is an error with a messag
 after which the connection is closed. A frame's body is read into one buffer of the
 size its header says, so a header past the limit costs no memory. The first frame
 of a connection is a hello (protocol version, node id, what the connection is for);
-a node refuses a peer whose protocol is more than one from its own (the nodes of
-two releases are in a group while it is upgraded). Append requests and answers are
+the protocol version is the node's release (see [Upgrades](#upgrades)). A node refuses a
+peer whose protocol is more than one from its own (the nodes of two releases are in a
+group while it is upgraded), and, once its group is finalized, one below the group's level;
+the refusal is an error frame that names the rule. Append requests and answers are
 binary (the entries' payloads are written from the buffers they were read into and
 read as slices of the frame's buffer, with no copy); votes, a leadership transfer
 and a checkpoint's meta are JSON.
@@ -3128,6 +3134,7 @@ checkpoint, as any node that fell behind is.
 | `DELETE /v1/admin/members/{id}` | take the node out, voter or learner; the leader hands leadership off first (421 `leadership_handed_off`), and a voter is kept if the others would have no reachable majority | 200; 400; 409; 421; 503; 504 |
 | `POST /v1/admin/transfer-leader?to=ID` | hand leadership to a voter (the nearest one that answers without `to`); answered when it leads | 200; 400; 404; 409; 421; 503; 504 |
 | `POST /v1/admin/checkpoint` | make this node's checkpoint if none covers what it has applied | 200; 409; 503; 504 |
+| `POST /v1/admin/finalize` | after an upgrade, once every member runs this release: write the finalize entry, from which every node writes this release's formats (see [Upgrades](#upgrades)); it names a member that does not run it (409 `not_all_current`) | 200; 409; 421; 500; 503; 504 |
 
 A change answers when it is **committed**, with `changed` and the membership as the node then
 has it. Each is **idempotent**: what it asks for may be so already (a node at the address, a
@@ -3674,6 +3681,8 @@ was told to, must fail it.
 cargo test --release --test faults -- --ignored --nocapture smoke    # every fault once, about 2 minutes
 cargo test --release --test faults -- --ignored --nocapture full     # FAULTS_SECONDS (600) of random faults, a node replaced
 cargo test --release --test faults -- --ignored --nocapture mutant   # every broken node must be caught
+cargo test --release --test faults -- --ignored --nocapture rolling_upgrade   # an upgrade and a finalize, see Upgrades
+cargo test --release --test faults -- --ignored --nocapture rollback          # an upgrade and a rollback
 ```
 
 It needs Linux, `docker` (the containers take `NET_ADMIN`; the host needs the
@@ -3954,6 +3963,177 @@ cargo test --release --test faults -- --ignored --nocapture mutant_that_forgets
   The 1,000 rounds with them, on four runners of GitHub (250 rounds and a seed each): no
   write lost, and in the 958 where a node was left to take over, a leader after 2.7 to 2.8 s
   in the median of each runner and 4.5 s at most.
+
+## Upgrades
+
+A group is upgraded one node at a time while it takes writes. Until the group is *finalized*
+the upgrade is undone by installing the old release again; after it, only a restore from the
+archive goes back. The specification's "Upgrades" is the rule and `tests/faults/upgrade.rs`
+holds the nodes to it.
+
+### Releases
+
+- A **release** is a build whose peer protocol and file formats are frozen. Its number is
+  `release::RELEASE` (2 here), which the peer hello carries (`wire::PROTOCOL` is the same number)
+  and `/status` shows. A node takes a peer of its own release or one either side of it and refuses a
+  bigger gap with an error frame that names the rule (`peer_release_refused` in the log,
+  `hashtally_peer_hellos_refused_total{reason="gap"}`). Only two releases run together, and only while
+  an upgrade is under way: finalize each release before the next upgrade.
+- **Release 1 is commit `a5c7b2c`.** Nothing was deployed from it, but the upgrade tests build it from
+  git (`PREVIOUS_RELEASE` in `tests/faults/main.rs`; a tag once there is one) and run it beside this tree.
+  Between `f1122bb`, where the work on upgrades began, and `a5c7b2c` no byte of the peer protocol and no
+  file format changed: the diff holds a refusal renamed (`DiskFull` to `NoRoom`, still reply kind 6), when
+  the write queue flushes, the library's limits on ids and where `restore` starts. Reply kind 6 (a forwarded
+  write that found no room) is release 1's. `the_frames_roles_entries_and_answers_of_a_release_are_the_ones_it_was_frozen_with`
+  (`raft/net/tests.rs`) lists every frame, role, entry kind and reply of release 2 and fails if one is added
+  or changed while the number stays: a new kind is a new release.
+- openraft stays pinned (`=0.10.2`), so the protocol changes with this crate's code and not a dependency's.
+
+### The level and the finalize
+
+- **The level** is the release whose formats a group writes. A group that is not finalized is at
+  `release.oldest` (1) whatever its nodes run, so every file a node of release 2 writes is one release 1
+  reads: that is what makes the rollback a reinstall. `POST /v1/admin/finalize` raises it to 2 for the
+  whole group, once, and it never falls.
+- **The finalize is an entry of the log** (kind 5, the release as two bytes). Every node applies it in log
+  order, so the nodes change at the same position and none writes release 2's formats before it. A node
+  that starts again has the level from its log, from the checkpoint it starts at (format 3 records it,
+  format 2 is release 1's and records none) or from the checkpoint it was seeded with. So a node killed
+  after it applied the entry and before its next checkpoint comes back at level 2 by replaying its log; one that
+  holds an entry that was never committed stays at level 1; a learner seeded from a group that is not finalized
+  is at level 1, and from a finalized one at level 2 before it has heard from anybody; one of release 1
+  added after the finalize is refused and counted. `raft/net/tests.rs` runs each on three or four nodes in a process.
+- **A build that finds data it cannot read does not start and changes no file.** Release 1 over a finalized
+  node's files exits non-zero naming the format (the upgrade test compares the log's files before and after);
+  this release over data finalized at a later release says which to install, or that a finalized group is restored
+  from the archive (`release::check`).
+- **Formats.** The numbers are those `/status` shows under `release.formats`.
+
+  | File | Release 1 wrote | Not finalized: written | Finalized: written | This release reads |
+  |---|---|---|---|---|
+  | log segment (`wal/*.wal`) and an archived chunk of the log | 1 | 1 | 1 (2 in the build the upgrade test uses) | 1 (1 and 2 there) |
+  | a group's checkpoint metadata (in the manifest) | 2: position and membership | 2 | 3: position, level, membership | 2, 3 |
+  | a single node's checkpoint metadata | 1 | 1 | 1 | 1 |
+  | the library's manifest (`MANIFEST`) | 2 | 2 | 2 | 1, 2 |
+  | an archived checkpoint's description (JSON) | 1 | 1 | 1 | 1 |
+  | peer hello (the first 11 bytes), the vote file, the purge record | | | | unversioned |
+
+  A group that is not finalized archives only what release 1 reads (a chunk of the log is a segment with the
+  header of the level it was staged at: `archive/log.rs` tests it), so release 1 restores what it archived
+  and this release restores what release 1 archived. `tests/group/restore.rs` restores a group's archive to fifty positions on both
+  sides of a finalize: those before come out as format 2 with no level, the others as format 3 at level 2. The
+  only change release 2 makes is the group checkpoint's metadata, once finalized: format 3 is the first thing a
+  group writes that release 1 cannot read, which is the point of the finalize. The upgrade test needs a file that release 1
+  really refuses, so it runs a build with `--features next-formats`, which writes a finalized group's log
+  segments in a format 2 (for the test and nothing else).
+- **Peers.** A node of a finalized group also refuses a peer below the group's level (`below_level`), so release 1
+  left running cannot rejoin. A new kind of frame or reply is sent only to a peer that said it has it.
+- **`POST /v1/admin/finalize`** (admin role, to the leader; another node answers 421 and names it). The leader
+  asks every other member, voters and learners, which release it runs, over a connection made now, and writes the entry only
+  if all say this node's release. A member that says another, or does not answer, is named (409 `not_all_current`,
+  `nodes: [{node, release}]`, `release` null if it did not answer) and nothing is written. The answer is
+  `{changed, release, index, node}`; once the group is finalized, `changed: false` and `index: null`. Keep the `index`:
+  the position before it is where a restore goes to take the group back. If the leader is lost meanwhile, the entry is
+  in a quorum's log and the next leader commits it, or it is not and nothing is finalized; asked of the next
+  leader while the old one is down, a finalize names that node, so ask again once it is back (`changed: false` if the entry made it).
+
+### The procedure, and going back
+
+1. **Before.** Every node ready and caught up, a checkpoint on each (`POST /v1/admin/checkpoint`: it is what a
+   rollback starts from) and the archive current.
+2. **The followers, then the leader.** Stop a follower with SIGTERM and wait for exit 0 (it syncs and checkpoints), install
+   release 2, start it over the same volume with the same options, and wait for `/readyz` 200 and for `group.applied` to reach the leader's.
+   `/status` says `release.release` 2, `release.level` 1, `finalized` false. Then the other follower; then
+   `POST /v1/admin/transfer-leader?to=ID` to an upgraded node and the old leader. A group of three has no spare while a
+   node is down, so each must be caught up before the next is stopped.
+3. **Look.** All three say release 2 and `finalized` false (`release.peers` on the leader names what each last said). A
+   finalize now with a node on release 1 is refused and names it. Nothing release 2 wrote is unreadable to release 1, so the
+   group may stay here as long as it likes: this is the time to be unsure.
+4. **Finalize**: `POST /v1/admin/finalize` to the leader, and keep the `index`. Every node says `finalized` and writes release 2's formats
+   from the entry on. Do it before the next upgrade: a node of release 3 reads releases 2 and 3 only.
+- **Before the finalize** the group goes back the same way, installing release 1 over each volume: release 2 wrote
+  release 1's formats and a quorum is up throughout. A node replaced meanwhile (seeded from another's checkpoint) may run either release.
+- **After the finalize** release 1 cannot read the group. Run `hashtally-server restore --at-position P` of this release, with `P` the position before
+  the `index` (see "Restore"), and start release 1 over the result; what was written after `P` is lost, which is why to look at step 3 for as
+  long as the group can. Starting a build of release 1 over such a restore was not run.
+
+### What a node says
+
+`GET /status` has a `release` object on every node of this release (a node of release 1 has none): `release`, `version`, `oldest`, `level`,
+`finalized`, `formats` (what it writes and the ranges it reads) and, in a group, `peers` (the release each peer said and `seen_ms_ago`).
+`GET /metrics` has `hashtally_release`, `hashtally_format_level`, `hashtally_finalized` and, in a group, `hashtally_peer_release{node}` and
+`hashtally_peer_hellos_refused_total{reason="gap|below_level"}`. The log says `finalized` when the level rises, `finalize_committed` on the
+leader that wrote the entry and `peer_release_refused` for each hello refused.
+
+### Tests
+
+- `cargo test --lib release checkpoint wal::tests raft::net::tests raft::pins archive::log`: the formats and the level that never falls; a checkpoint
+  and a segment header of release 1's bytes read, and format 3 refused by a build that reads 2; a segment made in the format the level asks for when it
+  is made, and one in a format no build reads, which stops the node and is not cut as a torn tail; the frozen frames; a chunk of the archive staged
+  in the format of the level; and the nodes in a process described above, with one that says release 1: the finalize names it, is refused on a follower,
+  and, once all run this release, is written once and raises the level everywhere, and a node killed after it, a follower and the leader, comes back at level 2.
+- **The rolling upgrade and the rollback under load** (`tests/faults/upgrade.rs`, the harness of "Network faults", about two minutes each, `go` and
+  `docker` needed):
+
+  ```bash
+  cargo test --release --test faults -- --ignored --nocapture rolling_upgrade   # upgrade and finalize
+  cargo test --release --test faults -- --ignored --nocapture rollback          # upgrade, then back, no finalize
+  cargo test --release --test faults -- --ignored --nocapture mutant_that_writes_the_new_formats   # must be caught
+  ```
+
+  Two real builds run: release 1 (built from `PREVIOUS_RELEASE` into a target directory of its own, fetching the commit if the checkout is shallow, or
+  `FAULTS_PREVIOUS_SERVER`) and this release with `--features next-formats` (`FAULTS_NEXT_SERVER`). The group starts on release 1 with four writers and
+  four readers (`FAULTS_WRITERS`, `FAULTS_READERS`) and 256 KiB segments.
+  - *The upgrade*: every node has a checkpoint of release 1; a follower is stopped with SIGTERM (exit 0) and started on release 2; a node of release 1 is
+    replaced by a learner of release 2 seeded from a checkpoint of a node of release 2; leadership is handed over and the old leader upgraded. With one node
+    left on release 1 the finalize is refused and names it. Then it is asked of the leader, whose process is killed 0 to 60 ms later (before the entry is
+    written, while it is, or after it is committed); the next leader is asked (it names the dead node or says the group is finalized), the old leader is
+    started again and the finalize is asked until it is answered. Every node then says finalized, again is `changed: false`, and a follower killed at once
+    comes back finalized. Each node makes a segment of format 2 and a checkpoint of format 3 at level 2; a hello at each peer port is answered for its own
+    release, for release 1 only until the finalize, and with an error for a release two away; and release 1 over a finalized node's files fails naming the
+    format and changes no file.
+  - *The rollback*: every node is upgraded, a node is replaced by a learner of release 1 seeded from a checkpoint of release 2, and then each is put back on
+    release 1 (followers, hand-off, old leader) with the same checks of the formats between (all of them release 1's) and `/status` without `release` at the end.
+  - The history of each goes to the checker as any other run's (Porcupine, the positions, the digests of every node): 0 anomalies and every check above is
+    the pass, with at least three changes of a node, a hand-off and, for the upgrade, a finalize. A broken rule is a finding of its own kind
+    (`format-before-finalize`, `level-wrong`, `upgrade-rule`, `rollback-refused`).
+  - *The mutant*: `--features mutant-early-format` writes release 2's formats whatever the level; the rollback run on it must report `format-before-finalize`.
+  - `FAULTS_DRAIN=1` takes the clients off a node while it is stopped and started, as a balancer asking `/readyz` does. Each run prints the longest time
+    with no write answered over each change of a node, hand-off and finalize. The nightly runs all three.
+
+### What the runs showed
+
+On a laptop with eight cores and other jobs running (a load average of 10 to 14 for most fault runs, 2 to 4 for the cost measurements), three nodes in docker over one disk.
+
+- **The upgrade** (seeds 101, 202 and 303, twice: the second time with the finalize's leader lost inside the request) and **the rollback** (seeds 101, 202 and 303)
+  all pass: 5,300 to 8,400 writes answered in a run (11,700 in the longest), none lost, 15,500 to 19,800 operations checked, 0 anomalies and every check above held.
+  The finalize's leader was killed 38 and 15 ms into the request (it had answered, the entry was committed) and at once (no answer: the next leader found the entry committed
+  and said `changed: false`); a loss before the entry reaches a quorum did not come up in those three, and the in-process test makes it. **The mutant** is caught as
+  `format-before-finalize` at the first check after its nodes are upgraded (seed 101, twice).
+- **How long writes wait**, the longest time with no write answered over each change, from those six runs, with the clients sending to a node while it is changed:
+
+  | | changes | median | range |
+  |---|---|---|---|
+  | a node stopped and started on the other release: the group's writes | 24 | 1.0 s | 0.1 to 2.3 s |
+  | the same: the writes that were sent to that node | 24 | 1.9 s | 0.8 to 4.0 s |
+  | a hand-off of leadership | 9 | 0.17 s | 0.03 to 1.9 s |
+  | the finalize, its leader lost | 3 | 2.5 s | 2.5 to 2.6 s |
+
+  The two longest hand-offs are gaps that began at a node's change just before. The finalize is a failover: the leader's loss in "Failover rounds" takes 3.1 to 3.2 s in the
+  median (the limit is 5 s). The wait at a node's change is the clients': each of the four writers picks a node at random for its next write, a node that is stopping or has just started
+  holds it, and so all four soon wait on the same node. With `FAULTS_DRAIN=1` they leave the node while it is changed, and the group's own writes wait 0.03 to 0.06 s at every change
+  and hand-off of a rollback (seed 404) and 0.03 s at three of the four of an upgrade (seed 505). The first node of that upgrade shows 1.8 s (0.8 s in an earlier drained
+  upgrade, seed 404, which then failed on how it killed the leader): the two nodes that stay up answer no write from a third of a second after the stopped node's process is gone
+  until docker has finished taking its container down, they answer reads meanwhile, and nothing is in their logs. I take it for the host, three nodes and docker's teardown sharing one
+  disk, and have not shown it. Outside docker, four clients writing to the leader of a group of three as fast as it takes them while a follower was killed and started again (48 times,
+  on both builds and with the builds mixed) had their slowest write at 66 to 118 ms, and the restarted follower answered a forwarded write 24 to 96 ms after it listened.
+- **Cost.** The hot paths read one atomic, once per batch applied, per segment made and per checkpoint made. Seven rounds with the builds taking turns, on a quiet machine (three nodes with
+  TLS; one client of 4,150-row writes, and four of 40-row writes), release 1 (`a5c7b2c`) and this tree: 356 and 359 writes a second and 4,102 and 4,127; 2.36 and 2.34 ms and 0.93 and 0.91 ms
+  at the median, 8.20 and 8.08 ms and 1.57 and 1.57 ms at the 99th percentile; 1,371 and 1,347 µs and 488 and 482 µs of the leader's CPU a write. The leader's peak memory was 133 to 157 MiB
+  on release 1 and 145 to 157 MiB on this tree in six of the seven rounds (the first had 197 and 257 MiB). `wal_bench` and `raft_log_bench` took turns three and two times: a durable write of
+  33 KiB took 1.2 to 1.3 ms on both and 0.08 to 0.13 ms beyond its `fdatasync`. The 60 failover rounds (`FAULTS_NETEM=2 FAILOVER_HOW=isolate`, one seed, no write lost) took 3,199 ms (median),
+  3,448 (90th) and 3,560 (longest) to a leader and 4,453, 4,914 and 6,669 to a write; the same rounds on release 1 took 3,121, 3,435, 3,582 and 4,377, 4,753, 5,699 (the 6.7 s write is one round).
+  The smoke run passes.
 
 ## Container
 
