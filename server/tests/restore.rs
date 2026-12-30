@@ -16,6 +16,7 @@
     reason = "each test walks one story start to end"
 )]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -458,7 +459,8 @@ fn ms(n: u64) -> Duration {
 async fn fifty_restores_to_random_positions_and_fifty_to_random_times_equal_the_model_and_verify_clean()
  {
     let began = Instant::now();
-    let fixture = fixture("model", 6, 7, 7).await;
+    let rounds = 6;
+    let fixture = fixture("model", rounds, 7, 7).await;
     eprintln!("the archive was made in {:?}", began.elapsed());
     let written = &fixture.written;
     let last = written.last().unwrap().lsn;
@@ -532,10 +534,11 @@ async fn fifty_restores_to_random_positions_and_fifty_to_random_times_equal_the_
     );
 
     // Fifty times, on the archive's clock, from the oldest checkpoint's to the
-    // newest object's, a grain past each. A time maps to the furthest position
-    // the archive held a grain before it: nothing after it is in, everything
-    // that was answered a shipping interval and a grain before it is, and a
-    // later time never maps to an earlier position.
+    // newest object's, a grain past each: the first moment of each position the
+    // archive came to hold, and the rest drawn at random. A time maps to the
+    // furthest position the archive held a grain before it: nothing after it is
+    // in, everything that was answered a shipping interval and a grain before it
+    // is, and a later time never maps to an earlier position.
     let objects = archive.list("log/", None).await.expect("a listing");
     let newest_at = objects
         .iter()
@@ -549,15 +552,40 @@ async fn fifty_restores_to_random_positions_and_fifty_to_random_times_equal_the_
         .expect("time passes")
         .as_millis() as u64;
     assert!(span > 500, "the archive spans some time: {span} ms");
-    let mut times: Vec<SystemTime> = (0..49).map(|_| from + ms(rng.below(span))).collect();
-    times.push(newest_at + GRAIN);
-    times.sort();
     // How long after it was answered the archive first held each write, at most:
     // the shipping interval and the upload, as this disk had them.
     let shipped: Vec<(Chunk, SystemTime)> = objects
         .iter()
         .filter_map(|o| Some((Chunk::parse(&o.key)?, o.modified)))
         .collect();
+    // The positions the archive came to hold, each with when it first did. How
+    // many there are is up to the disk and the clock: a round of writes that is
+    // shipped at once adds one.
+    let mut arrived: Vec<(SystemTime, u64)> = shipped
+        .iter()
+        .map(|(chunk, modified)| (*modified, chunk.last))
+        .chain(points.iter().map(|p| (p.modified, p.index)))
+        .collect();
+    arrived.sort_unstable();
+    let mut reached: BTreeMap<SystemTime, u64> = BTreeMap::new();
+    let mut furthest = 0;
+    for (modified, position) in arrived {
+        if position > furthest {
+            furthest = position;
+            reached.insert(modified, position);
+        }
+    }
+    reached.retain(|&modified, _| modified >= points[0].modified);
+    assert!(
+        reached.len() >= rounds,
+        "each round of writes was archived by itself: {reached:?}"
+    );
+    let mut times: Vec<SystemTime> = reached.keys().map(|&at| at + GRAIN).collect();
+    while times.len() < 49 {
+        times.push(from + ms(rng.below(span)));
+    }
+    times.push(newest_at + GRAIN);
+    times.sort();
     let archived_at = |lsn: u64| {
         shipped
             .iter()
@@ -583,7 +611,7 @@ async fn fifty_restores_to_random_positions_and_fifty_to_random_times_equal_the_
     let tolerance = ms(100);
     let slack = delay + GRAIN + tolerance;
     let mut previous = 0;
-    let mut spread = std::collections::BTreeSet::new();
+    let mut spread = BTreeSet::new();
     let began = Instant::now();
     for &at in &times {
         let summary = restore_into(&fixture.archive, Target::Time(at), &out)
@@ -634,8 +662,8 @@ async fn fifty_restores_to_random_positions_and_fifty_to_random_times_equal_the_
         std::fs::remove_dir_all(&out).unwrap();
     }
     assert!(
-        spread.len() > 10,
-        "the times map to many positions: {spread:?}"
+        reached.values().all(|position| spread.contains(position)),
+        "a restore to the moment a position arrived ends at it: {reached:?}, {spread:?}"
     );
     eprintln!(
         "{} restores to times took {:?}",
