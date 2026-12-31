@@ -106,6 +106,8 @@ mod uuid;
 #[cfg(unix)]
 pub mod wal;
 #[cfg(unix)]
+mod warm;
+#[cfg(unix)]
 mod write;
 mod write_api;
 mod x509;
@@ -240,6 +242,7 @@ impl Node {
                 let archiver = checkpoint_archive::start_for_group(&config, &started, &metrics)?;
                 let collecting = collector::start_for(&config, started.lead(), &metrics)?;
                 let watching = drill::watch::start_for(&config, &metrics)?;
+                warm::run(path.clone(), config.log.clone()).await;
                 let node = Self::serving(
                     config,
                     (current, Some(started.progress())),
@@ -315,6 +318,7 @@ impl Node {
             let archiver = checkpoint_archive::start_for_store(&config, &store, &metrics)?;
             let collecting = collector::start_for(&config, Arc::new(|| true), &metrics)?;
             let watching = drill::watch::start_for(&config, &metrics)?;
+            warm::run(store.clone(), config.log.clone()).await;
             let node = Self::serving(
                 config,
                 (current, Some(progress)),
