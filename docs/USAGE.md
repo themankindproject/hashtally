@@ -2065,7 +2065,7 @@ all work; snapshots need `std`.
 
 ```toml
 [dependencies]
-hashtally = { git = "https://github.com/themankindproject/hashtally", tag = "v0.3.0", default-features = false }
+hashtally = { git = "https://github.com/themankindproject/hashtally", tag = "v0.4.0", default-features = false }
 ```
 
 Segments are shared through `Arc` on targets with atomic pointers and

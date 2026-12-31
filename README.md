@@ -61,7 +61,7 @@ repository:
 
 ```toml
 [dependencies]
-hashtally = { git = "https://github.com/themankindproject/hashtally", tag = "v0.3.0", features = ["mmap", "simd"] }
+hashtally = { git = "https://github.com/themankindproject/hashtally", tag = "v0.4.0", features = ["mmap", "simd"] }
 ```
 
 ### Feature Flags
@@ -75,7 +75,7 @@ hashtally = { git = "https://github.com/themankindproject/hashtally", tag = "v0.
 Minimal build (`no_std + alloc`):
 ```toml
 [dependencies]
-hashtally = { git = "https://github.com/themankindproject/hashtally", tag = "v0.3.0", default-features = false }
+hashtally = { git = "https://github.com/themankindproject/hashtally", tag = "v0.4.0", default-features = false }
 ```
 
 `Arc`-shared segments need a target with atomic pointers; elsewhere `Rc`
