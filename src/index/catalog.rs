@@ -225,10 +225,13 @@ impl DeferredMerge {
 
     /// Merge the segments with `merges`.
     pub(crate) fn run_with<M: MergeParts>(&self, merges: &mut M) -> Result<Option<Part>, M::Error> {
+        // The closure captures these two alone: it has to be `Sync`, which the
+        // whole of `self` is not where the segments are `Rc`.
+        let (lo, live) = (self.lo, &self.live);
         let keep = |reference: u32| {
             reference
-                .checked_sub(self.lo)
-                .and_then(|at| self.live.get(at as usize))
+                .checked_sub(lo)
+                .and_then(|at| live.get(at as usize))
                 .copied()
                 .unwrap_or(true)
         };

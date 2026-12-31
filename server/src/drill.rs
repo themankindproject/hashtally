@@ -89,7 +89,7 @@ mod report;
 pub(crate) mod watch;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hashtally::verify;
@@ -239,6 +239,57 @@ impl Drop for Dir {
     }
 }
 
+/// The file in a run's directory that `--keep` leaves for [`sweep`].
+const KEPT: &str = "keep";
+
+/// Hold `scratch` for a drill, having removed what killed drills left in it.
+/// A drill holds it shared while it runs, so the sweep, which takes it alone,
+/// does not run while there is another. The hold ends with the file returned,
+/// or with the process.
+fn claim(scratch: &Path, log: &Log) -> Result<fs::File, String> {
+    let fail = |e: std::io::Error| format!("{}: {e}", scratch.display());
+    fs::create_dir_all(scratch).map_err(fail)?;
+    let held = fs::File::open(scratch).map_err(fail)?;
+    if held.try_lock().is_ok() {
+        sweep(scratch, log);
+        held.unlock().map_err(fail)?;
+    }
+    held.lock_shared().map_err(fail)?;
+    Ok(held)
+}
+
+/// Remove the run directories of `scratch` that were not asked to be kept. A
+/// drill that was killed, or ran out of memory, never removed its own, and it
+/// holds restored catalogs.
+fn sweep(scratch: &Path, log: &Log) {
+    let Ok(entries) = fs::read_dir(scratch) else {
+        return;
+    };
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let run = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("drill-")?.split_once('-'))
+            .is_some_and(|(stamp, pid)| number(stamp) && number(pid));
+        let path = entry.path();
+        // `file_type` does not follow a link.
+        if run && entry.file_type().is_ok_and(|t| t.is_dir()) && !path.join(KEPT).exists() {
+            let shown = path.display().to_string();
+            match fs::remove_dir_all(&path) {
+                Ok(()) => log.info("drill_swept", &[("path", shown.as_str().into())]),
+                Err(e) => log.error(
+                    "drill_sweep_failed",
+                    &[
+                        ("path", shown.as_str().into()),
+                        ("error", e.to_string().as_str().into()),
+                    ],
+                ),
+            }
+        }
+    }
+}
+
 /// Reset the process's peak resident size, so that the next restore's is its
 /// own. Best effort: only Linux has the file.
 fn reset_peak() {
@@ -374,12 +425,16 @@ async fn drill(config: &Config, began: SystemTime, verdict: &mut Verdict) -> Res
     let archive = config.archive.open(0)?;
     let follower = Follower::new(&config.follower)?;
     let stamp = began.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let _held = claim(&config.scratch, &config.log)?;
     let run = Dir::new(
         config
             .scratch
             .join(format!("drill-{stamp}-{}", std::process::id())),
         config.keep,
     )?;
+    if config.keep {
+        fs::write(run.path.join(KEPT), "").map_err(|e| e.to_string())?;
+    }
     verdict.follower = Some(FollowerFacts {
         url: follower.url().to_owned(),
         state: None,
@@ -1082,4 +1137,35 @@ fn searches_check(searches: &SearchReport) -> Check {
             )
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_leftovers_of_runs_are_swept_and_only_when_no_drill_runs() {
+        let scratch = std::env::temp_dir().join(format!("hashtally-sweep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let dir = |name: &str| scratch.join(name);
+        for name in ["drill-1-1", "drill-2-7", "drill-record", "other"] {
+            fs::create_dir_all(dir(name).join("latest")).expect("a directory");
+        }
+        fs::write(dir("drill-2-7").join(KEPT), "").expect("the marker");
+
+        let running = claim(&scratch, &Log::off()).expect("the first drill");
+        assert!(!dir("drill-1-1").exists());
+        for kept in ["drill-2-7", "drill-record", "other"] {
+            assert!(dir(kept).exists(), "{kept}");
+        }
+
+        // Beside a drill that runs, nothing goes: it may be that drill's.
+        fs::create_dir_all(dir("drill-3-1")).expect("a directory");
+        drop(claim(&scratch, &Log::off()).expect("a second drill"));
+        assert!(dir("drill-3-1").exists());
+        drop(running);
+        drop(claim(&scratch, &Log::off()).expect("the next drill"));
+        assert!(!dir("drill-3-1").exists());
+        let _ = fs::remove_dir_all(&scratch);
+    }
 }

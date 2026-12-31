@@ -6,6 +6,11 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The crate builds again on targets without atomic pointers (`thumbv6m` and the
+  like), where it did not since 0.4.0.
+
 ## [0.4.0] - 2027-01-01
 
 ### Added

@@ -9,10 +9,14 @@ request body, and searches on a fixed set of threads that each keep their
 own `Scratch`. On a laptop over loopback it adds about 60 µs to a search
 at the median (`examples/overhead.rs`, below).
 
-It only reads. Additions and removals go through the writer's
-`CatalogStore`; this server picks up each `save`. Callers name references
-by key: use `CatalogStore::upsert`. Beside searches it streams the
-catalog's reference digests (`GET /v1/admin/digests`), which prove that two
+It runs in one of two ways. Started with `--store`, it owns its catalog and
+takes writes (`PUT` and `DELETE /v1/refs/{key}`, `POST /v1/refs:batch`;
+[`openapi.json`](openapi.json) describes each), alone or as a node of a
+replicated group. Started with `--dir` or `--snapshot`, it only reads:
+additions and removals go through the writer's `CatalogStore`, and this
+server picks up each `save`. Callers name references by key: use
+`CatalogStore::upsert`. Beside searches it streams the catalog's reference
+digests (`GET /v1/admin/digests`), which prove that two
 copies hold the same data.
 
 The client port speaks TLS 1.3 and every route but the three probes takes a
@@ -1123,6 +1127,7 @@ and `event`, then the fields of the event:
 | `credentials_reload_failed` | error | the files changed and are not good: the ones in force stay; once for each message | `what`, `error` (what is wrong, never a token) |
 | `search_panicked` | error | a search thread panicked; the thread carries on | as `slow_search` |
 | `drill_passed` / `drill_failed` | info / error | on a node with an archive, once for each restore drill that its record names: the drill that failed is an error, and so goes to Sentry | `at` (Unix seconds), `seed`, `total_ms`, `failures`, `first_failure` |
+| `drill_swept` / `drill_sweep_failed` | info / error | the drill command removed (or could not remove) what a killed drill left under `--scratch`; `--keep` directories stay | `path`; `error` |
 | `drill_recorded` / `drill_record_unreadable` | info / warn | the drill command wrote its verdict to the archive; a node could not read the record (once for each message) | `at`, `pass`; `error` |
 | `failed` | error | the server could not start, or stopped serving | `error` |
 
