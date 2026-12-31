@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-use hashtally_server::{Config, Log, USAGE, import};
+use hashtally_server::{Config, Log, USAGE, compact, import};
 
 /// How long a node that ends waits for its last log lines to be read.
 const LAST_LINES: Duration = Duration::from_secs(1);
@@ -12,6 +12,9 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
     if args.next_if(|first| first == "import").is_some() {
         return run_import(args);
+    }
+    if args.next_if(|first| first == "compact").is_some() {
+        return run_compact(args);
     }
     if args.next_if(|first| first == "seed").is_some() {
         return run_seed(args);
@@ -206,6 +209,30 @@ fn run_drill(args: impl Iterator<Item = String>) -> ExitCode {
 fn run_drill(_args: impl Iterator<Item = String>) -> ExitCode {
     eprintln!("hashtally-server drill: a drill needs a Unix host");
     ExitCode::FAILURE
+}
+
+/// `hashtally-server compact`: a single node's store merged into one segment.
+/// Exit code 2 for a command line it cannot read, 1 for a store it did not
+/// compact.
+fn run_compact(args: impl Iterator<Item = String>) -> ExitCode {
+    let config = match compact::Config::from_args(args) {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            print!("{}", compact::USAGE);
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("hashtally-server compact: {e}\n\n{}", compact::USAGE);
+            return ExitCode::from(2);
+        }
+    };
+    match compact::run(&config) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("hashtally-server compact: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `hashtally-server import`: a catalog directory built offline from an export.
