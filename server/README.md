@@ -1106,6 +1106,8 @@ and `event`, then the fields of the event:
 | `ready` | info | readiness changes: at the end of the start, at a signal | `ready` |
 | `listening` | info | the listener is bound | `addr` (the address bound), `server_version`, `open_files` (the limit on open files: the server raises its soft limit to the hard one at start, Linux only; every connection takes one) |
 | `draining` | info | a signal arrived | `drain_ms` |
+| `stopped_while_starting` | info | SIGINT or SIGTERM arrived while the store was being opened or its log replayed: the process ends, and the next start recovers as from a crash | |
+| `write_failed` | error | the write path stopped: the node reports itself not ready. With `stage` `panic` a thread of the write path panicked, and the process ends at once, to be started again | `stage`, `error`; `thread` for a panic |
 | `stopped` | info | the last search is answered | |
 | `leadership_transferred` | info | this node led a group and another node leads now | `role` (`admin` for the transfer route and the removal of the leader, `node` for a leader that stops), `from`, `to`, `took_ms` |
 | `leadership_not_transferred` | warn | a leader that stops found no voter to lead in its place: it stops all the same, and the others elect when its lease has run out | `from`, `error` |

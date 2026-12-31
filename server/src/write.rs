@@ -303,6 +303,7 @@ mod pipeline {
     use super::{
         Admission, Answer, Budget, Failure, Job, NODE, Outcome, Settings, Step, TERM, Writes,
     };
+    use crate::abort;
     use crate::apply::{Applier, Status};
     use crate::archiver::Archived;
     use crate::checkpoint::{Lull, Queue, Schedule};
@@ -387,6 +388,7 @@ mod pipeline {
                 let fatal = fatal.clone();
                 let cpus = cpus.clone();
                 thread::Builder::new().name("merge".into()).spawn(move || {
+                    let _abort = abort::OnPanic::new(fatal.log.clone(), "merge");
                     priority::enter(priority::MERGE, &cpus);
                     merge_all(&merging, &results, &fatal);
                 })?;
@@ -400,6 +402,7 @@ mod pipeline {
                 thread::Builder::new()
                     .name("checkpoint".into())
                     .spawn(move || {
+                        let _abort = abort::OnPanic::new(fatal.log.clone(), "checkpoint");
                         priority::enter(priority::MERGE, &cpus);
                         checkpoint_all(&checkpointing, &results, &wal, &fatal, archived.as_deref());
                     })?
@@ -408,6 +411,7 @@ mod pipeline {
                 let fatal = fatal.clone();
                 let cpus = cpus.clone();
                 thread::Builder::new().name("log".into()).spawn(move || {
+                    let _abort = abort::OnPanic::new(fatal.log.clone(), "log");
                     priority::enter(priority::WRITE, &cpus);
                     append_all(&jobs, &wal, &appended, &fatal);
                 })?
@@ -421,6 +425,7 @@ mod pipeline {
                     lull: Lull::new(Instant::now()),
                 };
                 thread::Builder::new().name("apply".into()).spawn(move || {
+                    let _abort = abort::OnPanic::new(fatal.log.clone(), "apply");
                     priority::enter(priority::WRITE, &cpus);
                     apply_all(&applying, applier, &merges, checkpoints, &budget, &fatal);
                 })?

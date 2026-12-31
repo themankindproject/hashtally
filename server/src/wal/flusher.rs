@@ -14,6 +14,8 @@ use tokio::sync::oneshot;
 use super::error::Failure;
 use super::segment::Handle;
 use super::{Error, Extent, Options};
+use crate::abort;
+use crate::log::Log;
 
 /// What one sync of the log's flusher covered.
 #[derive(Clone, Copy, Debug)]
@@ -137,7 +139,10 @@ impl Flusher {
             let queue = queue.clone();
             thread::Builder::new()
                 .name("wal-flusher".into())
-                .spawn(move || run(&queue, &options, &dir, &extent))?
+                .spawn(move || {
+                    let _abort = abort::OnPanic::new(Log::stdout(), "wal-flusher");
+                    run(&queue, &options, &dir, &extent);
+                })?
         };
         Ok(Self {
             queue,
