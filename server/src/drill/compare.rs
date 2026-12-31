@@ -31,7 +31,7 @@ const EXAMPLES: usize = 5;
 
 /// What a search answered: the status, the JSON, and the log position the
 /// answer says the node had applied.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Answer {
     pub(super) status: u16,
     pub(super) body: Value,
@@ -265,6 +265,67 @@ pub(super) async fn digests<H: Side, T: Side>(
     }
     report.sha256 = hex(hash.finish().as_ref());
     Ok(report)
+}
+
+/// What a side answered, kept so that the side itself can go before the other
+/// is made: a restored catalog that is served holds the directories of its
+/// segments (about 24 bytes a distinct hash of each), and the next restore
+/// needs that memory. Kept are its digest lines (about 100 bytes a reference)
+/// and its answers to the fixed searches.
+#[derive(Debug)]
+pub(super) struct Recorded {
+    name: String,
+    digests: Bytes,
+    answers: Vec<(Vec<u8>, Answer)>,
+}
+
+/// Ask `side` for all that [`digests`] and [`searches`] ask of a side.
+pub(super) async fn record<S: Side>(
+    side: &S,
+    threads: usize,
+    queries: &[Query],
+    query: &str,
+) -> Result<Recorded, String> {
+    let named = |e: String| format!("{}: {e}", side.name());
+    let mut lines = side.digests(threads).await.map_err(named)?;
+    let mut digests = Vec::new();
+    while let Some(line) = lines.next().await.map_err(named)? {
+        digests.extend_from_slice(line.as_bytes());
+        digests.push(b'\n');
+    }
+    let mut answers = Vec::with_capacity(queries.len());
+    for search in queries {
+        let answer = asked(side, &search.body, query).await.map_err(named)?;
+        answers.push((search.body.clone(), answer));
+    }
+    Ok(Recorded {
+        name: side.name(),
+        digests: digests.into(),
+        answers,
+    })
+}
+
+#[allow(
+    clippy::unused_async_trait_impl,
+    reason = "a side that answers from what it holds, with nothing to wait for"
+)]
+impl Side for Recorded {
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+
+    async fn digests(&self, _threads: usize) -> Result<Lines, String> {
+        let body = http_body_util::Full::new(self.digests.clone());
+        Ok(lines(body, DIGEST_WAIT))
+    }
+
+    async fn search(&self, body: &[u8], _query: &str) -> Result<Answer, String> {
+        self.answers
+            .iter()
+            .find(|(asked, _)| asked == body)
+            .map(|(_, answer)| answer.clone())
+            .ok_or_else(|| "a search that was not recorded".to_owned())
+    }
 }
 
 /// The digests of `side`, hashed and counted: a report with nothing to compare
@@ -630,6 +691,36 @@ mod tests {
             .await
             .unwrap();
         assert!(report.equal_all(), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn a_recorded_side_compares_as_the_side_it_was_recorded_from() {
+        let all: Vec<String> = (1..=3).map(|k| line(k, 1, u64::from(k))).collect();
+        let here = Fixed {
+            answer: |_| answered(200, FOUND, None),
+            ..side("restored", all.clone())
+        };
+        let queries = [query(true)];
+        let recorded = record(&here, 1, &queries, "").await.unwrap();
+        assert_eq!(recorded.name(), "restored");
+
+        let same = digests(&recorded, &side("other", all), (1, 1))
+            .await
+            .unwrap();
+        assert!(same.equal() && same.lines == 3, "{same:?}");
+        let short = digests(&recorded, &side("other", vec![line(1, 1, 1)]), (1, 1))
+            .await
+            .unwrap();
+        assert_eq!(short.only_here, 2, "{short:?}");
+
+        let fewer = Fixed {
+            answer: |_| answered(200, FOUND_WITH_FEWER_VOTES, None),
+            ..side("other", Vec::new())
+        };
+        let report = searches(&recorded, &fewer, &queries, "", None)
+            .await
+            .unwrap();
+        assert_eq!((report.differing, report.found_source), (1, 1));
     }
 
     #[tokio::test]

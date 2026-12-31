@@ -74,9 +74,10 @@
 //! once for the random point; the drill removes what it made (`--keep` leaves
 //! it). Memory: a restore's (about the memory of a node serving the catalog and
 //! 1.3 GiB of heap more while it replays) and, beside it, a node's read-only
-//! mappings and the digest sums (20 bytes a reference). Time: each restore's,
-//! three digest passes and a pass over the postings for the searches, per
-//! catalog compared.
+//! mappings and the digest sums (20 bytes a reference). One restored catalog
+//! is served at a time: the first of the two random routes is recorded and
+//! stopped before the second is made. Time: each restore's, three digest passes
+//! and a pass over the postings for the searches, per catalog compared.
 
 mod cli;
 mod compare;
@@ -905,6 +906,16 @@ impl<A: Archive> Drill<'_, A> {
             return reports;
         };
         second.checkpoint = Some(base);
+        // What the first answers is taken now, and its node stopped: two
+        // catalogs served at once, or one served while the other is replayed,
+        // are twice the directories of one.
+        let began = Instant::now();
+        let query = preset_query(self.config);
+        let recorded = match local_first {
+            Some(local) => Some(self.record(local, &made_first, &query).await),
+            None => None,
+        };
+        let recording = began.elapsed();
         let made = self
             .make(
                 &Wanted {
@@ -924,40 +935,59 @@ impl<A: Archive> Drill<'_, A> {
         second.checks.digests = Check::skipped(why);
         second.checks.searches = Check::skipped(why);
         let began = Instant::now();
-        if let (Some(a), Some(b)) = (&local_first, &local_second) {
-            match self.queries(&made_first).await {
-                Err(e) => first.checks.searches = Check::fail(e),
-                Ok(queries) => {
-                    let threads = self.config.threads;
-                    match compare::digests(a, b, (threads, threads)).await {
-                        Ok(digests) => {
-                            first.checks.digests = digests_check(&digests, position);
-                            first.digests = Some(digests);
-                        }
-                        Err(e) => first.checks.digests = Check::fail(e),
+        match (recorded, &local_second) {
+            (Some(Ok((a, queries))), Some(b)) => {
+                let threads = self.config.threads;
+                match compare::digests(&a, b, (threads, threads)).await {
+                    Ok(digests) => {
+                        first.checks.digests = digests_check(&digests, position);
+                        first.digests = Some(digests);
                     }
-                    let query = preset_query(self.config);
-                    match compare::searches(a, b, &queries, &query, None).await {
-                        Ok(searches) => {
-                            first.checks.searches = searches_check(&searches);
-                            first.searches = Some(searches);
-                        }
-                        Err(e) => first.checks.searches = Check::fail(e),
+                    Err(e) => first.checks.digests = Check::fail(e),
+                }
+                match compare::searches(&a, b, &queries, &query, None).await {
+                    Ok(searches) => {
+                        first.checks.searches = searches_check(&searches);
+                        first.searches = Some(searches);
                     }
+                    Err(e) => first.checks.searches = Check::fail(e),
                 }
             }
-        } else {
-            let why = "the second route did not restore, so the two cannot be compared";
-            first.checks.digests = Check::fail(why);
-            first.checks.searches = Check::fail(why);
+            (Some(Err(e)), _) => {
+                first.checks.digests = Check::fail(e.clone());
+                first.checks.searches = Check::fail(e);
+            }
+            _ => {
+                let why = "the second route did not restore, so the two cannot be compared";
+                first.checks.digests = Check::fail(why);
+                first.checks.searches = Check::fail(why);
+            }
         }
-        first.compare_ms = Some(millis(began.elapsed()));
-        for local in [local_first, local_second].into_iter().flatten() {
+        first.compare_ms = Some(millis(recording + began.elapsed()));
+        if let Some(local) = local_second {
             local.stop().await;
         }
         reports.push(first);
         reports.push(second);
         reports
+    }
+
+    /// All that the comparison asks of `local`, the node over `made`, which is
+    /// stopped once it has answered; with the searches that were asked.
+    async fn record(
+        &mut self,
+        local: Local,
+        made: &Made,
+        query: &str,
+    ) -> Result<(compare::Recorded, Vec<Query>), String> {
+        let recorded = match self.queries(made).await {
+            Ok(queries) => compare::record(&local, self.config.threads, &queries, query)
+                .await
+                .map(|recorded| (recorded, queries)),
+            Err(e) => Err(e),
+        };
+        local.stop().await;
+        recorded
     }
 
     /// A position the collector must keep restorable: restored and held to the
