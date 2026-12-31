@@ -147,6 +147,7 @@ use tokio::sync::{oneshot, watch};
 use super::log::{from_wal, to_wal};
 use super::pins::{self, Pins, SnapshotMeta, StoredMembership, storage_error};
 use super::types::{Applied, Entry, FINALIZE, LogId, TypeConfig, finalize_level};
+use crate::abort;
 use crate::apply::{Applier, ApplyError, Status};
 use crate::checkpoint::{self, Lull, Queue};
 use crate::config::Config;
@@ -722,6 +723,7 @@ fn start(
         thread::Builder::new()
             .name("raft-merge".into())
             .spawn(move || {
+                let _abort = abort::OnPanic::new(inner.config.log.clone(), "raft-merge");
                 priority::enter(priority::MERGE, &cpus);
                 merge_all(&merging, &results, &inner);
             })?;
@@ -731,6 +733,7 @@ fn start(
         thread::Builder::new()
             .name("raft-checkpoint".into())
             .spawn(move || {
+                let _abort = abort::OnPanic::new(inner.config.log.clone(), "raft-checkpoint");
                 priority::enter(priority::MERGE, &cpus);
                 checkpoint_all(&checkpointing, &results, &inner);
             })?
@@ -759,6 +762,7 @@ fn start(
     let apply_thread = thread::Builder::new()
         .name("raft-apply".into())
         .spawn(move || {
+            let _abort = abort::OnPanic::new(machine.inner.config.log.clone(), "raft-apply");
             priority::enter(priority::WRITE, &cpus);
             machine.run(&receiver);
         })?;

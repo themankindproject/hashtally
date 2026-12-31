@@ -59,6 +59,9 @@ fn main() -> ExitCode {
     config.log = log.clone();
     // A failure is in the log, as a line of JSON, before it gets here.
     let served = runtime.block_on(hashtally_server::run(config));
+    // A node stopped while it recovers leaves the recovery on a blocking
+    // thread, which dropping the runtime would wait for.
+    runtime.shutdown_background();
     log.flush(LAST_LINES);
     match served {
         Ok(()) => ExitCode::SUCCESS,

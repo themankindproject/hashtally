@@ -55,6 +55,8 @@ use axum::Router;
 use tokio::sync::watch;
 
 #[cfg(unix)]
+mod abort;
+#[cfg(unix)]
 mod admin_api;
 #[cfg(unix)]
 mod apply;
@@ -686,6 +688,10 @@ async fn serve(config: Config) -> Result<(), String> {
     let drain = config.drain;
     let poll = config.credentials_poll;
     let log = config.log.clone();
+    // Before anything slow. Until a signal has a handler, SIGHUP ends the
+    // process, and a node that is its container's first process does not
+    // hear SIGTERM.
+    let (mut stop, reload) = signals();
     // Before the store is opened and the log replayed: a node that cannot
     // serve for want of its credentials says so at once.
     let (Some(cert), Some(key)) = (&config.tls_cert, &config.tls_key) else {
@@ -698,7 +704,16 @@ async fn serve(config: Config) -> Result<(), String> {
     let tls = Arc::new(ClientTls::load(cert, key)?);
     Auth::new(&config)?;
     let open_files = limits::raise_open_files();
-    let node = Node::start(config).await?;
+    let node = tokio::select! {
+        biased;
+        // What recovery has done so far is what a crash at this point
+        // leaves, which the next start recovers from.
+        () = stop.wait() => {
+            log.info("stopped_while_starting", &[]);
+            return Ok(());
+        }
+        node = Node::start(config) => node?,
+    };
     node.app
         .metrics
         .certificates
@@ -711,7 +726,7 @@ async fn serve(config: Config) -> Result<(), String> {
     let bound = tcp
         .local_addr()
         .map_or_else(|_| listen.to_string(), |addr| addr.to_string());
-    let credentials = watch_credentials(node.app.clone(), tls.clone(), poll);
+    let credentials = watch_credentials(node.app.clone(), tls.clone(), poll, reload);
     log.info(
         "listening",
         &[
@@ -722,7 +737,7 @@ async fn serve(config: Config) -> Result<(), String> {
     );
     let app = node.app.clone();
     let draining = async move {
-        shutdown_signal().await;
+        stop.wait().await;
         app.set_ready(false);
         app.config.log.info(
             "draining",
@@ -772,11 +787,9 @@ fn watch_credentials(
     app: Arc<App>,
     tls: Arc<ClientTls>,
     every: std::time::Duration,
+    mut hangup: Reload,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        #[cfg(unix)]
-        let mut hangup =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
         loop {
             let tick = async {
                 if every.is_zero() {
@@ -785,21 +798,10 @@ fn watch_credentials(
                     tokio::time::sleep(every).await;
                 }
             };
-            #[cfg(unix)]
-            {
-                let signal = async {
-                    match &mut hangup {
-                        Some(hangup) => hangup.recv().await,
-                        None => std::future::pending().await,
-                    }
-                };
-                tokio::select! {
-                    () = tick => {}
-                    _ = signal => {}
-                }
+            tokio::select! {
+                () = tick => {}
+                () = hangup.wait() => {}
             }
-            #[cfg(not(unix))]
-            tick.await;
             let (app, tls) = (app.clone(), tls.clone());
             // Small files, read on a thread that may block.
             let _ = tokio::task::spawn_blocking(move || {
@@ -817,24 +819,69 @@ fn watch_credentials(
     })
 }
 
-async fn shutdown_signal() {
+/// SIGINT and SIGTERM, which stop a node.
+struct Stop {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = term.recv() => {}
-                }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
+    interrupt: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    terminate: Option<tokio::signal::unix::Signal>,
+}
+
+/// SIGHUP, which has a node look at its credentials again.
+struct Reload {
+    #[cfg(unix)]
+    hangup: Option<tokio::signal::unix::Signal>,
+}
+
+/// Take the node's signals. One that arrives from here on is kept until it is
+/// waited for.
+#[cfg(unix)]
+fn signals() -> (Stop, Reload) {
+    use tokio::signal::unix::{SignalKind, signal};
+    (
+        Stop {
+            interrupt: signal(SignalKind::interrupt()).ok(),
+            terminate: signal(SignalKind::terminate()).ok(),
+        },
+        Reload {
+            hangup: signal(SignalKind::hangup()).ok(),
+        },
+    )
+}
+
+#[cfg(not(unix))]
+fn signals() -> (Stop, Reload) {
+    (Stop {}, Reload {})
+}
+
+/// The next of `signal`, or never if it could not be taken.
+#[cfg(unix)]
+async fn next(signal: &mut Option<tokio::signal::unix::Signal>) {
+    match signal {
+        Some(signal) => {
+            signal.recv().await;
         }
+        None => std::future::pending().await,
     }
-    #[cfg(not(unix))]
-    {
+}
+
+impl Stop {
+    async fn wait(&mut self) {
+        #[cfg(unix)]
+        tokio::select! {
+            () = next(&mut self.interrupt) => {}
+            () = next(&mut self.terminate) => {}
+        }
+        #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+impl Reload {
+    async fn wait(&mut self) {
+        #[cfg(unix)]
+        next(&mut self.hangup).await;
+        #[cfg(not(unix))]
+        std::future::pending::<()>().await;
     }
 }
