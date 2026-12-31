@@ -360,14 +360,16 @@ jobs:
     defaults:
       run:
         working-directory: server
-    env:
-      FAULTS_DIR: ${{ runner.temp }}/faults
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: server
+      # Set here: the job's `env` has no `runner` context, and GitHub rejects
+      # the whole file for it.
+      - name: Where the faults write
+        run: echo "FAULTS_DIR=$RUNNER_TEMP/faults" >> "$GITHUB_ENV"
       # As in `network-faults`: the nodes' containers use the host's kernel.
       - name: Load the kernel modules the faults use
         working-directory: .
