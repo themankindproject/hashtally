@@ -69,6 +69,7 @@ mod checkpoint;
 mod checkpoint_archive;
 #[cfg(unix)]
 mod collector;
+pub mod compact;
 mod config;
 mod digests;
 #[cfg(unix)]

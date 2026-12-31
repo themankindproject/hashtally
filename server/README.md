@@ -885,6 +885,23 @@ request answered at once), 136 µs against 132 µs round trip at p50, a body of 
 
 ## Importing a catalog
 
+`hashtally-server compact` merges the segments of a single node's store into
+one, with the node stopped. A catalog holds the keys and directory of every
+segment on the heap (about 24 bytes per distinct hash of each), so a catalog
+loaded in bulk holds the same hashes several times over. On an `m8i.large` with
+499 M synthetic postings, 4 segments became 1 in 44 s: the segments' heap went
+from 755 to 343 MB and the node's allocated memory from 746 to 352 MB.
+
+```sh
+hashtally-server compact --dir /data/catalog
+```
+
+After a bulk load, run it once and start the node on a new archive (another
+`archive_s3_prefix` or `archive_dir`): otherwise a restore of an earlier
+checkpoint replays the whole load from the log. Wait for
+`checkpoint_archived` before relying on the new archive. It needs free space
+for about one more catalog, and does not support a node of a group.
+
 `hashtally-server import` builds a catalog directory offline from an export
 of bvrm's ClickHouse table, for the first load of a group (the service's
 specification, "Bootstrap and cutover"). It does not need a server, reads
