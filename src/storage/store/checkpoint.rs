@@ -84,14 +84,8 @@ struct Lease {
 impl Lease {
     /// The slot of `flight`, or `None` while a checkpoint holds it.
     fn take(flight: &Arc<Flight>, lock: Option<Arc<File>>) -> Option<Self> {
-        flight
-            .busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()?;
-        Some(Self {
-            flight: Arc::clone(flight),
-            lock,
-        })
+        flight.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        Some(Self { flight: Arc::clone(flight), lock })
     }
 }
 
@@ -312,11 +306,7 @@ impl CatalogStore {
             Lease::take(&self.flight, self.lock.clone()).ok_or(StorageError::CheckpointInFlight)?;
         let catalog = self.catalog.clone();
         let first_file = self.next_file;
-        let without_file = catalog
-            .parts()
-            .iter()
-            .filter(|part| part.file().is_none())
-            .count();
+        let without_file = catalog.parts().iter().filter(|part| part.file().is_none()).count();
         let mut next_file = u32::try_from(without_file)
             .ok()
             .and_then(|n| first_file.checked_add(n))
@@ -446,11 +436,7 @@ impl CatalogStore {
         self.pinned = Vec::new();
         self.absorb_flight();
         for Moved { frozen, written } in &done.moved {
-            let held = self
-                .catalog
-                .parts_mut()
-                .iter_mut()
-                .find(|part| part.shares(frozen));
+            let held = self.catalog.parts_mut().iter_mut().find(|part| part.shares(frozen));
             if let Some(part) = held {
                 part.adopt_file(written);
             }
@@ -570,11 +556,7 @@ impl Frozen {
         let new = entries
             .iter()
             .map(|entry| (entry.file, entry.bytes))
-            .chain(
-                self.key_files
-                    .iter()
-                    .map(|key_file| (key_file.file, key_file.bytes)),
-            )
+            .chain(self.key_files.iter().map(|key_file| (key_file.file, key_file.bytes)))
             .filter(|(file, _)| !self.named.contains(file));
         let (files_written, bytes_written) =
             new.fold((0, 0), |(files, bytes), (_, len)| (files + 1, bytes + len));
@@ -637,10 +619,7 @@ impl Frozen {
             let (mapped, ids) =
                 write_segment(&self.dir, &mut self.faults, &part.segment, file, created)?;
             part.move_to_file(mapped, ids, file);
-            moved.push(Moved {
-                frozen,
-                written: part.clone(),
-            });
+            moved.push(Moved { frozen, written: part.clone() });
             file += 1;
         }
         Ok((parts, moved))
@@ -694,15 +673,11 @@ fn plan_keys(
             files.pop();
         }
         let file = *next_file;
-        *next_file = file
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("the file ids are used up"))?;
+        *next_file =
+            file.checked_add(1).ok_or_else(|| io::Error::other("the file ids are used up"))?;
         let key_file = KeyFile::new(file, first, id - first);
         files.push(key_file);
-        added.push(NewKeyFile {
-            key_file,
-            records: keys.records(first, id),
-        });
+        added.push(NewKeyFile { key_file, records: keys.records(first, id) });
     }
     Ok((files, added))
 }

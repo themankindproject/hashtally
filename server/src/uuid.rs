@@ -103,10 +103,7 @@ mod tests {
         assert_eq!(Uuid(KEY).to_string(), TEXT);
         assert_eq!(TEXT.parse(), Ok(Uuid(KEY)));
         assert_eq!(TEXT.to_uppercase().parse(), Ok(Uuid(KEY)));
-        assert_eq!(
-            serde_json::to_string(&Uuid(KEY)).unwrap(),
-            format!("\"{TEXT}\"")
-        );
+        assert_eq!(serde_json::to_string(&Uuid(KEY)).unwrap(), format!("\"{TEXT}\""));
         let nil = Uuid([0; 16]);
         assert_eq!(nil.to_string(), "00000000-0000-0000-0000-000000000000");
         let max = Uuid([255; 16]);

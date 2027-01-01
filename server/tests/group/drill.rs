@@ -58,10 +58,7 @@ const FLAGS: [&str; 22] = [
 ];
 
 fn knob(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 /// The SHA-256 the drill reports for the digests of a model.
@@ -78,13 +75,13 @@ fn sha256(digests: &[Digest]) -> String {
         )
         .unwrap();
     }
-    ring::digest::digest(&ring::digest::SHA256, text.as_bytes())
-        .as_ref()
-        .iter()
-        .fold(String::new(), |mut out, b| {
+    ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref().iter().fold(
+        String::new(),
+        |mut out, b| {
             write!(out, "{b:02x}").unwrap();
             out
-        })
+        },
+    )
 }
 
 /// Rounds of writes through `leader`, each followed by an archived checkpoint,
@@ -105,25 +102,17 @@ fn phase(
         let before = newest(group);
         written.extend(round(group, leader, keys, per_round));
         group.applied(written.last().unwrap().lsn);
-        group.wait("an archived checkpoint", |g| {
-            (newest(g) > before).then_some(())
-        });
+        group.wait("an archived checkpoint", |g| (newest(g) > before).then_some(()));
     }
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "one group walked through, start to end"
-)]
+#[allow(clippy::too_many_lines, reason = "one group walked through, start to end")]
 #[test]
 fn the_drill_passes_on_a_group_whose_archive_has_aged_and_been_collected_and_its_restores_equal_the_model()
  {
     let rounds = knob("DRILL_ROUNDS", 2);
     let per_round = knob("DRILL_WRITES", 30);
-    let seed = std::env::var("DRILL_SEED")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(41);
+    let seed = std::env::var("DRILL_SEED").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(41);
     let keep = TempDir::new("drill-archive");
     let archive = keep.0.join("archive");
     let path = archive.display().to_string();
@@ -141,50 +130,24 @@ fn the_drill_passes_on_a_group_whose_archive_has_aged_and_been_collected_and_its
     // that the window starts from, and what the collector does not need), the third
     // is now.
     stage("the first stretch");
-    phase(
-        &group,
-        &archive,
-        leader,
-        &mut keys,
-        &mut written,
-        rounds,
-        per_round,
-    );
+    phase(&group, &archive, leader, &mut keys, &mut written, rounds, per_round);
     let first_end = written.last().unwrap().lsn;
     group.wait("the archive to hold the first stretch", |_| {
         end(&archive).filter(|&e| e >= first_end)
     });
     age_between(&archive, 0, first_end, 20);
     stage("the second stretch");
-    phase(
-        &group,
-        &archive,
-        leader,
-        &mut keys,
-        &mut written,
-        rounds,
-        per_round,
-    );
+    phase(&group, &archive, leader, &mut keys, &mut written, rounds, per_round);
     let second_end = written.last().unwrap().lsn;
     group.wait("the archive to hold the second stretch", |_| {
         end(&archive).filter(|&e| e >= second_end)
     });
     age_between(&archive, first_end, second_end, 15);
     stage("the third stretch");
-    phase(
-        &group,
-        &archive,
-        leader,
-        &mut keys,
-        &mut written,
-        rounds,
-        per_round,
-    );
+    phase(&group, &archive, leader, &mut keys, &mut written, rounds, per_round);
     let last = written.last().unwrap().lsn;
     group.applied(last);
-    group.wait("the archive to hold the log", |_| {
-        end(&archive).filter(|&e| e >= last)
-    });
+    group.wait("the archive to hold the log", |_| end(&archive).filter(|&e| e >= last));
 
     // The collector has trimmed what the window no longer needs.
     group.wait("the collector to delete log", |g| {
@@ -211,13 +174,7 @@ fn the_drill_passes_on_a_group_whose_archive_has_aged_and_been_collected_and_its
     let drill = |archive: &str| {
         Command::new(BINARY)
             .arg("drill")
-            .args([
-                "--archive-dir",
-                archive,
-                "--edges",
-                "--seed",
-                &seed.to_string(),
-            ])
+            .args(["--archive-dir", archive, "--edges", "--seed", &seed.to_string()])
             .args(["--threads", "2", "--follower", &url])
             .args(["--ca", ca.to_str().unwrap()])
             .args(["--admin-token-file", admin.to_str().unwrap()])
@@ -252,17 +209,12 @@ fn the_drill_passes_on_a_group_whose_archive_has_aged_and_been_collected_and_its
         .filter_map(|id| {
             let text = String::from_utf8(group.get(id, "/metrics").body).expect("text");
             text.lines().find_map(|line| {
-                line.strip_prefix("hashtally_raft_quorum_ack_age_seconds ")?
-                    .parse()
-                    .ok()
+                line.strip_prefix("hashtally_raft_quorum_ack_age_seconds ")?.parse().ok()
             })
         })
         .collect();
     assert_eq!(ages.len(), 1, "one node leads and says so: {ages:?}");
-    assert!(
-        ages[0] < 5.0,
-        "a majority answered the leader lately: {ages:?}"
-    );
+    assert!(ages[0] < 5.0, "a majority answered the leader lately: {ages:?}");
     if let Ok(file) = std::env::var("DRILL_VERDICT") {
         std::fs::write(file, &stdout).expect("the verdict is kept");
     }
@@ -285,32 +237,17 @@ fn the_drill_passes_on_a_group_whose_archive_has_aged_and_been_collected_and_its
         .iter()
         .map(|r| (r["name"].as_str().unwrap(), r))
         .collect();
-    for name in [
-        "latest",
-        "random",
-        "random_older_base",
-        "oldest_of_window",
-        "newest_daily",
-    ] {
-        let restore = restores
-            .get(name)
-            .unwrap_or_else(|| panic!("no {name}: {verdict}"));
+    for name in ["latest", "random", "random_older_base", "oldest_of_window", "newest_daily"] {
+        let restore = restores.get(name).unwrap_or_else(|| panic!("no {name}: {verdict}"));
         let position = restore["position"].as_u64().unwrap();
         // The second route of the random point is held to the first by the
         // comparison, which is held to the model.
         if name != "random_older_base" {
             let digests = restore["digests"]["sha256"].as_str().unwrap();
-            assert_eq!(
-                digests,
-                sha256(&model_at(&written, position)),
-                "{name} at {position}"
-            );
+            assert_eq!(digests, sha256(&model_at(&written, position)), "{name} at {position}");
         }
         for condition in ["restore", "verifier", "position", "time"] {
-            assert_eq!(
-                restore["checks"][condition]["status"], "pass",
-                "{name}.{condition}"
-            );
+            assert_eq!(restore["checks"][condition]["status"], "pass", "{name}.{condition}");
         }
     }
     assert_eq!(restores["latest"]["position"], last);
@@ -319,22 +256,11 @@ fn the_drill_passes_on_a_group_whose_archive_has_aged_and_been_collected_and_its
     assert_eq!(restores["latest"]["searches"]["equal"], 50);
     assert_eq!(restores["random"]["checks"]["digests"]["status"], "pass");
     let random = restores["random"]["position"].as_u64().unwrap();
-    assert!(
-        random >= floor,
-        "the random point is in the window: {random} against {floor}"
-    );
+    assert!(random >= floor, "the random point is in the window: {random} against {floor}");
     assert_eq!(restores["oldest_of_window"]["position"], floor);
     let daily = restores["newest_daily"]["position"].as_u64().unwrap();
-    assert!(
-        daily <= first_end,
-        "the daily checkpoint is of the first stretch: {daily}"
-    );
-    assert!(
-        restores["latest"]["searches"]["with_candidates"]
-            .as_u64()
-            .unwrap()
-            > 0
-    );
+    assert!(daily <= first_end, "the daily checkpoint is of the first stretch: {daily}");
+    assert!(restores["latest"]["searches"]["with_candidates"].as_u64().unwrap() > 0);
 
     // The same drill on a copy of the archive that lacks a file of its newest
     // checkpoint must fail, and say which restore did: a drill that cannot fail
@@ -359,10 +285,7 @@ fn the_drill_passes_on_a_group_whose_archive_has_aged_and_been_collected_and_its
     let failed: Value = serde_json::from_str(stdout.trim()).expect("a verdict");
     assert_eq!(failed["pass"], false);
     let failures = failed["failures"].to_string();
-    assert!(
-        failures.contains("latest.restore") && failures.contains("no object"),
-        "{failures}"
-    );
+    assert!(failures.contains("latest.restore") && failures.contains("no object"), "{failures}");
     stage("the drill of a damaged archive failed, as it should");
 
     // What the drills made is gone.
@@ -385,10 +308,7 @@ fn age_between(archive: &Path, after: u64, upto: u64, days: u64) {
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     };
     let between = |position: u64| position > after && position <= upto;
-    for entry in std::fs::read_dir(archive.join("log"))
-        .expect("the log")
-        .flatten()
-    {
+    for entry in std::fs::read_dir(archive.join("log")).expect("the log").flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(chunk) = Chunk::parse(&format!("log/{name}"))
             && between(chunk.last)

@@ -87,10 +87,7 @@ impl Args {
                 other => panic!("unknown option {other}"),
             }
         }
-        assert!(
-            !args.dir.as_os_str().is_empty(),
-            "--dir <directory> is required"
-        );
+        assert!(!args.dir.as_os_str().is_empty(), "--dir <directory> is required");
         args
     }
 }
@@ -110,15 +107,12 @@ fn main() {
         return;
     }
     let mut rng = Rng::seeded(7);
-    let pool: Vec<Vec<(u32, u32)>> = (0..POOL as u32)
-        .map(|i| rows_of(i, ROWS, 1 + rng.below(1 << 30)))
-        .collect();
+    let pool: Vec<Vec<(u32, u32)>> =
+        (0..POOL as u32).map(|i| rows_of(i, ROWS, 1 + rng.below(1 << 30))).collect();
 
     let two = run(&args, &base, &pool, Mode::TwoPhase);
     // The idle run's window is as long as the two-phase save took.
-    let window = two
-        .window
-        .map_or(Duration::from_secs(1), |(a, b)| b.saturating_sub(a));
+    let window = two.window.map_or(Duration::from_secs(1), |(a, b)| b.saturating_sub(a));
     run(&args, &base, &pool, Mode::Idle { window });
     run(&args, &base, &pool, Mode::Blocking);
 }
@@ -184,22 +178,13 @@ struct Load<'a> {
 
 impl<'a> Load<'a> {
     fn new(pool: &'a [Vec<(u32, u32)>], rate: u64) -> Self {
-        Self {
-            pool,
-            started: Instant::now(),
-            rate,
-            sent: 0,
-            keys: 0,
-            served: Vec::new(),
-        }
+        Self { pool, started: Instant::now(), rate, sent: 0, keys: 0, served: Vec::new() }
     }
 
     /// Apply one upsert of a key not used before, without a schedule.
     fn upsert(&mut self, store: &mut CatalogStore) {
         let rows = &self.pool[self.keys as usize % self.pool.len()];
-        store
-            .upsert(key(self.keys), 1, rows.iter().copied())
-            .expect("an upsert");
+        store.upsert(key(self.keys), 1, rows.iter().copied()).expect("an upsert");
         self.keys += 1;
     }
 
@@ -227,8 +212,7 @@ impl<'a> Load<'a> {
                 }
             }
             self.upsert(store);
-            self.served
-                .push((due, self.started.elapsed().saturating_sub(due)));
+            self.served.push((due, self.started.elapsed().saturating_sub(due)));
             self.sent += 1;
         }
     }
@@ -309,10 +293,7 @@ fn run(args: &Args, base: &Catalog, pool: &[Vec<(u32, u32)>], mode: Mode) -> Out
     if let Some((from, to)) = window {
         report(
             &format!("window {:.1} s", to.saturating_sub(from).as_secs_f64()),
-            load.served
-                .iter()
-                .filter(|(due, _)| (from..to).contains(due))
-                .map(|&(_, took)| took),
+            load.served.iter().filter(|(due, _)| (from..to).contains(due)).map(|&(_, took)| took),
         );
     }
     if matches!(mode, Mode::TwoPhase) {
@@ -326,10 +307,7 @@ fn run(args: &Args, base: &Catalog, pool: &[Vec<(u32, u32)>], mode: Mode) -> Out
 /// The saves of a store whose base catalog is already in files: a few
 /// thousand upserts waiting, as a server that saves now and then has.
 fn delta(args: &Args, store: &mut CatalogStore, load: &mut Load<'_>) {
-    println!(
-        "\n-- after the base is mapped: {} upserts, then a save --",
-        args.pending
-    );
+    println!("\n-- after the base is mapped: {} upserts, then a save --", args.pending);
     for kind in ["two-phase", "blocking"] {
         for _ in 0..args.pending {
             load.upsert(store);
@@ -359,10 +337,7 @@ fn delta(args: &Args, store: &mut CatalogStore, load: &mut Load<'_>) {
                 saved.files_written,
                 saved.bytes_written as f64 / (1u64 << 20) as f64
             );
-            report(
-                "  upserts meanwhile",
-                load.served.iter().map(|&(_, took)| took),
-            );
+            report("  upserts meanwhile", load.served.iter().map(|&(_, took)| took));
         } else {
             let t = Instant::now();
             let saved = store.save().expect("a save");

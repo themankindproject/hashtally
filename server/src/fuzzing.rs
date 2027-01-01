@@ -32,10 +32,7 @@ use crate::write_api::{self, RemoveParams};
 /// Run a future that never waits, one on memory, to its end.
 fn done<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
-    match future
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()))
-    {
+    match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(output) => output,
         Poll::Pending => panic!("a future that reads and writes memory waited"),
     }
@@ -154,9 +151,7 @@ pub fn search_request(
         Ok(accepted) => {
             assert!(accepted.budget <= config.deadline);
             let rows = accepted.body.len() / 8;
-            let options = accepted
-                .preset
-                .options(rows, config.min_floor, config.max_votes);
+            let options = accepted.preset.options(rows, config.min_floor, config.max_votes);
             match crate::pool::run_query(
                 catalog,
                 &accepted.body,
@@ -227,17 +222,12 @@ pub fn tokens(file: &[u8], role: u8, authorization: &[&[u8]]) -> bool {
     // this role.
     let mut values = map.get_all(header::AUTHORIZATION).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
-        panic!(
-            "a request with {} authorization headers was taken",
-            map.len()
-        );
+        panic!("a request with {} authorization headers was taken", map.len());
     };
     let value = value.as_bytes();
     assert!(value.len() > 7 && value[..6].eq_ignore_ascii_case(b"bearer") && value[6] == b' ');
     assert!(
-        listed
-            .iter()
-            .any(|&(role, token)| role == needed && token.as_bytes() == &value[7..]),
+        listed.iter().any(|&(role, token)| role == needed && token.as_bytes() == &value[7..]),
         "a token the file does not list for {needed:?} was taken"
     );
     true
@@ -322,9 +312,8 @@ fn frame_of(mut out: wire::Out) -> Bytes {
     let mut bytes: Vec<u8> = Vec::new();
     done(out.write(&mut bytes)).expect("a frame written to memory");
     let mut reader = bytes.as_slice();
-    let frame = done(wire::read_frame(&mut reader))
-        .expect("a frame that was written")
-        .expect("a frame");
+    let frame =
+        done(wire::read_frame(&mut reader)).expect("a frame that was written").expect("a frame");
     assert_eq!(frame.kind, out.kind());
     frame.body
 }

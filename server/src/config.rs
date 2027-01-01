@@ -396,9 +396,8 @@ impl Config {
         let mut sentry_file = SentryParts::default();
         if let Some(path) = config_flag(&args)? {
             let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            (from_file, group_file, archive_file, sentry_file) = config
-                .apply_file(&text)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+            (from_file, group_file, archive_file, sentry_file) =
+                config.apply_file(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         let mut flags = Sources::default();
         let mut group_flags = GroupParts::default();
@@ -498,17 +497,12 @@ impl Config {
         dir: &std::path::Path,
         file: Option<&std::path::Path>,
     ) -> Result<Self, String> {
-        let mut config = Self::new(Source::Dir {
-            path: dir.to_owned(),
-            sync_from: None,
-        });
+        let mut config = Self::new(Source::Dir { path: dir.to_owned(), sync_from: None });
         if let Some(path) = file {
             let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
             // The parts of the file that are about another node are read for their
             // errors and dropped.
-            config
-                .apply_file(&text)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+            config.apply_file(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         config.group = None;
         config.archive = None;
@@ -527,7 +521,7 @@ impl Config {
         }
         if self.archive.is_some() && !store {
             return Err(
-                "an archive (--archive-dir, --archive-s3-bucket) needs --store and --wal".into(),
+                "an archive (--archive-dir, --archive-s3-bucket) needs --store and --wal".into()
             );
         }
         if self.tls_cert.is_some() != self.tls_key.is_some() {
@@ -580,10 +574,7 @@ impl Config {
         if let Some(path) = tokens {
             self.tokens = Some(TokenSource::File(path));
         }
-        set(
-            &mut self.credentials_poll,
-            poll_ms.map(Duration::from_millis),
-        );
+        set(&mut self.credentials_poll, poll_ms.map(Duration::from_millis));
     }
 
     /// Take the clocks and limits on the client port's callers, where the
@@ -601,10 +592,7 @@ impl Config {
     /// it names. Every problem in the presets is reported at once; a
     /// problem in the syntax, an unknown key or a value of the wrong type
     /// stops at the first.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one field of the file for each option"
-    )]
+    #[allow(clippy::too_many_lines, reason = "one field of the file for each option")]
     fn apply_file(
         &mut self,
         text: &str,
@@ -616,10 +604,7 @@ impl Config {
         set(&mut self.search_threads, file.search_threads);
         set(&mut self.queue, file.queue);
         set(&mut self.io_threads, file.io_threads);
-        set(
-            &mut self.deadline,
-            file.deadline_ms.map(Duration::from_millis),
-        );
+        set(&mut self.deadline, file.deadline_ms.map(Duration::from_millis));
         set(&mut self.min_floor, file.min_floor);
         set(&mut self.max_votes, file.max_votes);
         set(&mut self.search_memory, file.search_memory);
@@ -630,10 +615,7 @@ impl Config {
         set(&mut self.merge_limit, file.merge_limit);
         set(&mut self.buffer_postings, file.buffer_postings);
         set(&mut self.max_segments, file.max_segments);
-        set(
-            &mut self.checkpoint_every,
-            file.checkpoint_ms.map(Duration::from_millis),
-        );
+        set(&mut self.checkpoint_every, file.checkpoint_ms.map(Duration::from_millis));
         set(&mut self.checkpoint_entries, file.checkpoint_entries);
         set(&mut self.wal_segment_bytes, file.wal_segment_bytes);
         set(&mut self.disk_full_pct, file.disk_full_pct);
@@ -644,17 +626,9 @@ impl Config {
         set(&mut self.scratch_limit, file.scratch_limit);
         set(&mut self.drain, file.drain_ms.map(Duration::from_millis));
         set(&mut self.allow_keyless, file.allow_keyless);
-        set(
-            &mut self.slow_search,
-            file.slow_search_ms.map(Duration::from_millis),
-        );
+        set(&mut self.slow_search, file.slow_search_ms.map(Duration::from_millis));
         self.apply_caller_limits(&file);
-        self.apply_credentials(
-            file.tls_cert,
-            file.tls_key,
-            file.tokens,
-            file.credentials_poll_ms,
-        );
+        self.apply_credentials(file.tls_cert, file.tls_key, file.tokens, file.credentials_poll_ms);
         let mut errors = Vec::new();
         match Presets::from_settings(&file.presets) {
             Ok(presets) => {
@@ -755,10 +729,7 @@ impl SentryParts {
                 {
                     return Err("--sentry-environment is 1 to 64 letters, digits, - _ and .".into());
                 }
-                Ok(Some(SentryConfig {
-                    dsn_file,
-                    environment,
-                }))
+                Ok(Some(SentryConfig { dsn_file, environment }))
             }
         }
     }
@@ -778,13 +749,7 @@ struct Sources {
 impl Sources {
     /// The one source named, with the options that go with it.
     fn into_source(self) -> Result<Source, String> {
-        let Self {
-            dir,
-            snapshot,
-            store,
-            wal,
-            sync_from,
-        } = self;
+        let Self { dir, snapshot, store, wal, sync_from } = self;
         match (dir, snapshot, store) {
             (Some(path), None, None) => {
                 if wal.is_some() {
@@ -1033,11 +998,9 @@ impl GroupParts {
                 || log_keep.is_some()
                 || log_keep_for.is_some();
             return if tuned {
-                Err(
-                    "a group option is set without a group: --node-id, --peer-listen, \
+                Err("a group option is set without a group: --node-id, --peer-listen, \
                      --peer, --peer-ca, --peer-cert and --peer-key are all needed"
-                        .into(),
-                )
+                    .into())
             } else {
                 Ok(None)
             };
@@ -1086,13 +1049,10 @@ impl GroupParts {
 fn members(peers: &[String], node_id: u64) -> Result<BTreeMap<u64, String>, String> {
     let mut members = BTreeMap::new();
     for peer in peers {
-        let (id, addr) = peer
-            .split_once('=')
-            .ok_or_else(|| format!("--peer {peer:?} is not ID=ADDR"))?;
-        let id: u64 = id
-            .trim()
-            .parse()
-            .map_err(|_| format!("--peer {peer:?}: {id:?} is not a node id"))?;
+        let (id, addr) =
+            peer.split_once('=').ok_or_else(|| format!("--peer {peer:?} is not ID=ADDR"))?;
+        let id: u64 =
+            id.trim().parse().map_err(|_| format!("--peer {peer:?}: {id:?} is not a node id"))?;
         let addr = addr.trim();
         if addr.is_empty() {
             return Err(format!("--peer {peer:?} has no address"));
@@ -1312,9 +1272,7 @@ search
 ";
 
 pub(crate) fn parse<T: FromStr>(flag: &str, value: &str) -> Result<T, String> {
-    value
-        .parse()
-        .map_err(|_| format!("{flag}: cannot read {value:?}"))
+    value.parse().map_err(|_| format!("{flag}: cannot read {value:?}"))
 }
 
 fn millis(flag: &str, value: &str) -> Result<Duration, String> {

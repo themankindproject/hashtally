@@ -138,15 +138,9 @@ mod tests {
         assert_eq!(policy.window, Duration::from_hours(14 * 24));
         assert_eq!(policy.daily, Duration::from_hours(35 * 24));
         assert_eq!(policy.monthly, 12);
-        assert!(
-            policy.grace >= Duration::from_hours(1),
-            "hours, not minutes"
-        );
+        assert!(policy.grace >= Duration::from_hours(1), "hours, not minutes");
         assert!(policy.check().is_ok());
-        let empty = Policy {
-            window: Duration::ZERO,
-            ..policy
-        };
+        let empty = Policy { window: Duration::ZERO, ..policy };
         assert!(empty.check().is_err());
     }
 }

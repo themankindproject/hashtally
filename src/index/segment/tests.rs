@@ -26,10 +26,9 @@ impl crate::codec::simd::Pass for Lookups<'_, '_> {
 
     #[inline(always)]
     fn run<D: Decoder>(self, decoder: D) {
-        self.seg
-            .locate_each(decoder, self.hashes, self.batch, |i, run| {
-                self.out.push((i, run.lo, run.hi, run.at, run.mult));
-            });
+        self.seg.locate_each(decoder, self.hashes, self.batch, |i, run| {
+            self.out.push((i, run.lo, run.hi, run.at, run.mult));
+        });
     }
 }
 
@@ -52,13 +51,7 @@ fn lookups_agree_across_decoders_and_with_single_ones() {
     for coding in [RefCoding::Packed, RefCoding::Gaps] {
         let seg = Segment::from_postings_coded(rows.clone(), coding);
         let pool: Vec<u32> = (0..900u32)
-            .map(|k| {
-                if k % 2 == 0 {
-                    (k % 400) * 7919
-                } else {
-                    k * 104_729 + 1
-                }
-            })
+            .map(|k| if k % 2 == 0 { (k % 400) * 7919 } else { k * 104_729 + 1 })
             .collect();
         for n in [0, 1, 2, 31, 32, 33, 34, 64, 65, 200, 900] {
             let hashes: Vec<u32> = (0..n).map(|_| pool[rng.below(900) as usize]).collect();
@@ -69,19 +62,8 @@ fn lookups_agree_across_decoders_and_with_single_ones() {
                 .collect();
             for batch in [1, 7, 32, 64] {
                 let (mut scalar, mut picked) = (Vec::new(), Vec::new());
-                Lookups {
-                    seg: &seg,
-                    hashes: &hashes,
-                    batch,
-                    out: &mut scalar,
-                }
-                .run(Scalar);
-                simd::run(Lookups {
-                    seg: &seg,
-                    hashes: &hashes,
-                    batch,
-                    out: &mut picked,
-                });
+                Lookups { seg: &seg, hashes: &hashes, batch, out: &mut scalar }.run(Scalar);
+                simd::run(Lookups { seg: &seg, hashes: &hashes, batch, out: &mut picked });
                 assert_eq!(scalar, want, "{coding:?}, {n} hashes, batch {batch}");
                 assert_eq!(picked, want, "{coding:?}, {n} hashes, picked");
             }
@@ -123,29 +105,16 @@ fn sorts_dedups_and_groups_runs() {
     assert_eq!(run.len(), 3);
     assert!(!run.is_empty());
     assert_eq!(run.iter().len(), 3);
-    assert_eq!(
-        run.iter().collect::<Vec<_>>(),
-        vec![(0, 10), (1, 20), (1, 30)]
-    );
+    assert_eq!(run.iter().collect::<Vec<_>>(), vec![(0, 10), (1, 20), (1, 30)]);
     assert_eq!(s.run(0).unwrap().iter().collect::<Vec<_>>(), vec![(3, 9)]);
-    assert_eq!(
-        s.run(u32::MAX).unwrap().iter().collect::<Vec<_>>(),
-        vec![(3, 0)]
-    );
+    assert_eq!(s.run(u32::MAX).unwrap().iter().collect::<Vec<_>>(), vec![(3, 0)]);
     assert!(s.run(1).is_none());
     assert!(s.run(6).is_none());
     assert_eq!(s.max_reference(), Some(7));
     let all: Vec<Posting> = s.postings().collect();
     assert_eq!(
         all,
-        vec![
-            p(0, 3, 9),
-            p(2, 7, 1),
-            p(5, 0, 10),
-            p(5, 1, 20),
-            p(5, 1, 30),
-            p(u32::MAX, 3, 0)
-        ]
+        vec![p(0, 3, 9), p(2, 7, 1), p(5, 0, 10), p(5, 1, 20), p(5, 1, 30), p(u32::MAX, 3, 0)]
     );
     assert_eq!(s.postings().len(), 6);
     let mut it = s.postings();
@@ -187,10 +156,7 @@ fn directory_load_switches_at_the_sparse_threshold() {
     for keys in [SPARSE_KEYS, SPARSE_KEYS + 1, 3 * SPARSE_KEYS + 2] {
         let slots = slots_for(keys);
         assert_eq!(slots, keys + keys / 3 * 2 + 1, "{keys} keys");
-        assert!(
-            slots < 2 * keys,
-            "{keys} keys: fewer than two slots per key"
-        );
+        assert!(slots < 2 * keys, "{keys} keys: fewer than two slots per key");
         assert!(slots > keys, "{keys} keys: a key needs a free slot");
     }
 }
@@ -207,11 +173,7 @@ fn directory_spreads_keys_that_vary_in_few_bits() {
         (0..3_000u32).map(|i| i << 16).collect(),
     ];
     for keys in sets {
-        let rows: Vec<Posting> = keys
-            .iter()
-            .enumerate()
-            .map(|(i, &h)| p(h, 0, i as u32))
-            .collect();
+        let rows: Vec<Posting> = keys.iter().enumerate().map(|(i, &h)| p(h, 0, i as u32)).collect();
         let mut s = Segment::from_postings(rows.clone());
         let n = s.hash_count();
         assert_eq!(s.table.len(), slots_for(n));
@@ -261,15 +223,8 @@ fn slot_packs_length_multiplicity_and_start() {
 fn slots_record_the_run_multiplicity() {
     // Hash 1: one posting per reference. Hash 2: reference 5 three
     // times. Hash 3: 300 postings of one reference, past the byte.
-    let mut rows = vec![
-        p(1, 0, 0),
-        p(1, 1, 0),
-        p(2, 4, 0),
-        p(2, 5, 0),
-        p(2, 5, 1),
-        p(2, 5, 2),
-        p(2, 6, 0),
-    ];
+    let mut rows =
+        vec![p(1, 0, 0), p(1, 1, 0), p(2, 4, 0), p(2, 5, 0), p(2, 5, 1), p(2, 5, 2), p(2, 6, 0)];
     rows.extend((0..300).map(|t| p(3, 9, t)));
     let s = Segment::from_postings(rows);
     assert_eq!(s.range_mult(1).map(|r| r.2), Some(1));
@@ -302,22 +257,11 @@ fn merge_interleaves_dedups_and_filters() {
     let got: Vec<Posting> = m.postings().collect();
     assert_eq!(
         got,
-        vec![
-            p(1, 0, 5),
-            p(2, 1, 0),
-            p(3, 0, 1),
-            p(3, 1, 7),
-            p(3, 2, 2),
-            p(3, 2, 3),
-            p(9, 0, 0)
-        ]
+        vec![p(1, 0, 5), p(2, 1, 0), p(3, 0, 1), p(3, 1, 7), p(3, 2, 2), p(3, 2, 3), p(9, 0, 0)]
     );
     let m = Segment::merge(&a, &b, |r| r != 2);
     let got: Vec<Posting> = m.postings().collect();
-    assert_eq!(
-        got,
-        vec![p(1, 0, 5), p(2, 1, 0), p(3, 0, 1), p(3, 1, 7), p(9, 0, 0)]
-    );
+    assert_eq!(got, vec![p(1, 0, 5), p(2, 1, 0), p(3, 0, 1), p(3, 1, 7), p(9, 0, 0)]);
     let m = Segment::merge(&a, &Segment::default(), |_| true);
     assert_eq!(m, a);
     let f = a.filter(|r| r == 2);
@@ -379,30 +323,19 @@ fn merge_and_filter_agree_with_the_sorted_union() {
                 for (got, want) in [
                     (Segment::merge(&a, &b, keep), union.clone()),
                     (Segment::merge(&b, &a, keep).to_ref_coding(ca), union),
-                    (
-                        a.filter(keep),
-                        sorted(&mut a_rows.iter().copied().filter(kept)),
-                    ),
+                    (a.filter(keep), sorted(&mut a_rows.iter().copied().filter(kept))),
                     (
                         Segment::merge_all(&[(&a, Some(&keep_left)), (&b, None)], ca),
                         one_sided.clone(),
                     ),
-                    (
-                        Segment::merge_all(&[(&b, None), (&a, Some(&keep_left))], ca),
-                        one_sided,
-                    ),
+                    (Segment::merge_all(&[(&b, None), (&a, Some(&keep_left))], ca), one_sided),
                     (
                         Segment::merge_all::<fn(u32) -> bool>(&[(&a, None), (&b, None)], ca),
                         unfiltered.clone(),
                     ),
                     (
                         Segment::merge_all::<fn(u32) -> bool>(
-                            &[
-                                (&b, None),
-                                (&a, None),
-                                (&Segment::default(), None),
-                                (&b, None),
-                            ],
+                            &[(&b, None), (&a, None), (&Segment::default(), None), (&b, None)],
                             ca,
                         ),
                         unfiltered,
@@ -430,9 +363,8 @@ fn merge_and_filter_agree_with_the_sorted_union() {
 /// lookups one key at a time.
 #[test]
 fn walks_in_key_order_agree_with_lookups() {
-    let rows: Vec<Posting> = (0..10_000u32)
-        .map(|i| p(i.wrapping_mul(0x9E37_79B1) >> 8, i % 7, i % 5))
-        .collect();
+    let rows: Vec<Posting> =
+        (0..10_000u32).map(|i| p(i.wrapping_mul(0x9E37_79B1) >> 8, i % 7, i % 5)).collect();
     let s = Segment::from_postings(rows);
     assert!(s.hash_count() > 4 * AHEAD);
     let mut source = s.source::<fn(u32) -> bool>(None);
@@ -469,9 +401,8 @@ fn walks_in_key_order_agree_with_lookups() {
 fn a_segment_at_the_sparse_threshold_uses_the_dense_directory() {
     // A bijection of `0..SPARSE_KEYS` over the hash space, one posting
     // of reference 0 per key, its ordinal as the time.
-    let mut keys: Vec<(u32, u32)> = (0..SPARSE_KEYS as u32)
-        .map(|i| (i.wrapping_mul(0x9E37_79B1), i))
-        .collect();
+    let mut keys: Vec<(u32, u32)> =
+        (0..SPARSE_KEYS as u32).map(|i| (i.wrapping_mul(0x9E37_79B1), i)).collect();
     let rows: Vec<Posting> = keys.iter().map(|&(hash, t)| p(hash, 0, t)).collect();
     let s = Segment::from_postings(rows);
     assert_eq!(s.hash_count(), SPARSE_KEYS);
@@ -539,11 +470,7 @@ fn a_walk_over_stretches_of_hashes_gives_the_postings() {
             .map(|_| {
                 // A few popular hashes with long runs among many with
                 // short ones.
-                let hash = if rng.below(8) == 0 {
-                    rng.below(5)
-                } else {
-                    rng.below(1_500) * 7
-                };
+                let hash = if rng.below(8) == 0 { rng.below(5) } else { rng.below(1_500) * 7 };
                 p(hash as u32, rng.below(300) as u32, rng.below(5_000) as u32)
             })
             .collect();
@@ -564,9 +491,7 @@ fn a_walk_over_stretches_of_hashes_gives_the_postings() {
             let stretch = walk(pair[0], pair[1]);
             let hashes = &s.hashes()[pair[0]..pair[1]];
             assert!(
-                stretch
-                    .iter()
-                    .all(|x| hashes.binary_search(&x.hash).is_ok()),
+                stretch.iter().all(|x| hashes.binary_search(&x.hash).is_ok()),
                 "{coding:?}: stretch {pair:?} holds only its hashes"
             );
             joined.extend(stretch);

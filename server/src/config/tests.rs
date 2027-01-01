@@ -112,31 +112,16 @@ fn the_clocks_and_limits_on_callers_are_set_by_flags_and_by_the_file() {
             config.max_connections,
             config.max_inflight_bytes
         ),
-        (
-            Duration::from_millis(5),
-            Duration::from_millis(6),
-            Duration::from_millis(7),
-            8,
-            9
-        )
+        (Duration::from_millis(5), Duration::from_millis(6), Duration::from_millis(7), 8, 9)
     );
     let file = TempFile::new(
         "dir = \"/c\"\nheader_timeout_ms = 11\nbody_timeout_ms = 12\nwrite_timeout_ms = 13\nmax_connections = 14\nmax_inflight_bytes = 15\n",
     );
-    let config = args(&format!("--body-timeout-ms 99 {}", file.arg()))
-        .unwrap()
-        .unwrap();
+    let config = args(&format!("--body-timeout-ms 99 {}", file.arg())).unwrap().unwrap();
     assert_eq!(config.header_timeout, Duration::from_millis(11));
-    assert_eq!(
-        config.body_timeout,
-        Duration::from_millis(99),
-        "a flag wins"
-    );
+    assert_eq!(config.body_timeout, Duration::from_millis(99), "a flag wins");
     assert_eq!(config.write_timeout, Duration::from_millis(13));
-    assert_eq!(
-        (config.max_connections, config.max_inflight_bytes),
-        (14, 15)
-    );
+    assert_eq!((config.max_connections, config.max_inflight_bytes), (14, 15));
     // Zero would be a clock that is over before it starts, or no room at all.
     for flag in [
         "--header-timeout-ms 0",
@@ -168,10 +153,7 @@ fn a_store_is_a_source_with_a_log_and_limits_for_writes() {
     let config = args("--wal /w --store /s --max-write-body 1000 --max-rows 7 --write-queue 5")
         .unwrap()
         .unwrap();
-    assert_eq!(
-        (config.max_write_body, config.max_rows, config.write_queue),
-        (1000, 7, 5)
-    );
+    assert_eq!((config.max_write_body, config.max_rows, config.write_queue), (1000, 7, 5));
 
     // From a file; a store on the command line replaces the file's
     // source, and a lone --wal only the file's log.
@@ -184,9 +166,7 @@ fn a_store_is_a_source_with_a_log_and_limits_for_writes() {
         Source::Store { path, wal } if path == &PathBuf::from("/from-file") && wal == &PathBuf::from("/log-from-file")
     ));
     assert_eq!((config.max_rows, config.write_queue), (9, 100));
-    let config = args(&format!("--wal /elsewhere {}", file.arg()))
-        .unwrap()
-        .unwrap();
+    let config = args(&format!("--wal /elsewhere {}", file.arg())).unwrap().unwrap();
     assert!(matches!(
         &config.source,
         Source::Store { path, wal } if path == &PathBuf::from("/from-file") && wal == &PathBuf::from("/elsewhere")
@@ -243,20 +223,10 @@ fn a_file_sets_options_and_presets_and_flags_override_it() {
     assert_eq!(config.presets.default_preset().0, "loose");
     // A source on the command line replaces the file's; a lone
     // --sync-from only adds to it.
-    let config = args(&format!("--snapshot /s.afc {}", file.arg()))
-        .unwrap()
-        .unwrap();
+    let config = args(&format!("--snapshot /s.afc {}", file.arg())).unwrap().unwrap();
     assert!(matches!(config.source, Source::Snapshot(_)));
-    let config = args(&format!("--sync-from /w {}", file.arg()))
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        &config.source,
-        Source::Dir {
-            sync_from: Some(_),
-            ..
-        }
-    ));
+    let config = args(&format!("--sync-from /w {}", file.arg())).unwrap().unwrap();
+    assert!(matches!(&config.source, Source::Dir { sync_from: Some(_), .. }));
 }
 
 #[test]
@@ -266,10 +236,7 @@ fn a_file_with_any_error_is_refused() {
         ("dir = \"/c\"\nqueue = \"many\"\n", "queue"),
         ("dir = \"/c\"\nlisten = \"here\"\n", "listen"),
         ("dir = \"/c\"\n[presets.a]\nfanuot = 1\n", "fanuot"),
-        (
-            "dir = \"/c\"\n[presets.a]\nmin_total_votes = 1\nfloor_base = 2\n",
-            "presets.a",
-        ),
+        ("dir = \"/c\"\n[presets.a]\nmin_total_votes = 1\nfloor_base = 2\n", "presets.a"),
         ("dir = \"/c\"\ndefault_preset = \"nope\"\n", "nope"),
         ("dir = \"/c\"\nsearch_threads = 0\n", "thread"),
         ("dir = ", "dir"),
@@ -284,10 +251,7 @@ fn a_file_with_any_error_is_refused() {
         "dir = \"/c\"\n[presets.a]\nfloor_density = -1.0\n[presets.b]\nmin_total_votes = 1\nfloor_base = 2\n",
     );
     let err = args(&file.arg()).unwrap_err();
-    assert!(
-        err.contains("presets.a") && err.contains("presets.b"),
-        "{err}"
-    );
+    assert!(err.contains("presets.a") && err.contains("presets.b"), "{err}");
 }
 
 #[test]
@@ -328,28 +292,17 @@ fn the_credentials_of_the_client_port_come_from_flags_or_the_file() {
     assert_eq!(config.tls_cert, Some(PathBuf::from("/f.pem")));
     assert_eq!(config.tls_key, Some(PathBuf::from("/fk.pem")));
     assert!(matches!(&config.tokens, Some(TokenSource::File(p)) if p == &PathBuf::from("/ft")));
-    assert_eq!(
-        config.credentials_poll,
-        Duration::ZERO,
-        "0: on a signal only"
-    );
-    let config = args(&format!(
-        "--tls-cert /n.pem --tokens /t {} --credentials-poll-ms 100",
-        file.arg()
-    ))
-    .unwrap()
-    .unwrap();
+    assert_eq!(config.credentials_poll, Duration::ZERO, "0: on a signal only");
+    let config =
+        args(&format!("--tls-cert /n.pem --tokens /t {} --credentials-poll-ms 100", file.arg()))
+            .unwrap()
+            .unwrap();
     assert_eq!(config.tls_cert, Some(PathBuf::from("/n.pem")));
     assert_eq!(config.tls_key, Some(PathBuf::from("/fk.pem")));
     assert!(matches!(&config.tokens, Some(TokenSource::File(p)) if p == &PathBuf::from("/t")));
     assert_eq!(config.credentials_poll, Duration::from_millis(100));
     // A key of the file that is no option: no way to say the port is plain.
-    for key in [
-        "tls = false",
-        "insecure = true",
-        "plaintext = true",
-        "tokens = 7",
-    ] {
+    for key in ["tls = false", "insecure = true", "plaintext = true", "tokens = 7"] {
         let file = TempFile::new(&format!("dir = \"/c\"\n{key}\n"));
         assert!(args(&file.arg()).is_err(), "{key}");
     }
@@ -361,13 +314,7 @@ const GROUP: &str = "--store /s --wal /w --node-id 2 --peer-listen 0.0.0.0:7000 
 
 #[test]
 fn a_node_that_names_no_group_is_a_single_node() {
-    assert!(
-        args("--store /s --wal /w")
-            .unwrap()
-            .unwrap()
-            .group
-            .is_none()
-    );
+    assert!(args("--store /s --wal /w").unwrap().unwrap().group.is_none());
     assert!(args("--dir /c").unwrap().unwrap().group.is_none());
 }
 
@@ -377,11 +324,7 @@ fn a_group_is_the_node_its_members_and_the_certificates_with_defaults_for_the_re
     assert_eq!(group.node_id, 2);
     assert_eq!(group.peer_listen, SocketAddr::from(([0, 0, 0, 0], 7000)));
     assert_eq!(
-        group
-            .members
-            .iter()
-            .map(|(id, a)| (*id, a.as_str()))
-            .collect::<Vec<_>>(),
+        group.members.iter().map(|(id, a)| (*id, a.as_str())).collect::<Vec<_>>(),
         [(1, "a:7000"), (2, "b:7000"), (3, "c:7000")]
     );
     assert_eq!(group.ca, PathBuf::from("/ca.pem"));
@@ -466,10 +409,7 @@ fn a_group_that_is_not_whole_or_says_two_things_is_refused() {
     }
     // A group that bootstraps has members to start with.
     let none = GROUP.replace(" --peer 1=a:7000 --peer 2=b:7000 --peer 3=c:7000", "");
-    assert!(
-        args(&format!("{none} --bootstrap")).is_err(),
-        "bootstrap without members"
-    );
+    assert!(args(&format!("{none} --bootstrap")).is_err(), "bootstrap without members");
     // A group is of stores: there is no log to replicate without one.
     let dir = GROUP.replace("--store /s --wal /w", "--dir /c");
     assert!(args(&dir).is_err(), "a group with a directory to read");
@@ -507,21 +447,16 @@ fn a_file_gives_a_group_and_the_flags_replace_what_they_say() {
     assert!(group.bootstrap);
     assert_eq!(group.tls_name, "raft.internal");
     assert_eq!(group.heartbeat, Duration::from_millis(50));
-    assert_eq!(
-        (group.window, group.copy_rate, group.log_keep),
-        (8, 1000, 20)
-    );
+    assert_eq!((group.window, group.copy_rate, group.log_keep), (8, 1000, 20));
     assert_eq!(group.log_keep_for, Duration::ZERO);
 
     // A flag replaces what the file says, the list of peers whole.
-    let group = args(&format!(
-        "{} --node-id 2 --peer 1=x:1 --peer 2=y:2 --peer-window 2",
-        file.arg()
-    ))
-    .unwrap()
-    .unwrap()
-    .group
-    .expect("a group");
+    let group =
+        args(&format!("{} --node-id 2 --peer 1=x:1 --peer 2=y:2 --peer-window 2", file.arg()))
+            .unwrap()
+            .unwrap()
+            .group
+            .expect("a group");
     assert_eq!(group.node_id, 2);
     assert_eq!(group.members.len(), 2);
     assert_eq!(group.members[&2], "y:2");
@@ -529,11 +464,7 @@ fn a_file_gives_a_group_and_the_flags_replace_what_they_say() {
     assert!(group.bootstrap, "what the file switched on stays on");
     assert_eq!(group.copy_rate, 1000);
     assert!(
-        args(&format!(
-            "{} --node-id 3 --peer 1=x:1 --peer 2=y:2",
-            file.arg()
-        ))
-        .is_err(),
+        args(&format!("{} --node-id 3 --peer 1=x:1 --peer 2=y:2", file.arg())).is_err(),
         "node 3 is no member"
     );
 
@@ -545,29 +476,20 @@ fn a_file_gives_a_group_and_the_flags_replace_what_they_say() {
 #[test]
 fn errors_go_to_sentry_only_where_a_dsn_file_says() {
     assert_eq!(args("--dir /c").unwrap().unwrap().sentry, None);
-    let config = args("--dir /c --sentry-dsn-file /run/dsn")
-        .unwrap()
-        .unwrap();
+    let config = args("--dir /c --sentry-dsn-file /run/dsn").unwrap().unwrap();
     assert_eq!(
         config.sentry,
-        Some(SentryConfig {
-            dsn_file: "/run/dsn".into(),
-            environment: "production".into(),
-        })
+        Some(SentryConfig { dsn_file: "/run/dsn".into(), environment: "production".into() })
     );
-    let config = args("--dir /c --sentry-dsn-file /run/dsn --sentry-environment staging")
-        .unwrap()
-        .unwrap();
+    let config =
+        args("--dir /c --sentry-dsn-file /run/dsn --sentry-environment staging").unwrap().unwrap();
     assert_eq!(config.sentry.unwrap().environment, "staging");
     // The file names them under the flags' names, and a flag is over the file.
     let file = TempFile::new(
         "dir = \"/c\"\nsentry_dsn_file = \"/from/file\"\nsentry_environment = \"qa\"\n",
     );
     let config = args(&file.arg()).unwrap().unwrap().sentry.unwrap();
-    assert_eq!(
-        (config.dsn_file, config.environment),
-        ("/from/file".into(), "qa".to_owned())
-    );
+    assert_eq!((config.dsn_file, config.environment), ("/from/file".into(), "qa".to_owned()));
     let config = args(&format!("{} --sentry-environment staging", file.arg()))
         .unwrap()
         .unwrap()
@@ -576,10 +498,7 @@ fn errors_go_to_sentry_only_where_a_dsn_file_says() {
     assert_eq!(config.environment, "staging");
     for (line, wanted) in [
         ("--sentry-environment staging", "goes with"),
-        (
-            "--sentry-dsn-file /d --sentry-environment ",
-            "needs a value",
-        ),
+        ("--sentry-dsn-file /d --sentry-environment ", "needs a value"),
         ("--sentry-dsn-file /d --sentry-environment a/b", "letters"),
         ("--sentry-dsn-file", "needs a value"),
     ] {
@@ -607,27 +526,17 @@ fn a_preset_names_its_target_in_the_file() {
 #[test]
 fn the_line_a_disk_is_refused_writes_at_is_95_percent_unless_told_otherwise() {
     assert_eq!(args("--dir /c").unwrap().unwrap().disk_full_pct, 95);
-    let tuned = args("--store /s --wal /w --disk-full-pct 90")
-        .unwrap()
-        .unwrap();
+    let tuned = args("--store /s --wal /w --disk-full-pct 90").unwrap().unwrap();
     assert_eq!(tuned.disk_full_pct, 90);
     // 0 is no line, 100 a disk that is full to the last block.
-    assert_eq!(
-        args("--dir /c --disk-full-pct 0")
-            .unwrap()
-            .unwrap()
-            .disk_full_pct,
-        0
-    );
+    assert_eq!(args("--dir /c --disk-full-pct 0").unwrap().unwrap().disk_full_pct, 0);
     assert!(args("--dir /c --disk-full-pct 101").is_err());
     assert!(args("--dir /c --disk-full-pct -1").is_err());
     assert!(args("--dir /c --disk-full-pct many").is_err());
     let file = TempFile::new("store = \"/s\"\nwal = \"/w\"\ndisk_full_pct = 85\n");
     assert_eq!(args(&file.arg()).unwrap().unwrap().disk_full_pct, 85);
     // A flag replaces the file's.
-    let over = args(&format!("{} --disk-full-pct 70", file.arg()))
-        .unwrap()
-        .unwrap();
+    let over = args(&format!("{} --disk-full-pct 70", file.arg())).unwrap().unwrap();
     assert_eq!(over.disk_full_pct, 70);
     let too_much = TempFile::new("dir = \"/c\"\ndisk_full_pct = 120\n");
     assert!(args(&too_much.arg()).is_err());

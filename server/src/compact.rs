@@ -71,10 +71,7 @@ impl Config {
             }
         }
         let dir = dir.ok_or("compact needs --dir DIR")?;
-        Ok(Some(Self {
-            dir: dir.into(),
-            log: Log::stdout(),
-        }))
+        Ok(Some(Self { dir: dir.into(), log: Log::stdout() }))
     }
 }
 

@@ -105,9 +105,7 @@ pub(crate) struct Group {
 
 impl std::fmt::Debug for Group {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Group")
-            .field("node", &self.node)
-            .finish_non_exhaustive()
+        f.debug_struct("Group").field("node", &self.node).finish_non_exhaustive()
     }
 }
 
@@ -159,10 +157,7 @@ impl Group {
         };
         let tls = Tls::load(&group.ca, &group.cert, &group.key, &group.tls_name)?;
         metrics.certificates.peer.store(tls.not_after, Relaxed);
-        metrics
-            .certificates
-            .peer_ca
-            .store(tls.ca_not_after, Relaxed);
+        metrics.certificates.peer_ca.store(tls.ca_not_after, Relaxed);
         let raft_config = raft_config(config, group)?;
         let listener = TcpListener::bind(group.peer_listen)
             .await
@@ -199,15 +194,9 @@ impl Group {
         });
         let factory = Factory::new(net.clone());
         let peers = factory.peers();
-        let raft = Raft::new(
-            group.node_id,
-            raft_config,
-            factory,
-            log_store,
-            machine.clone(),
-        )
-        .await
-        .map_err(|e| format!("starting raft: {e}"))?;
+        let raft = Raft::new(group.node_id, raft_config, factory, log_store, machine.clone())
+            .await
+            .map_err(|e| format!("starting raft: {e}"))?;
         let shared = Arc::new(Shared {
             net: net.clone(),
             raft: raft.clone(),
@@ -221,10 +210,7 @@ impl Group {
         let server = Server::start(listener, shared);
         config.log.info(
             "peer_listening",
-            &[
-                ("addr", peer_addr.to_string().as_str().into()),
-                ("node", group.node_id.into()),
-            ],
+            &[("addr", peer_addr.to_string().as_str().into()), ("node", group.node_id.into())],
         );
         if group.bootstrap {
             let members: BTreeMap<u64, BasicNode> = group
@@ -311,12 +297,7 @@ impl Group {
     /// changes that the catalog's position does not.
     pub(crate) fn applied(&self) -> Applied {
         let metrics = self.raft.metrics();
-        Arc::new(move || {
-            metrics
-                .borrow_watched()
-                .last_applied
-                .map_or(0, |id| id.index)
-        })
+        Arc::new(move || metrics.borrow_watched().last_applied.map_or(0, |id| id.index))
     }
 
     /// Whether this node leads the group now, for the log archiver, which ships
@@ -438,11 +419,7 @@ impl Group {
                 "The node this node takes to lead, 0 for none.",
                 admin::leader_in(&metrics, self.contact).map_or(0.0, |id| id as f64),
             ),
-            (
-                "hashtally_raft_term",
-                "The term this node is in.",
-                metrics.current_term as f64,
-            ),
+            ("hashtally_raft_term", "The term this node is in.", metrics.current_term as f64),
             (
                 "hashtally_raft_last_log_index",
                 "The last log position appended on this node.",
@@ -559,13 +536,7 @@ impl Group {
         out.push_str(
             "# HELP hashtally_raft_replication_matched_index The last log position the peer is known to have, as the leader sees it.\n# TYPE hashtally_raft_replication_matched_index gauge\n",
         );
-        for Replica {
-            node,
-            role,
-            matched,
-            ..
-        } in &replicas
-        {
+        for Replica { node, role, matched, .. } in &replicas {
             let _ = writeln!(
                 out,
                 "hashtally_raft_replication_matched_index{{node=\"{node}\",role=\"{role}\"}} {}",
@@ -575,10 +546,7 @@ impl Group {
         out.push_str(
             "# HELP hashtally_raft_replication_lag Log entries the peer is behind the leader's last.\n# TYPE hashtally_raft_replication_lag gauge\n",
         );
-        for Replica {
-            node, role, lag, ..
-        } in &replicas
-        {
+        for Replica { node, role, lag, .. } in &replicas {
             let _ = writeln!(
                 out,
                 "hashtally_raft_replication_lag{{node=\"{node}\",role=\"{role}\"}} {lag}"
@@ -588,13 +556,7 @@ impl Group {
             "# HELP hashtally_raft_replication_lag_seconds How long the peer has been behind the leader's log: since the leader's log first went past what the peer has; 0 for a peer that has it all.\n# TYPE hashtally_raft_replication_lag_seconds gauge\n",
         );
         let now = Instant::now();
-        for Replica {
-            node,
-            role,
-            matched,
-            ..
-        } in &replicas
-        {
+        for Replica { node, role, matched, .. } in &replicas {
             let seconds = self.behind.seconds(now, *matched);
             let _ = writeln!(
                 out,
@@ -607,20 +569,12 @@ impl Group {
     /// machine, which makes a last checkpoint. Blocks for that: call it where
     /// blocking is allowed (a blocking task). Safe to call twice.
     pub(crate) async fn stop(&self) {
-        let upkeep = self
-            .upkeep
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let upkeep = self.upkeep.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(upkeep) = upkeep {
             upkeep.abort();
         }
         self.connections.abort();
-        let server = self
-            .server
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let server = self.server.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(server) = server {
             server.stop().await;
         }

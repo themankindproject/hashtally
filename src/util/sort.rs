@@ -230,14 +230,10 @@ mod parallel {
         // pool hands every piece to exactly one task. Each piece carries
         // its own range of the rows, so the order the tasks take them in
         // does not matter.
-        let slots: Vec<Mutex<Option<Piece<'_>>>> = items
-            .into_iter()
-            .map(|item| Mutex::new(Some(item)))
-            .collect();
+        let slots: Vec<Mutex<Option<Piece<'_>>>> =
+            items.into_iter().map(|item| Mutex::new(Some(item))).collect();
         run_tasks(threads, slots.len(), |piece| {
-            let (chunk, bounds) = lock(&slots[piece])
-                .take()
-                .expect("each piece is sorted once");
+            let (chunk, bounds) = lock(&slots[piece]).take().expect("each piece is sorted once");
             super::sort_buckets(chunk, bounds, shift);
         });
     }
@@ -290,9 +286,8 @@ mod tests {
             let mask = u64::MAX >> (64 - key_bits);
             // The sequence number tells equal keys apart; a few high bits
             // are held constant so that some digit orders nothing.
-            let mut rows: Vec<(u64, usize)> = (0..n)
-                .map(|i| ((rng.next() & mask & !(0b111 << 8)) >> (i % 3), i))
-                .collect();
+            let mut rows: Vec<(u64, usize)> =
+                (0..n).map(|i| ((rng.next() & mask & !(0b111 << 8)) >> (i % 3), i)).collect();
             let mut want = rows.clone();
             want.sort_by_key(|r| r.0);
             radix_sort_by_key(&mut rows, &mut scratch, key_bits, |r| r.0);
@@ -333,9 +328,7 @@ mod tests {
         check(rows_with(40_000, &mut |r| 0xA5A0_0000 | (r % 5_000) as u32));
         // Few hashes scattered over the range, many rows each: a bucket
         // soon holds one hash, long before the hash bits run out.
-        check(rows_with(60_000, &mut |r| {
-            ((r % 400) as u32).wrapping_mul(0x9E37_79B1)
-        }));
+        check(rows_with(60_000, &mut |r| ((r % 400) as u32).wrapping_mul(0x9E37_79B1)));
         // One hash with most of the rows, the rest spread thin.
         check(rows_with(60_000, &mut |r| {
             if r % 10 == 0 { (r >> 8) as u32 } else { 7 }

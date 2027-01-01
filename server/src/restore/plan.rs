@@ -123,18 +123,12 @@ struct Listed {
 /// The chunks that end at or after position `from`, with their sizes and times.
 async fn list_chunks<A: Archive>(archive: &A, from: u64) -> Result<Vec<Listed>, Error> {
     // A key with last position n sorts before `log/<n>.` (see `log::list`).
-    let start = from
-        .checked_sub(1)
-        .map(|n| format!("{}{n:020}.", log::PREFIX));
+    let start = from.checked_sub(1).map(|n| format!("{}{n:020}.", log::PREFIX));
     let objects = archive.list(log::PREFIX, start.as_deref()).await?;
     Ok(objects
         .into_iter()
         .filter_map(|o| {
-            Some(Listed {
-                chunk: Chunk::parse(&o.key)?,
-                size: o.size,
-                modified: o.modified,
-            })
+            Some(Listed { chunk: Chunk::parse(&o.key)?, size: o.size, modified: o.modified })
         })
         .collect())
 }
@@ -204,11 +198,7 @@ pub async fn plan_from<A: Archive>(
     if let Target::Position(n) = target
         && n < oldest_index
     {
-        return Err(Error::BeforeOldest {
-            target,
-            oldest: oldest_index,
-            earliest: None,
-        });
+        return Err(Error::BeforeOldest { target, oldest: oldest_index, earliest: None });
     }
     if let Target::Time(at) = target
         && kept.log_floor().is_some()
@@ -233,9 +223,7 @@ pub async fn plan_from<A: Archive>(
         (_, Some(based)) => based.index,
         (Target::Latest, None) => newest_index,
         (Target::Position(n), None) => {
-            kept.checkpoint_for(n)
-                .ok_or_else(|| outside(&kept, n, policy))?
-                .index
+            kept.checkpoint_for(n).ok_or_else(|| outside(&kept, n, policy))?.index
         }
     };
     let listed = list_chunks(archive, listing_from).await?;
@@ -245,30 +233,19 @@ pub async fn plan_from<A: Archive>(
     let (position, held_at) = match target {
         Target::Latest => (archive_end, None),
         Target::Position(n) if n > archive_end => {
-            return Err(Error::PastEnd {
-                target,
-                end: archive_end,
-                end_time: None,
-            });
+            return Err(Error::PastEnd { target, end: archive_end, end_time: None });
         }
         Target::Position(n) => (n, None),
         Target::Time(at) => {
-            let kept_points: Vec<Point> = points
-                .iter()
-                .filter(|p| kept.keeps(&p.key))
-                .cloned()
-                .collect();
+            let kept_points: Vec<Point> =
+                points.iter().filter(|p| kept.keeps(&p.key)).cloned().collect();
             let (position, held_at) = at_time(at, &kept_points, &listed)?;
             (position, Some(held_at))
         }
     };
 
     let keep = start_of(&kept, based, position, policy)?;
-    let point = points
-        .iter()
-        .find(|p| p.key == keep.key)
-        .cloned()
-        .ok_or(Error::NoCheckpoint)?;
+    let point = points.iter().find(|p| p.key == keep.key).cloned().ok_or(Error::NoCheckpoint)?;
     one_history(&points, &point)?;
 
     let (chunks, from, log_bytes) = if position == point.index {
@@ -277,31 +254,18 @@ pub async fn plan_from<A: Archive>(
         choose(&listed, point.index, position)?
     };
     let description = checkpoints::describe(archive, &point.key, scratch).await?;
-    Ok(Plan {
-        target,
-        position,
-        held_at,
-        archive_end,
-        point,
-        description,
-        chunks,
-        log_bytes,
-        from,
-    })
+    Ok(Plan { target, position, held_at, archive_end, point, description, chunks, log_bytes, from })
 }
 
 fn base_of(kept: &Kept, base: Option<u64>) -> Result<Option<&Keep>, Error> {
     base.map(|n| {
-        kept.checkpoints()
-            .iter()
-            .find(|k| k.index == n)
-            .ok_or_else(|| {
-                Error::Usage(format!(
-                    "--from-checkpoint {n}: the archive keeps no checkpoint at that position (it \
+        kept.checkpoints().iter().find(|k| k.index == n).ok_or_else(|| {
+            Error::Usage(format!(
+                "--from-checkpoint {n}: the archive keeps no checkpoint at that position (it \
                      keeps {})",
-                    kept_list(kept)
-                ))
-            })
+                kept_list(kept)
+            ))
+        })
     })
     .transpose()
 }
@@ -315,9 +279,7 @@ fn start_of<'k>(
     policy: &Policy,
 ) -> Result<&'k Keep, Error> {
     let Some(based) = based else {
-        return kept
-            .checkpoint_for(position)
-            .ok_or_else(|| outside(kept, position, policy));
+        return kept.checkpoint_for(position).ok_or_else(|| outside(kept, position, policy));
     };
     if based.index > position {
         return Err(Error::Usage(format!(
@@ -341,33 +303,22 @@ fn start_of<'k>(
 /// Two checkpoints at one position are of two histories: one of them is not
 /// this group's.
 fn one_history(points: &[Point], point: &Point) -> Result<(), Error> {
-    let terms: Vec<u64> = points
-        .iter()
-        .filter(|p| p.index == point.index)
-        .map(|p| p.term)
-        .collect();
+    let terms: Vec<u64> =
+        points.iter().filter(|p| p.index == point.index).map(|p| p.term).collect();
     if terms.len() > 1 {
         return Err(Error::Diverged(format!(
             "the archive holds checkpoints at position {} from different histories (terms {}): \
              it was written by two groups, and nothing says which this restore is of",
             point.index,
-            terms
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(" and ")
+            terms.iter().map(u64::to_string).collect::<Vec<_>>().join(" and ")
         )));
     }
     Ok(())
 }
 
 fn kept_list(kept: &Kept) -> String {
-    let mut list: Vec<String> = kept
-        .checkpoints()
-        .iter()
-        .take(8)
-        .map(|k| k.index.to_string())
-        .collect();
+    let mut list: Vec<String> =
+        kept.checkpoints().iter().take(8).map(|k| k.index.to_string()).collect();
     if kept.checkpoints().len() > list.len() {
         list.push("...".into());
     }
@@ -377,22 +328,9 @@ fn kept_list(kept: &Kept) -> String {
 /// Why `position` is outside what the archive keeps: below the position the log
 /// is kept from, where only the kept checkpoints' own positions can be restored.
 fn outside(kept: &Kept, position: u64, policy: &Policy) -> Error {
-    let below = kept
-        .checkpoints()
-        .iter()
-        .rev()
-        .find(|k| k.index < position)
-        .map(|k| k.index);
-    let above = kept
-        .checkpoints()
-        .iter()
-        .find(|k| k.index > position)
-        .map(|k| k.index);
-    let near: Vec<String> = [below, above]
-        .into_iter()
-        .flatten()
-        .map(|n| n.to_string())
-        .collect();
+    let below = kept.checkpoints().iter().rev().find(|k| k.index < position).map(|k| k.index);
+    let above = kept.checkpoints().iter().find(|k| k.index > position).map(|k| k.index);
+    let near: Vec<String> = [below, above].into_iter().flatten().map(|n| n.to_string()).collect();
     Error::Outside(format!(
         "position {position} is outside what the archive keeps: its log is kept from position {} \
          (the {} days of the window and what precedes the checkpoint it starts from), and below \
@@ -424,23 +362,16 @@ fn at_time(
         && at > newest + GRAIN
     {
         let end = entries().map(|(_, position)| position).max().unwrap_or(0);
-        return Err(Error::PastEnd {
-            target: Target::Time(at),
-            end,
-            end_time: Some(newest),
-        });
+        return Err(Error::PastEnd { target: Target::Time(at), end, end_time: Some(newest) });
     }
     let held = at.checked_sub(GRAIN).and_then(|cutoff| {
-        entries()
-            .filter(|&(modified, _)| modified <= cutoff)
-            .max_by_key(|&(_, position)| position)
+        entries().filter(|&(modified, _)| modified <= cutoff).max_by_key(|&(_, position)| position)
     });
-    held.map(|(modified, position)| (position, modified))
-        .ok_or_else(|| Error::BeforeOldest {
-            target: Target::Time(at),
-            oldest,
-            earliest: entries().map(|(modified, _)| modified + GRAIN).min(),
-        })
+    held.map(|(modified, position)| (position, modified)).ok_or_else(|| Error::BeforeOldest {
+        target: Target::Time(at),
+        oldest,
+        earliest: entries().map(|(modified, _)| modified + GRAIN).min(),
+    })
 }
 
 /// The fewest chunks that give every position after the checkpoint at
@@ -451,10 +382,8 @@ fn choose(
     checkpoint: u64,
     position: u64,
 ) -> Result<(Vec<Chunk>, u64, u64), Error> {
-    let within: Vec<&Listed> = listed
-        .iter()
-        .filter(|l| l.chunk.last >= checkpoint && l.chunk.first <= position)
-        .collect();
+    let within: Vec<&Listed> =
+        listed.iter().filter(|l| l.chunk.last >= checkpoint && l.chunk.first <= position).collect();
     // Two chunks that end at one position with different last records hold two
     // histories: a restored group that went on writing into this archive, or a
     // node that was not of the group.
@@ -472,11 +401,7 @@ fn choose(
         ends.insert(l.chunk.last, l.chunk.tail);
     }
     let all: Vec<Chunk> = within.iter().map(|l| l.chunk).collect();
-    let gap = |at| Error::Gap {
-        at,
-        checkpoint,
-        target: position,
-    };
+    let gap = |at| Error::Gap { at, checkpoint, target: position };
     let (wanted, from) = match log::cover(&all, checkpoint, position) {
         Ok(wanted) => (wanted, checkpoint),
         // No chunk holds the checkpoint's own record, which would be checked
@@ -491,10 +416,8 @@ fn choose(
         Err(log::Error::Gap { at }) => return Err(gap(at)),
         Err(e) => return Err(Error::Log(e)),
     };
-    let bytes = wanted
-        .iter()
-        .map(|c| within.iter().find(|l| l.chunk == *c).map_or(0, |l| l.size))
-        .sum();
+    let bytes =
+        wanted.iter().map(|c| within.iter().find(|l| l.chunk == *c).map_or(0, |l| l.size)).sum();
     Ok((wanted, from, bytes))
 }
 

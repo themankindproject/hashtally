@@ -133,11 +133,7 @@ mod tests {
                     hits[i].fetch_add(1, Ordering::Relaxed);
                 });
                 for (i, hit) in hits.iter().enumerate() {
-                    assert_eq!(
-                        hit.load(Ordering::Relaxed),
-                        1,
-                        "{threads} threads, task {i}"
-                    );
+                    assert_eq!(hit.load(Ordering::Relaxed), 1, "{threads} threads, task {i}");
                 }
             }
         }

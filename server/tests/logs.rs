@@ -46,9 +46,7 @@ fn store(dir: &Path, refs: u32) -> CatalogStore {
     let mut store = CatalogStore::create(dir).expect("a store");
     store.set_spill_postings(0);
     for r in 0..refs {
-        store
-            .upsert(key_of(r), 1_000 + u64::from(r), rows(r))
-            .expect("an upsert");
+        store.upsert(key_of(r), 1_000 + u64::from(r), rows(r)).expect("an upsert");
     }
     store.save().expect("a save");
     store
@@ -81,10 +79,7 @@ impl Captured {
 }
 
 fn lines_of(text: &str) -> Vec<Value> {
-    assert!(
-        text.is_empty() || text.ends_with('\n'),
-        "a last line without its end"
-    );
+    assert!(text.is_empty() || text.ends_with('\n'), "a last line without its end");
     text.lines()
         .map(|line| {
             let parsed: Value =
@@ -96,10 +91,7 @@ fn lines_of(text: &str) -> Vec<Value> {
 }
 
 fn events(lines: &[Value]) -> Vec<&str> {
-    lines
-        .iter()
-        .map(|l| l["event"].as_str().expect("an event"))
-        .collect()
+    lines.iter().map(|l| l["event"].as_str().expect("an event")).collect()
 }
 
 /// Every line has the time, level and event, in a form a log service reads.
@@ -107,15 +99,9 @@ fn assert_framed(lines: &[Value]) {
     for line in lines {
         let ts = line["ts"].as_str().expect("a ts").as_bytes();
         assert_eq!(ts.len(), 24, "{line}");
-        for (at, want) in [
-            (4, b'-'),
-            (7, b'-'),
-            (10, b'T'),
-            (13, b':'),
-            (16, b':'),
-            (19, b'.'),
-            (23, b'Z'),
-        ] {
+        for (at, want) in
+            [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':'), (19, b'.'), (23, b'Z')]
+        {
             assert_eq!(ts[at], want, "{line}");
         }
         assert!(["info", "warn", "error"].contains(&line["level"].as_str().expect("a level")));
@@ -133,10 +119,7 @@ fn config(source: Source, log: &Captured) -> Config {
 }
 
 fn dir_source(path: &Path) -> Source {
-    Source::Dir {
-        path: path.to_owned(),
-        sync_from: None,
-    }
+    Source::Dir { path: path.to_owned(), sync_from: None }
 }
 
 async fn call(router: &Router, request: Request<Body>) -> (StatusCode, Vec<u8>) {
@@ -150,11 +133,7 @@ async fn post(router: &Router, uri: &str, pairs: &[(u32, u32)]) -> StatusCode {
 }
 
 async fn metrics(router: &Router) -> String {
-    let (_, text) = call(
-        router,
-        Request::get("/metrics").body(Body::empty()).unwrap(),
-    )
-    .await;
+    let (_, text) = call(router, Request::get("/metrics").body(Body::empty()).unwrap()).await;
     String::from_utf8(text).unwrap()
 }
 
@@ -192,20 +171,14 @@ async fn the_log_reads_back_as_json_lines() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // A new catalog, then one the server refuses.
-    writer
-        .upsert(key_of(10), 1_010, rows(10))
-        .expect("an upsert");
+    writer.upsert(key_of(10), 1_010, rows(10)).expect("an upsert");
     writer.save().expect("a save");
-    until("the reload", async || {
-        metrics(&router).await.contains("hashtally_reloads_total 1")
-    })
-    .await;
+    until("the reload", async || metrics(&router).await.contains("hashtally_reloads_total 1"))
+        .await;
     writer.add(rows(11)).expect("an addition");
     writer.save().expect("a save");
     until("the refusal", async || {
-        metrics(&router)
-            .await
-            .contains("hashtally_reload_errors_total 1")
+        metrics(&router).await.contains("hashtally_reload_errors_total 1")
     })
     .await;
     // Only a change is a line: the second call changes nothing.
@@ -234,11 +207,7 @@ async fn the_log_reads_back_as_json_lines() {
     let failed = by_event(&lines, "reload_failed");
     assert_eq!(failed[0]["level"], "error");
     assert_eq!(failed[0]["kept_version"], 2);
-    assert!(
-        failed[0]["error"].as_str().unwrap().contains("no key"),
-        "{}",
-        failed[0]
-    );
+    assert!(failed[0]["error"].as_str().unwrap().contains("no key"), "{}", failed[0]);
     assert_eq!(by_event(&lines, "stopped")[0]["level"], "info");
 }
 
@@ -259,10 +228,7 @@ fn assert_loads_and_readiness(lines: &[Value]) {
     assert_eq!(loaded[0]["postings"], 3000);
     let ready = by_event(lines, "ready");
     assert_eq!(ready.len(), 2);
-    assert_eq!(
-        (&ready[0]["ready"], &ready[1]["ready"]),
-        (&Value::Bool(true), &Value::Bool(false))
-    );
+    assert_eq!((&ready[0]["ready"], &ready[1]["ready"]), (&Value::Bool(true), &Value::Bool(false)));
 }
 
 /// The slow ones: where the time went and how each ended.
@@ -274,10 +240,7 @@ fn assert_slow_searches(lines: &[Value]) {
         assert_eq!(line["rows"], clip(3).len());
         assert!(line["request_us"].as_u64().is_some() && line["search_us"].as_u64().is_some());
     }
-    assert_eq!(
-        (&slow[0]["outcome"], &slow[0]["status"]),
-        (&Value::from("ok"), &Value::from(200))
-    );
+    assert_eq!((&slow[0]["outcome"], &slow[0]["status"]), (&Value::from("ok"), &Value::from(200)));
     assert!(slow[0]["candidates"].as_u64().unwrap() >= 1);
     assert!(slow[0]["request_us"].as_u64() >= slow[0]["search_us"].as_u64());
     assert_eq!(
@@ -294,11 +257,9 @@ async fn only_a_search_over_the_threshold_is_logged() {
     let scratch = TempDir::new("threshold");
     let dir = scratch.0.join("catalog");
     drop(store(&dir, 10));
-    for (threshold, logged) in [
-        (Duration::from_secs(60), 0),
-        (Duration::ZERO, 0),
-        (Duration::from_nanos(1), 5),
-    ] {
+    for (threshold, logged) in
+        [(Duration::from_secs(60), 0), (Duration::ZERO, 0), (Duration::from_nanos(1), 5)]
+    {
         let log = Captured::default();
         let mut config = config(dir_source(&dir), &log);
         config.slow_search = threshold;
@@ -336,9 +297,7 @@ fn the_threshold_is_set_in_the_file_and_by_a_flag() {
     };
     assert_eq!(args(&[]), Duration::from_millis(40));
     assert_eq!(args(&["--slow-search-ms", "7"]), Duration::from_millis(7));
-    let plain = Config::from_args(["--dir".to_owned(), "/c".to_owned()])
-        .unwrap()
-        .unwrap();
+    let plain = Config::from_args(["--dir".to_owned(), "/c".to_owned()]).unwrap().unwrap();
     assert_eq!(plain.slow_search, Duration::from_millis(250));
 }
 
@@ -347,10 +306,7 @@ fn the_threshold_is_set_in_the_file_and_by_a_flag() {
 /// refused or slow, and whether the token is one the node has or not. The
 /// lines of a request name the role of its token and nothing else of it, and
 /// no line names the caller's address.
-#[allow(
-    clippy::too_many_lines,
-    reason = "each place a token could reach a log, one after another"
-)]
+#[allow(clippy::too_many_lines, reason = "each place a token could reach a log, one after another")]
 #[tokio::test(flavor = "multi_thread")]
 async fn no_token_value_reaches_a_log_line() {
     let scratch = TempDir::new("tokens");
@@ -365,22 +321,16 @@ async fn no_token_value_reaches_a_log_line() {
     // The token of the route's role is sent as the node's callers send it (`call`
     // adds it); the made-up one is everywhere else.
     let with_token = |request: axum::http::request::Builder| {
-        request
-            .header("x-api-key", TOKEN)
-            .header("cookie", format!("session={TOKEN}"))
+        request.header("x-api-key", TOKEN).header("cookie", format!("session={TOKEN}"))
     };
     let mut slow_ones = 0;
     // Searched, and slow: the token in the headers and in the rows.
-    let request = with_token(Request::post("/v1/search"))
-        .body(Body::from(body(&clip(2))))
-        .unwrap();
+    let request = with_token(Request::post("/v1/search")).body(Body::from(body(&clip(2)))).unwrap();
     assert_eq!(call(&router, request).await.0, StatusCode::OK);
     slow_ones += 1;
     let mut junk = TOKEN.as_bytes().to_vec();
     junk.resize(junk.len().div_ceil(8) * 8, b'!');
-    let request = with_token(Request::post("/v1/search"))
-        .body(Body::from(junk))
-        .unwrap();
+    let request = with_token(Request::post("/v1/search")).body(Body::from(junk)).unwrap();
     assert_eq!(call(&router, request).await.0, StatusCode::OK);
     slow_ones += 1;
     // Refused: in a parameter's name and value, in the preset, the deadline.
@@ -390,9 +340,7 @@ async fn no_token_value_reaches_a_log_line() {
         format!("/v1/search?min_total_votes={TOKEN}"),
         format!("/v1/search?token={TOKEN}"),
     ] {
-        let request = with_token(Request::post(uri))
-            .body(Body::from(body(&clip(2))))
-            .unwrap();
+        let request = with_token(Request::post(uri)).body(Body::from(body(&clip(2)))).unwrap();
         assert_eq!(call(&router, request).await.0, StatusCode::BAD_REQUEST);
     }
     let request = with_token(Request::post("/v1/search"))
@@ -405,24 +353,15 @@ async fn no_token_value_reaches_a_log_line() {
         (format!("/v1/refs/{TOKEN}"), StatusCode::BAD_REQUEST),
         (format!("/{TOKEN}"), StatusCode::NOT_FOUND),
         (format!("/v1/{TOKEN}/search"), StatusCode::NOT_FOUND),
-        (
-            "/v1/refs/5a5a5a5a-5a5a-5a5a-5a5a-5a5a000000ff".to_owned(),
-            StatusCode::NOT_FOUND,
-        ),
+        ("/v1/refs/5a5a5a5a-5a5a-5a5a-5a5a-5a5a000000ff".to_owned(), StatusCode::NOT_FOUND),
     ] {
         let request = with_token(Request::get(uri)).body(Body::empty()).unwrap();
         assert_eq!(call(&router, request).await.0, want);
     }
     // The digests: in the headers, in the parameters, and a pass that runs.
     for (uri, want) in [
-        (
-            format!("/v1/admin/digests?threads={TOKEN}"),
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            format!("/v1/admin/digests?{TOKEN}=1"),
-            StatusCode::BAD_REQUEST,
-        ),
+        (format!("/v1/admin/digests?threads={TOKEN}"), StatusCode::BAD_REQUEST),
+        (format!("/v1/admin/digests?{TOKEN}=1"), StatusCode::BAD_REQUEST),
         ("/v1/admin/digests".to_owned(), StatusCode::OK),
     ] {
         let request = with_token(Request::get(uri)).body(Body::empty()).unwrap();
@@ -434,10 +373,7 @@ async fn no_token_value_reaches_a_log_line() {
     let other_role = Request::post("/v1/search")
         .header(
             "authorization",
-            format!(
-                "Bearer {}",
-                credentials::credentials().token(Role::Write, 1)
-            ),
+            format!("Bearer {}", credentials::credentials().token(Role::Write, 1)),
         )
         .body(Body::from(body(&clip(2))))
         .unwrap();
@@ -454,22 +390,13 @@ async fn no_token_value_reaches_a_log_line() {
     node.stop().await;
 
     let text = log.text();
-    assert!(
-        !text.contains(TOKEN) && !text.contains(TOKEN_PART),
-        "{text}"
-    );
+    assert!(!text.contains(TOKEN) && !text.contains(TOKEN_PART), "{text}");
     for token in valid_tokens() {
-        assert!(
-            !text.contains(&token),
-            "a valid token is in the log: {text}"
-        );
+        assert!(!text.contains(&token), "a valid token is in the log: {text}");
         assert!(!text.contains(&token[..12]), "part of a token: {text}");
     }
     // Nothing of where a request came from: the loopback address is nowhere.
-    assert!(
-        !text.contains("127.0.0.1") && !text.contains("::1"),
-        "{text}"
-    );
+    assert!(!text.contains("127.0.0.1") && !text.contains("::1"), "{text}");
     let by_role = |event: &str| -> Vec<String> {
         log.lines()
             .iter()
@@ -479,37 +406,19 @@ async fn no_token_value_reaches_a_log_line() {
     };
     assert!(by_role("slow_search").iter().all(|r| r == "search"));
     assert_eq!(by_role("digests"), ["admin"]);
-    let denied: Vec<Value> = log
-        .lines()
-        .into_iter()
-        .filter(|l| l["event"] == "denied")
-        .collect();
+    let denied: Vec<Value> = log.lines().into_iter().filter(|l| l["event"] == "denied").collect();
     assert_eq!(denied.len(), 1, "a refusal a second: {denied:?}");
     assert_eq!(
-        (
-            &denied[0]["reason"],
-            &denied[0]["needed"],
-            &denied[0]["presented"]
-        ),
-        (
-            &Value::from("forbidden"),
-            &Value::from("search"),
-            &Value::from("write")
-        )
+        (&denied[0]["reason"], &denied[0]["needed"], &denied[0]["presented"]),
+        (&Value::from("forbidden"), &Value::from("search"), &Value::from("write"))
     );
     assert_eq!(denied[0]["level"], "warn");
     assert_eq!(denied[0]["also"], 0, "no refusal came before it");
     for forbidden in ["authorization", "Bearer", "cookie", "x-api-key"] {
-        assert!(
-            !text.to_lowercase().contains(&forbidden.to_lowercase()),
-            "{forbidden} in {text}"
-        );
+        assert!(!text.to_lowercase().contains(&forbidden.to_lowercase()), "{forbidden} in {text}");
     }
     let lines = log.lines();
-    assert_eq!(
-        lines.iter().filter(|l| l["event"] == "slow_search").count(),
-        slow_ones
-    );
+    assert_eq!(lines.iter().filter(|l| l["event"] == "slow_search").count(), slow_ones);
     assert_eq!(events(&lines).first(), Some(&"loaded"));
     assert_eq!(events(&lines).last(), Some(&"stopped"));
 }
@@ -520,10 +429,7 @@ fn http(addr: &str, method: &str, path: &str, body: &[u8]) -> (u16, String) {
     let addr: std::net::SocketAddr = addr.parse().expect("an address");
     let mut client = client::Client::connect(addr, Duration::from_secs(60)).expect("a connection");
     let answer = client.send(method, path, &[], body).expect("an answer");
-    (
-        answer.status,
-        String::from_utf8_lossy(&answer.body).into_owned(),
-    )
+    (answer.status, String::from_utf8_lossy(&answer.body).into_owned())
 }
 
 /// A server process and what it has written to its standard output, line
@@ -556,12 +462,7 @@ impl Process {
                 }
             }
         });
-        Self {
-            child,
-            lines,
-            reader,
-            seen: Vec::new(),
-        }
+        Self { child, lines, reader, seen: Vec::new() }
     }
 
     /// Read lines, each of which must be JSON, until one of `event`.
@@ -601,12 +502,7 @@ impl Process {
         self.reader.join().expect("the reader");
         self.seen.extend(self.lines.try_iter());
         let mut stderr = String::new();
-        self.child
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut stderr)
-            .unwrap();
+        self.child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
         (exit, format!("{}\n", self.seen.join("\n")), stderr)
     }
 }
@@ -622,27 +518,17 @@ fn the_process_writes_json_lines_to_stdout() {
     let mut server = Process::start(&dir, &["--search-threads", "2", "--slow-search-ms", "1"]);
     let listening = server.wait_for("listening");
     let addr = listening["addr"].as_str().expect("an address").to_owned();
-    assert!(
-        !addr.ends_with(":0"),
-        "the address bound, not the one asked for: {addr}"
-    );
+    assert!(!addr.ends_with(":0"), "the address bound, not the one asked for: {addr}");
 
     // A heavy search, with a token in the request, which is slow.
     // Three times the rows of every reference's clip, so that even an
     // optimised build takes more than the millisecond of the threshold.
     let heavy: Vec<(u32, u32)> = (0..90).flat_map(|r| clip(r % 30)).collect();
-    assert_eq!(
-        http(&addr, "POST", "/v1/search?preset=default", &body(&heavy)).0,
-        200
-    );
+    assert_eq!(http(&addr, "POST", "/v1/search?preset=default", &body(&heavy)).0, 200);
     let slow = server.wait_for("slow_search");
     assert_eq!(
         (&slow["level"], &slow["preset"], &slow["status"]),
-        (
-            &Value::from("warn"),
-            &Value::from("default"),
-            &Value::from(200)
-        )
+        (&Value::from("warn"), &Value::from("default"), &Value::from(200))
     );
     assert_eq!(slow["rows"], heavy.len());
     assert_eq!(http(&addr, "GET", &format!("/v1/refs/{TOKEN}"), &[]).0, 400);
@@ -651,10 +537,7 @@ fn the_process_writes_json_lines_to_stdout() {
     let (exit, stdout, stderr) = server.terminate();
     assert!(exit.success(), "{exit}");
     assert_eq!(stderr, "", "everything is on stdout");
-    assert!(
-        !stdout.contains(TOKEN) && !stdout.contains(TOKEN_PART),
-        "{stdout}"
-    );
+    assert!(!stdout.contains(TOKEN) && !stdout.contains(TOKEN_PART), "{stdout}");
     for token in valid_tokens() {
         assert!(!stdout.contains(&token), "a token is in the log: {stdout}");
     }
@@ -665,17 +548,10 @@ fn the_process_writes_json_lines_to_stdout() {
     for line in stdout.lines().filter(|l| l.contains("127.0.0.1")) {
         assert!(line.contains("\"event\":\"listening\""), "{line}");
     }
-    assert!(
-        by_event(&lines, "slow_search")
-            .iter()
-            .all(|l| l["role"] == "search")
-    );
+    assert!(by_event(&lines, "slow_search").iter().all(|l| l["role"] == "search"));
     let kinds = events(&lines);
     let at = |event| {
-        kinds
-            .iter()
-            .position(|&k| k == event)
-            .unwrap_or_else(|| panic!("no {event} in {kinds:?}"))
+        kinds.iter().position(|&k| k == event).unwrap_or_else(|| panic!("no {event} in {kinds:?}"))
     };
     for (before, after) in [
         ("loaded", "ready"),
@@ -684,15 +560,10 @@ fn the_process_writes_json_lines_to_stdout() {
         ("slow_search", "draining"),
         ("draining", "stopped"),
     ] {
-        assert!(
-            at(before) < at(after),
-            "{before} before {after} in {kinds:?}"
-        );
+        assert!(at(before) < at(after), "{before} before {after} in {kinds:?}");
     }
-    let readiness: Vec<bool> = by_event(&lines, "ready")
-        .iter()
-        .map(|l| l["ready"].as_bool().unwrap())
-        .collect();
+    let readiness: Vec<bool> =
+        by_event(&lines, "ready").iter().map(|l| l["ready"].as_bool().unwrap()).collect();
     assert_eq!(readiness, [true, false]);
     assert_eq!(kinds.last(), Some(&"stopped"));
 }
@@ -738,9 +609,8 @@ fn a_node_answers_though_no_one_reads_its_log() {
         let wait = Duration::from_secs(10);
         let mut caller = client::Client::connect(addr, wait).expect("a connection");
         for i in 0..700 {
-            let answer = caller
-                .send("POST", "/v1/search?preset=default", &[], &heavy)
-                .unwrap_or_else(|e| {
+            let answer =
+                caller.send("POST", "/v1/search?preset=default", &[], &heavy).unwrap_or_else(|e| {
                     let _ = child.kill();
                     panic!("search {i} was not answered: {e}")
                 });
@@ -751,10 +621,8 @@ fn a_node_answers_though_no_one_reads_its_log() {
             .expect("the probe is answered");
         assert_eq!(health.status, 200);
 
-        let killed = Command::new("kill")
-            .args(["-TERM", &child.id().to_string()])
-            .status()
-            .expect("kill");
+        let killed =
+            Command::new("kill").args(["-TERM", &child.id().to_string()]).status().expect("kill");
         assert!(killed.success());
         if read_again {
             stdout.read_to_string(&mut text).expect("the rest");
@@ -807,11 +675,7 @@ fn a_failed_start_is_an_error_line() {
     let lines = lines_of(&String::from_utf8(output.stdout).unwrap());
     assert_eq!(events(&lines), ["failed"]);
     assert_eq!(lines[0]["level"], "error");
-    assert!(
-        lines[0]["error"].as_str().unwrap().contains("MANIFEST"),
-        "{}",
-        lines[0]
-    );
+    assert!(lines[0]["error"].as_str().unwrap().contains("MANIFEST"), "{}", lines[0]);
 
     // There is no plaintext port to fall back to: a node without its
     // certificate, or without tokens, says so and does not listen, whatever
@@ -836,25 +700,14 @@ fn a_failed_start_is_an_error_line() {
         assert_eq!(events(&lines), ["failed"], "{extra:?}");
         let error = lines[0]["error"].as_str().unwrap();
         assert!(error.contains(wants), "{error} for {extra:?}");
-        assert!(
-            !error.contains("MANIFEST"),
-            "it failed before the catalog: {error}"
-        );
+        assert!(!error.contains("MANIFEST"), "it failed before the catalog: {error}");
     }
     let output = run(&with(dir, &["--tls-cert", files.cert.to_str().unwrap()]));
-    assert_eq!(
-        output.status.code(),
-        Some(2),
-        "a certificate without its key"
-    );
+    assert_eq!(output.status.code(), Some(2), "a certificate without its key");
 
     let output = run(&["--bogus"]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .contains("unknown argument --bogus")
-    );
+    assert!(String::from_utf8(output.stderr).unwrap().contains("unknown argument --bogus"));
     assert_eq!(output.stdout.len(), 0, "nothing on the standard output");
 }
 
@@ -867,13 +720,9 @@ async fn a_digest_pass_is_logged_when_it_ends() {
     let dir = scratch.0.join("catalog");
     drop(store(&dir, 7));
     let log = Captured::default();
-    let node = Node::start(config(dir_source(&dir), &log))
-        .await
-        .expect("a node");
+    let node = Node::start(config(dir_source(&dir), &log)).await.expect("a node");
     let router = node.router();
-    let request = Request::get("/v1/admin/digests?threads=3")
-        .body(Body::empty())
-        .unwrap();
+    let request = Request::get("/v1/admin/digests?threads=3").body(Body::empty()).unwrap();
     let (status, bytes) = call(&router, request).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(String::from_utf8_lossy(&bytes).lines().count(), 7);
@@ -891,10 +740,7 @@ async fn a_digest_pass_is_logged_when_it_ends() {
     assert_eq!(line["references"], 7);
     assert_eq!(line["threads"], 3);
     assert_eq!(line["outcome"], "complete");
-    assert!(
-        line["sum_ms"].is_u64() && line["total_ms"].is_u64(),
-        "{line}"
-    );
+    assert!(line["sum_ms"].is_u64() && line["total_ms"].is_u64(), "{line}");
     assert!(
         events(&lines).iter().position(|e| *e == "digests")
             < events(&lines).iter().position(|e| *e == "stopped")

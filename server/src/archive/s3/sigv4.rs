@@ -34,10 +34,8 @@ pub(super) fn encode(s: &str, keep_slash: bool) -> String {
 /// sorted by name, `name=value` joined by `&`. It is also the string a
 /// request sends, so that the two cannot differ.
 pub(super) fn canonical_query(params: &[(&str, &str)]) -> String {
-    let mut encoded: Vec<(String, String)> = params
-        .iter()
-        .map(|(name, value)| (encode(name, false), encode(value, false)))
-        .collect();
+    let mut encoded: Vec<(String, String)> =
+        params.iter().map(|(name, value)| (encode(name, false), encode(value, false))).collect();
     encoded.sort_unstable();
     let mut out = String::new();
     for (i, (name, value)) in encoded.iter().enumerate() {
@@ -112,10 +110,7 @@ pub(super) fn authorization(key: &Signer<'_>, amz_date: &str, request: &Canonica
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
         hex(digest::digest(&digest::SHA256, canonical.as_bytes()).as_ref())
     );
-    let k_date = hmac_sha256(
-        format!("AWS4{}", key.secret_access_key).as_bytes(),
-        day.as_bytes(),
-    );
+    let k_date = hmac_sha256(format!("AWS4{}", key.secret_access_key).as_bytes(), day.as_bytes());
     let k_region = hmac_sha256(k_date.as_ref(), key.region.as_bytes());
     let k_service = hmac_sha256(k_region.as_ref(), b"s3");
     let k_signing = hmac_sha256(k_service.as_ref(), b"aws4_request");
@@ -138,9 +133,7 @@ mod tests {
     const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
     fn headers(list: &[(&str, &str)]) -> Vec<(String, String)> {
-        list.iter()
-            .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
-            .collect()
+        list.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect()
     }
 
     /// "GET Object" in Amazon's documentation of the `Authorization`

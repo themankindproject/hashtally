@@ -43,16 +43,10 @@ impl fmt::Display for SearchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TotalsOverflow { reference } => {
-                write!(
-                    f,
-                    "reference {reference}'s vote total exceeds a 32-bit counter"
-                )
+                write!(f, "reference {reference}'s vote total exceeds a 32-bit counter")
             }
             Self::TooManyVotes { votes, max } => {
-                write!(
-                    f,
-                    "survivors would scatter {votes} votes, above the limit of {max}"
-                )
+                write!(f, "survivors would scatter {votes} votes, above the limit of {max}")
             }
             Self::Refused { bytes } => {
                 write!(f, "the search was refused the {bytes} bytes it asked for")
@@ -195,11 +189,7 @@ impl From<StorageError> for std::io::Error {
 #[cfg(feature = "std")]
 impl From<std::io::Error> for StorageError {
     fn from(e: std::io::Error) -> Self {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-            Self::Truncated
-        } else {
-            Self::Io(e)
-        }
+        if e.kind() == std::io::ErrorKind::UnexpectedEof { Self::Truncated } else { Self::Io(e) }
     }
 }
 
@@ -213,24 +203,15 @@ mod tests {
     #[test]
     fn converts_to_an_io_error() {
         let e: io::Error = StorageError::Io(io::Error::new(io::ErrorKind::NotFound, "gone")).into();
-        assert_eq!(
-            (e.kind(), e.to_string()),
-            (io::ErrorKind::NotFound, "gone".into())
-        );
+        assert_eq!((e.kind(), e.to_string()), (io::ErrorKind::NotFound, "gone".into()));
         for (error, kind) in [
             (StorageError::Truncated, io::ErrorKind::UnexpectedEof),
             (StorageError::Checksum, io::ErrorKind::InvalidData),
-            (
-                StorageError::UnsupportedFeature(7),
-                io::ErrorKind::InvalidData,
-            ),
+            (StorageError::UnsupportedFeature(7), io::ErrorKind::InvalidData),
             (StorageError::Locked, io::ErrorKind::Other),
             (StorageError::Conflict, io::ErrorKind::Other),
             (StorageError::CheckpointInFlight, io::ErrorKind::Other),
-            (
-                StorageError::SyncFailed(io::Error::other("lost")),
-                io::ErrorKind::Other,
-            ),
+            (StorageError::SyncFailed(io::Error::other("lost")), io::ErrorKind::Other),
         ] {
             let message = error.to_string();
             let e = io::Error::from(error);

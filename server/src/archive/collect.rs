@@ -220,12 +220,7 @@ impl<A: Archive> Collector<A> {
     /// A collector of `archive`. `scratch` is a directory that exists, for the
     /// descriptions it downloads and the object it writes for the clock.
     pub fn new(archive: A, policy: Policy, scratch: impl Into<PathBuf>) -> Self {
-        Self {
-            archive,
-            policy,
-            scratch: scratch.into(),
-            cache: HashMap::new(),
-        }
+        Self { archive, policy, scratch: scratch.into(), cache: HashMap::new() }
     }
 
     /// The archive collected.
@@ -342,15 +337,9 @@ impl<A: Archive> Run<'_, A> {
         files: &[ObjectInfo],
         manifests: &[ObjectInfo],
     ) -> Result<(Kept, Kept, HashSet<u64>, bool), Error> {
-        let present: HashSet<u64> = files
-            .iter()
-            .chain(manifests)
-            .map(|o| name_hash(&o.key))
-            .collect();
-        let then_time = self
-            .now
-            .checked_sub(self.policy.grace)
-            .unwrap_or(UNIX_EPOCH);
+        let present: HashSet<u64> =
+            files.iter().chain(manifests).map(|o| name_hash(&o.key)).collect();
+        let then_time = self.now.checked_sub(self.policy.grace).unwrap_or(UNIX_EPOCH);
         let mut broken: HashSet<String> = HashSet::new();
         let mut unreadable: HashSet<String> = HashSet::new();
         loop {
@@ -370,14 +359,7 @@ impl<A: Archive> Run<'_, A> {
                     wanted.push(&points[i]);
                 }
             }
-            read_names(
-                self.archive,
-                self.scratch,
-                self.cache,
-                &wanted,
-                &mut unreadable,
-            )
-            .await?;
+            read_names(self.archive, self.scratch, self.cache, &wanted, &mut unreadable).await?;
             // A kept checkpoint that names what is not there cannot be restored from.
             let mut worse = false;
             for keep in kept.checkpoints() {
@@ -419,9 +401,7 @@ impl<A: Archive> Run<'_, A> {
     ) -> Result<bool, Error> {
         let (ripe, young): (Vec<&ObjectInfo>, Vec<&ObjectInfo>) =
             unnamed.iter().copied().partition(|o| {
-                self.now
-                    .duration_since(o.modified)
-                    .is_ok_and(|age| age >= self.policy.grace)
+                self.now.duration_since(o.modified).is_ok_and(|age| age >= self.policy.grace)
             });
         self.report.waiting = young.len();
         for batch in ripe.chunks(BATCH) {
@@ -448,10 +428,8 @@ impl<A: Archive> Run<'_, A> {
     /// one that reaches furthest.
     async fn trim_log(&mut self, floor: u64) -> Result<(), Error> {
         let objects = self.archive.list(log::PREFIX, None).await?;
-        let end = objects
-            .iter()
-            .filter_map(|o| Chunk::parse(&o.key))
-            .max_by_key(|c| (c.last, c.first));
+        let end =
+            objects.iter().filter_map(|o| Chunk::parse(&o.key)).max_by_key(|c| (c.last, c.first));
         let doomed: Vec<(&str, u64)> = objects
             .iter()
             .filter_map(|o| {
@@ -500,11 +478,8 @@ async fn read_names<A: Archive>(
     wanted: &[&Point],
     unreadable: &mut HashSet<String>,
 ) -> Result<(), Error> {
-    let missing: Vec<&Point> = wanted
-        .iter()
-        .copied()
-        .filter(|p| !cache.contains_key(&p.key))
-        .collect();
+    let missing: Vec<&Point> =
+        wanted.iter().copied().filter(|p| !cache.contains_key(&p.key)).collect();
     let read: Vec<Read<'_>> = futures_util::stream::iter(missing)
         .map(|p| read_one(archive, scratch, p))
         .buffer_unordered(PARALLEL)
@@ -514,13 +489,7 @@ async fn read_names<A: Archive>(
         match result {
             Ok(hashes) => {
                 unreadable.remove(&point.key);
-                cache.insert(
-                    point.key.clone(),
-                    Named {
-                        modified: point.modified,
-                        hashes,
-                    },
-                );
+                cache.insert(point.key.clone(), Named { modified: point.modified, hashes });
             }
             Err(e) if e.is_not_found() => {}
             Err(Error::Corrupt { .. }) => {
@@ -552,10 +521,8 @@ async fn refresh<A: Archive>(
     named: &mut HashSet<u64>,
 ) -> Result<bool, Error> {
     let now = checkpoints::list(archive, None).await?;
-    let fresh: Vec<&Point> = now
-        .iter()
-        .filter(|p| known.get(&p.key) != Some(&p.modified))
-        .collect();
+    let fresh: Vec<&Point> =
+        now.iter().filter(|p| known.get(&p.key) != Some(&p.modified)).collect();
     if fresh.is_empty() {
         return Ok(true);
     }

@@ -132,9 +132,7 @@ impl Shim {
             BUILDS.fetch_add(1, Ordering::Relaxed)
         ));
         let output = Command::new(CC)
-            .args([
-                "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-pthread", "-o",
-            ])
+            .args(["-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-pthread", "-o"])
             .arg(&scratch)
             .arg(source)
             .arg("-ldl")
@@ -169,10 +167,7 @@ impl Shim {
         }
         let mut env = vec![
             ("LD_PRELOAD".to_owned(), preload),
-            (
-                "HTSHIM_JOURNAL".to_owned(),
-                journal.to_string_lossy().into_owned(),
-            ),
+            ("HTSHIM_JOURNAL".to_owned(), journal.to_string_lossy().into_owned()),
         ];
         if let Some((n, class)) = crash {
             env.push(("HTSHIM_CRASH_AT".to_owned(), n.to_string()));
@@ -237,14 +232,8 @@ impl Durable {
     /// anything is applied.
     pub fn replay(&mut self, journal: &[u8]) -> Result<(), String> {
         let (records, _cut_short) = journal.as_chunks::<RECORD>();
-        if let Some(i) = records
-            .iter()
-            .position(|record| !matches!(record[0], b'S'..=b'U'))
-        {
-            return Err(format!(
-                "journal record {i} has the unknown kind {:#04x}",
-                records[i][0]
-            ));
+        if let Some(i) = records.iter().position(|record| !matches!(record[0], b'S'..=b'U')) {
+            return Err(format!("journal record {i} has the unknown kind {:#04x}", records[i][0]));
         }
         for record in records {
             let key = (field(record, 8), field(record, 16));
@@ -292,11 +281,7 @@ impl Durable {
                     set_len(&path, synced)?;
                     report.files_cut += 1;
                     report.bytes_lost += len - synced;
-                    if entry.is_none() {
-                        "emptied".to_owned()
-                    } else {
-                        format!("cut to {synced}")
-                    }
+                    if entry.is_none() { "emptied".to_owned() } else { format!("cut to {synced}") }
                 }
                 Cut::Torn => {
                     let kept = synced + rng.below(len - synced + 1);
@@ -315,19 +300,16 @@ impl Durable {
                     format!("zeroed from {synced}")
                 }
             };
-            report.details.push(format!(
-                "{}: {len} bytes, {synced} synced, {done}",
-                path.display()
-            ));
+            report
+                .details
+                .push(format!("{}: {len} bytes, {synced} synced, {done}", path.display()));
         }
         Ok(report)
     }
 }
 
 fn field(record: &[u8], at: usize) -> u64 {
-    let bytes: [u8; 8] = record[at..at + 8]
-        .try_into()
-        .expect("a record has 32 bytes");
+    let bytes: [u8; 8] = record[at..at + 8].try_into().expect("a record has 32 bytes");
     u64::from_le_bytes(bytes)
 }
 
@@ -370,9 +352,7 @@ fn zero(path: &Path, from: u64, to: u64) -> io::Result<()> {
     let zeros = vec![0_u8; 1 << 16];
     let mut at = from;
     while at < to {
-        let n = zeros
-            .len()
-            .min(usize::try_from(to - at).unwrap_or(usize::MAX));
+        let n = zeros.len().min(usize::try_from(to - at).unwrap_or(usize::MAX));
         file.write_all_at(&zeros[..n], at)?;
         at += n as u64;
     }
@@ -449,11 +429,7 @@ mod tests {
             d.replay(record).unwrap();
             assert_eq!(d.synced.get(&key).copied(), *want, "after step {i}");
         }
-        assert_eq!(
-            d.synced.get(&other),
-            Some(&5),
-            "another file is not touched"
-        );
+        assert_eq!(d.synced.get(&other), Some(&5), "another file is not touched");
     }
 
     /// Two syncs of one file by two threads may be journaled in either order:
@@ -547,9 +523,7 @@ mod tests {
         for seed in 0..40 {
             put(&path, &[9; 12]);
             let mut rng = Rng::new(seed);
-            let report = Durable::default()
-                .revert(&[dir.path()], Cut::Drop, &mut rng)
-                .unwrap();
+            let report = Durable::default().revert(&[dir.path()], Cut::Drop, &mut rng).unwrap();
             assert_eq!(report.bytes_lost, 12);
             if path.exists() {
                 assert_eq!(fs::metadata(&path).unwrap().len(), 0);
@@ -560,10 +534,7 @@ mod tests {
                 removed += 1;
             }
         }
-        assert!(
-            removed > 5 && emptied > 5,
-            "removed {removed}, emptied {emptied}"
-        );
+        assert!(removed > 5 && emptied > 5, "removed {removed}, emptied {emptied}");
     }
 
     /// A torn cut keeps the synced bytes and a random prefix of the rest.
@@ -595,9 +566,7 @@ mod tests {
         let path = dir.path().join("log");
         put(&path, &vec![0xAA; 200_000]);
         let d = durable(&[(&path, 24)]);
-        let report = d
-            .revert(&[dir.path()], Cut::Zeros, &mut Rng::new(3))
-            .unwrap();
+        let report = d.revert(&[dir.path()], Cut::Zeros, &mut Rng::new(3)).unwrap();
         let after = fs::read(&path).unwrap();
         assert_eq!(after.len(), 200_000);
         assert!(after[..24].iter().all(|&b| b == 0xAA));
@@ -617,19 +586,12 @@ mod tests {
         journal.extend(record(b'T', key, 40));
         let mut d = Durable::default();
         d.replay(&journal).unwrap();
-        d.revert(&[dir.path()], Cut::Drop, &mut Rng::new(0))
-            .unwrap();
-        assert_eq!(
-            fs::metadata(&path).unwrap().len(),
-            40,
-            "cut to the truncation"
-        );
+        d.revert(&[dir.path()], Cut::Drop, &mut Rng::new(0)).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 40, "cut to the truncation");
 
         put(&path, &[5; 70]);
         d.replay(&record(b'S', key, 70)).unwrap();
-        let report = d
-            .revert(&[dir.path()], Cut::Drop, &mut Rng::new(0))
-            .unwrap();
+        let report = d.revert(&[dir.path()], Cut::Drop, &mut Rng::new(0)).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), 70, "synced after it");
         assert_eq!(report.details, Vec::<String>::new());
     }
@@ -648,14 +610,11 @@ mod tests {
         forgot.replay(&record(b'U', key, 0)).unwrap();
 
         // Without the removal the inode is the old file, synced at 100.
-        kept.revert(&[dir.path()], Cut::Drop, &mut Rng::new(0))
-            .unwrap();
+        kept.revert(&[dir.path()], Cut::Drop, &mut Rng::new(0)).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), 100);
 
         put(&path, &[5; 150]);
-        forgot
-            .revert(&[dir.path()], Cut::Drop, &mut Rng::new(0))
-            .unwrap();
+        forgot.revert(&[dir.path()], Cut::Drop, &mut Rng::new(0)).unwrap();
         let len = fs::metadata(&path).ok().map(|m| m.len());
         assert!(matches!(len, None | Some(0)), "a new file: {len:?}");
     }
@@ -671,14 +630,8 @@ mod tests {
             for name in ["b", "a", "z/x", "m", "z/a/y"] {
                 put(&root.join(name), &[1; 50]);
             }
-            let report = Durable::default()
-                .revert(&[&root], Cut::Torn, &mut Rng::new(11))
-                .unwrap();
-            outcomes.push((
-                names(&report, &root),
-                report.bytes_lost,
-                report.details.len(),
-            ));
+            let report = Durable::default().revert(&[&root], Cut::Torn, &mut Rng::new(11)).unwrap();
+            outcomes.push((names(&report, &root), report.bytes_lost, report.details.len()));
         }
         assert_eq!(outcomes[0], outcomes[1]);
         let order = &outcomes[0].0;
@@ -714,9 +667,7 @@ mod tests {
     /// `LD_PRELOAD` that was there.
     #[test]
     fn env_names_the_shim_the_journal_and_the_crash() {
-        let shim = Shim {
-            path: PathBuf::from("/x/libhtshim.so"),
-        };
+        let shim = Shim { path: PathBuf::from("/x/libhtshim.so") };
         let plain = shim.env(Path::new("/j"), None);
         let preload = &plain[0].1;
         assert!(preload.starts_with("/x/libhtshim.so"), "{preload}");
@@ -724,10 +675,7 @@ mod tests {
         assert_eq!(plain.len(), 2);
         let crash = shim.env(Path::new("/j"), Some((17, Class::Meta)));
         assert_eq!(crash[2], ("HTSHIM_CRASH_AT".to_owned(), "17".to_owned()));
-        assert_eq!(
-            crash[3],
-            ("HTSHIM_CRASH_CLASS".to_owned(), "meta".to_owned())
-        );
+        assert_eq!(crash[3], ("HTSHIM_CRASH_CLASS".to_owned(), "meta".to_owned()));
         let all = shim.env(Path::new("/j"), Some((1, Class::All)));
         assert_eq!(all[3].1, "all");
     }
@@ -746,10 +694,7 @@ mod tests {
         let built = fs::metadata(&first.path).unwrap().modified().unwrap();
         let again = Shim::build(&out).expect("the shim is there");
         assert_eq!(first.path, again.path);
-        assert_eq!(
-            fs::metadata(&again.path).unwrap().modified().unwrap(),
-            built
-        );
+        assert_eq!(fs::metadata(&again.path).unwrap().modified().unwrap(), built);
 
         let bad = dir.path().join("bad.c");
         put(&bad, b"int main( { return nonsense; }\n");
@@ -807,11 +752,7 @@ mod tests {
         records: &'static [(u8, &'static str, u64)],
         effect: Effect,
     ) -> Step {
-        Step {
-            counted,
-            records,
-            effect,
-        }
+        Step { counted, records, effect }
     }
 
     /// What `HELPER_C` does, step by step, in its order.
@@ -986,11 +927,7 @@ int main(int argc, char **argv) {
         step(Counted::Always, &[(b'S', "e", 7)], Effect::Nothing),
         step(Counted::Always, &[(b'U', "e", 0)], Effect::Gone("d")),
         step(Counted::Always, &[(b'U', "f", 0)], Effect::Gone("f")),
-        step(
-            Counted::Always,
-            &[(b'U', "sub/x", 0)],
-            Effect::Gone("sub/x"),
-        ),
+        step(Counted::Always, &[(b'U', "sub/x", 0)], Effect::Gone("sub/x")),
         step(Counted::Always, &[], Effect::Nothing),
     ];
 
@@ -1020,10 +957,8 @@ int main(int argc, char **argv) {
         let work = dir.path().join("work");
         fs::create_dir(&work).unwrap();
         let journal = dir.path().join("journal.bin");
-        let output = command(&work)
-            .envs(shim.env(&journal, crash))
-            .output()
-            .expect("the program starts");
+        let output =
+            command(&work).envs(shim.env(&journal, crash)).output().expect("the program starts");
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let ids = stdout
             .lines()
@@ -1088,12 +1023,7 @@ int main(int argc, char **argv) {
         }
         match dies {
             Some(_) => assert_eq!(ran.status.signal(), Some(9), "{what}: {:?}", ran.status),
-            None => assert!(
-                ran.status.success(),
-                "{what}: {:?} {}",
-                ran.status,
-                ran.stderr
-            ),
+            None => assert!(ran.status.success(), "{what}: {:?} {}", ran.status, ran.stderr),
         }
         let done = dies.map_or(steps.len(), |(i, _)| i);
         let want: Vec<_> = steps[..done]
@@ -1104,22 +1034,13 @@ int main(int argc, char **argv) {
         assert_eq!(decode(&ran.journal), want, "{what}: the journal");
         let work = ran.work();
         for step in &steps[..done] {
-            assert!(
-                shows(step.effect, &work),
-                "{what}: an earlier call did not show"
-            );
+            assert!(shows(step.effect, &work), "{what}: an earlier call did not show");
         }
         let started = dies.map_or(steps.len(), |(i, _)| i + 1);
         for n in 1..=started {
-            assert!(
-                work.join(format!("step-{n}")).exists(),
-                "{what}: step {n} began"
-            );
+            assert!(work.join(format!("step-{n}")).exists(), "{what}: step {n} began");
         }
-        assert!(
-            !work.join(format!("step-{}", started + 1)).exists(),
-            "{what}: ran on"
-        );
+        assert!(!work.join(format!("step-{}", started + 1)).exists(), "{what}: ran on");
         if let Some((i, after)) = dies {
             let effect = steps[i].effect;
             assert_eq!(
@@ -1145,17 +1066,9 @@ int main(int argc, char **argv) {
     fn compile_helper(dir: &Path) -> PathBuf {
         let (source, program) = (dir.join("helper.c"), dir.join("helper"));
         put(&source, HELPER_C.as_bytes());
-        let output = Command::new(CC)
-            .arg("-o")
-            .arg(&program)
-            .arg(&source)
-            .output()
-            .expect("cc runs");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let output =
+            Command::new(CC).arg("-o").arg(&program).arg(&source).output().expect("cc runs");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         program
     }
 
@@ -1178,16 +1091,9 @@ int main(int argc, char **argv) {
             })
         };
         let whole = run(None);
-        let high: Vec<&str> = whole
-            .stdout
-            .lines()
-            .filter(|l| l.starts_with("journal-fd"))
-            .collect();
-        assert_eq!(
-            high,
-            ["journal-fd 1000 1"],
-            "the journal is out of the way and close-on-exec"
-        );
+        let high: Vec<&str> =
+            whole.stdout.lines().filter(|l| l.starts_with("journal-fd")).collect();
+        assert_eq!(high, ["journal-fd 1000 1"], "the journal is out of the way and close-on-exec");
         exercise(C_STEPS, &run);
     }
 
@@ -1239,11 +1145,8 @@ int main(int argc, char **argv) {
         };
         // The ids go before a newline, since the test harness has begun a line.
         let make = |name: &str, byte: u8, len: usize| {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .append(true)
-                .open(dir.join(name))
-                .unwrap();
+            let mut file =
+                OpenOptions::new().create_new(true).append(true).open(dir.join(name)).unwrap();
             file.write_all(&vec![byte; len]).unwrap();
             let meta = file.metadata().unwrap();
             println!("\nid {name} {} {}", meta.dev(), meta.ino());
@@ -1251,12 +1154,7 @@ int main(int argc, char **argv) {
         };
         let step = |n: usize| {
             let marker = dir.join(format!("step-{n}"));
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(marker)
-                .unwrap();
+            OpenOptions::new().create(true).write(true).truncate(false).open(marker).unwrap();
         };
         let mut a = make("a", b'a', 10);
         step(1);
@@ -1342,11 +1240,8 @@ int main(int argc, char **argv) {
             command
         });
         assert!(ran.status.success(), "{}", ran.stderr);
-        let synced: Vec<(u64, u64)> = decode(&ran.journal)
-            .into_iter()
-            .filter(|r| r.0 == b'S')
-            .map(|r| (r.1, r.2))
-            .collect();
+        let synced: Vec<(u64, u64)> =
+            decode(&ran.journal).into_iter().filter(|r| r.0 == b'S').map(|r| (r.1, r.2)).collect();
         assert_eq!(synced, [ran.ids["b"], ran.ids["e"]]);
     }
 
@@ -1362,11 +1257,7 @@ int main(int argc, char **argv) {
             launch(&shim, crash, &|work| {
                 let mut command = Command::new(&exe);
                 command
-                    .args([
-                        "rust_child_for_the_shim_test",
-                        "--nocapture",
-                        "--test-threads=1",
-                    ])
+                    .args(["rust_child_for_the_shim_test", "--nocapture", "--test-threads=1"])
                     .env("HTSHIM_TEST_DIR", work);
                 command
             })

@@ -142,17 +142,10 @@ pub fn sync(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<Synced, Stor
         let bytes = fs::read(src.join(MANIFEST))?;
         // Without the liveness table, a byte per id that a copy never
         // looks at.
-        let manifest::Segments {
-            generation,
-            store_id,
-            entries,
-            key_files,
-        } = manifest::read_segments(&bytes)?;
-        let named: alloc::vec::Vec<Named<'_>> = entries
-            .iter()
-            .map(Named::Segment)
-            .chain(key_files.iter().map(Named::Keys))
-            .collect();
+        let manifest::Segments { generation, store_id, entries, key_files } =
+            manifest::read_segments(&bytes)?;
+        let named: alloc::vec::Vec<Named<'_>> =
+            entries.iter().map(Named::Segment).chain(key_files.iter().map(Named::Keys)).collect();
         let (files_copied, bytes_copied) = match copy_segments(src, dst, &named)? {
             Ok(copied) => copied,
             Err(e) => {
@@ -170,18 +163,9 @@ pub fn sync(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<Synced, Stor
             check_keys(dst, &bytes)?;
         }
         let manifest_replaced = put_manifest(dst, &bytes, made)?;
-        return Ok(Synced {
-            generation,
-            store_id,
-            files_copied,
-            bytes_copied,
-            manifest_replaced,
-        });
+        return Ok(Synced { generation, store_id, files_copied, bytes_copied, manifest_replaced });
     }
-    Err(exhausted(
-        gone,
-        "a segment file the source's manifest names is missing",
-    ))
+    Err(exhausted(gone, "a segment file the source's manifest names is missing"))
 }
 
 /// What [`link`] did.
@@ -272,9 +256,7 @@ pub struct Linked {
 /// [`verify::dir`](crate::verify::dir) on `dst` to check them.
 #[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
 pub fn link(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<Linked, StorageError> {
-    link_with(src.as_ref(), dst.as_ref(), |from, to| {
-        fs::hard_link(from, to)
-    })
+    link_with(src.as_ref(), dst.as_ref(), |from, to| fs::hard_link(from, to))
 }
 
 /// [`link`] with the system call that makes a link given, so that a test can
@@ -296,17 +278,10 @@ fn link_with(
     let mut gone = None;
     for _ in 0..RETRIES {
         let bytes = fs::read(src.join(MANIFEST))?;
-        let manifest::Segments {
-            generation,
-            store_id,
-            entries,
-            key_files,
-        } = manifest::read_segments(&bytes)?;
-        let named: alloc::vec::Vec<Named<'_>> = entries
-            .iter()
-            .map(Named::Segment)
-            .chain(key_files.iter().map(Named::Keys))
-            .collect();
+        let manifest::Segments { generation, store_id, entries, key_files } =
+            manifest::read_segments(&bytes)?;
+        let named: alloc::vec::Vec<Named<'_>> =
+            entries.iter().map(Named::Segment).chain(key_files.iter().map(Named::Keys)).collect();
         // What this attempt linked: removed again unless the manifest goes
         // in, whether the attempt stopped on an error or starts over.
         let mut links = Links::default();
@@ -326,17 +301,9 @@ fn link_with(
             return Err(e.into());
         }
         links.keep();
-        return Ok(Linked {
-            generation,
-            store_id,
-            files_linked: named.len(),
-            bytes_linked,
-        });
+        return Ok(Linked { generation, store_id, files_linked: named.len(), bytes_linked });
     }
-    Err(exhausted(
-        gone,
-        "a segment file the source's manifest names is missing",
-    ))
+    Err(exhausted(gone, "a segment file the source's manifest names is missing"))
 }
 
 /// The links an attempt has made, removed when it is dropped.
@@ -570,9 +537,7 @@ fn copy_segment(
         Ok(Ok(()))
     })();
     let renamed = match checked {
-        Ok(Ok(())) => fs::rename(&temp, dst.join(name))
-            .map(Ok)
-            .map_err(Into::into),
+        Ok(Ok(())) => fs::rename(&temp, dst.join(name)).map(Ok).map_err(Into::into),
         other => other,
     };
     if !matches!(renamed, Ok(Ok(()))) {

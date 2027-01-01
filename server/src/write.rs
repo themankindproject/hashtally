@@ -102,10 +102,7 @@ pub(crate) struct Budget {
 impl Budget {
     /// A budget of `limit` bytes.
     pub(crate) fn new(limit: usize) -> Arc<Self> {
-        Arc::new(Self {
-            used: AtomicUsize::new(0),
-            limit,
-        })
+        Arc::new(Self { used: AtomicUsize::new(0), limit })
     }
 
     /// Whether no batch is queued or in the path.
@@ -121,18 +118,12 @@ impl Budget {
             if used != 0 && used.saturating_add(bytes) > self.limit {
                 return None;
             }
-            match self
-                .used
-                .compare_exchange_weak(used, used + bytes, Relaxed, Relaxed)
-            {
+            match self.used.compare_exchange_weak(used, used + bytes, Relaxed, Relaxed) {
                 Ok(_) => break,
                 Err(now) => used = now,
             }
         }
-        Some(Admission {
-            budget: self.clone(),
-            bytes,
-        })
+        Some(Admission { budget: self.clone(), bytes })
     }
 }
 
@@ -173,10 +164,7 @@ enum Step {
     Merged(hashtally::StoreMerged),
     /// A checkpoint the checkpoint thread wrote, or failed to, and how
     /// long that took.
-    Written(
-        Result<hashtally::Written, hashtally::StorageError>,
-        std::time::Duration,
-    ),
+    Written(Result<hashtally::Written, hashtally::StorageError>, std::time::Duration),
     Closed,
 }
 
@@ -226,19 +214,10 @@ impl Writes {
         let Some(front) = front.as_ref() else {
             return Err(Refused::Stopped);
         };
-        let admission = self
-            .budget
-            .take(batch.as_bytes().len())
-            .ok_or(Refused::Full)?;
+        let admission = self.budget.take(batch.as_bytes().len()).ok_or(Refused::Full)?;
         let (reply, answer) = oneshot::channel();
         front
-            .send(Job {
-                batch,
-                queued: Instant::now(),
-                deadline,
-                reply,
-                admission,
-            })
+            .send(Job { batch, queued: Instant::now(), deadline, reply, admission })
             .map_err(|_| Refused::Stopped)?;
         Ok(answer)
     }
@@ -261,18 +240,8 @@ impl Writes {
 
     /// Stop taking batches, finish those queued, and wait for the threads.
     pub(crate) fn stop(&self) {
-        drop(
-            self.front
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(),
-        );
-        drop(
-            self.control
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(),
-        );
+        drop(self.front.lock().unwrap_or_else(PoisonError::into_inner).take());
+        drop(self.control.lock().unwrap_or_else(PoisonError::into_inner).take());
         let threads =
             std::mem::take(&mut *self.threads.lock().unwrap_or_else(PoisonError::into_inner));
         for thread in threads {
@@ -338,10 +307,7 @@ mod pipeline {
         fn set(&self, stage: &'static str, error: &str) {
             if !self.failed.swap(true, Release) {
                 self.ready.store(false, Relaxed);
-                self.log.error(
-                    "write_failed",
-                    &[("stage", stage.into()), ("error", error.into())],
-                );
+                self.log.error("write_failed", &[("stage", stage.into()), ("error", error.into())]);
             }
         }
     }
@@ -357,22 +323,12 @@ mod pipeline {
             log: Log,
             metrics: Arc<Metrics>,
         ) -> io::Result<Self> {
-            let Settings {
-                queue,
-                schedule,
-                cpus,
-                archived,
-            } = settings;
+            let Settings { queue, schedule, cpus, archived } = settings;
             let extent = wal.extent();
             let wal = Arc::new(wal);
             let budget = Budget::new(queue);
             let cpus: Arc<[usize]> = cpus.into();
-            let fatal = Arc::new(Fatal {
-                failed: AtomicBool::new(false),
-                ready,
-                log,
-                metrics,
-            });
+            let fatal = Arc::new(Fatal { failed: AtomicBool::new(false), ready, log, metrics });
             let (front, jobs) = mpsc::channel();
             let (appended, applying) = mpsc::channel();
             let control = appended.clone();
@@ -396,13 +352,11 @@ mod pipeline {
                 // log to drop when the node stops.
                 let results = appended.clone();
                 let (fatal, cpus, wal) = (fatal.clone(), cpus.clone(), wal.clone());
-                thread::Builder::new()
-                    .name("checkpoint".into())
-                    .spawn(move || {
-                        let _abort = abort::OnPanic::new(fatal.log.clone(), "checkpoint");
-                        priority::enter(priority::MERGE, &cpus);
-                        checkpoint_all(&checkpointing, &results, &wal, &fatal, archived.as_deref());
-                    })?
+                thread::Builder::new().name("checkpoint".into()).spawn(move || {
+                    let _abort = abort::OnPanic::new(fatal.log.clone(), "checkpoint");
+                    priority::enter(priority::MERGE, &cpus);
+                    checkpoint_all(&checkpointing, &results, &wal, &fatal, archived.as_deref());
+                })?
             };
             let log_thread = {
                 let fatal = fatal.clone();
@@ -440,14 +394,7 @@ mod pipeline {
     /// The log thread: append each batch's operations as records and pass the
     /// batch on, in order.
     fn append_all(jobs: &Receiver<Job>, wal: &Wal, appended: &Sender<Step>, fatal: &Fatal) {
-        for Job {
-            batch,
-            queued,
-            deadline,
-            reply,
-            admission,
-        } in jobs
-        {
+        for Job { batch, queued, deadline, reply, admission } in jobs {
             fatal.metrics.writes.queue.observe(queued.elapsed());
             if fatal.is_set() {
                 let _ = reply.send(Err(Failure::Stopped));
@@ -460,12 +407,7 @@ mod pipeline {
             let written = {
                 let records: Vec<Record<'_>> = batch
                     .iter()
-                    .map(|(kind, payload)| Record {
-                        term: TERM,
-                        node: NODE,
-                        kind,
-                        payload,
-                    })
+                    .map(|(kind, payload)| Record { term: TERM, node: NODE, kind, payload })
                     .collect();
                 wal.append(&records)
             };
@@ -475,12 +417,8 @@ mod pipeline {
                     metrics.batch_operations.observe(batch.len() as u64);
                     metrics.batch_bytes.observe(batch.as_bytes().len() as u64);
                     // The apply thread is gone only when the node is stopping.
-                    let _ = appended.send(Step::Batch(Appended {
-                        batch,
-                        pending,
-                        reply,
-                        admission,
-                    }));
+                    let _ =
+                        appended.send(Step::Batch(Appended { batch, pending, reply, admission }));
                 }
                 Err(e) => {
                     let error = chain(&e);
@@ -513,10 +451,7 @@ mod pipeline {
                     &[
                         ("postings", postings.into()),
                         ("segments", segments.into()),
-                        (
-                            "ms",
-                            u64::try_from(took.as_millis()).unwrap_or(u64::MAX).into(),
-                        ),
+                        ("ms", u64::try_from(took.as_millis()).unwrap_or(u64::MAX).into()),
                     ],
                 );
             }
@@ -620,9 +555,7 @@ mod pipeline {
         fatal.metrics.writes.install.observe(started.elapsed());
         if let Err(e) = installed {
             fatal.metrics.writes.merge_errors.fetch_add(1, Relaxed);
-            fatal
-                .log
-                .error("merge_failed", &[("error", chain(&e).as_str().into())]);
+            fatal.log.error("merge_failed", &[("error", chain(&e).as_str().into())]);
         }
     }
 
@@ -632,10 +565,7 @@ mod pipeline {
         Write(Box<Checkpoint>),
         /// Clear what a finished checkpoint left, then drop the log it
         /// covers, `through` its position.
-        Clear {
-            leftovers: Leftovers,
-            through: LogId,
-        },
+        Clear { leftovers: Leftovers, through: LogId },
     }
 
     /// The checkpoints, as the apply thread keeps them.
@@ -667,11 +597,7 @@ mod pipeline {
                 return None;
             }
             let due = self.schedule.due_at(applier.applied())?;
-            let queue = if budget.is_idle() {
-                Queue::Empty
-            } else {
-                Queue::Waiting
-            };
+            let queue = if budget.is_idle() { Queue::Empty } else { Queue::Waiting };
             Some(self.lull.begins_at(due, applier.buffered(), queue))
         }
 
@@ -691,10 +617,7 @@ mod pipeline {
             merges: &Sender<StoreMerge>,
             fatal: &Fatal,
         ) {
-            if self
-                .deadline(applier, budget)
-                .is_none_or(|at| Instant::now() < at)
-            {
+            if self.deadline(applier, budget).is_none_or(|at| Instant::now() < at) {
                 return;
             }
             if let Some(checkpoint) = self.freeze(applier, fatal) {
@@ -716,11 +639,7 @@ mod pipeline {
             let before = self.schedule.begin(applier.applied(), started);
             match frozen {
                 Ok(Some((checkpoint, position))) => {
-                    self.flight = Some(Flight {
-                        position,
-                        before,
-                        freeze,
-                    });
+                    self.flight = Some(Flight { position, before, freeze });
                     Some(checkpoint)
                 }
                 Ok(None) => None,
@@ -740,12 +659,7 @@ mod pipeline {
             took: Duration,
             fatal: &Fatal,
         ) {
-            let Some(Flight {
-                position,
-                before,
-                freeze,
-            }) = self.flight.take()
-            else {
+            let Some(Flight { position, before, freeze }) = self.flight.take() else {
                 return;
             };
             let metrics = &fatal.metrics.writes;
@@ -774,10 +688,7 @@ mod pipeline {
                             ("finish_us", micros(finish).into()),
                         ],
                     );
-                    let _ = self.jobs.send(CheckpointJob::Clear {
-                        leftovers,
-                        through: position,
-                    });
+                    let _ = self.jobs.send(CheckpointJob::Clear { leftovers, through: position });
                 }
                 Err(e) => self.failed(before, position.index, &e, fatal),
             }
@@ -885,12 +796,7 @@ mod pipeline {
         merges: &Sender<StoreMerge>,
         fatal: &Fatal,
     ) -> bool {
-        let Appended {
-            batch,
-            pending,
-            reply,
-            admission,
-        } = appended;
+        let Appended { batch, pending, reply, admission } = appended;
         let (answer, stopped) = if stopped {
             (Err(Failure::Stopped), true)
         } else {
@@ -934,11 +840,7 @@ mod pipeline {
         let mut outcomes = Vec::with_capacity(batch.len());
         let mut failed = None;
         for ((tag, payload), lsn) in batch.iter().zip(indexes) {
-            let id = LogId {
-                term: TERM,
-                node: NODE,
-                index: lsn,
-            };
+            let id = LogId { term: TERM, node: NODE, index: lsn };
             match applier.apply(id, tag, payload) {
                 Ok(status) => {
                     let at = match status {

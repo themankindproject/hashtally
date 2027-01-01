@@ -28,9 +28,7 @@ impl Authority {
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let key = KeyPair::generate().expect("a key");
-        Self {
-            issuer: CertifiedIssuer::self_signed(params, key).expect("an authority"),
-        }
+        Self { issuer: CertifiedIssuer::self_signed(params, key).expect("an authority") }
     }
 
     /// The authority's certificate, PEM.
@@ -53,17 +51,13 @@ impl Authority {
             .distinguished_name
             .push(DnType::CommonName, names.first().copied().unwrap_or("node"));
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![
-            ExtendedKeyUsagePurpose::ServerAuth,
-            ExtendedKeyUsagePurpose::ClientAuth,
-        ];
+        params.extended_key_usages =
+            vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
         if let Some(end) = not_after {
             params.not_after = time::OffsetDateTime::from_unix_timestamp(end).expect("a time");
         }
         let key = KeyPair::generate().expect("a key");
-        let cert = params
-            .signed_by(&key, &*self.issuer)
-            .expect("a certificate");
+        let cert = params.signed_by(&key, &*self.issuer).expect("a certificate");
         (cert.pem(), key.serialize_pem())
     }
 

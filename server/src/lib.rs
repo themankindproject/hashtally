@@ -207,10 +207,7 @@ impl Node {
             // Process-wide: merges, here or on the merge thread, leave the
             // other cores to the searches.
             hashtally::set_max_threads(config.merge_threads);
-            let log_state = config
-                .archive
-                .as_ref()
-                .map(|_| Arc::new(archiver::Archived::new()));
+            let log_state = config.archive.as_ref().map(|_| Arc::new(archiver::Archived::new()));
             metrics.room.disk.watch(
                 config.disk_full_pct,
                 vec![("store", path.clone()), ("wal", wal.clone())],
@@ -288,11 +285,7 @@ impl Node {
             let log_archive = start_log_archiver(
                 &config,
                 log_state.clone(),
-                (
-                    opened.wal.clone(),
-                    Arc::new(move || *applied.borrow()),
-                    Arc::new(|| true),
-                ),
+                (opened.wal.clone(), Arc::new(move || *applied.borrow()), Arc::new(|| true)),
                 purging,
             )?;
             let settings = write::Settings {
@@ -346,26 +339,14 @@ impl Node {
         let current = Arc::new(ArcSwap::from_pointee(loaded));
         let reloading = Some(current.clone());
         #[cfg(unix)]
-        return Self::serving(
-            config,
-            (current, None),
-            ready,
-            metrics,
-            None,
-            None,
-            None,
-            reloading,
-        );
+        return Self::serving(config, (current, None), ready, metrics, None, None, None, reloading);
         #[cfg(not(unix))]
         Self::serving(config, (current, None), ready, metrics, reloading)
     }
 
     /// Start the search threads over `current` and, for a catalog another
     /// process writes (`reload`), the task that reloads it.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the node's parts, some only on Unix"
-    )]
+    #[allow(clippy::too_many_arguments, reason = "the node's parts, some only on Unix")]
     fn serving(
         config: Config,
         (current, progress): (Arc<ArcSwap<Loaded>>, Option<watch::Receiver<u64>>),
@@ -448,28 +429,19 @@ impl Node {
     /// Give the node the task that reads the record of the last drill.
     #[cfg(unix)]
     fn set_drill_watch(&self, watch: Option<tokio::task::JoinHandle<()>>) {
-        *self
-            .drill_watch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = watch;
+        *self.drill_watch.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = watch;
     }
 
     /// Give the node the thread that archives its checkpoints.
     #[cfg(unix)]
     fn set_archiver(&self, archiver: Option<checkpoint_archive::Archiver>) {
-        *self
-            .archiver
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = archiver;
+        *self.archiver.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = archiver;
     }
 
     /// Give the node the thread that collects its archive.
     #[cfg(unix)]
     fn set_collector(&self, collector: Option<collector::Handle>) {
-        *self
-            .collector
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = collector;
+        *self.collector.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = collector;
     }
 
     /// The routes, to drive in a process (a test): the clock on the bodies of
@@ -518,11 +490,8 @@ impl Node {
         }
         #[cfg(unix)]
         {
-            let watch = self
-                .drill_watch
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+            let watch =
+                self.drill_watch.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
             if let Some(watch) = watch {
                 watch.abort();
             }
@@ -542,11 +511,8 @@ impl Node {
         // next pass, here or on another node, finishes.
         #[cfg(unix)]
         {
-            let collector = self
-                .collector
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+            let collector =
+                self.collector.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
             if let Some(collector) = collector {
                 let _ = tokio::task::spawn_blocking(move || collector.stop()).await;
             }
@@ -555,11 +521,8 @@ impl Node {
         // absent, and the next start sends the rest.
         #[cfg(unix)]
         {
-            let archiver = self
-                .archiver
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+            let archiver =
+                self.archiver.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
             if let Some(archiver) = archiver {
                 let _ = tokio::task::spawn_blocking(move || archiver.stop()).await;
             }
@@ -602,10 +565,7 @@ fn start_log_archiver(
     };
     let (wal, applied, lead) = parts;
     let handle = archiver::start(archiver::Parts {
-        archive: archive
-            .backend
-            .open(0)
-            .map_err(|e| format!("the archive: {e}"))?,
+        archive: archive.backend.open(0).map_err(|e| format!("the archive: {e}"))?,
         wal,
         applied,
         lead,
@@ -707,18 +667,12 @@ async fn serve(config: Config) -> Result<(), String> {
         }
         node = Node::start(config) => node?,
     };
-    node.app
-        .metrics
-        .certificates
-        .client
-        .store(tls.not_after(), Relaxed);
+    node.app.metrics.certificates.client.store(tls.not_after(), Relaxed);
     let tcp = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|e| format!("listen on {listen}: {e}"))?;
     // Not `listen`: the address asked for may have port 0.
-    let bound = tcp
-        .local_addr()
-        .map_or_else(|_| listen.to_string(), |addr| addr.to_string());
+    let bound = tcp.local_addr().map_or_else(|_| listen.to_string(), |addr| addr.to_string());
     let credentials = watch_credentials(node.app.clone(), tls.clone(), poll, reload);
     log.info(
         "listening",
@@ -734,10 +688,7 @@ async fn serve(config: Config) -> Result<(), String> {
         app.set_ready(false);
         app.config.log.info(
             "draining",
-            &[(
-                "drain_ms",
-                u64::try_from(drain.as_millis()).unwrap_or(u64::MAX).into(),
-            )],
+            &[("drain_ms", u64::try_from(drain.as_millis()).unwrap_or(u64::MAX).into())],
         );
         tokio::time::sleep(drain).await;
     };
@@ -801,10 +752,7 @@ fn watch_credentials(
                 // A failure is logged and counted where it happens.
                 let _ = app.auth.reload();
                 if tls.reload(&app.auth) == Ok(true) {
-                    app.metrics
-                        .certificates
-                        .client
-                        .store(tls.not_after(), Relaxed);
+                    app.metrics.certificates.client.store(tls.not_after(), Relaxed);
                 }
             })
             .await;
@@ -836,9 +784,7 @@ fn signals() -> (Stop, Reload) {
             interrupt: signal(SignalKind::interrupt()).ok(),
             terminate: signal(SignalKind::terminate()).ok(),
         },
-        Reload {
-            hangup: signal(SignalKind::hangup()).ok(),
-        },
+        Reload { hangup: signal(SignalKind::hangup()).ok() },
     )
 }
 

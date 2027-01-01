@@ -51,11 +51,7 @@ fn check<F: Fn(u32) -> bool + Sync>(
         let got = std::fs::read(&path).expect("the file it wrote");
         assert_eq!(got, want, "{what}, {coding:?}: bytes");
         let refs = || merged.postings().map(|p| p.reference);
-        assert_eq!(
-            written.ids,
-            refs().min().zip(refs().max()),
-            "{what}: the range"
-        );
+        assert_eq!(written.ids, refs().min().zip(refs().max()), "{what}: the range");
         let back = Segment::read_from(got.as_slice()).expect("a valid snapshot");
         assert_eq!(back, merged, "{what}: the file reads back");
         packed = Some(merged);
@@ -66,13 +62,7 @@ fn check<F: Fn(u32) -> bool + Sync>(
 /// The settings a test merges with: `threads` threads and pieces of
 /// `piece` postings.
 fn settings(threads: usize, piece: usize) -> Settings {
-    Settings {
-        threads,
-        piece,
-        fail_after: None,
-        sync: false,
-        sync_every: None,
-    }
+    Settings { threads, piece, fail_after: None, sync: false, sync_every: None }
 }
 
 /// [`check`] for sources that really are cut into several pieces.
@@ -102,21 +92,9 @@ fn random_sources_agree_with_a_merge_in_memory() {
     let c = segment(&mut rng, 1_500, 40, 900, 40_000);
     let one = Segment::from_postings(vec![Posting::new(5, 1, 1)]);
     let empty = Segment::default();
-    let keeps: [Keep<'_>; 5] = [
-        &|_| true,
-        &|r| r % 3 != 0,
-        &|r| r >= 290,
-        &|r| r < 40,
-        &|_| false,
-    ];
-    let sets: [&[&Segment]; 6] = [
-        &[&a],
-        &[&a, &b],
-        &[&a, &b, &c],
-        &[&c, &a],
-        &[&one, &empty],
-        &[&a, &empty, &b],
-    ];
+    let keeps: [Keep<'_>; 5] = [&|_| true, &|r| r % 3 != 0, &|r| r >= 290, &|r| r < 40, &|_| false];
+    let sets: [&[&Segment]; 6] =
+        [&[&a], &[&a, &b], &[&a, &b, &c], &[&c, &a], &[&one, &empty], &[&a, &empty, &b]];
     for set in &sets {
         for keep in &keeps {
             let sides: Vec<(&Segment, Option<&Keep<'_>>)> =
@@ -167,10 +145,7 @@ fn every_width_and_interleaved_runs_agree_with_a_merge_in_memory() {
         Posting::new(9, u32::MAX, u32::MAX),
         Posting::new(9, u32::MAX - 1, 1),
     ]);
-    assert_eq!(
-        (full.max_reference(), full.time_bits()),
-        (Some(u32::MAX), 32)
-    );
+    assert_eq!((full.max_reference(), full.time_bits()), (Some(u32::MAX), 32));
     // Runs of one hash that interleave: every reference of each source
     // sits between two of the other's.
     let a = Segment::from_postings(vec![
@@ -183,13 +158,8 @@ fn every_width_and_interleaved_runs_agree_with_a_merge_in_memory() {
         Posting::new(1, 3, 3),
         Posting::new(1, 5, 5),
     ]);
-    let sets: [&[&Segment]; 5] = [
-        &[&zero],
-        &[&one, &zero],
-        &[&seventeen, &one],
-        &[&full, &seventeen, &zero],
-        &[&a, &b],
-    ];
+    let sets: [&[&Segment]; 5] =
+        [&[&zero], &[&one, &zero], &[&seventeen, &one], &[&full, &seventeen, &zero], &[&a, &b]];
     for set in sets {
         let sides: Vec<(&Segment, Option<&Keep<'_>>)> =
             set.iter().copied().map(|s| (s, None)).collect();
@@ -211,18 +181,15 @@ fn every_width_and_interleaved_runs_agree_with_a_merge_in_memory() {
 fn an_empty_result_writes_an_empty_segment() {
     let scratch = TempDir::new("empty");
     let nothing: [(&Segment, Option<&Keep<'_>>); 0] = [];
-    for (sides, what) in [
-        (nothing.as_slice(), "no source"),
-        (&[(&Segment::default(), None)][..], "an empty source"),
-    ] {
+    for (sides, what) in
+        [(nothing.as_slice(), "no source"), (&[(&Segment::default(), None)][..], "an empty source")]
+    {
         let path = scratch.0.join("empty.afs");
         let written = merge_to_file(sides, &path, RefCoding::Packed, Settings::default())
             .expect("the merge writes");
         assert_eq!(written.ids, None, "{what}");
         let mut want = Vec::new();
-        Segment::default()
-            .write_to(&mut want)
-            .expect("writing to memory");
+        Segment::default().write_to(&mut want).expect("writing to memory");
         assert_eq!(std::fs::read(&path).expect("the file"), want, "{what}");
         let back = Segment::read_from(want.as_slice()).expect("a valid snapshot");
         assert!(back.is_empty());
@@ -276,11 +243,7 @@ fn a_mapped_source_agrees_with_a_merge_in_memory() {
         let back = Segment::map_from(&path).expect("a valid snapshot");
         assert_eq!(back, merged, "the file maps back");
         for &hash in merged.hashes() {
-            assert_eq!(
-                back.range_mult(hash),
-                merged.range_mult(hash),
-                "the run of {hash}"
-            );
+            assert_eq!(back.range_mult(hash), merged.range_mult(hash), "the run of {hash}");
         }
     }
     // A source that is itself a file a merge wrote.
@@ -335,10 +298,7 @@ fn a_failed_merge_removes_its_file() {
     let err = merge_to_file(&sides, &missing, RefCoding::Gaps, Settings::default())
         .expect_err("no such directory");
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-    assert!(
-        !missing.exists(),
-        "no file in a directory that is not there"
-    );
+    assert!(!missing.exists(), "no file in a directory that is not there");
 
     // A limit below the first byte that reaches a handle: the file is
     // created and then removed.
@@ -384,10 +344,7 @@ fn a_panicking_piece_stops_the_merge() {
             // Fails a few pieces in, with many pieces of 32 postings
             // still to come, so other threads are waiting for room.
             let failing = |_: u32| {
-                assert!(
-                    calls.fetch_add(1, Ordering::Relaxed) != 2_000,
-                    "a keep that fails"
-                );
+                assert!(calls.fetch_add(1, Ordering::Relaxed) != 2_000, "a keep that fails");
                 true
             };
             let keep: Keep<'_> = &failing;
@@ -415,15 +372,7 @@ fn syncing_as_it_writes_changes_no_byte() {
     let keep = |r: u32| !r.is_multiple_of(3);
     let keep: Keep<'_> = &keep;
     for every in [1, 64, 4_096] {
-        let settings = Settings {
-            piece: 512,
-            sync_every: Some(every),
-            ..Settings::default()
-        };
-        check(
-            &[(&a, None), (&b, Some(&keep))],
-            settings,
-            &format!("sync every {every}"),
-        );
+        let settings = Settings { piece: 512, sync_every: Some(every), ..Settings::default() };
+        check(&[(&a, None), (&b, Some(&keep))], settings, &format!("sync every {every}"));
     }
 }

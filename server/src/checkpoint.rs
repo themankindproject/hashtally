@@ -103,11 +103,7 @@ pub(crate) struct Lull {
 impl Lull {
     /// For a thread that starts at `now` and has applied nothing.
     pub(crate) fn new(now: Instant) -> Self {
-        Self {
-            last_batch: now,
-            buffered: 0,
-            flushed: false,
-        }
+        Self { last_batch: now, buffered: 0, flushed: false }
     }
 
     /// A batch was applied at `now` and left `buffered` postings in the write
@@ -227,11 +223,7 @@ pub(crate) fn read(metadata: &[u8]) -> Result<Option<Recorded<'_>>, String> {
     let word =
         |at: usize| u64::from_le_bytes(words[at * 8..at * 8 + 8].try_into().expect("eight bytes"));
     Ok(Some(Recorded {
-        position: LogId {
-            term: word(0),
-            node: word(1),
-            index: word(2),
-        },
+        position: LogId { term: word(0), node: word(1), index: word(2) },
         membership,
         level,
     }))
@@ -243,11 +235,7 @@ pub(crate) fn read(metadata: &[u8]) -> Result<Option<Recorded<'_>>, String> {
 pub(crate) fn decode(metadata: &[u8]) -> Result<Option<LogId>, String> {
     match read(metadata)? {
         None => Ok(None),
-        Some(Recorded {
-            position,
-            membership: None,
-            ..
-        }) => Ok(Some(position)),
+        Some(Recorded { position, membership: None, .. }) => Ok(Some(position)),
         Some(_) => Err("the store's checkpoint was written by a node of a group".into()),
     }
 }
@@ -294,8 +282,7 @@ impl Schedule {
     /// Whether the operations up to `applied` that the last checkpoint does
     /// not hold are as many as make one due.
     fn enough(&self, applied: u64) -> bool {
-        self.entries
-            .is_some_and(|n| applied.saturating_sub(self.from) >= n)
+        self.entries.is_some_and(|n| applied.saturating_sub(self.from) >= n)
     }
 
     /// The log was applied up to `applied` at `now`.
@@ -311,9 +298,7 @@ impl Schedule {
         if !self.behind(applied) {
             return None;
         }
-        let by_entries = self
-            .enough(applied)
-            .then(|| self.reached.unwrap_or(self.began));
+        let by_entries = self.enough(applied).then(|| self.reached.unwrap_or(self.began));
         let by_time = self.every.map(|every| self.began + every);
         let at = by_entries.into_iter().chain(by_time).min()?;
         Some(self.not_before.map_or(at, |not_before| at.max(not_before)))
@@ -342,11 +327,7 @@ mod tests {
 
     #[test]
     fn a_position_reads_back_as_written() {
-        let position = LogId {
-            term: 7,
-            node: 3,
-            index: u64::MAX - 1,
-        };
+        let position = LogId { term: 7, node: 3, index: u64::MAX - 1 };
         let bytes = encode(position);
         assert_eq!(bytes.len(), LEN);
         assert_eq!(decode(&bytes), Ok(Some(position)));
@@ -355,11 +336,7 @@ mod tests {
 
     #[test]
     fn metadata_that_is_not_a_position_is_refused() {
-        let good = encode(LogId {
-            term: 1,
-            node: 1,
-            index: 9,
-        });
+        let good = encode(LogId { term: 1, node: 1, index: 9 });
         assert!(decode(&good[..LEN - 1]).is_err());
         let mut magic = good.clone();
         magic[0] ^= 1;
@@ -374,11 +351,7 @@ mod tests {
 
     #[test]
     fn a_groups_checkpoint_records_the_membership_beside_the_position() {
-        let position = LogId {
-            term: 4,
-            node: 2,
-            index: 1234,
-        };
+        let position = LogId { term: 4, node: 2, index: 1234 };
         let bytes = encode_group(position, br#"{"log_id":null}"#, release::OLDEST);
         assert_eq!(
             read(&bytes),
@@ -390,11 +363,7 @@ mod tests {
         );
         assert_eq!(
             read(&encode(position)),
-            Ok(Some(Recorded {
-                position,
-                membership: None,
-                level: FIRST_LEVEL,
-            })),
+            Ok(Some(Recorded { position, membership: None, level: FIRST_LEVEL })),
             "a node that leads its own log records none"
         );
         // Its store is a group's: a node of its own log does not take it up.
@@ -416,11 +385,7 @@ mod tests {
 
     #[test]
     fn a_checkpoint_of_the_release_before_is_read_and_one_not_yet_finalized_is_written_as_it_was() {
-        let position = LogId {
-            term: 4,
-            node: 2,
-            index: 1234,
-        };
+        let position = LogId { term: 4, node: 2, index: 1234 };
         let before = &RELEASE_1_BYTES[..];
         let recorded = read(before).unwrap().unwrap();
         assert_eq!(
@@ -433,11 +398,7 @@ mod tests {
 
     #[test]
     fn a_finalized_groups_checkpoint_records_its_level_in_a_format_the_release_before_refuses() {
-        let position = LogId {
-            term: 4,
-            node: 2,
-            index: 1234,
-        };
+        let position = LogId { term: 4, node: 2, index: 1234 };
         let finalized = encode_group(position, br#"{"a":1}"#, release::RELEASE);
         assert_eq!(finalized[4..6], LEVELLED_FORMAT.to_le_bytes());
         assert_eq!(
@@ -472,10 +433,7 @@ mod tests {
         assert!(due(&schedule, 6, later), "a minute and one operation");
         assert!(!due(&schedule, 5, later), "a minute and nothing new");
         assert_eq!(schedule.due_at(5), None);
-        assert_eq!(
-            schedule.due_at(6),
-            Some(now_of(&schedule) + Duration::from_secs(60))
-        );
+        assert_eq!(schedule.due_at(6), Some(now_of(&schedule) + Duration::from_secs(60)));
         assert_eq!(schedule.due_at(15), Some(now_of(&schedule)));
 
         let before = schedule.begin(15, now);
@@ -491,11 +449,7 @@ mod tests {
     fn zero_turns_a_trigger_off() {
         let now = Instant::now();
         let schedule = Schedule::new(Duration::ZERO, 0, 0);
-        assert!(!due(
-            &schedule,
-            1_000_000,
-            now + Duration::from_secs(1 << 20)
-        ));
+        assert!(!due(&schedule, 1_000_000, now + Duration::from_secs(1 << 20)));
         assert_eq!(schedule.due_at(1), None);
         assert!(schedule.behind(1));
     }

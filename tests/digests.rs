@@ -34,9 +34,8 @@ type Content = BTreeMap<Key, (u64, BTreeSet<(u32, u32)>)>;
 /// Rows over a small range of hashes, so that references share hashes and
 /// repeat them, with the odd duplicate among them.
 fn rows(rng: &mut Rng, n: usize) -> Vec<(u32, u32)> {
-    let mut rows: Vec<(u32, u32)> = (0..n)
-        .map(|_| (rng.below(500) as u32 * 11, rng.below(2_000) as u32))
-        .collect();
+    let mut rows: Vec<(u32, u32)> =
+        (0..n).map(|_| (rng.below(500) as u32 * 11, rng.below(2_000) as u32)).collect();
     if let Some(&first) = rows.first() {
         rows.push(first);
     }
@@ -72,10 +71,7 @@ fn digests(catalog: &Catalog, keys: &hashtally::Keys, threads: usize) -> Vec<Ref
     let digests = ReferenceDigests::compute(catalog, keys, threads);
     let listed: Vec<ReferenceDigest> = digests.iter().collect();
     assert_eq!(listed.len(), digests.len());
-    assert!(
-        listed.windows(2).all(|w| w[0].key < w[1].key),
-        "sorted by key"
-    );
+    assert!(listed.windows(2).all(|w| w[0].key < w[1].key), "sorted by key");
     for digest in &listed {
         assert_eq!(digests.get(&digest.key), Some(*digest));
     }
@@ -128,8 +124,7 @@ fn two_stores_with_the_same_content_give_the_same_digests() {
     for (n, &key) in order.iter().enumerate() {
         let (version, final_rows) = &content[&key];
         let stale = rows(&mut rng, 40);
-        b.upsert(key, version - 50, stale)
-            .expect("an older version");
+        b.upsert(key, version - 50, stale).expect("an older version");
         let mut rows: Vec<(u32, u32)> = final_rows.iter().copied().collect();
         rows.extend(final_rows.iter().copied().take(5));
         shuffle(&mut rng, &mut rows);
@@ -149,8 +144,7 @@ fn two_stores_with_the_same_content_give_the_same_digests() {
     b.remove_key(back, version + 1).expect("a removal");
     // Added back at a later version: a digest of that version, so A holds
     // it at that version too.
-    b.upsert(back, version + 2, final_rows.iter().copied())
-        .expect("added back");
+    b.upsert(back, version + 2, final_rows.iter().copied()).expect("added back");
     let mut content_b = content.clone();
     content_b.get_mut(&back).expect("a key of the content").0 = version + 2;
     b.compact().expect("a full compaction");
@@ -164,8 +158,7 @@ fn two_stores_with_the_same_content_give_the_same_digests() {
 
     // The same content as A's, once A holds that one key at that version
     // too: the digests are equal, entry for entry.
-    a.upsert(back, version + 2, final_rows.iter().copied())
-        .expect("a newer version");
+    a.upsert(back, version + 2, final_rows.iter().copied()).expect("a newer version");
     assert_eq!(store_digests(&a), store_digests(&reopened));
     assert_eq!(store_digests(&a), want_b);
     assert_eq!(store_digests(&a).len(), content.len());
@@ -291,10 +284,7 @@ fn a_row_that_differs_changes_its_references_digest_and_no_other() {
         before = after;
     }
     assert!(changed > 100, "{changed} changes: the trials changed rows");
-    assert!(
-        same > 0,
-        "{same}: some trials changed no row (a row repeated)"
-    );
+    assert!(same > 0, "{same}: some trials changed no row (a row repeated)");
 }
 
 #[test]
@@ -307,9 +297,7 @@ fn removed_keys_and_references_without_keys_have_no_digest() {
     assert_eq!(empty.iter().count(), 0);
     assert_eq!(empty.get(&key(1)), None);
 
-    store
-        .add([(1, 1), (2, 2)])
-        .expect("a reference without a key");
+    store.add([(1, 1), (2, 2)]).expect("a reference without a key");
     store.upsert(key(1), 5, [(10, 1), (11, 2)]).expect("added");
     store.upsert(key(2), 6, [(20, 1)]).expect("added");
     store.upsert(key(3), 7, [(30, 1)]).expect("added");
@@ -327,14 +315,8 @@ fn removed_keys_and_references_without_keys_have_no_digest() {
         (listed[0].version, listed[0].rows, listed[0].checksum),
         (5, 2, hash(10, 1).wrapping_add(hash(11, 2)))
     );
-    assert_eq!(
-        (listed[1].version, listed[1].rows, listed[1].checksum),
-        (7, 1, hash(30, 1))
-    );
-    assert_eq!(
-        (listed[2].version, listed[2].rows, listed[2].checksum),
-        (1, 0, 0)
-    );
+    assert_eq!((listed[1].version, listed[1].rows, listed[1].checksum), (7, 1, hash(30, 1)));
+    assert_eq!((listed[2].version, listed[2].rows, listed[2].checksum), (1, 0, 0));
     assert_eq!(mapped_digests(&scratch.0.join("store")), listed);
     let all = ReferenceDigests::compute(store.catalog(), store.keys(), 1);
     assert_eq!(all.get(&key(2)), None, "removed");
@@ -350,23 +332,16 @@ fn digests_do_not_depend_on_the_number_of_threads() {
     let mut store = CatalogStore::create(scratch.0.join("store")).expect("a store");
     let mut content = Content::new();
     for k in 0..400u32 {
-        let rows: BTreeSet<(u32, u32)> = (0..2_800)
-            .map(|_| (rng.below(60_000) as u32, rng.below(170_000) as u32))
-            .collect();
-        store
-            .upsert(key(k), 1, rows.iter().copied())
-            .expect("an upsert");
+        let rows: BTreeSet<(u32, u32)> =
+            (0..2_800).map(|_| (rng.below(60_000) as u32, rng.below(170_000) as u32)).collect();
+        store.upsert(key(k), 1, rows.iter().copied()).expect("an upsert");
         content.insert(key(k), (1, rows));
     }
     assert!(store.catalog().posting_count() > 1 << 20);
     store.save().expect("a save");
     let want = model(&content);
     for threads in [1, 2, 5, 64] {
-        assert_eq!(
-            digests(store.catalog(), store.keys(), threads),
-            want,
-            "{threads} threads"
-        );
+        assert_eq!(digests(store.catalog(), store.keys(), threads), want, "{threads} threads");
     }
     let mapped = MappedDir::map(scratch.0.join("store")).expect("the directory maps");
     assert_eq!(digests(&mapped.catalog, &mapped.keys, 3), want, "mapped");

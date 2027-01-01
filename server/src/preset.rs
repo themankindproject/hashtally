@@ -72,10 +72,7 @@ impl Default for Preset {
     fn default() -> Self {
         let library = SearchOptions::default();
         Self {
-            floor: Floor::PerRow {
-                base: FLOOR_BASE,
-                density: FLOOR_DENSITY,
-            },
+            floor: Floor::PerRow { base: FLOOR_BASE, density: FLOOR_DENSITY },
             min_best_votes: library.min_best_votes,
             fanout: library.fanout,
             offset_tolerance: library.offset_tolerance,
@@ -216,10 +213,7 @@ pub struct Presets {
 impl Default for Presets {
     /// One preset, named `default`, with [`Preset::default`]'s options.
     fn default() -> Self {
-        Self {
-            list: vec![(DEFAULT_PRESET.to_owned(), Preset::default())],
-            default: 0,
-        }
+        Self { list: vec![(DEFAULT_PRESET.to_owned(), Preset::default())], default: 0 }
     }
 }
 
@@ -249,9 +243,7 @@ impl Presets {
     /// The presets with their names, in order: the order of
     /// [`Presets::index_of`].
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &Preset)> {
-        self.list
-            .iter()
-            .map(|(name, preset)| (name.as_str(), preset))
+        self.list.iter().map(|(name, preset)| (name.as_str(), preset))
     }
 
     /// The place of the preset called `name` in [`Presets::iter`].
@@ -313,9 +305,7 @@ impl Presets {
 
 fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 #[cfg(test)]
@@ -333,10 +323,7 @@ mod tests {
         want.min_total_votes = 84;
         assert_eq!(options, want);
         // A short query gets the base; the server's minimum raises a lower one.
-        assert_eq!(
-            Preset::default().options(100, 2, 1 << 26).min_total_votes,
-            16
-        );
+        assert_eq!(Preset::default().options(100, 2, 1 << 26).min_total_votes, 16);
         let low = Preset::from_settings(&settings("min_total_votes = 0")).unwrap();
         assert_eq!(low.options(100, 2, 1 << 26).min_total_votes, 2);
     }
@@ -363,13 +350,7 @@ mod tests {
             (24, 16, None, 3, 5, 99)
         );
         let some = Preset::from_settings(&settings("floor_density = 0.05")).unwrap();
-        assert_eq!(
-            some.floor,
-            Floor::PerRow {
-                base: 16,
-                density: 0.05
-            }
-        );
+        assert_eq!(some.floor, Floor::PerRow { base: 16, density: 0.05 });
         assert_eq!(some.fanout, Some(64));
     }
 
@@ -378,13 +359,7 @@ mod tests {
         let mut preset = Preset::from_settings(&settings("floor_base = 30")).unwrap();
         preset.apply(&settings("min_best_votes = 9\nfanout = 8"));
         assert_eq!((preset.min_best_votes, preset.fanout), (9, Some(8)));
-        assert_eq!(
-            preset.floor,
-            Floor::PerRow {
-                base: 30,
-                density: 0.02
-            }
-        );
+        assert_eq!(preset.floor, Floor::PerRow { base: 30, density: 0.02 });
         preset.apply(&settings("min_total_votes = 50"));
         assert_eq!(preset.floor, Floor::Fixed(50));
     }
@@ -408,10 +383,7 @@ mod tests {
             toml::from_str("[strict]\nmin_best_votes = 16\n[loose]\nmin_total_votes = 8\n")
                 .unwrap();
         let mut presets = Presets::from_settings(&named).unwrap();
-        assert_eq!(
-            presets.names().collect::<Vec<_>>(),
-            ["default", "loose", "strict"]
-        );
+        assert_eq!(presets.names().collect::<Vec<_>>(), ["default", "loose", "strict"]);
         assert_eq!(presets.default_preset().0, "default");
         presets.set_default("strict").unwrap();
         assert_eq!(presets.default_preset().1.min_best_votes, 16);
@@ -442,10 +414,7 @@ mod tests {
         }
         let named: BTreeMap<String, Settings> = toml::from_str("[b]\n[a]\n").unwrap();
         let presets = Presets::from_settings(&named).unwrap();
-        assert_eq!(
-            presets.iter().map(|(name, _)| name).collect::<Vec<_>>(),
-            ["a", "b", "default"]
-        );
+        assert_eq!(presets.iter().map(|(name, _)| name).collect::<Vec<_>>(), ["a", "b", "default"]);
         assert_eq!(presets.index_of("b"), Some(1));
         assert_eq!(presets.default_index(), 2);
         assert_eq!(presets.index_of("nope"), None);

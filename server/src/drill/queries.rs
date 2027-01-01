@@ -63,14 +63,10 @@ pub(super) fn derive(
 
     // The references the clips are cut from, evenly along the keys from a place
     // the seed picks.
-    let start = if live.is_empty() {
-        0
-    } else {
-        usize::try_from(seed % live.len() as u64).unwrap_or(0)
-    };
-    let chosen: Vec<u32> = (0..clips)
-        .map(|j| live[(start + j * live.len() / clips.max(1)) % live.len()].1)
-        .collect();
+    let start =
+        if live.is_empty() { 0 } else { usize::try_from(seed % live.len() as u64).unwrap_or(0) };
+    let chosen: Vec<u32> =
+        (0..clips).map(|j| live[(start + j * live.len() / clips.max(1)) % live.len()].1).collect();
     let mut slot_of = vec![NONE; catalog.reference_count()];
     let mut slots = 0usize;
     for &id in &chosen {
@@ -104,10 +100,7 @@ pub(super) fn derive(
         queries.push(Query {
             body: (0..NOISE_ROWS)
                 .flat_map(|n| {
-                    row_bytes(
-                        (rng.next() >> 32) as u32,
-                        u32::try_from(n * 7 + j).unwrap_or(0),
-                    )
+                    row_bytes((rng.next() >> 32) as u32, u32::try_from(n * 7 + j).unwrap_or(0))
                 })
                 .collect(),
             source: None,
@@ -164,10 +157,7 @@ fn gather(
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
     });
     let mut rows_of: Vec<Vec<(u32, u32)>> = vec![Vec::new(); slots];
     for part in gathered {

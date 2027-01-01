@@ -66,17 +66,13 @@ const KEYS: usize = 24;
 /// The server binary: the one cargo built for this test run, or the one in
 /// `CRASH_SERVER`.
 fn server() -> PathBuf {
-    std::env::var_os("CRASH_SERVER").map_or_else(
-        || PathBuf::from(env!("CARGO_BIN_EXE_hashtally-server")),
-        PathBuf::from,
-    )
+    std::env::var_os("CRASH_SERVER")
+        .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_hashtally-server")), PathBuf::from)
 }
 
 fn number(name: &str, default: u64) -> u64 {
-    std::env::var(name).map_or(default, |v| {
-        v.parse()
-            .unwrap_or_else(|_| panic!("{name} is a number, not {v:?}"))
-    })
+    std::env::var(name)
+        .map_or(default, |v| v.parse().unwrap_or_else(|_| panic!("{name} is a number, not {v:?}")))
 }
 
 /// Where the stores of a run are made: under `CRASH_DIR` if it is set (a
@@ -128,10 +124,7 @@ fn settings(
 
 /// Run, print what happened, and panic with the failure if there was one.
 fn pass(label: &str, settings: &Settings) -> Summary {
-    println!(
-        "{label}: seed {}, {} rounds",
-        settings.seed, settings.rounds
-    );
+    println!("{label}: seed {}, {} rounds", settings.seed, settings.rounds);
     match run(settings) {
         Ok(summary) => {
             report(label, &summary);
@@ -174,10 +167,7 @@ fn report(label: &str, s: &Summary) {
 /// log after them, some kills were the shim's, some cut off an operation that
 /// the node kept, and some fell with a file half written.
 fn assert_covered(s: &Summary) {
-    assert!(
-        s.acked > 0,
-        "no write was answered: the writers did not run"
-    );
+    assert!(s.acked > 0, "no write was answered: the writers did not run");
     assert!(s.checkpoints > 0, "no checkpoint finished");
     assert!(s.from_checkpoint > 0, "no start opened a checkpoint");
     assert!(s.replays > 0, "no start replayed a log");
@@ -192,10 +182,7 @@ fn assert_covered(s: &Summary) {
 fn kill_smoke() {
     let s = settings("kill-smoke", Mode::Kill, 8, server(), None, true);
     let summary = pass("kill smoke", &s);
-    assert!(
-        summary.acked > 0,
-        "no write was answered: the writers did not run"
-    );
+    assert!(summary.acked > 0, "no write was answered: the writers did not run");
 }
 
 /// A few power cuts, as part of every `cargo test`. Checks that the shim saw
@@ -204,14 +191,8 @@ fn kill_smoke() {
 fn power_cut_smoke() {
     let s = settings("power-smoke", Mode::Power, 8, server(), None, false);
     let summary = pass("power cut smoke", &s);
-    assert!(
-        summary.acked > 0,
-        "no write was answered: the writers did not run"
-    );
-    assert!(
-        summary.syncs > 0,
-        "the shim saw no sync: the power cut is a plain kill"
-    );
+    assert!(summary.acked > 0, "no write was answered: the writers did not run");
+    assert!(summary.syncs > 0, "the shim saw no sync: the power cut is a plain kill");
 }
 
 /// 1,000 kills by default (`CRASH_KILL_ROUNDS`).
@@ -232,14 +213,8 @@ fn power_cut_loop() {
     let s = settings("power", Mode::Power, rounds, server(), None, false);
     let summary = pass("power cut loop", &s);
     assert_covered(&summary);
-    assert!(
-        summary.syncs > 0,
-        "the shim saw no sync: the power cut is a plain kill"
-    );
-    assert!(
-        summary.bytes_lost > 0,
-        "no power cut took a byte: the shim does nothing"
-    );
+    assert!(summary.syncs > 0, "the shim saw no sync: the power cut is a plain kill");
+    assert!(summary.bytes_lost > 0, "no power cut took a byte: the shim does nothing");
 }
 
 /// The server built with `mutant-ack-before-sync`: the one in
@@ -251,13 +226,7 @@ fn mutant() -> PathBuf {
     }
     let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mutant-target");
     let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--bin",
-            "hashtally-server",
-        ])
+        .args(["build", "--release", "--locked", "--bin", "hashtally-server"])
         .args(["--features", "mutant-ack-before-sync", "--target-dir"])
         .arg(&target)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -279,24 +248,13 @@ fn mutant_fails_power_cuts_and_not_kills() {
     pass("mutant, kills only (must pass)", &kills);
 
     let rounds = number("CRASH_MUTANT_ROUNDS", 100);
-    let power = settings(
-        "mutant-power",
-        Mode::Power,
-        rounds,
-        binary,
-        Some(Cut::Drop),
-        false,
-    );
+    let power = settings("mutant-power", Mode::Power, rounds, binary, Some(Cut::Drop), false);
     match run(&power) {
         Ok(summary) => {
             report("mutant, power cuts", &summary);
             panic!("the mutant survived {rounds} power cuts");
         }
-        Err(Failure {
-            round,
-            finding,
-            message,
-        }) => {
+        Err(Failure { round, finding, message }) => {
             let head: String = message.chars().take(900).collect();
             assert!(finding, "the harness failed, not the mutant: {message}");
             println!("mutant, power cuts: failed as it must, in round {round}: {head}");

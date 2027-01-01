@@ -60,14 +60,10 @@ pub(crate) fn decode_header(header: &[u8; HEADER_LEN as usize]) -> Result<u64, &
     if crc != crc32c::crc32c(&header[..16]) {
         return Err("segment header fails its checksum");
     }
-    if !WAL_SEGMENT_READS.contains(&u16::from_le_bytes(
-        header[4..6].try_into().expect("2 bytes"),
-    )) {
+    if !WAL_SEGMENT_READS.contains(&u16::from_le_bytes(header[4..6].try_into().expect("2 bytes"))) {
         return Err("segment is in a format this version does not read");
     }
-    Ok(u64::from_le_bytes(
-        header[8..16].try_into().expect("8 bytes"),
-    ))
+    Ok(u64::from_le_bytes(header[8..16].try_into().expect("8 bytes")))
 }
 
 /// A segment file kept open: the one being appended to, and any file a sync
@@ -173,12 +169,7 @@ pub(crate) fn scan(file: &File, len: u64, first: u64) -> io::Result<Scan> {
         last = Some(parsed.id);
         pos += (HEAD_LEN + parsed.len) as u64;
     };
-    Ok(Scan {
-        offsets,
-        end: pos,
-        last,
-        damage,
-    })
+    Ok(Scan { offsets, end: pos, last, damage })
 }
 
 /// Whether the first `len` bytes of `file` are all zeros.
@@ -203,14 +194,10 @@ pub(crate) fn is_zeros(file: &File, len: u64) -> io::Result<bool> {
 
 /// Verify a record read back whole: its head, its payload and its place.
 pub(crate) fn verify(expected: u64, bytes: &[u8]) -> Result<ParsedHead, &'static str> {
-    let head: &Head = bytes
-        .get(..HEAD_LEN)
-        .and_then(|b| b.try_into().ok())
-        .ok_or("record head is cut short")?;
+    let head: &Head =
+        bytes.get(..HEAD_LEN).and_then(|b| b.try_into().ok()).ok_or("record head is cut short")?;
     let parsed = parse_head(head);
-    let payload = bytes
-        .get(HEAD_LEN..HEAD_LEN + parsed.len)
-        .ok_or("record is cut short")?;
+    let payload = bytes.get(HEAD_LEN..HEAD_LEN + parsed.len).ok_or("record is cut short")?;
     if checksum(head, payload) != parsed.crc {
         return Err("record fails its checksum");
     }
@@ -226,11 +213,7 @@ pub(crate) fn verify(expected: u64, bytes: &[u8]) -> Result<ParsedHead, &'static
 /// header and the records durable, and the flusher syncs the directory.
 pub(crate) fn create(dir: &Path, first: u64, format: u16) -> io::Result<Segment> {
     let path = dir.join(file_name(first));
-    let file = OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create_new(true)
-        .open(&path)?;
+    let file = OpenOptions::new().read(true).append(true).create_new(true).open(&path)?;
     (&file).write_all(&encode_header(first, format))?;
     Ok(Segment {
         first,

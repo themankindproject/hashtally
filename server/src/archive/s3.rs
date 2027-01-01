@@ -200,23 +200,17 @@ impl S3Archive {
             upload_rate,
         } = config;
         let bad = |why: &str| Error::Config(why.to_owned());
-        let name_ok = |s: &str| {
-            s.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        };
+        let name_ok =
+            |s: &str| s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
         if !(3..=63).contains(&bucket.len())
             || !name_ok(&bucket)
             || bucket.starts_with('-')
             || bucket.ends_with('-')
         {
-            return Err(bad(
-                "the bucket is not 3 to 63 lower-case letters, digits and hyphens",
-            ));
+            return Err(bad("the bucket is not 3 to 63 lower-case letters, digits and hyphens"));
         }
         if region.is_empty() || !name_ok(&region) {
-            return Err(bad(
-                "the region is not lower-case letters, digits and hyphens",
-            ));
+            return Err(bad("the region is not lower-case letters, digits and hyphens"));
         }
         if !prefix.is_empty() {
             check_prefix(&prefix).map_err(|e| Error::Config(format!("the prefix: {e}")))?;
@@ -248,11 +242,7 @@ impl S3Archive {
                 if authority.parse::<Authority>().is_err() || authority.contains('@') {
                     return Err(bad("the endpoint is not a host and an optional port"));
                 }
-                Target {
-                    https,
-                    authority: authority.to_owned(),
-                    path_bucket: Some(bucket),
-                }
+                Target { https, authority: authority.to_owned(), path_bucket: Some(bucket) }
             }
         };
         Ok(Self {
@@ -294,10 +284,7 @@ impl Failure {
     }
 
     fn fatal(error: Error) -> Self {
-        Self {
-            error,
-            retry: false,
-        }
+        Self { error, retry: false }
     }
 }
 
@@ -353,13 +340,7 @@ impl<'a> Call<'a> {
     }
 
     fn bucket(method: Method) -> Self {
-        Self {
-            method,
-            key: None,
-            query: Vec::new(),
-            headers: Vec::new(),
-            payload: Payload::None,
-        }
+        Self { method, key: None, query: Vec::new(), headers: Vec::new(), payload: Payload::None }
     }
 
     fn headers(mut self, headers: Vec<(&'static str, String)>) -> Self {
@@ -411,9 +392,7 @@ fn wait_for(len: u64) -> Duration {
 /// The size of the parts of an object of `len` bytes: the one asked for, or
 /// larger when that would make more than 10,000 parts.
 fn part_size(len: u64, asked: u64) -> u64 {
-    asked
-        .max(len.div_ceil(MAX_PARTS).next_multiple_of(MIB))
-        .min(MAX_PART)
+    asked.max(len.div_ceil(MAX_PARTS).next_multiple_of(MIB)).min(MAX_PART)
 }
 
 impl Inner {
@@ -431,20 +410,13 @@ impl Inner {
 
         let mut headers: Vec<(String, String)> = vec![
             ("host".to_owned(), host.to_owned()),
-            (
-                "x-amz-content-sha256".to_owned(),
-                UNSIGNED_PAYLOAD.to_owned(),
-            ),
+            ("x-amz-content-sha256".to_owned(), UNSIGNED_PAYLOAD.to_owned()),
             ("x-amz-date".to_owned(), amz_date.clone()),
         ];
         if let Some(token) = creds.session_token() {
             headers.push(("x-amz-security-token".to_owned(), token.to_owned()));
         }
-        headers.extend(
-            call.headers
-                .iter()
-                .map(|(n, v)| ((*n).to_owned(), v.clone())),
-        );
+        headers.extend(call.headers.iter().map(|(n, v)| ((*n).to_owned(), v.clone())));
         headers.sort_unstable();
         let authorization = sigv4::authorization(
             &Signer {
@@ -480,10 +452,7 @@ impl Inner {
                 ReqBody::file(path, *offset, *len, self.pace.clone())
             }
         };
-        request
-            .header("authorization", authorization)
-            .body(body)
-            .map_err(|e| e.to_string())
+        request.header("authorization", authorization).body(body).map_err(|e| e.to_string())
     }
 
     /// Sign and send `call` once. A 2xx answer, and the two a caller can
@@ -499,12 +468,7 @@ impl Inner {
         let response = match tokio::time::timeout(wait, self.http.request(request)).await {
             Ok(Ok(response)) => response,
             Ok(Err(e)) => {
-                return Err(Failure::retry(Error::remote(
-                    op,
-                    None,
-                    "RequestFailed",
-                    chain(&e),
-                )));
+                return Err(Failure::retry(Error::remote(op, None, "RequestFailed", chain(&e))));
             }
             Err(_) => {
                 let message = format!("no answer in {}s", wait.as_secs());
@@ -525,15 +489,12 @@ impl Inner {
         response: Response<Incoming>,
     ) -> Result<Reply, Failure> {
         let status = response.status();
-        let body = read_small(response, ERROR_LIMIT, BODY_WAIT)
-            .await
-            .unwrap_or_default();
+        let body = read_small(response, ERROR_LIMIT, BODY_WAIT).await.unwrap_or_default();
         let text = String::from_utf8_lossy(&body);
         let code = xml::text(&text, "Code");
         let code = code.as_deref();
-        let message = xml::text(&text, "Message")
-            .map(std::borrow::Cow::into_owned)
-            .unwrap_or_default();
+        let message =
+            xml::text(&text, "Message").map(std::borrow::Cow::into_owned).unwrap_or_default();
         match (status.as_u16(), code) {
             (404, None | Some("NoSuchKey")) => return Ok(Reply::NotFound),
             (412, _) => return Ok(Reply::Exists),
@@ -576,9 +537,7 @@ impl Inner {
 
     async fn upload(self: &Arc<Self>, key: &str, path: &Path, mode: Mode) -> Result<Stored, Error> {
         check_key(key)?;
-        let meta = tokio::fs::metadata(path)
-            .await
-            .map_err(|e| Error::io("stat", path, e))?;
+        let meta = tokio::fs::metadata(path).await.map_err(|e| Error::io("stat", path, e))?;
         if !meta.is_file() {
             let not_a_file = io::Error::new(io::ErrorKind::InvalidInput, "not a file");
             return Err(Error::io("open", path, not_a_file));
@@ -602,11 +561,7 @@ impl Inner {
         self.retrying(|| async {
             let call = Call::new(Method::PUT, full)
                 .headers(mode.headers())
-                .payload(Payload::File {
-                    path,
-                    offset: 0,
-                    len,
-                });
+                .payload(Payload::File { path, offset: 0, len });
             match self.send_once("put", &call).await? {
                 Reply::Ok(_) => Ok(Stored::New),
                 Reply::Exists => Ok(Stored::Existing),
@@ -662,12 +617,7 @@ impl Inner {
                 .filter(|id| !id.is_empty())
                 .map(std::borrow::Cow::into_owned)
                 .ok_or_else(|| {
-                    Failure::fatal(Error::remote(
-                        "put",
-                        Some(200),
-                        "BadResponse",
-                        "no upload id",
-                    ))
+                    Failure::fatal(Error::remote("put", Some(200), "BadResponse", "no upload id"))
                 })
         })
         .await
@@ -690,19 +640,13 @@ impl Inner {
         let mut next = 0;
         loop {
             while next < count && tasks.len() < self.parallel {
-                let (this, full, id, path) = (
-                    self.clone(),
-                    full.to_owned(),
-                    id.to_owned(),
-                    path.to_owned(),
-                );
+                let (this, full, id, path) =
+                    (self.clone(), full.to_owned(), id.to_owned(), path.to_owned());
                 let offset = next * size;
                 let part_len = size.min(len - offset);
                 let number = next + 1;
                 tasks.spawn(async move {
-                    let etag = this
-                        .send_part(&full, &id, &path, number, offset, part_len)
-                        .await?;
+                    let etag = this.send_part(&full, &id, &path, number, offset, part_len).await?;
                     Ok::<_, Error>((number, etag))
                 });
                 next += 1;
@@ -769,11 +713,8 @@ impl Inner {
     ) -> Result<Stored, Error> {
         let mut list = String::from("<CompleteMultipartUpload>");
         for (i, etag) in etags.iter().enumerate() {
-            let _ = write!(
-                list,
-                "<Part><PartNumber>{}</PartNumber><ETag>{etag}</ETag></Part>",
-                i + 1
-            );
+            let _ =
+                write!(list, "<Part><PartNumber>{}</PartNumber><ETag>{etag}</ETag></Part>", i + 1);
         }
         list.push_str("</CompleteMultipartUpload>");
         let list = Bytes::from(list);
@@ -800,9 +741,8 @@ impl Inner {
             let text = String::from_utf8_lossy(&body);
             // S3 can answer 200 and then say, in the body, that it failed.
             if text.contains("<Error>") {
-                let code = xml::text(&text, "Code")
-                    .map(std::borrow::Cow::into_owned)
-                    .unwrap_or_default();
+                let code =
+                    xml::text(&text, "Code").map(std::borrow::Cow::into_owned).unwrap_or_default();
                 let message = xml::text(&text, "Message")
                     .map(std::borrow::Cow::into_owned)
                     .unwrap_or_default();
@@ -839,9 +779,7 @@ impl Inner {
         let response = match self.send_once("get", &call).await? {
             Reply::Ok(response) => response,
             Reply::NotFound => {
-                return Err(Failure::fatal(Error::NotFound {
-                    key: key.to_owned(),
-                }));
+                return Err(Failure::fatal(Error::NotFound { key: key.to_owned() }));
             }
             Reply::Exists => {
                 return Err(Failure::fatal(Error::remote(
@@ -858,9 +796,7 @@ impl Inner {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
         let io_error = |op, e| Failure::fatal(Error::io(op, tmp.path(), e));
-        let file = File::create(tmp.path())
-            .await
-            .map_err(|e| io_error("create", e))?;
+        let file = File::create(tmp.path()).await.map_err(|e| io_error("create", e))?;
         let mut out = BufWriter::with_capacity(WRITE_BUFFER, file);
         let mut body = response.into_body();
         let mut size = 0u64;
@@ -879,32 +815,20 @@ impl Inner {
                 Err(_) => {
                     let message =
                         format!("the object stopped arriving for {}s", BODY_WAIT.as_secs());
-                    return Err(Failure::retry(Error::remote(
-                        "get", None, "Timeout", message,
-                    )));
+                    return Err(Failure::retry(Error::remote("get", None, "Timeout", message)));
                 }
             };
             if let Ok(data) = frame.into_data() {
                 size += data.len() as u64;
-                out.write_all(&data)
-                    .await
-                    .map_err(|e| io_error("write", e))?;
+                out.write_all(&data).await.map_err(|e| io_error("write", e))?;
             }
         }
         if expected.is_some_and(|n| n != size) {
             let message = format!("{size} bytes arrived of {}", expected.unwrap_or(0));
-            return Err(Failure::retry(Error::remote(
-                "get",
-                None,
-                "Truncated",
-                message,
-            )));
+            return Err(Failure::retry(Error::remote("get", None, "Truncated", message)));
         }
         out.flush().await.map_err(|e| io_error("write", e))?;
-        out.get_ref()
-            .sync_all()
-            .await
-            .map_err(|e| io_error("sync", e))?;
+        out.get_ref().sync_all().await.map_err(|e| io_error("sync", e))?;
         Ok(size)
     }
 
@@ -927,11 +851,9 @@ impl Inner {
                 .and_then(|v| v.to_str().ok())
                 .and_then(time::parse_http_date);
             match (size, modified) {
-                (Some(size), Some(modified)) => Ok(Some(ObjectInfo {
-                    key: key.to_owned(),
-                    size,
-                    modified,
-                })),
+                (Some(size), Some(modified)) => {
+                    Ok(Some(ObjectInfo { key: key.to_owned(), size, modified }))
+                }
                 _ => Err(Failure::fatal(Error::remote(
                     "head",
                     Some(200),
@@ -983,11 +905,9 @@ impl Inner {
                         )));
                     };
                     let body =
-                        read_small(response, PAGE_LIMIT, BODY_WAIT)
-                            .await
-                            .map_err(|why| {
-                                Failure::retry(Error::remote("list", None, "BodyFailed", why))
-                            })?;
+                        read_small(response, PAGE_LIMIT, BODY_WAIT).await.map_err(|why| {
+                            Failure::retry(Error::remote("list", None, "BodyFailed", why))
+                        })?;
                     parse_page(&self.prefix, &String::from_utf8_lossy(&body))
                         .map_err(Failure::fatal)
                 })
@@ -1019,11 +939,7 @@ fn parse_page(prefix: &str, page: &str) -> Result<(Vec<ObjectInfo>, Option<Strin
             continue;
         };
         if check_key(key).is_ok() {
-            objects.push(ObjectInfo {
-                key: key.to_owned(),
-                size,
-                modified,
-            });
+            objects.push(ObjectInfo { key: key.to_owned(), size, modified });
         }
     }
     let truncated = xml::text(page, "IsTruncated").is_some_and(|t| t == "true");
@@ -1067,10 +983,7 @@ impl S3Archive {
 
 impl Archive for S3Archive {
     async fn put(&self, key: &str, path: &Path) -> Result<(), Error> {
-        self.inner
-            .upload(key, path, Mode::Replace)
-            .await
-            .map(|_| ())
+        self.inner.upload(key, path, Mode::Replace).await.map(|_| ())
     }
 
     async fn put_if_absent(&self, key: &str, path: &Path) -> Result<Stored, Error> {
@@ -1109,10 +1022,7 @@ mod tests {
         // 5 TiB, S3's largest object, in 10,000 parts of at least 524 MiB.
         let tib5 = 5 * 1024 * 1024 * MIB;
         let size = part_size(tib5, 32 * MIB);
-        assert!(
-            size * MAX_PARTS >= tib5 && size.is_multiple_of(MIB) && size < MAX_PART,
-            "{size}"
-        );
+        assert!(size * MAX_PARTS >= tib5 && size.is_multiple_of(MIB) && size < MAX_PART, "{size}");
         assert_eq!(part_size(0, MIN_PART), MIN_PART);
     }
 
@@ -1121,10 +1031,7 @@ mod tests {
         for attempt in 1..=40 {
             let pause = backoff(attempt);
             let full = (BACKOFF * 2u32.saturating_pow((attempt - 1).min(10))).min(MAX_BACKOFF);
-            assert!(
-                pause >= full / 2 && pause <= full,
-                "attempt {attempt}: {pause:?}"
-            );
+            assert!(pause >= full / 2 && pause <= full, "attempt {attempt}: {pause:?}");
         }
     }
 

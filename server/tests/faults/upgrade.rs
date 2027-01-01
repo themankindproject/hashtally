@@ -108,10 +108,7 @@ pub fn hello(certs: &Path, addr: SocketAddr, protocol: u16) -> io::Result<Frame>
     }
     let mut body = vec![0u8; len];
     stream.read_exact(&mut body)?;
-    Ok(Frame {
-        kind: head[0],
-        body,
-    })
+    Ok(Frame { kind: head[0], body })
 }
 
 /// The findings of an upgrade, by the name the checker reports them under:
@@ -136,10 +133,7 @@ fn expect(holds: bool, what: impl FnOnce() -> String) -> Result<(), String> {
 
 impl Scenario<'_> {
     fn say(&self, message: &str) {
-        eprintln!(
-            "[{:7.1}s] {message}",
-            self.shared.history.now() as f64 / 1e9
-        );
+        eprintln!("[{:7.1}s] {message}", self.shared.history.now() as f64 / 1e9);
     }
 
     /// A check of what the service did: when it does not hold, a finding of
@@ -206,10 +200,8 @@ impl Scenario<'_> {
     }
 
     fn release_of_status(&self, id: u64) -> Result<Value, String> {
-        let status = self
-            .cluster
-            .status(id)
-            .ok_or_else(|| format!("node {id} does not answer /status"))?;
+        let status =
+            self.cluster.status(id).ok_or_else(|| format!("node {id} does not answer /status"))?;
         status
             .get("release")
             .cloned()
@@ -264,9 +256,7 @@ impl Scenario<'_> {
                 let mut words = line.split_whitespace();
                 let first = words.next().and_then(|w| w.parse().ok());
                 let format = words.next().and_then(|w| w.parse().ok());
-                first
-                    .zip(format)
-                    .ok_or_else(|| format!("node {id}: a segment listed as {line:?}"))
+                first.zip(format).ok_or_else(|| format!("node {id}: a segment listed as {line:?}"))
             })
             .collect()
     }
@@ -351,16 +341,9 @@ impl Scenario<'_> {
         }
         let far = ask(RELEASE + 2)?;
         let said = String::from_utf8_lossy(&far.body).into_owned();
-        self.found(
-            kinds::RULE,
-            far.kind == ERROR && said.contains("more than one"),
-            || {
-                format!(
-                    "node {id} answered a hello of release {} with {far:?} ({said})",
-                    RELEASE + 2
-                )
-            },
-        )
+        self.found(kinds::RULE, far.kind == ERROR && said.contains("more than one"), || {
+            format!("node {id} answered a hello of release {} with {far:?} ({said})", RELEASE + 2)
+        })
     }
 
     /// Wait for a node to be a follower that has what the leader has, near
@@ -379,10 +362,7 @@ impl Scenario<'_> {
                     .then_some(())
             })
             .ok_or_else(|| {
-                format!(
-                    "node {id} did not catch up within {:.0} s",
-                    limit.as_secs_f64()
-                )
+                format!("node {id} did not catch up within {:.0} s", limit.as_secs_f64())
             })
     }
 
@@ -399,9 +379,7 @@ impl Scenario<'_> {
             self.publish_nodes(None, Some(id));
         }
         history.node(id, "stop");
-        let code = self
-            .cluster
-            .stop(id, self.patience(Duration::from_secs(120)))?;
+        let code = self.cluster.stop(id, self.patience(Duration::from_secs(120)))?;
         expect(code == 0, || {
             format!("node {id} ended with exit code {code} when it was asked to stop")
         })?;
@@ -409,22 +387,16 @@ impl Scenario<'_> {
         history.node(id, "start");
         self.cluster.install(id, to)?;
         let limit = self.patience(Duration::from_secs(120));
-        let ready = self.cluster.wait(limit, |c| {
-            c.get(id, "/readyz").filter(|a| a.status == 200).map(|_| ())
-        });
+        let ready = self
+            .cluster
+            .wait(limit, |c| c.get(id, "/readyz").filter(|a| a.status == 200).map(|_| ()));
         let rolled_back = to == Release::Previous;
         let said = || {
             format!(
                 "node {id} was not ready {:.0} s after it was started on {}\n{}",
                 limit.as_secs_f64(),
                 to.name(),
-                self.cluster
-                    .logs(id)
-                    .lines()
-                    .rev()
-                    .take(12)
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                self.cluster.logs(id).lines().rev().take(12).collect::<Vec<_>>().join("\n")
             )
         };
         if rolled_back {
@@ -437,18 +409,8 @@ impl Scenario<'_> {
         if drain {
             self.publish_nodes(None, None);
         }
-        let kind = if to == Release::Next {
-            "upgrade"
-        } else {
-            "rollback"
-        };
-        history.fault(
-            kind,
-            start,
-            history.now(),
-            &[id],
-            &format!("node {id} on {}", to.name()),
-        );
+        let kind = if to == Release::Next { "upgrade" } else { "rollback" };
+        history.fault(kind, start, history.now(), &[id], &format!("node {id} on {}", to.name()));
         Ok(())
     }
 
@@ -515,11 +477,7 @@ impl Scenario<'_> {
                 leader.id
             };
             before(self, &behind)?;
-            self.say(&format!(
-                "node {next} on {} ({} not on it yet)",
-                to.name(),
-                behind.len()
-            ));
+            self.say(&format!("node {next} on {} ({} not on it yet)", to.name(), behind.len()));
             self.swap(next, to)?;
             self.caught_up(next)?;
         }
@@ -534,13 +492,7 @@ impl Scenario<'_> {
             .ok_or("no leader within 90 s")?;
         let answer = self
             .cluster
-            .request(
-                leader.id,
-                "POST",
-                "/v1/admin/finalize",
-                &[],
-                Duration::from_secs(60),
-            )
+            .request(leader.id, "POST", "/v1/admin/finalize", &[], Duration::from_secs(60))
             .ok_or_else(|| format!("node {} did not answer a finalize", leader.id))?;
         let body = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
         Ok((answer.status, body))
@@ -559,10 +511,8 @@ impl Scenario<'_> {
                     .collect()
             })
             .unwrap_or_default();
-        let want: Vec<(u64, Option<u64>)> = behind
-            .iter()
-            .map(|&id| (id, Some(u64::from(OLDEST))))
-            .collect();
+        let want: Vec<(u64, Option<u64>)> =
+            behind.iter().map(|&id| (id, Some(u64::from(OLDEST)))).collect();
         self.found(
             kinds::RULE,
             status == 409 && text(&body, "reason") == "not_all_current" && named == want,
@@ -589,9 +539,7 @@ impl Scenario<'_> {
                 )
             })?;
         }
-        self.say(&format!(
-            "finalize refused while {behind:?} is on the release before: {body}"
-        ));
+        self.say(&format!("finalize refused while {behind:?} is on the release before: {body}"));
         Ok(())
     }
 
@@ -655,15 +603,8 @@ impl Scenario<'_> {
         self.cluster.install(id, to)?;
         let limit = self.patience(Duration::from_secs(120));
         self.cluster
-            .wait(limit, |c| {
-                c.get(id, "/readyz").filter(|a| a.status == 200).map(|_| ())
-            })
-            .ok_or_else(|| {
-                format!(
-                    "node {id} was not ready after it was started on {}",
-                    to.name()
-                )
-            })
+            .wait(limit, |c| c.get(id, "/readyz").filter(|a| a.status == 200).map(|_| ()))
+            .ok_or_else(|| format!("node {id} was not ready after it was started on {}", to.name()))
     }
 
     /// A node of `from` goes and a new one that runs `to` takes its place, seeded
@@ -722,13 +663,7 @@ impl Scenario<'_> {
         let cluster = &self.cluster;
         let (first, killed) = std::thread::scope(|scope| {
             let asking = scope.spawn(|| {
-                cluster.request(
-                    leader,
-                    "POST",
-                    "/v1/admin/finalize",
-                    &[],
-                    Duration::from_secs(40),
-                )
+                cluster.request(leader, "POST", "/v1/admin/finalize", &[], Duration::from_secs(40))
             });
             std::thread::sleep(delay);
             let killed = cluster.kill_fast(leader);
@@ -742,9 +677,7 @@ impl Scenario<'_> {
         self.say(&format!(
             "finalize asked of leader {leader}, which was killed {} ms after: {}",
             delay.as_millis(),
-            first.map_or("no answer".to_owned(), |(status, body)| format!(
-                "{status} {body}"
-            ))
+            first.map_or("no answer".to_owned(), |(status, body)| format!("{status} {body}"))
         ));
         // Another leads. Asked of it while the old leader is down, a finalize is
         // refused and names that node, or the group is finalized already.
@@ -855,17 +788,11 @@ impl Scenario<'_> {
             &format!("finalize at {answer}"),
         );
         // Asked again, it changes nothing.
-        let again = self.admin(
-            "POST",
-            "/v1/admin/finalize",
-            &[],
-            self.patience(Duration::from_secs(60)),
-        )?;
-        self.found(
-            kinds::RULE,
-            again["changed"] == false && again["index"].is_null(),
-            || format!("a second finalize answered {again}"),
-        )?;
+        let again =
+            self.admin("POST", "/v1/admin/finalize", &[], self.patience(Duration::from_secs(60)))?;
+        self.found(kinds::RULE, again["changed"] == false && again["index"].is_null(), || {
+            format!("a second finalize answered {again}")
+        })?;
 
         // A node that loses its process at once, before it has made a
         // checkpoint of the finalized group (it may have, if the group's
@@ -875,12 +802,8 @@ impl Scenario<'_> {
         let leader = self
             .wait_leader(self.patience(Duration::from_secs(60)))
             .ok_or("no leader within 60 s")?;
-        let victim = self
-            .members
-            .iter()
-            .copied()
-            .find(|&id| id != leader.id)
-            .ok_or("no follower")?;
+        let victim =
+            self.members.iter().copied().find(|&id| id != leader.id).ok_or("no follower")?;
         let (format, _) = self.checkpoint_of(victim)?;
         self.cluster.kill(victim)?;
         self.shared.history.node(victim, "kill");
@@ -909,16 +832,11 @@ impl Scenario<'_> {
         let ids = self.members.clone();
         let this = &*self;
         let asked: Vec<Result<(), String>> = std::thread::scope(|scope| {
-            let tasks: Vec<_> = ids
-                .iter()
-                .map(|&id| scope.spawn(move || this.checkpoint_now(id)))
-                .collect();
+            let tasks: Vec<_> =
+                ids.iter().map(|&id| scope.spawn(move || this.checkpoint_now(id))).collect();
             tasks
                 .into_iter()
-                .map(|t| {
-                    t.join()
-                        .unwrap_or_else(|_| Err("a checkpoint request panicked".into()))
-                })
+                .map(|t| t.join().unwrap_or_else(|_| Err("a checkpoint request panicked".into())))
                 .collect()
         });
         for answer in asked {
@@ -939,12 +857,8 @@ impl Scenario<'_> {
         let leader = self
             .wait_leader(self.patience(Duration::from_secs(60)))
             .ok_or("no leader within 60 s")?;
-        let followers: Vec<u64> = self
-            .members
-            .iter()
-            .copied()
-            .filter(|&id| id != leader.id)
-            .collect();
+        let followers: Vec<u64> =
+            self.members.iter().copied().filter(|&id| id != leader.id).collect();
         let (again, refused) = (followers[0], followers[1]);
         self.swap(again, Release::Next)?;
         self.expect_level(again, true)?;
@@ -952,9 +866,7 @@ impl Scenario<'_> {
         // The release before, run over a finalized node's files, ends at once
         // and says why, and leaves them as they were.
         self.shared.history.node(refused, "stop");
-        let code = self
-            .cluster
-            .stop(refused, self.patience(Duration::from_secs(120)))?;
+        let code = self.cluster.stop(refused, self.patience(Duration::from_secs(120)))?;
         expect(code == 0, || {
             format!("node {refused} ended with exit code {code} when it was asked to stop")
         })?;
@@ -976,9 +888,7 @@ impl Scenario<'_> {
         self.found(kinds::RULE, self.fingerprint(refused)? == files, || {
             format!("the release before changed the files of node {refused} before it refused them")
         })?;
-        self.say(&format!(
-            "the release before refused the files of a finalized node: exit {code}"
-        ));
+        self.say(&format!("the release before refused the files of a finalized node: exit {code}"));
         self.restart(refused, Release::Next)?;
         self.caught_up(refused)?;
         self.expect_level(refused, true)?;

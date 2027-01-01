@@ -29,10 +29,7 @@ const FLAGS: [&str; 12] = [
 ];
 
 fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("a runtime")
+    tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime")
 }
 
 fn chunks(dir: &Path) -> Vec<Chunk> {
@@ -113,10 +110,7 @@ fn the_log_is_archived_across_a_killed_leader_a_stopped_one_and_a_restart_and_re
     group.pause(second);
     let others: Vec<u64> = [1, 2, 3].into_iter().filter(|&id| id != second).collect();
     let third = group.wait("another leader", |g| {
-        others
-            .iter()
-            .copied()
-            .find(|&id| g.status(id)["group"]["state"] == "leader")
+        others.iter().copied().find(|&id| g.status(id)["group"]["state"] == "leader")
     });
     let (_, more) = fill(&group, third, &mut rng, 70, 90);
     last = last.max(more);
@@ -133,11 +127,7 @@ fn the_log_is_archived_across_a_killed_leader_a_stopped_one_and_a_restart_and_re
         group.wait(&format!("node {id} to see the archive's end"), |g| {
             (g.counter(id, "hashtally_archive_log_lsn") >= last).then_some(())
         });
-        assert_eq!(
-            group.counter(id, "hashtally_archive_log_blocked"),
-            0,
-            "node {id}"
-        );
+        assert_eq!(group.counter(id, "hashtally_archive_log_blocked"), 0, "node {id}");
     }
     let leader = group.elected();
     for id in [1, 2, 3] {
@@ -175,23 +165,14 @@ fn the_log_stays_on_the_nodes_while_the_archive_cannot_take_it_and_is_purged_whe
         &[1, 2, 3],
         &flags(
             &path,
-            &[
-                "--checkpoint-entries",
-                "10",
-                "--raft-log-keep",
-                "0",
-                "--raft-log-keep-ms",
-                "0",
-            ],
+            &["--checkpoint-entries", "10", "--raft-log-keep", "0", "--raft-log-keep-ms", "0"],
         ),
     );
     let leader = start_group(&mut group);
     let mut rng = Rng(5);
     let (_, last) = fill(&group, leader, &mut rng, 0, 12);
     group.applied(last);
-    group.wait("the archive to hold it", |_| {
-        archive_end(&archive).filter(|&end| end >= last)
-    });
+    group.wait("the archive to hold it", |_| archive_end(&archive).filter(|&end| end >= last));
     for id in [1, 2, 3] {
         group.wait(&format!("node {id} to see the archive's end"), |g| {
             (g.counter(id, "hashtally_archive_log_lsn") >= last).then_some(())
@@ -206,9 +187,7 @@ fn the_log_stays_on_the_nodes_while_the_archive_cannot_take_it_and_is_purged_whe
     let (_, last) = fill(&group, leader, &mut rng, 12, 80);
     group.applied(last);
     group.wait("a checkpoint of what was written", |g| {
-        g.status(leader)["group"]["snapshot"]
-            .as_u64()
-            .filter(|&s| s >= last - 10)
+        g.status(leader)["group"]["snapshot"].as_u64().filter(|&s| s >= last - 10)
     });
     group.wait("the leader to say the archive fails", |g| {
         (g.counter(leader, "hashtally_archive_log_errors_total") >= 1).then_some(())
@@ -222,36 +201,23 @@ fn the_log_stays_on_the_nodes_while_the_archive_cannot_take_it_and_is_purged_whe
         );
     }
     assert!(group.counter(leader, "hashtally_archive_log_lag_entries") >= 60);
-    assert_eq!(
-        group.counter(leader, "hashtally_archive_log_lsn"),
-        held_at_cut
-    );
+    assert_eq!(group.counter(leader, "hashtally_archive_log_lsn"), held_at_cut);
 
     // It answers again: the log is shipped, and then purged.
     std::fs::remove_file(&archive).expect("the file goes");
     std::fs::rename(&away, &archive).expect("the archive is back");
-    group.wait("the archive to hold the log", |_| {
-        archive_end(&archive).filter(|&end| end >= last)
-    });
+    group.wait("the archive to hold the log", |_| archive_end(&archive).filter(|&end| end >= last));
     for id in [1, 2, 3] {
         group.wait(&format!("node {id} to purge the log"), |g| {
-            g.status(id)["group"]["purged"]
-                .as_u64()
-                .filter(|&p| p > held_at_cut)
+            g.status(id)["group"]["purged"].as_u64().filter(|&p| p > held_at_cut)
         });
     }
     let end = archive_end(&archive).expect("an archive");
     for id in [1, 2, 3] {
         let purged = group.status(id)["group"]["purged"].as_u64().unwrap_or(0);
-        assert!(
-            purged <= end,
-            "node {id} purged to {purged}, archive ends at {end}"
-        );
+        assert!(purged <= end, "node {id} purged to {purged}, archive ends at {end}");
     }
-    assert_eq!(
-        group.counter(leader, "hashtally_archive_log_lag_entries"),
-        0
-    );
+    assert_eq!(group.counter(leader, "hashtally_archive_log_lag_entries"), 0);
     // What the archive holds is what the nodes did.
     let read = read_archive(&archive, end);
     assert_eq!(read.len() as u64, end + 1);
@@ -284,16 +250,9 @@ fn only_the_leader_collects_and_the_leader_after_it_takes_over() {
             u64::from(id == leader),
             "only the leader collects: node {id}"
         );
-        assert_eq!(
-            group.counter(id, "hashtally_archive_collector_errors_total"),
-            0,
-            "node {id}"
-        );
+        assert_eq!(group.counter(id, "hashtally_archive_collector_errors_total"), 0, "node {id}");
     }
-    assert!(
-        archive.join("collector/clock").is_file(),
-        "a pass read the archive's clock"
-    );
+    assert!(archive.join("collector/clock").is_file(), "a pass read the archive's clock");
 
     // The leader is killed: the one that is elected collects, the old one does not.
     group.stop(leader);
@@ -304,21 +263,14 @@ fn only_the_leader_collects_and_the_leader_after_it_takes_over() {
         (g.counter(next, "hashtally_archive_collector_passes_total") > before).then_some(())
     });
     assert_eq!(group.counter(next, "hashtally_archive_collector_active"), 1);
-    let other = [1, 2, 3]
-        .into_iter()
-        .find(|&id| id != leader && id != next)
-        .expect("a third node");
+    let other = [1, 2, 3].into_iter().find(|&id| id != leader && id != next).expect("a third node");
     assert_eq!(
         group.counter(other, "hashtally_archive_collector_active"),
         0,
         "the follower does not collect"
     );
     for id in [next, other] {
-        assert_eq!(
-            group.counter(id, "hashtally_archive_collector_errors_total"),
-            0,
-            "node {id}"
-        );
+        assert_eq!(group.counter(id, "hashtally_archive_collector_errors_total"), 0, "node {id}");
         assert_eq!(
             group.counter(id, "hashtally_archive_collector_dangling_checkpoints"),
             0,

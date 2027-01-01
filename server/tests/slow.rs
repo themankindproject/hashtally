@@ -64,10 +64,7 @@ fn raw(addr: SocketAddr, timeout: Duration) -> Raw {
     let conn = ClientConnection::new(client::tls_config(credentials().ca_pem()), name).unwrap();
     let mut stream = StreamOwned::new(conn, tcp);
     while stream.conn.is_handshaking() {
-        stream
-            .conn
-            .complete_io(&mut stream.sock)
-            .expect("a handshake");
+        stream.conn.complete_io(&mut stream.sock).expect("a handshake");
     }
     stream.sock.set_read_timeout(Some(timeout)).unwrap();
     stream.sock.set_write_timeout(Some(timeout)).unwrap();
@@ -80,9 +77,8 @@ fn bearer(role: Role) -> String {
 
 /// The head of a request, with the token of `role`.
 fn head(method: &str, path: &str, role: Option<Role>, length: usize) -> String {
-    let authorization = role.map_or_else(String::new, |role| {
-        format!("authorization: {}\r\n", bearer(role))
-    });
+    let authorization =
+        role.map_or_else(String::new, |role| format!("authorization: {}\r\n", bearer(role)));
     format!(
         "{method} {path} HTTP/1.1\r\nhost: node\r\n{authorization}content-length: {length}\r\n\r\n"
     )
@@ -112,22 +108,12 @@ fn read_until_closed(stream: &mut Raw, within: Duration) -> (Vec<u8>, bool) {
 
 fn status_of(answer: &[u8]) -> Option<u16> {
     let text = String::from_utf8_lossy(answer);
-    text.strip_prefix("HTTP/1.1 ")?
-        .split(' ')
-        .next()?
-        .parse()
-        .ok()
+    text.strip_prefix("HTTP/1.1 ")?.split(' ').next()?.parse().ok()
 }
 
 /// The flags of clocks of a fraction of a second.
-const FAST: [&str; 6] = [
-    "--header-timeout-ms",
-    "600",
-    "--body-timeout-ms",
-    "600",
-    "--write-timeout-ms",
-    "600",
-];
+const FAST: [&str; 6] =
+    ["--header-timeout-ms", "600", "--body-timeout-ms", "600", "--write-timeout-ms", "600"];
 
 #[test]
 fn a_head_that_does_not_come_ends_the_connection_and_holds_up_nobody() {
@@ -138,20 +124,13 @@ fn a_head_that_does_not_come_ends_the_connection_and_holds_up_nobody() {
     // Half a head, and then nothing: the slowloris.
     let started = Instant::now();
     let mut slow = raw(server.addr, Duration::from_millis(100));
-    slow.write_all(b"POST /v1/search HTTP/1.1\r\nhost: node\r\nx-a: b\r\n")
-        .unwrap();
+    slow.write_all(b"POST /v1/search HTTP/1.1\r\nhost: node\r\nx-a: b\r\n").unwrap();
     // Others are answered while it stalls.
-    assert_eq!(
-        server.client().get("/readyz").expect("an answer").status,
-        200
-    );
+    assert_eq!(server.client().get("/readyz").expect("an answer").status, 200);
     let (seen, closed) = read_until_closed(&mut slow, Duration::from_secs(10));
     let took = started.elapsed();
     assert!(closed, "the connection is still open after {took:?}");
-    assert!(
-        took >= Duration::from_millis(500) && took < Duration::from_secs(5),
-        "{took:?}"
-    );
+    assert!(took >= Duration::from_millis(500) && took < Duration::from_secs(5), "{took:?}");
     // Cut off, or told so; never answered as a request.
     assert!(
         seen.is_empty() || status_of(&seen) == Some(408),
@@ -160,10 +139,7 @@ fn a_head_that_does_not_come_ends_the_connection_and_holds_up_nobody() {
     );
     // Nothing of the caller is logged: not where it came from.
     let log = server.log();
-    assert!(
-        !log.contains("127.0.0.1") || log.contains("\"listening\""),
-        "{log}"
-    );
+    assert!(!log.contains("127.0.0.1") || log.contains("\"listening\""), "{log}");
     for line in log.lines().filter(|l| !l.contains("\"listening\"")) {
         assert!(!line.contains("127.0.0.1"), "{line}");
     }
@@ -219,26 +195,14 @@ fn an_idle_connection_is_closed_after_the_clock() {
     let server = Server::start(&scratch.0, &files, &FAST);
 
     let mut conn = raw(server.addr, Duration::from_millis(100));
-    conn.write_all(
-        head("GET", "/readyz", None, 0)
-            .replace("content-length: 0\r\n", "")
-            .as_bytes(),
-    )
-    .unwrap();
+    conn.write_all(head("GET", "/readyz", None, 0).replace("content-length: 0\r\n", "").as_bytes())
+        .unwrap();
     let started = Instant::now();
     let (seen, closed) = read_until_closed(&mut conn, Duration::from_secs(10));
     assert!(closed, "an idle connection is kept");
-    assert_eq!(
-        status_of(&seen),
-        Some(200),
-        "{:?}",
-        String::from_utf8_lossy(&seen)
-    );
+    assert_eq!(status_of(&seen), Some(200), "{:?}", String::from_utf8_lossy(&seen));
     let took = started.elapsed();
-    assert!(
-        took >= Duration::from_millis(400) && took < Duration::from_secs(5),
-        "{took:?}"
-    );
+    assert!(took >= Duration::from_millis(400) && took < Duration::from_secs(5), "{took:?}");
 }
 
 #[test]
@@ -249,30 +213,18 @@ fn a_body_that_does_not_come_is_answered_408_and_the_connection_closed() {
 
     let mut slow = raw(server.addr, Duration::from_millis(100));
     let rows = body(&spread(200));
-    slow.write_all(head("POST", "/v1/search", Some(Role::Search), rows.len()).as_bytes())
-        .unwrap();
+    slow.write_all(head("POST", "/v1/search", Some(Role::Search), rows.len()).as_bytes()).unwrap();
     slow.write_all(&rows[..100]).unwrap();
     let started = Instant::now();
     let (seen, closed) = read_until_closed(&mut slow, Duration::from_secs(10));
-    assert_eq!(
-        status_of(&seen),
-        Some(408),
-        "{:?}",
-        String::from_utf8_lossy(&seen)
-    );
-    assert!(
-        closed,
-        "the connection is kept after a body that was cut off"
-    );
+    assert_eq!(status_of(&seen), Some(408), "{:?}", String::from_utf8_lossy(&seen));
+    assert!(closed, "the connection is kept after a body that was cut off");
     let took = started.elapsed();
     assert!(took < Duration::from_secs(4), "{took:?}");
     let text = String::from_utf8_lossy(&seen);
     assert!(text.contains("did not arrive"), "{text}");
     // The same body sent whole, on a new connection, is a search.
-    let found = server
-        .client()
-        .send("POST", "/v1/search", &[], &rows)
-        .expect("an answer");
+    let found = server.client().send("POST", "/v1/search", &[], &rows).expect("an answer");
     assert_eq!(found.status, 200);
 }
 
@@ -285,16 +237,10 @@ fn a_body_with_no_token_is_refused_before_a_byte_of_it_is_read() {
 
     for (role, wanted) in [(None, 401), (Some(Role::Write), 403)] {
         let mut conn = raw(server.addr, Duration::from_millis(100));
-        conn.write_all(head("POST", "/v1/search", role, 8 << 20).as_bytes())
-            .unwrap();
+        conn.write_all(head("POST", "/v1/search", role, 8 << 20).as_bytes()).unwrap();
         let started = Instant::now();
         let (seen, _) = read_until_closed(&mut conn, Duration::from_millis(1500));
-        assert_eq!(
-            status_of(&seen),
-            Some(wanted),
-            "{:?}",
-            String::from_utf8_lossy(&seen)
-        );
+        assert_eq!(status_of(&seen), Some(wanted), "{:?}", String::from_utf8_lossy(&seen));
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
@@ -310,15 +256,11 @@ fn connections_past_the_limit_are_closed_and_counted() {
     );
 
     // Six held: every place there is.
-    let mut held: Vec<Raw> = (0..6)
-        .map(|_| raw(server.addr, Duration::from_secs(5)))
-        .collect();
+    let mut held: Vec<Raw> = (0..6).map(|_| raw(server.addr, Duration::from_secs(5))).collect();
     // The seventh finds no room: its TCP connection is closed, so that its
     // handshake does not finish.
     let seventh = TcpStream::connect_timeout(&server.addr, Duration::from_secs(5)).unwrap();
-    seventh
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    seventh.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut late = StreamOwned::new(
         ClientConnection::new(
             client::tls_config(credentials().ca_pem()),
@@ -362,50 +304,28 @@ fn bodies_being_read_are_bounded_and_the_room_is_given_back() {
     let server = Server::start(
         &scratch.0,
         &files,
-        &[
-            "--max-inflight-bytes",
-            "100000",
-            "--body-timeout-ms",
-            "30000",
-        ],
+        &["--max-inflight-bytes", "100000", "--body-timeout-ms", "30000"],
     );
 
     // A holds all of it: a body that says it is 100 KB, and sends a little.
     let mut a = raw(server.addr, Duration::from_millis(100));
-    a.write_all(head("POST", "/v1/search", Some(Role::Search), 100_000).as_bytes())
-        .unwrap();
+    a.write_all(head("POST", "/v1/search", Some(Role::Search), 100_000).as_bytes()).unwrap();
     a.write_all(&body(&spread(200))[..64]).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     // B is answered 503 at once, with a retry-after, and without its body.
     let started = Instant::now();
-    let refused = server
-        .client()
-        .send("POST", "/v1/search", &[], &body(&spread(200)))
-        .expect("an answer");
-    assert_eq!(
-        refused.status,
-        503,
-        "{:?}",
-        String::from_utf8_lossy(&refused.body)
-    );
+    let refused =
+        server.client().send("POST", "/v1/search", &[], &body(&spread(200))).expect("an answer");
+    assert_eq!(refused.status, 503, "{:?}", String::from_utf8_lossy(&refused.body));
     assert_eq!(refused.header("retry-after"), Some("1"));
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
     // Not for a request that has no body to read.
-    assert_eq!(
-        server.client().get("/readyz").expect("an answer").status,
-        200
-    );
+    assert_eq!(server.client().get("/readyz").expect("an answer").status, 200);
     // When A goes, the room is free again.
     drop(a);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let again = server
-            .client()
-            .send("POST", "/v1/search", &[], &body(&spread(200)));
+        let again = server.client().send("POST", "/v1/search", &[], &body(&spread(200)));
         if again.is_ok_and(|r| r.status == 200) {
             break;
         }
@@ -435,10 +355,7 @@ fn a_head_over_the_limit_is_refused() {
         String::from_utf8_lossy(&seen)
     );
     // And the node is as it was.
-    assert_eq!(
-        server.client().get("/readyz").expect("an answer").status,
-        200
-    );
+    assert_eq!(server.client().get("/readyz").expect("an answer").status, 200);
 }
 
 #[test]
@@ -449,8 +366,7 @@ fn a_node_told_to_stop_does_not_wait_for_a_caller_that_has_stopped_sending() {
 
     // In the middle of a body, and silent.
     let mut slow = raw(server.addr, Duration::from_millis(100));
-    slow.write_all(head("POST", "/v1/search", Some(Role::Search), 1600).as_bytes())
-        .unwrap();
+    slow.write_all(head("POST", "/v1/search", Some(Role::Search), 1600).as_bytes()).unwrap();
     slow.write_all(&body(&spread(200))[..100]).unwrap();
     std::thread::sleep(Duration::from_millis(100));
     let sent = Command::new("kill")
@@ -463,10 +379,7 @@ fn a_node_told_to_stop_does_not_wait_for_a_caller_that_has_stopped_sending() {
         if let Some(status) = server.child.try_wait().expect("wait") {
             break status;
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "the node did not stop"
-        );
+        assert!(started.elapsed() < Duration::from_secs(10), "the node did not stop");
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(status.success(), "{status}");

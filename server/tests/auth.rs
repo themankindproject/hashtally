@@ -120,13 +120,10 @@ fn wanted(needs: Option<Role>, has: Option<Role>) -> Option<StatusCode> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_routes_are_the_ones_written_here() {
-    let served: BTreeSet<(String, String)> = routes()
-        .map(|(method, path)| (method.to_owned(), path.to_owned()))
-        .collect();
-    let written: BTreeSet<(String, String)> = ROUTES
-        .iter()
-        .map(|(method, path, _)| ((*method).to_owned(), (*path).to_owned()))
-        .collect();
+    let served: BTreeSet<(String, String)> =
+        routes().map(|(method, path)| (method.to_owned(), path.to_owned())).collect();
+    let written: BTreeSet<(String, String)> =
+        ROUTES.iter().map(|(method, path, _)| ((*method).to_owned(), (*path).to_owned())).collect();
     assert_eq!(served, written, "a route is added or gone: write it here");
 }
 
@@ -162,15 +159,9 @@ async fn every_route_takes_the_role_it_is_given_and_no_other() {
                 if status == StatusCode::UNAUTHORIZED {
                     assert_eq!(answer.headers[header::WWW_AUTHENTICATE], "Bearer", "{what}");
                 } else {
-                    assert!(
-                        !answer.headers.contains_key(header::WWW_AUTHENTICATE),
-                        "{what}"
-                    );
+                    assert!(!answer.headers.contains_key(header::WWW_AUTHENTICATE), "{what}");
                     let role = needs.expect("a role").name();
-                    assert!(
-                        message.contains(role),
-                        "{what}: names the role it takes: {message}"
-                    );
+                    assert!(message.contains(role), "{what}: names the role it takes: {message}");
                 }
             } else {
                 taken += 1;
@@ -255,13 +246,7 @@ async fn an_unknown_path_under_admin_is_for_the_admin_and_nobody_else() {
     }
     // Not under it: no token is asked for a path that is not a route, and the
     // names that only begin like it are not it.
-    for path in [
-        "/v1/administrator",
-        "/v1/adminx/y",
-        "/v2/admin/x",
-        "/admin",
-        "/V1/admin/x",
-    ] {
+    for path in ["/v1/administrator", "/v1/adminx/y", "/v2/admin/x", "/admin", "/V1/admin/x"] {
         let answer = send_bare(&router, request("GET", path, None)).await;
         assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
         assert_eq!(answer.error(), "no such path");
@@ -276,11 +261,8 @@ async fn a_right_token_does_what_the_route_does() {
     let router = node.router();
     let token = |role| bearer(credentials().token(role, 1));
     // The search finds the reference, with the second search token.
-    let answer = send_bare(
-        &router,
-        request("POST", "/v1/search", Some(&token(Role::Search))),
-    )
-    .await;
+    let answer =
+        send_bare(&router, request("POST", "/v1/search", Some(&token(Role::Search)))).await;
     assert_eq!(answer.status, StatusCode::OK);
     let found: Value = serde_json::from_slice(&answer.body).unwrap();
     assert_eq!(found["candidates"][0]["key"], KEY_UUID);
@@ -292,34 +274,19 @@ async fn a_right_token_does_what_the_route_does() {
         .body(Body::from(body(&spread(200))))
         .unwrap();
     let answer = send_bare(&router, put).await;
-    assert_eq!(
-        answer.status,
-        StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_eq!(answer.status, StatusCode::OK, "{}", String::from_utf8_lossy(&answer.body));
     let lookup = Request::get(format!("/v1/refs/{other}"))
         .header(header::AUTHORIZATION, token(Role::Search))
         .body(Body::empty())
         .unwrap();
     let found: Value = serde_json::from_slice(&send_bare(&router, lookup).await.body).unwrap();
-    assert_eq!(
-        (&found["live"], &found["version"]),
-        (&Value::Bool(true), &Value::from(5))
-    );
+    assert_eq!((&found["live"], &found["version"]), (&Value::Bool(true), &Value::from(5)));
     // The admin token reads the digests, the metrics token the metrics.
-    let digests = send_bare(
-        &router,
-        request("GET", "/v1/admin/digests", Some(&token(Role::Admin))),
-    )
-    .await;
+    let digests =
+        send_bare(&router, request("GET", "/v1/admin/digests", Some(&token(Role::Admin)))).await;
     assert_eq!(digests.status, StatusCode::OK);
     assert_eq!(String::from_utf8_lossy(&digests.body).lines().count(), 2);
-    let metrics = send_bare(
-        &router,
-        request("GET", "/metrics", Some(&token(Role::Metrics))),
-    )
-    .await;
+    let metrics = send_bare(&router, request("GET", "/metrics", Some(&token(Role::Metrics)))).await;
     assert_eq!(metrics.status, StatusCode::OK);
     node.stop().await;
 }
@@ -332,20 +299,14 @@ async fn only_a_bearer_header_with_one_token_is_a_token() {
     let search = credentials().token(Role::Search, 0);
     let other = credentials().token(Role::Search, 1);
     let post = |request: axum::http::request::Builder| {
-        request
-            .body(Body::from(body(&spread(200))))
-            .expect("a request")
+        request.body(Body::from(body(&spread(200)))).expect("a request")
     };
     // Taken: the scheme in any case.
     for scheme in ["Bearer", "bearer", "BEARER", "bEaReR"] {
         let request = post(
             Request::post("/v1/search").header(header::AUTHORIZATION, format!("{scheme} {search}")),
         );
-        assert_eq!(
-            send_bare(&router, request).await.status,
-            StatusCode::OK,
-            "{scheme}"
-        );
+        assert_eq!(send_bare(&router, request).await.status, StatusCode::OK, "{scheme}");
     }
     // Refused: not the form.
     let forms = [
@@ -374,19 +335,13 @@ async fn only_a_bearer_header_with_one_token_is_a_token() {
             .header(header::AUTHORIZATION, bearer(search))
             .header(header::AUTHORIZATION, bearer(other)),
     );
-    assert_eq!(
-        send_bare(&router, request).await.status,
-        StatusCode::UNAUTHORIZED
-    );
+    assert_eq!(send_bare(&router, request).await.status, StatusCode::UNAUTHORIZED);
     // A header that is not text.
     let request = Request::post("/v1/search")
         .header(header::AUTHORIZATION, &b"Bearer \xff\xfe"[..])
         .body(Body::from(body(&spread(200))))
         .unwrap();
-    assert_eq!(
-        send_bare(&router, request).await.status,
-        StatusCode::UNAUTHORIZED
-    );
+    assert_eq!(send_bare(&router, request).await.status, StatusCode::UNAUTHORIZED);
     // The token is taken from the header and nowhere else: not the query, not
     // another header, not a cookie, not the body.
     for (uri, header_name) in [
@@ -396,11 +351,8 @@ async fn only_a_bearer_header_with_one_token_is_a_token() {
         ("/v1/search".to_owned(), "cookie"),
         ("/v1/search".to_owned(), "proxy-authorization"),
     ] {
-        let value = if header_name == "cookie" {
-            format!("token={search}")
-        } else {
-            bearer(search)
-        };
+        let value =
+            if header_name == "cookie" { format!("token={search}") } else { bearer(search) };
         let request = post(Request::post(uri.as_str()).header(header_name, value));
         assert_eq!(
             send_bare(&router, request).await.status,
@@ -410,13 +362,8 @@ async fn only_a_bearer_header_with_one_token_is_a_token() {
     }
     let mut with_token_in_body = search.as_bytes().to_vec();
     with_token_in_body.resize(with_token_in_body.len().div_ceil(8) * 8, 0);
-    let request = Request::post("/v1/search")
-        .body(Body::from(with_token_in_body))
-        .unwrap();
-    assert_eq!(
-        send_bare(&router, request).await.status,
-        StatusCode::UNAUTHORIZED
-    );
+    let request = Request::post("/v1/search").body(Body::from(with_token_in_body)).unwrap();
+    assert_eq!(send_bare(&router, request).await.status, StatusCode::UNAUTHORIZED);
     node.stop().await;
 }
 
@@ -452,18 +399,9 @@ async fn a_refusal_comes_before_anything_else_about_the_request() {
         }
         request.body(big()).unwrap()
     };
-    assert_eq!(
-        send_bare(&router, put(None)).await.status,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        send_bare(&router, put(Some(&search))).await.status,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        send_bare(&router, put(Some(&write))).await.status,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
+    assert_eq!(send_bare(&router, put(None)).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(send_bare(&router, put(Some(&search))).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(send_bare(&router, put(Some(&write))).await.status, StatusCode::PAYLOAD_TOO_LARGE);
     // A key that is not one is a 400 for a caller with the token, and a 401
     // for one with none: nothing is said of the route to a caller that may
     // not use it.
@@ -474,18 +412,9 @@ async fn a_refusal_comes_before_anything_else_about_the_request() {
         }
         request.body(Body::empty()).unwrap()
     };
-    assert_eq!(
-        send_bare(&router, lookup(None)).await.status,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        send_bare(&router, lookup(Some(&write))).await.status,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        send_bare(&router, lookup(Some(&search))).await.status,
-        StatusCode::BAD_REQUEST
-    );
+    assert_eq!(send_bare(&router, lookup(None)).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(send_bare(&router, lookup(Some(&write))).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(send_bare(&router, lookup(Some(&search))).await.status, StatusCode::BAD_REQUEST);
     // A method a path does not take, and a path that is none, are what they
     // are whoever asks: the answer says nothing the document does not.
     for (method, path, status) in [
@@ -511,9 +440,7 @@ async fn a_node_that_is_not_ready_still_asks_for_a_token() {
     node.set_ready(false);
     let search = bearer(credentials().token(Role::Search, 0));
     assert_eq!(
-        send_bare(&router, request("POST", "/v1/search", None))
-            .await
-            .status,
+        send_bare(&router, request("POST", "/v1/search", None)).await.status,
         StatusCode::UNAUTHORIZED
     );
     let answer = send_bare(&router, request("POST", "/v1/search", Some(&search))).await;
@@ -544,25 +471,13 @@ async fn refusals_and_the_use_of_each_token_are_counted() {
         bearer(credentials().token(Role::Search, 1)),
     );
     let refuse = |authorization: Option<&str>| request("POST", "/v1/search", authorization);
-    for authorization in [
-        None,
-        None,
-        Some("Basic x"),
-        Some("Bearer unknown"),
-        Some(s0.as_str()),
-    ] {
+    for authorization in [None, None, Some("Basic x"), Some("Bearer unknown"), Some(s0.as_str())] {
         send_bare(&router, refuse(authorization)).await;
     }
-    for (path, token) in [
-        ("/v1/search", &s1),
-        ("/v1/search", &s1),
-        ("/v1/refs/{key}", &s0),
-    ] {
+    for (path, token) in [("/v1/search", &s1), ("/v1/search", &s1), ("/v1/refs/{key}", &s0)] {
         let method = if path == "/v1/search" { "POST" } else { "GET" };
         assert_eq!(
-            send_bare(&router, request(method, path, Some(token)))
-                .await
-                .status,
+            send_bare(&router, request(method, path, Some(token))).await.status,
             StatusCode::OK
         );
     }
@@ -579,14 +494,8 @@ async fn refusals_and_the_use_of_each_token_are_counted() {
     // refused for its role, a write; the second to two searches.
     assert_eq!(counted(&router, &used("search", 1)).await, 3);
     assert_eq!(counted(&router, &used("search", 2)).await, 2);
-    assert_eq!(
-        counted(&router, "hashtally_auth_tokens{role=\"search\"}").await,
-        2
-    );
-    assert_eq!(
-        counted(&router, "hashtally_auth_tokens{role=\"admin\"}").await,
-        2
-    );
+    assert_eq!(counted(&router, "hashtally_auth_tokens{role=\"search\"}").await, 2);
+    assert_eq!(counted(&router, "hashtally_auth_tokens{role=\"admin\"}").await, 2);
     node.stop().await;
 }
 
@@ -616,9 +525,7 @@ async fn a_rotation_takes_no_restart_and_cuts_no_caller_off() {
         let router = router.clone();
         let authorization = bearer(token);
         async move {
-            send_bare(&router, request("POST", "/v1/search", Some(&authorization)))
-                .await
-                .status
+            send_bare(&router, request("POST", "/v1/search", Some(&authorization))).await.status
         }
     };
     assert_eq!(search(old).await, StatusCode::OK);
@@ -628,16 +535,9 @@ async fn a_rotation_takes_no_restart_and_cuts_no_caller_off() {
     // The new token beside the old.
     write_tokens(&file, &tokens_text(&[(Role::Search, NEW_SEARCH)], &[]));
     assert_eq!(node.reload_tokens(), Ok(true));
-    assert_eq!(
-        search(old).await,
-        StatusCode::OK,
-        "the old one is valid until it is dropped"
-    );
+    assert_eq!(search(old).await, StatusCode::OK, "the old one is valid until it is dropped");
     assert_eq!(search(NEW_SEARCH).await, StatusCode::OK);
-    assert_eq!(
-        counted(&router, "hashtally_auth_tokens{role=\"search\"}").await,
-        2
-    );
+    assert_eq!(counted(&router, "hashtally_auth_tokens{role=\"search\"}").await, 2);
     assert_eq!(
         counted(
             &router,
@@ -652,10 +552,7 @@ async fn a_rotation_takes_no_restart_and_cuts_no_caller_off() {
     assert_eq!(node.reload_tokens(), Ok(true));
     assert_eq!(search(old).await, StatusCode::UNAUTHORIZED);
     assert_eq!(search(NEW_SEARCH).await, StatusCode::OK);
-    assert_eq!(
-        counted(&router, "hashtally_auth_tokens{role=\"search\"}").await,
-        1
-    );
+    assert_eq!(counted(&router, "hashtally_auth_tokens{role=\"search\"}").await, 1);
     // The other roles' tokens went through it untouched.
     let write = bearer(credentials().token(Role::Write, 0));
     let answer = send_bare(&router, request("PUT", "/v1/refs/{key}", Some(&write))).await;
@@ -668,42 +565,25 @@ async fn a_rotation_takes_no_restart_and_cuts_no_caller_off() {
         "search\n".to_owned(),
         format!("search {NEWER_SEARCH}\n"),
         tokens_text(&[(Role::Search, "short")], &[]),
-        tokens_text(
-            &[(Role::Search, NEW_SEARCH), (Role::Search, NEWER_SEARCH)],
-            &[],
-        ),
+        tokens_text(&[(Role::Search, NEW_SEARCH), (Role::Search, NEWER_SEARCH)], &[]),
     ] {
         write_tokens(&file, &text);
         assert!(node.reload_tokens().is_err(), "{text:?}");
-        assert_eq!(
-            search(NEW_SEARCH).await,
-            StatusCode::OK,
-            "still in force after {text:?}"
-        );
-        assert_eq!(
-            search(NEWER_SEARCH).await,
-            StatusCode::UNAUTHORIZED,
-            "{text:?}"
-        );
+        assert_eq!(search(NEW_SEARCH).await, StatusCode::OK, "still in force after {text:?}");
+        assert_eq!(search(NEWER_SEARCH).await, StatusCode::UNAUTHORIZED, "{text:?}");
         assert_eq!(search(old).await, StatusCode::UNAUTHORIZED, "{text:?}");
     }
     std::fs::remove_file(&file).expect("removed");
     assert!(node.reload_tokens().is_err(), "a file that is gone");
     assert_eq!(search(NEW_SEARCH).await, StatusCode::OK);
     assert_eq!(
-        counted(
-            &router,
-            "hashtally_credentials_reloads_total{what=\"tokens\",outcome=\"ok\"}"
-        )
-        .await,
+        counted(&router, "hashtally_credentials_reloads_total{what=\"tokens\",outcome=\"ok\"}")
+            .await,
         2
     );
     assert_eq!(
-        counted(
-            &router,
-            "hashtally_credentials_reloads_total{what=\"tokens\",outcome=\"failed\"}"
-        )
-        .await,
+        counted(&router, "hashtally_credentials_reloads_total{what=\"tokens\",outcome=\"failed\"}")
+            .await,
         6
     );
 
@@ -735,16 +615,10 @@ async fn a_reload_in_the_middle_of_traffic_refuses_no_one_who_stays_valid() {
         clients.push(tokio::spawn(async move {
             let mut asked = 0u64;
             while !stop.load(Ordering::Relaxed) {
-                let kept = send_bare(
-                    &router,
-                    request("GET", "/v1/refs/{key}", Some(&bearer(stays))),
-                )
-                .await;
-                assert_eq!(
-                    kept.status,
-                    StatusCode::OK,
-                    "a token that stays valid is taken"
-                );
+                let kept =
+                    send_bare(&router, request("GET", "/v1/refs/{key}", Some(&bearer(stays))))
+                        .await;
+                assert_eq!(kept.status, StatusCode::OK, "a token that stays valid is taken");
                 let never = send_bare(
                     &router,
                     request(
@@ -786,10 +660,7 @@ async fn a_node_that_only_reads_asks_for_tokens_too() {
     store.upsert(KEY, 1, spread(200)).expect("an upsert");
     store.save().expect("a save");
     drop(store);
-    let mut config = Config::new(Source::Dir {
-        path: dir,
-        sync_from: None,
-    });
+    let mut config = Config::new(Source::Dir { path: dir, sync_from: None });
     config.log = Log::off();
     config.search_threads = 1;
     config.poll = Duration::from_secs(60);
@@ -803,20 +674,11 @@ async fn a_node_that_only_reads_asks_for_tokens_too() {
         }
         request.body(Body::from(body(&spread(200)))).unwrap()
     };
-    assert_eq!(
-        send_bare(&router, put(None)).await.status,
-        StatusCode::UNAUTHORIZED
-    );
+    assert_eq!(send_bare(&router, put(None)).await.status, StatusCode::UNAUTHORIZED);
     let search = bearer(credentials().token(Role::Search, 0));
-    assert_eq!(
-        send_bare(&router, put(Some(search))).await.status,
-        StatusCode::FORBIDDEN
-    );
+    assert_eq!(send_bare(&router, put(Some(search))).await.status, StatusCode::FORBIDDEN);
     let write = bearer(credentials().token(Role::Write, 1));
-    assert_eq!(
-        send_bare(&router, put(Some(write))).await.status,
-        StatusCode::CONFLICT
-    );
+    assert_eq!(send_bare(&router, put(Some(write))).await.status, StatusCode::CONFLICT);
     node.stop().await;
 }
 
@@ -825,17 +687,12 @@ async fn a_node_that_only_reads_asks_for_tokens_too() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_without_tokens_does_not_start() {
     let scratch = TempDir::new("none");
-    let mut config = Config::new(Source::Store {
-        path: scratch.0.join("store"),
-        wal: scratch.0.join("wal"),
-    });
+    let mut config =
+        Config::new(Source::Store { path: scratch.0.join("store"), wal: scratch.0.join("wal") });
     config.log = Log::off();
     let error = Node::start(config).await.expect_err("no tokens");
     assert!(error.contains("--tokens"), "{error}");
-    let mut config = Config::new(Source::Dir {
-        path: scratch.0.join("nowhere"),
-        sync_from: None,
-    });
+    let mut config = Config::new(Source::Dir { path: scratch.0.join("nowhere"), sync_from: None });
     config.tokens = Some(TokenSource::File(scratch.0.join("no-such-file")));
     config.log = Log::off();
     assert!(Node::start(config).await.is_err());

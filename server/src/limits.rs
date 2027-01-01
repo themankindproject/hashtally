@@ -17,10 +17,7 @@ pub(crate) fn raise_open_files() -> Option<u64> {
 
     let limit = getrlimit(Resource::Nofile);
     if limit.current != limit.maximum {
-        let raised = Rlimit {
-            current: limit.maximum,
-            maximum: limit.maximum,
-        };
+        let raised = Rlimit { current: limit.maximum, maximum: limit.maximum };
         if setrlimit(Resource::Nofile, raised).is_ok() {
             return limit.maximum;
         }
@@ -42,9 +39,7 @@ pub(crate) fn memory() -> Option<usize> {
     use std::fs::read_to_string;
     use std::path::Path;
 
-    let machine = read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|text| total_memory(&text));
+    let machine = read_to_string("/proc/meminfo").ok().and_then(|text| total_memory(&text));
     // Version 2 of control groups, which has one hierarchy, on the line that
     // starts with "0::"; a limit of a group holds for the groups in it.
     let group = read_to_string("/proc/self/cgroup").unwrap_or_default();

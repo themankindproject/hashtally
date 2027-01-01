@@ -44,12 +44,7 @@ impl Flaky {
                 "The difference between the request time and the current time is too large.",
             )
         } else {
-            ArchiveError::remote(
-                op,
-                Some(503),
-                "SlowDown",
-                "Please reduce your request rate.",
-            )
+            ArchiveError::remote(op, Some(503), "SlowDown", "Please reduce your request rate.")
         }
     }
 }
@@ -140,11 +135,7 @@ macro_rules! until {
             if $cond {
                 break;
             }
-            assert!(
-                started.elapsed() < Duration::from_secs(20),
-                "timed out waiting for {}",
-                $what
-            );
+            assert!(started.elapsed() < Duration::from_secs(20), "timed out waiting for {}", $what);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }};
@@ -238,28 +229,13 @@ impl Rig {
     async fn append_unapplied(&self, n: u64) -> u64 {
         let first = self.wal.next_index();
         let payloads: Vec<Vec<u8>> = (first..first + n).map(payload).collect();
-        let records: Vec<Record<'_>> = payloads
-            .iter()
-            .map(|p| Record {
-                term: 1,
-                node: 1,
-                kind: 1,
-                payload: p,
-            })
-            .collect();
-        self.wal
-            .append(&records)
-            .expect("an append")
-            .await
-            .expect("durable")
-            .end
-            - 1
+        let records: Vec<Record<'_>> =
+            payloads.iter().map(|p| Record { term: 1, node: 1, kind: 1, payload: p }).collect();
+        self.wal.append(&records).expect("an append").await.expect("durable").end - 1
     }
 
     async fn chunks(&self) -> Vec<Chunk> {
-        log::list(&self.archive.inner, None)
-            .await
-            .expect("a listing")
+        log::list(&self.archive.inner, None).await.expect("a listing")
     }
 
     /// Put the records `from..to` of the log in the archive, as a node that
@@ -268,11 +244,7 @@ impl Rig {
         let span = self.wal.span(from..to, u64::MAX).expect("a span");
         let file = self.dir.join("by-hand");
         let staged = log::stage(&self.wal, span, &file).expect("a chunk");
-        self.archive
-            .inner
-            .put_if_absent(&staged.chunk.key(), &file)
-            .await
-            .expect("a put");
+        self.archive.inner.put_if_absent(&staged.chunk.key(), &file).await.expect("a put");
         staged.chunk
     }
 
@@ -325,23 +297,14 @@ async fn it_ships_what_is_applied_on_the_clock_and_nothing_while_nothing_is_new(
     assert_exactly(&rig.chunks().await, 1, 5);
     until!("the metric", rig.metric("hashtally_archive_log_lsn") == 5.0);
     assert_eq!(rig.metric("hashtally_archive_log_lag_entries"), 0.0);
-    until!(
-        "nothing waits",
-        rig.metric("hashtally_archive_log_lag_seconds") == 0.0
-    );
+    until!("nothing waits", rig.metric("hashtally_archive_log_lag_seconds") == 0.0);
 
     rig.append(3).await;
     until!("the second chunk", rig.chunks().await.len() == 2);
     assert_exactly(&rig.chunks().await, 1, 8);
-    until!(
-        "it is counted",
-        rig.metric("hashtally_archive_log_uploads_total") == 2.0
-    );
+    until!("it is counted", rig.metric("hashtally_archive_log_uploads_total") == 2.0);
     assert!(rig.metric("hashtally_archive_log_uploaded_bytes_total") > 0.0);
-    until!(
-        "the staged chunk is removed",
-        files_in(&rig.dir.join("stage")) == 0
-    );
+    until!("the staged chunk is removed", files_in(&rig.dir.join("stage")) == 0);
     // A record that is appended and not applied is not committed, and not shipped.
     rig.append_unapplied(4).await;
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -357,10 +320,7 @@ async fn it_ships_at_once_when_enough_bytes_wait_in_chunks_of_that_size() {
     rig.start(settings(Duration::from_hours(1), 1000));
     rig.append(3).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        rig.chunks().await.is_empty(),
-        "a few bytes wait for the clock"
-    );
+    assert!(rig.chunks().await.is_empty(), "a few bytes wait for the clock");
     rig.append(40).await;
     // The backlog is shipped as fast as the archive takes it, in chunks of at most the cap.
     until!("the backlog", {
@@ -378,10 +338,7 @@ async fn it_ships_at_once_when_enough_bytes_wait_in_chunks_of_that_size() {
     // What is left is under the cap, and waits.
     let waiting = 43 - end;
     assert!(waiting > 0, "{end}");
-    assert_eq!(
-        rig.metric("hashtally_archive_log_lag_entries"),
-        waiting as f64
-    );
+    assert_eq!(rig.metric("hashtally_archive_log_lag_entries"), waiting as f64);
     // A stop ships it.
     rig.stop().await;
     assert_exactly(&rig.chunks().await, 1, 43);
@@ -392,10 +349,7 @@ async fn a_node_that_starts_again_continues_from_the_archives_end() {
     let mut rig = Rig::new("restart");
     rig.start(settings(Duration::from_millis(100), 1 << 20));
     rig.append(10).await;
-    until!(
-        "the first chunks",
-        rig.chunks().await.last().is_some_and(|c| c.last == 10)
-    );
+    until!("the first chunks", rig.chunks().await.last().is_some_and(|c| c.last == 10));
     // The stop ships what is applied and was not due.
     rig.append(2).await;
     rig.stop().await;
@@ -407,10 +361,7 @@ async fn a_node_that_starts_again_continues_from_the_archives_end() {
     until!("the end is read", rig.state.last() == Some(12));
     assert_eq!(rig.chunks().await.len(), 2, "nothing is shipped again");
     rig.append(7).await;
-    until!(
-        "the chunk after it",
-        rig.chunks().await.last().is_some_and(|c| c.last == 19)
-    );
+    until!("the chunk after it", rig.chunks().await.last().is_some_and(|c| c.last == 19));
     assert_exactly(&rig.chunks().await, 1, 19);
     rig.stop().await;
 }
@@ -425,10 +376,7 @@ async fn a_node_that_does_not_lead_watches_the_archive_and_ships_from_its_end_wh
     rig.start(settings(Duration::from_millis(100), 1 << 20));
     until!("the end is seen", rig.state.last() == Some(5));
     assert_eq!(rig.metric("hashtally_archive_log_active"), 0.0);
-    until!(
-        "three wait",
-        rig.metric("hashtally_archive_log_lag_entries") == 3.0
-    );
+    until!("three wait", rig.metric("hashtally_archive_log_lag_entries") == 3.0);
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(rig.chunks().await, [chunk], "a follower ships nothing");
     // The leader ships more, and the follower sees it.
@@ -436,10 +384,7 @@ async fn a_node_that_does_not_lead_watches_the_archive_and_ships_from_its_end_wh
     until!("the new end is seen", rig.state.last() == Some(6));
     // It becomes the leader.
     rig.lead.store(true, Relaxed);
-    until!(
-        "it ships",
-        rig.chunks().await.last().is_some_and(|c| c.last == 8)
-    );
+    until!("it ships", rig.chunks().await.last().is_some_and(|c| c.last == 8));
     assert_exactly(&rig.chunks().await, 1, 8);
     assert_eq!(rig.metric("hashtally_archive_log_active"), 1.0);
     rig.stop().await;
@@ -473,28 +418,14 @@ async fn it_will_not_leave_a_gap_and_goes_on_when_the_archive_catches_up() {
     let cut = rig.wal.read(10..11, usize::MAX).unwrap()[0].id;
     rig.wal.purge(cut).unwrap();
     rig.start(settings(Duration::from_millis(100), 1 << 20));
-    until!(
-        "it is blocked",
-        rig.metric("hashtally_archive_log_blocked") == 1.0
-    );
+    until!("it is blocked", rig.metric("hashtally_archive_log_blocked") == 1.0);
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_exactly(&rig.chunks().await, 1, 3);
-    assert!(
-        rig.lines.text().contains("archive_log_blocked"),
-        "{}",
-        rig.lines.text()
-    );
+    assert!(rig.lines.text().contains("archive_log_blocked"), "{}", rig.lines.text());
     assert!(rig.lines.text().contains("leave a gap"));
     // Another node ships what lies between: the archive reaches the log.
-    rig.archive
-        .inner
-        .put_if_absent(&missing.0.key(), &missing.1)
-        .await
-        .unwrap();
-    until!(
-        "it goes on",
-        rig.chunks().await.last().is_some_and(|c| c.last == 20)
-    );
+    rig.archive.inner.put_if_absent(&missing.0.key(), &missing.1).await.unwrap();
+    until!("it goes on", rig.chunks().await.last().is_some_and(|c| c.last == 20));
     assert_exactly(&rig.chunks().await, 1, 20);
     assert_eq!(rig.metric("hashtally_archive_log_blocked"), 0.0);
     assert!(rig.lines.text().contains("archive_log_unblocked"));
@@ -506,60 +437,29 @@ async fn it_will_not_continue_an_archive_of_another_history_or_one_ahead_of_its_
     // The archive of a log whose records are the same positions with other bytes.
     let theirs = Rig::new("history-theirs");
     let payloads: Vec<Vec<u8>> = (1..=10u64).map(|i| payload(i + 1000)).collect();
-    let records: Vec<Record<'_>> = payloads
-        .iter()
-        .map(|p| Record {
-            term: 1,
-            node: 1,
-            kind: 1,
-            payload: p,
-        })
-        .collect();
+    let records: Vec<Record<'_>> =
+        payloads.iter().map(|p| Record { term: 1, node: 1, kind: 1, payload: p }).collect();
     theirs.wal.append(&records).unwrap().await.unwrap();
     let archived = theirs.ship_by_hand(1, 11).await;
 
     let mut ours = Rig::new("history-ours");
-    ours.archive = Flaky {
-        inner: theirs.archive.inner.clone(),
-        script: Arc::default(),
-    };
+    ours.archive = Flaky { inner: theirs.archive.inner.clone(), script: Arc::default() };
     ours.append(10).await;
     ours.start(settings(Duration::from_millis(100), 1 << 20));
-    until!(
-        "it is blocked",
-        ours.metric("hashtally_archive_log_blocked") == 1.0
-    );
+    until!("it is blocked", ours.metric("hashtally_archive_log_blocked") == 1.0);
     ours.append(5).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(
-        ours.chunks().await,
-        [archived],
-        "nothing is shipped over it"
-    );
-    assert!(
-        ours.lines.text().contains("another history"),
-        "{}",
-        ours.lines.text()
-    );
+    assert_eq!(ours.chunks().await, [archived], "nothing is shipped over it");
+    assert!(ours.lines.text().contains("another history"), "{}", ours.lines.text());
     ours.stop().await;
 
     // An archive that ends past the log's end.
     let mut short = Rig::new("history-short");
-    short.archive = Flaky {
-        inner: theirs.archive.inner.clone(),
-        script: Arc::default(),
-    };
+    short.archive = Flaky { inner: theirs.archive.inner.clone(), script: Arc::default() };
     short.append(6).await;
     short.start(settings(Duration::from_millis(100), 1 << 20));
-    until!(
-        "it is blocked",
-        short.metric("hashtally_archive_log_blocked") == 1.0
-    );
-    assert!(
-        short.lines.text().contains("past the end"),
-        "{}",
-        short.lines.text()
-    );
+    until!("it is blocked", short.metric("hashtally_archive_log_blocked") == 1.0);
+    assert!(short.lines.text().contains("past the end"), "{}", short.lines.text());
     short.stop().await;
 }
 
@@ -571,30 +471,18 @@ async fn a_backend_that_fails_is_tried_again_and_the_archive_ends_whole() {
     rig.append(5).await;
     until!("the chunk", !rig.chunks().await.is_empty());
     assert_exactly(&rig.chunks().await, 1, 5);
-    until!(
-        "it is counted",
-        rig.metric("hashtally_archive_log_uploads_total") == 1.0
-    );
+    until!("it is counted", rig.metric("hashtally_archive_log_uploads_total") == 1.0);
     assert_eq!(rig.metric("hashtally_archive_log_errors_total"), 3.0);
-    until!(
-        "it recovers",
-        rig.lines.text().contains("archive_log_recovered")
-    );
+    until!("it recovers", rig.lines.text().contains("archive_log_recovered"));
     let text = rig.lines.text();
-    assert!(
-        text.contains("archive_log_failed") && text.contains("SlowDown"),
-        "{text}"
-    );
+    assert!(text.contains("archive_log_failed") && text.contains("SlowDown"), "{text}");
     assert!(text.contains("archive_log_recovered"), "{text}");
     assert!(text.contains(r#""cause":"archive""#), "{text}");
 
     // A listing that fails, then the archive answers: nothing is lost.
     rig.archive.script().fail_lists = 2;
     rig.append(4).await;
-    until!(
-        "the chunk",
-        rig.chunks().await.last().is_some_and(|c| c.last == 9)
-    );
+    until!("the chunk", rig.chunks().await.last().is_some_and(|c| c.last == 9));
     assert_exactly(&rig.chunks().await, 1, 9);
     rig.stop().await;
 }
@@ -605,15 +493,9 @@ async fn a_put_that_landed_and_was_answered_with_an_error_is_not_shipped_twice()
     rig.archive.script().fail_after = 1;
     rig.start(settings(Duration::from_millis(50), 1 << 20));
     rig.append(5).await;
-    until!(
-        "the error",
-        rig.metric("hashtally_archive_log_errors_total") == 1.0
-    );
+    until!("the error", rig.metric("hashtally_archive_log_errors_total") == 1.0);
     rig.append(5).await;
-    until!(
-        "the end",
-        rig.chunks().await.last().is_some_and(|c| c.last == 10)
-    );
+    until!("the end", rig.chunks().await.last().is_some_and(|c| c.last == 10));
     // The chunk that landed is the archive's: the next goes after it.
     assert_exactly(&rig.chunks().await, 1, 10);
     until!("both are stored", rig.archive.script().stored.len() == 2);
@@ -630,28 +512,20 @@ async fn a_crash_in_the_middle_of_an_upload_leaves_the_archive_whole_and_the_nex
     until!("the chunk is staged", files_in(&rig.dir.join("stage")) == 1);
     rig.handle.as_ref().unwrap().crash();
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
-        rig.chunks().await.is_empty(),
-        "no half a chunk is in the archive"
-    );
+    assert!(rig.chunks().await.is_empty(), "no half a chunk is in the archive");
     // What the directory backend leaves of a put that was cut off.
     std::fs::write(rig.dir.join("archive/.tmp/cut-off"), b"half a chunk").unwrap();
     assert_eq!(rig.chunks().await, []);
 
     // The node starts again, over the same archive and staging directory.
     rig.archive.script().hold_puts = false;
-    rig.archive = Flaky {
-        inner: DirArchive::open(rig.dir.join("archive")).unwrap(),
-        script: Arc::default(),
-    };
+    rig.archive =
+        Flaky { inner: DirArchive::open(rig.dir.join("archive")).unwrap(), script: Arc::default() };
     rig.state = Arc::new(Archived::new());
     rig.start(settings(Duration::from_millis(50), 1 << 20));
     until!("the chunk", !rig.chunks().await.is_empty());
     assert_exactly(&rig.chunks().await, 1, 5);
-    until!(
-        "the staged chunk of the crash is gone",
-        files_in(&rig.dir.join("stage")) == 0
-    );
+    until!("the staged chunk of the crash is gone", files_in(&rig.dir.join("stage")) == 0);
     rig.stop().await;
 }
 
@@ -662,29 +536,17 @@ async fn the_lag_is_how_long_the_oldest_unarchived_position_has_waited() {
     rig.start(settings(Duration::from_millis(50), 1 << 20));
     assert_eq!(rig.metric("hashtally_archive_log_lag_seconds"), 0.0);
     rig.append(5).await;
-    until!(
-        "the lag grows",
-        rig.metric("hashtally_archive_log_lag_seconds") >= 0.3
-    );
+    until!("the lag grows", rig.metric("hashtally_archive_log_lag_seconds") >= 0.3);
     assert_eq!(rig.metric("hashtally_archive_log_lag_entries"), 5.0);
     // More is applied: the oldest still waits, the count grows.
     let before = rig.metric("hashtally_archive_log_lag_seconds");
     rig.append(2).await;
-    until!(
-        "seven wait",
-        rig.metric("hashtally_archive_log_lag_entries") == 7.0
-    );
+    until!("seven wait", rig.metric("hashtally_archive_log_lag_entries") == 7.0);
     assert!(rig.metric("hashtally_archive_log_lag_seconds") >= before);
     // The archive answers.
     rig.archive.script().hold_puts = false;
-    until!(
-        "it is shipped",
-        rig.chunks().await.last().is_some_and(|c| c.last == 7)
-    );
-    until!(
-        "no lag",
-        rig.metric("hashtally_archive_log_lag_seconds") == 0.0
-    );
+    until!("it is shipped", rig.chunks().await.last().is_some_and(|c| c.last == 7));
+    until!("no lag", rig.metric("hashtally_archive_log_lag_seconds") == 0.0);
     assert_eq!(rig.metric("hashtally_archive_log_lag_entries"), 0.0);
     assert_eq!(rig.metric("hashtally_archive_log_lsn"), 7.0);
     rig.stop().await;
@@ -695,40 +557,21 @@ async fn the_lag_counts_while_the_archiver_is_blocked() {
     // The archive of another history: the archiver will not continue it.
     let theirs = Rig::new("lag-blocked-theirs");
     let payloads: Vec<Vec<u8>> = (1..=10u64).map(|i| payload(i + 1000)).collect();
-    let records: Vec<Record<'_>> = payloads
-        .iter()
-        .map(|p| Record {
-            term: 1,
-            node: 1,
-            kind: 1,
-            payload: p,
-        })
-        .collect();
+    let records: Vec<Record<'_>> =
+        payloads.iter().map(|p| Record { term: 1, node: 1, kind: 1, payload: p }).collect();
     theirs.wal.append(&records).unwrap().await.unwrap();
     theirs.ship_by_hand(1, 11).await;
 
     let mut ours = Rig::new("lag-blocked-ours");
-    ours.archive = Flaky {
-        inner: theirs.archive.inner.clone(),
-        script: Arc::default(),
-    };
+    ours.archive = Flaky { inner: theirs.archive.inner.clone(), script: Arc::default() };
     ours.append(10).await;
     ours.start(settings(Duration::from_millis(100), 1 << 20));
-    until!(
-        "it is blocked",
-        ours.metric("hashtally_archive_log_blocked") == 1.0
-    );
+    until!("it is blocked", ours.metric("hashtally_archive_log_blocked") == 1.0);
     // Nothing waits: the log ends where the archive does. (What was
     // counted while the archive had not yet been read is over.)
-    until!(
-        "no lag",
-        ours.metric("hashtally_archive_log_lag_seconds") == 0.0
-    );
+    until!("no lag", ours.metric("hashtally_archive_log_lag_seconds") == 0.0);
     ours.append(5).await;
-    until!(
-        "the lag grows",
-        ours.metric("hashtally_archive_log_lag_seconds") >= 0.3
-    );
+    until!("the lag grows", ours.metric("hashtally_archive_log_lag_seconds") >= 0.3);
     assert_eq!(ours.metric("hashtally_archive_log_lag_entries"), 5.0);
     assert_eq!(ours.metric("hashtally_archive_log_blocked"), 1.0);
     ours.stop().await;
@@ -742,22 +585,13 @@ async fn the_lag_counts_while_the_first_read_of_the_archive_fails() {
     rig.archive.script().fail_lists = u32::MAX;
     rig.append(3).await;
     rig.start(settings(Duration::from_millis(50), 1 << 20));
-    until!(
-        "the lag grows",
-        rig.metric("hashtally_archive_log_lag_seconds") >= 0.3
-    );
+    until!("the lag grows", rig.metric("hashtally_archive_log_lag_seconds") >= 0.3);
     assert_eq!(rig.metric("hashtally_archive_log_lag_entries"), 3.0);
     assert_eq!(rig.chunks().await, []);
     // The archive answers: what waits is shipped and the lag is over.
     rig.archive.script().fail_lists = 0;
-    until!(
-        "it is shipped",
-        rig.chunks().await.last().is_some_and(|c| c.last == 3)
-    );
-    until!(
-        "no lag",
-        rig.metric("hashtally_archive_log_lag_seconds") == 0.0
-    );
+    until!("it is shipped", rig.chunks().await.last().is_some_and(|c| c.last == 3));
+    until!("no lag", rig.metric("hashtally_archive_log_lag_seconds") == 0.0);
     assert_eq!(rig.metric("hashtally_archive_log_lag_entries"), 0.0);
     rig.stop().await;
 }
@@ -769,29 +603,17 @@ async fn a_node_that_leads_after_watching_keeps_the_time_it_had_waited() {
     rig.archive.script().hold_puts = true;
     rig.append(4).await;
     rig.start(settings(Duration::from_millis(50), 1 << 20));
-    until!(
-        "it counts as a follower",
-        rig.metric("hashtally_archive_log_lag_seconds") >= 0.3
-    );
+    until!("it counts as a follower", rig.metric("hashtally_archive_log_lag_seconds") >= 0.3);
     let before = rig.metric("hashtally_archive_log_lag_seconds");
     rig.lead.store(true, Relaxed);
-    until!(
-        "it leads",
-        rig.metric("hashtally_archive_log_active") == 1.0
-    );
+    until!("it leads", rig.metric("hashtally_archive_log_active") == 1.0);
     assert!(
         rig.metric("hashtally_archive_log_lag_seconds") >= before,
         "the time already waited is not lost on being elected"
     );
     rig.archive.script().hold_puts = false;
-    until!(
-        "it is shipped",
-        rig.chunks().await.last().is_some_and(|c| c.last == 4)
-    );
-    until!(
-        "no lag",
-        rig.metric("hashtally_archive_log_lag_seconds") == 0.0
-    );
+    until!("it is shipped", rig.chunks().await.last().is_some_and(|c| c.last == 4));
+    until!("no lag", rig.metric("hashtally_archive_log_lag_seconds") == 0.0);
     rig.stop().await;
 }
 
@@ -805,20 +627,14 @@ async fn a_clock_that_is_too_far_from_the_archives_is_named_in_the_log_and_a_gau
     }
     rig.start(settings(Duration::from_millis(50), 1 << 20));
     rig.append(3).await;
-    until!(
-        "the gauge",
-        rig.metric("hashtally_archive_log_clock_skewed") == 1.0
-    );
+    until!("the gauge", rig.metric("hashtally_archive_log_clock_skewed") == 1.0);
     let text = rig.lines.text();
     assert!(text.contains(r#""cause":"clock_skew""#), "{text}");
     assert!(text.contains("RequestTimeTooSkewed"), "{text}");
     assert!(text.contains("time synchronization"), "{text}");
     // It is not a silent loop: the archive is not reached, and the lag says so.
     assert_eq!(rig.chunks().await, []);
-    until!(
-        "the lag",
-        rig.metric("hashtally_archive_log_lag_seconds") > 0.1
-    );
+    until!("the lag", rig.metric("hashtally_archive_log_lag_seconds") > 0.1);
     // The clock is set right.
     {
         let mut script = rig.archive.script();
@@ -826,10 +642,7 @@ async fn a_clock_that_is_too_far_from_the_archives_is_named_in_the_log_and_a_gau
         script.skew = false;
     }
     until!("it ships", !rig.chunks().await.is_empty());
-    until!(
-        "the gauge clears",
-        rig.metric("hashtally_archive_log_clock_skewed") == 0.0
-    );
+    until!("the gauge clears", rig.metric("hashtally_archive_log_clock_skewed") == 0.0);
     rig.stop().await;
 }
 
@@ -839,13 +652,7 @@ fn id_at(wal: &Wal, index: u64) -> LogId {
 
 #[tokio::test]
 async fn the_log_is_purged_up_to_the_checkpoint_and_the_archive_whichever_is_lower() {
-    let rig = Rig::with_options(
-        "purge",
-        Options {
-            segment_bytes: 400,
-            ..Options::default()
-        },
-    );
+    let rig = Rig::with_options("purge", Options { segment_bytes: 400, ..Options::default() });
     rig.append(60).await;
     let archived = Archived::new();
     // A checkpoint covers 30, and the archive has not been read: nothing goes.
@@ -885,13 +692,8 @@ impl IntoPurged for LogId {
 
 #[tokio::test]
 async fn a_node_that_leads_its_own_log_purges_as_the_archive_advances() {
-    let mut rig = Rig::with_options(
-        "purge-follows",
-        Options {
-            segment_bytes: 400,
-            ..Options::default()
-        },
-    );
+    let mut rig =
+        Rig::with_options("purge-follows", Options { segment_bytes: 400, ..Options::default() });
     rig.state.cover(15);
     let (state, wal) = (rig.state.clone(), rig.wal.clone());
     let purge: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {

@@ -159,29 +159,11 @@ impl Worker {
             rng.between(k.version.saturating_sub(4).max(1), k.version)
         };
         match (self.rng.below(100), known) {
-            (55..=64, Some(k)) => Op::Upsert {
-                key,
-                version: behind(&mut self.rng, k),
-                variant,
-            },
-            (65..=82, _) => Op::Remove {
-                key,
-                version: fresh(&mut self.rng),
-            },
-            (83..=92, Some(k)) => Op::Remove {
-                key,
-                version: behind(&mut self.rng, k),
-            },
-            (93..=99, Some(k)) => Op::Upsert {
-                key,
-                version: k.version,
-                variant,
-            },
-            _ => Op::Upsert {
-                key,
-                version: fresh(&mut self.rng),
-                variant,
-            },
+            (55..=64, Some(k)) => Op::Upsert { key, version: behind(&mut self.rng, k), variant },
+            (65..=82, _) => Op::Remove { key, version: fresh(&mut self.rng) },
+            (83..=92, Some(k)) => Op::Remove { key, version: behind(&mut self.rng, k) },
+            (93..=99, Some(k)) => Op::Upsert { key, version: k.version, variant },
+            _ => Op::Upsert { key, version: fresh(&mut self.rng), variant },
         }
     }
 
@@ -198,12 +180,9 @@ impl Worker {
                     &[("x-version", op.version().to_string())],
                     &row_bytes(&op.rows()),
                 ),
-                Op::Remove { version, .. } => client.send(
-                    "DELETE",
-                    &format!("/v1/refs/{key}?version={version}"),
-                    &[],
-                    &[],
-                ),
+                Op::Remove { version, .. } => {
+                    client.send("DELETE", &format!("/v1/refs/{key}?version={version}"), &[], &[])
+                }
             };
         }
         let mut body = Vec::new();
@@ -244,17 +223,11 @@ impl Worker {
         let body: Value = serde_json::from_slice(&answer.body)
             .map_err(|e| fail(format!("an answer that is not JSON: {e}")))?;
         let results: Vec<&Value> = match body.get("results") {
-            Some(results) => results
-                .as_array()
-                .map_or_else(Vec::new, |r| r.iter().collect()),
+            Some(results) => results.as_array().map_or_else(Vec::new, |r| r.iter().collect()),
             None => vec![&body],
         };
         if results.len() != ops.len() {
-            return Err(fail(format!(
-                "{} results for {} operations",
-                results.len(),
-                ops.len()
-            )));
+            return Err(fail(format!("{} results for {} operations", results.len(), ops.len())));
         }
         let mut lsns = Vec::with_capacity(ops.len());
         for (result, want) in results.into_iter().zip(expected) {

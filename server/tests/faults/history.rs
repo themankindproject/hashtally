@@ -55,11 +55,7 @@ impl History {
     }
 
     pub fn flush(&self) {
-        let _ = self
-            .out
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .flush();
+        let _ = self.out.lock().unwrap_or_else(PoisonError::into_inner).flush();
     }
 
     /// Something that is not an operation, that the checker must report.
@@ -116,10 +112,8 @@ mod tests {
         history.fault("isolate", a, b, &[2], "the leader");
         history.flush();
         let text = std::fs::read_to_string(&path).expect("the file");
-        let lines: Vec<Value> = text
-            .lines()
-            .map(|l| serde_json::from_str(l).expect("a JSON line"))
-            .collect();
+        let lines: Vec<Value> =
+            text.lines().map(|l| serde_json::from_str(l).expect("a JSON line")).collect();
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0]["e"], "meta");
         assert_eq!(lines[1]["what"], "kill");

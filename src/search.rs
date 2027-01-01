@@ -179,12 +179,7 @@ impl Bin {
     /// [`Candidate::from_bins`].
     #[must_use]
     pub const fn new(delta: i64, votes: u32, first_time: u32, last_time: u32) -> Self {
-        Self {
-            delta,
-            votes,
-            first_time,
-            last_time,
-        }
+        Self { delta, votes, first_time, last_time }
     }
 }
 
@@ -269,17 +264,9 @@ impl Candidate {
                 })
                 .sum::<f64>()
                 / n as f64;
-            NoiseStats {
-                bins: n,
-                mean,
-                std_dev: libm::sqrt(var),
-                max,
-            }
+            NoiseStats { bins: n, mean, std_dev: libm::sqrt(var), max }
         } else {
-            NoiseStats {
-                bins: n,
-                ..NoiseStats::default()
-            }
+            NoiseStats { bins: n, ..NoiseStats::default() }
         };
         Some(Self {
             reference,
@@ -311,9 +298,7 @@ fn scoring_extras(
 ) -> (Option<u32>, Option<Bin>) {
     let near_votes = options.near_bins.map(|k| votes_near(bins, best, k));
     let second_peak = if options.second_peak {
-        bins.iter()
-            .find(|b| b.votes == max && b.delta.abs_diff(best.delta) > tol)
-            .copied()
+        bins.iter().find(|b| b.votes == max && b.delta.abs_diff(best.delta) > tol).copied()
     } else {
         None
     };
@@ -326,16 +311,9 @@ fn scoring_extras(
 fn votes_near(bins: &[Bin], best: &Bin, k: u32) -> u32 {
     let k = u64::from(k);
     let at = bins.partition_point(|b| b.delta < best.delta);
-    let below = bins[..at]
-        .iter()
-        .rev()
-        .take_while(|b| best.delta.abs_diff(b.delta) <= k);
-    let above = bins[at..]
-        .iter()
-        .take_while(|b| b.delta.abs_diff(best.delta) <= k);
-    below
-        .chain(above)
-        .fold(0u32, |n, b| n.saturating_add(b.votes))
+    let below = bins[..at].iter().rev().take_while(|b| best.delta.abs_diff(b.delta) <= k);
+    let above = bins[at..].iter().take_while(|b| b.delta.abs_diff(best.delta) <= k);
+    below.chain(above).fold(0u32, |n, b| n.saturating_add(b.votes))
 }
 
 /// A reference that reached the vote floor, as [`Catalog::search_with`]
@@ -519,11 +497,7 @@ impl Scratch {
     pub fn heap_bytes(&self) -> usize {
         #[cfg(feature = "std")]
         let workers = self.workers.capacity() * size_of::<std::sync::Mutex<Scratch>>()
-            + self
-                .workers
-                .iter()
-                .map(|w| crate::util::par::lock(w).heap_bytes())
-                .sum::<usize>();
+            + self.workers.iter().map(|w| crate::util::par::lock(w).heap_bytes()).sum::<usize>();
         #[cfg(not(feature = "std"))]
         let workers = 0;
         self.totals.capacity() * size_of::<u32>()
@@ -578,11 +552,7 @@ impl Scratch {
             // is nothing to copy. A scratch that has to grow takes a quarter
             // more than it needs, so that one in use next to a writer does
             // not start on fresh pages at every search.
-            let n = if self.totals.is_empty() {
-                n_refs
-            } else {
-                n_refs.saturating_add(n_refs / 4)
-            };
+            let n = if self.totals.is_empty() { n_refs } else { n_refs.saturating_add(n_refs / 4) };
             renew(&mut self.totals, n);
             renew(&mut self.counts, n);
             renew(&mut self.touched, n.div_ceil(SCAN_BLOCK));
@@ -609,21 +579,15 @@ impl fmt::Debug for Scratch {
 
 /// Postings in `runs`, saturating.
 fn postings_of(runs: &[RunLoc]) -> usize {
-    runs.iter()
-        .fold(0usize, |n, run| n.saturating_add(run.hi - run.lo))
+    runs.iter().fold(0usize, |n, run| n.saturating_add(run.hi - run.lo))
 }
 
 /// The votes the survivors will scatter, or the error when they pass
 /// `options.max_votes`.
 fn vote_count(survivor_totals: &[u32], options: &SearchOptions) -> Result<usize, SearchError> {
-    let n_votes = survivor_totals
-        .iter()
-        .fold(0u64, |acc, &t| acc.saturating_add(u64::from(t)));
+    let n_votes = survivor_totals.iter().fold(0u64, |acc, &t| acc.saturating_add(u64::from(t)));
     if n_votes > options.max_votes as u64 {
-        return Err(SearchError::TooManyVotes {
-            votes: n_votes,
-            max: options.max_votes,
-        });
+        return Err(SearchError::TooManyVotes { votes: n_votes, max: options.max_votes });
     }
     Ok(n_votes as usize)
 }
@@ -669,9 +633,7 @@ fn scatter_phase(
         if held >= wanted {
             held
         } else {
-            wanted
-                .max(held.saturating_mul(2))
-                .min(options.max_votes.max(wanted))
+            wanted.max(held.saturating_mul(2)).min(options.max_votes.max(wanted))
         }
     };
     let mut room = Room {
@@ -754,10 +716,7 @@ fn scatter_phase(
     cursor.clear();
     cursor.extend_from_slice(&slots[..survivors.len()]);
     write_votes(segments, query, groups, cursor, votes);
-    debug_assert!(
-        cursor.iter().zip(&slots[1..]).all(|(c, s)| c == s),
-        "scatter count mismatch"
-    );
+    debug_assert!(cursor.iter().zip(&slots[1..]).all(|(c, s)| c == s), "scatter count mismatch");
     Ok(())
 }
 
@@ -803,10 +762,7 @@ struct Share {
 }
 
 impl Share {
-    const ALL: Self = Self {
-        lo: 0,
-        hi: 1 << u32::BITS,
-    };
+    const ALL: Self = Self { lo: 0, hi: 1 << u32::BITS };
 
     #[inline(always)]
     fn is_cut(self) -> bool {
@@ -927,16 +883,10 @@ impl BinLayout {
         let mut base = 0u32;
         for ((block, &votes), &log) in self.blocks.iter_mut().zip(&self.votes).zip(&logs) {
             *block = if votes > 0 {
-                BinBlock {
-                    base,
-                    shift: u64::BITS - u32::from(log),
-                }
+                BinBlock { base, shift: u64::BITS - u32::from(log) }
             } else {
                 // No survivor casts a vote in this block.
-                BinBlock {
-                    base,
-                    shift: u64::BITS - 1,
-                }
+                BinBlock { base, shift: u64::BITS - 1 }
             };
             if votes > 0 {
                 base += 1 << log;
@@ -949,11 +899,7 @@ impl BinLayout {
     /// after the last.
     #[cfg(feature = "std")]
     fn base(&self, b: usize) -> usize {
-        if b < self.len {
-            self.blocks[b].base as usize
-        } else {
-            self.counters
-        }
+        if b < self.len { self.blocks[b].base as usize } else { self.counters }
     }
 
     /// Cut the blocks into at most `threads` groups of neighbouring blocks
@@ -1059,22 +1005,13 @@ fn best_bin_filter(
         return;
     }
     #[cfg(feature = "std")]
-    let threads = bin_threads(
-        options,
-        postings_of(runs).saturating_add(votes),
-        layout.used(),
-    );
+    let threads = bin_threads(options, postings_of(runs).saturating_add(votes), layout.used());
     #[cfg(not(feature = "std"))]
     let threads = 1;
     // Without `std` there is only the one thread, whatever a test forces.
     #[cfg(test)]
-    let threads = forced_threads.map_or(threads, |t| {
-        if cfg!(feature = "std") {
-            t.clamp(1, layout.used())
-        } else {
-            1
-        }
-    });
+    let threads = forced_threads
+        .map_or(threads, |t| if cfg!(feature = "std") { t.clamp(1, layout.used()) } else { 1 });
     #[cfg(test)]
     let forced = forced_counters;
     #[cfg(not(test))]
@@ -1091,11 +1028,7 @@ fn best_bin_filter(
         survivor_bits[(r >> 6) as usize] |= 1u64 << (r & 63);
     }
     #[cfg(feature = "std")]
-    let groups = if threads > 1 {
-        layout.split(survivors, threads)
-    } else {
-        Vec::new()
-    };
+    let groups = if threads > 1 { layout.split(survivors, threads) } else { Vec::new() };
     #[cfg(not(feature = "std"))]
     debug_assert_eq!(threads, 1, "one thread without `std`");
     let pass = BinWork {
@@ -1263,13 +1196,7 @@ impl BinWork<'_> {
                 self.run_share(share, group.survivors.start, counts, found, times);
             } else {
                 let mut worker = lock(&workers[t - 1]);
-                self.run_share(
-                    share,
-                    group.survivors.start,
-                    counts,
-                    found,
-                    &mut worker.run_times,
-                );
+                self.run_share(share, group.survivors.start, counts, found, &mut worker.run_times);
             }
         });
     }
@@ -1606,10 +1533,8 @@ fn parallel_threads(options: &SearchOptions, runs: &[RunLoc]) -> Option<usize> {
         return None;
     }
     // Every thread gets a quarter of the threshold's postings at least.
-    let threads = options
-        .threads
-        .min(crate::util::par::hardware())
-        .min(postings / (PARALLEL_POSTINGS / 4));
+    let threads =
+        options.threads.min(crate::util::par::hardware()).min(postings / (PARALLEL_POSTINGS / 4));
     (threads > 1).then_some(threads)
 }
 
@@ -1665,11 +1590,7 @@ const SCAN_BLOCK: usize = 64;
 /// compile the same whatever the search around them does.
 #[inline(never)]
 fn locate<'a>(segments: impl Iterator<Item = &'a Segment>, query: &Query, runs: &mut Vec<RunLoc>) {
-    simd::run(Locate {
-        segments,
-        query,
-        runs,
-    });
+    simd::run(Locate { segments, query, runs });
 }
 
 /// [`locate`] as a pass, so that where the CPU can prefetch it asks for the
@@ -1686,11 +1607,7 @@ impl<'a, I: Iterator<Item = &'a Segment>> Pass for Locate<'a, '_, I> {
 
     #[inline(always)]
     fn run<D: Decoder>(self, decoder: D) {
-        let Self {
-            segments,
-            query,
-            runs,
-        } = self;
+        let Self { segments, query, runs } = self;
         runs.clear();
         // A hash keeps no times only when the cap is zero, and then none does.
         if query.is_empty() {
@@ -1930,12 +1847,7 @@ fn totals_pass<'a, M: Marks>(
     runs: &'a [RunLoc],
 ) {
     if u32::try_from(vote_bound(runs, fanout)).is_ok() {
-        simd::run(CountPlain {
-            segments,
-            fanout,
-            runs,
-            counters,
-        });
+        simd::run(CountPlain { segments, fanout, runs, counters });
     } else {
         count_direct(segments, fanout, runs, counters);
     }
@@ -1948,11 +1860,7 @@ fn totals_pass<'a, M: Marks>(
 fn vote_bound(runs: &[RunLoc], fanout: Option<usize>) -> u64 {
     let cap = fanout.unwrap_or(usize::MAX);
     runs.iter().fold(0u64, |b, run| {
-        let most = if run.mult == u8::MAX {
-            usize::MAX
-        } else {
-            usize::from(run.mult)
-        };
+        let most = if run.mult == u8::MAX { usize::MAX } else { usize::from(run.mult) };
         let per_reference = (run.hi - run.lo).min(cap).min(most) as u64;
         b.saturating_add(per_reference.saturating_mul(u64::from(run.weight)))
     })
@@ -2089,19 +1997,11 @@ impl<M: Marks> Pass for CountPlain<'_, M> {
     /// enabled the kernel's instructions.
     #[inline(always)]
     fn run<D: Decoder>(self, decoder: D) {
-        let Self {
-            segments,
-            fanout,
-            runs,
-            counters,
-        } = self;
+        let Self { segments, fanout, runs, counters } = self;
         if !D::BLOCKS {
             return count_plain(segments, fanout, runs, counters);
         }
-        let Counters {
-            mut tally,
-            mut marks,
-        } = counters;
+        let Counters { mut tally, mut marks } = counters;
         let (tally, marks) = (&mut tally, &mut marks);
         // The references of the runs that vote once each are decoded into
         // one buffer, which is counted whenever it is full: a count loop
@@ -2174,10 +2074,7 @@ fn count_plain<M: Marks>(
     runs: &[RunLoc],
     counters: Counters<'_, M>,
 ) {
-    let Counters {
-        mut tally,
-        mut marks,
-    } = counters;
+    let Counters { mut tally, mut marks } = counters;
     let (tally, marks) = (&mut tally, &mut marks);
     let each = |run: CodedRun<'_>, qc: u32, tally: &mut Tally<'_>, marks: &mut M::Store<'_>| {
         run.for_each(|r| {
@@ -2185,11 +2082,7 @@ fn count_plain<M: Marks>(
             M::mark(marks, r);
         });
     };
-    for_each_run(
-        segments,
-        runs,
-        count_run!(Scalar, fanout, tally, marks, each),
-    );
+    for_each_run(segments, runs, count_run!(Scalar, fanout, tally, marks, each));
 }
 
 /// Count every run straight into the counters, saturating at `u32::MAX`
@@ -2201,10 +2094,7 @@ fn count_direct<M: Marks>(
     runs: &[RunLoc],
     counters: Counters<'_, M>,
 ) {
-    let Counters {
-        mut tally,
-        mut marks,
-    } = counters;
+    let Counters { mut tally, mut marks } = counters;
     let marks = &mut marks;
     let f = fanout.unwrap_or(usize::MAX);
     for_each_run(segments, runs, |run, qc, _| {
@@ -2271,11 +2161,7 @@ impl Room<'_> {
             .saturating_mul(size_of::<Group>())
             .saturating_add(self.votes.saturating_mul(size_of::<Vote>()))
             .saturating_add(self.runs);
-        if (self.allow)(bytes) {
-            Ok(())
-        } else {
-            Err(SearchError::Refused { bytes })
-        }
+        if (self.allow)(bytes) { Ok(()) } else { Err(SearchError::Refused { bytes }) }
     }
 
     /// Make room in `groups`, which is full, for one more. It grows by
@@ -2291,10 +2177,7 @@ impl Room<'_> {
             groups.clear();
             return;
         }
-        let capacity = held
-            .saturating_mul(2)
-            .min(self.most.saturating_add(1))
-            .max(held + 1);
+        let capacity = held.saturating_mul(2).min(self.most.saturating_add(1)).max(held + 1);
         if self.refused.is_none() {
             self.refused = self.ask(capacity).err();
         }
@@ -2342,16 +2225,7 @@ impl Pass for FindGroups<'_, '_> {
         reason = "one loop that is inlined whole, with an arm for each way to read a run"
     )]
     fn run<D: Decoder>(self, decoder: D) {
-        let Self {
-            segments,
-            fanout,
-            runs,
-            survivors,
-            survivor_bits,
-            index,
-            groups,
-            room,
-        } = self;
+        let Self { segments, fanout, runs, survivors, survivor_bits, index, groups, room } = self;
         groups.clear();
         debug_assert!(survivors.is_sorted(), "survivors ascend");
         let n_surv = survivors.len();
@@ -2410,11 +2284,7 @@ impl Pass for FindGroups<'_, '_> {
             if probe_cost < len {
                 // The most postings a group can have; a saturated multiplicity
                 // is only a lower bound.
-                let longest = if run.mult == u8::MAX {
-                    len
-                } else {
-                    usize::from(run.mult)
-                };
+                let longest = if run.mult == u8::MAX { len } else { usize::from(run.mult) };
                 let mut lo = run_lo;
                 for (sv, &r) in survivors.iter().enumerate() {
                     let i = first_not_below(refs, lo, run_hi, r, decoder);
@@ -2494,11 +2364,7 @@ fn first_not_below<D: Decoder>(
             let n = (hi - lo).min(LANES);
             // Ascending, so the entries below `r` are the block's
             // first ones and their count is where `r` belongs.
-            let below = block
-                .iter()
-                .enumerate()
-                .filter(|&(lane, &x)| lane < n && x < r)
-                .count();
+            let below = block.iter().enumerate().filter(|&(lane, &x)| lane < n && x < r).count();
             lo += below;
             if below < n {
                 break;
@@ -2573,9 +2439,9 @@ fn write_votes(
 ) {
     let n = groups.len();
     let touch = |from: usize, to: usize| {
-        let acc = groups[from.min(n)..to.min(n)].iter().fold(0u32, |acc, g| {
-            acc ^ segments[g.segment as usize].times().get(g.lo)
-        });
+        let acc = groups[from.min(n)..to.min(n)]
+            .iter()
+            .fold(0u32, |acc, g| acc ^ segments[g.segment as usize].times().get(g.lo));
         core::hint::black_box(acc);
     };
     touch(0, GROUP_BATCH);
@@ -2654,12 +2520,7 @@ where
             last = last.max(votes[i].1);
             i += 1;
         }
-        bins.push(Bin {
-            delta: at.into(),
-            votes: n,
-            first_time: first,
-            last_time: last,
-        });
+        bins.push(Bin { delta: at.into(), votes: n, first_time: first, last_time: last });
     }
 }
 
@@ -2801,25 +2662,15 @@ impl Catalog {
             let votes = s.bins.iter().map(|b| b.votes).max().unwrap_or(0);
             let key = (Reverse(votes), s.reference);
             if heap.len() < k {
-                heap.push(Ranked {
-                    votes,
-                    candidate: s.candidate(options),
-                });
+                heap.push(Ranked { votes, candidate: s.candidate(options) });
             } else if let Some(mut worst) = heap.peek_mut()
                 && key < worst.key()
             {
-                *worst = Ranked {
-                    votes,
-                    candidate: s.candidate(options),
-                };
+                *worst = Ranked { votes, candidate: s.candidate(options) };
             }
         };
         self.search_asking(query, options, scratch, visit, allow)?;
-        Ok(heap
-            .into_sorted_vec()
-            .into_iter()
-            .map(|r| r.candidate)
-            .collect())
+        Ok(heap.into_sorted_vec().into_iter().map(|r| r.candidate).collect())
     }
 
     /// Like [`Catalog::search`], but hand each [`Survivor`] to `visit`
@@ -2867,11 +2718,7 @@ impl Catalog {
         let buffered = self.buffered_for(query.hashes());
         match &buffered {
             None => locate(self.segments(), query, &mut scratch.runs),
-            Some(segment) => locate(
-                self.segments().chain(Some(segment)),
-                query,
-                &mut scratch.runs,
-            ),
+            Some(segment) => locate(self.segments().chain(Some(segment)), query, &mut scratch.runs),
         }
         // No hash of the query is in the catalog: no counter would be
         // written, so none is sized or scanned.
@@ -2892,9 +2739,9 @@ impl Catalog {
         }
         let all_live = self.all_live(options, &scratch.runs);
         #[cfg(test)]
-        let all_live = scratch.all_live.map_or(all_live, |forced| {
-            forced && may_take_all_live(options, &scratch.runs)
-        });
+        let all_live = scratch
+            .all_live
+            .map_or(all_live, |forced| forced && may_take_all_live(options, &scratch.runs));
         if all_live {
             self.take_all_live(best_floor, scratch);
         } else {
@@ -2908,11 +2755,8 @@ impl Catalog {
         }
         // Survivors taken without the totals pass have their totals summed
         // from the groups the histogram pass finds.
-        let n_votes = if all_live {
-            None
-        } else {
-            Some(vote_count(&scratch.survivor_totals, options)?)
-        };
+        let n_votes =
+            if all_live { None } else { Some(vote_count(&scratch.survivor_totals, options)?) };
         scatter_phase(segments, query, options, scratch, n_votes, allow)?;
         // Whether every Δ fits the 32 bits a vote keeps of it: no time at
         // 2³¹ or past it, in the query or in a segment.
@@ -2968,12 +2812,7 @@ impl Catalog {
     /// sizes the pass's counters ([`BinLayout`]). The histogram pass sums
     /// the exact totals of the survivors the pass lets through.
     fn take_all_live(&self, floor: u32, scratch: &mut Scratch) {
-        let Scratch {
-            runs,
-            survivors,
-            survivor_totals,
-            ..
-        } = scratch;
+        let Scratch { runs, survivors, survivor_totals, .. } = scratch;
         let votes = runs.iter().fold(0u64, |n, run| {
             n.saturating_add(((run.hi - run.lo) as u64).saturating_mul(u64::from(run.weight)))
         });
@@ -3035,31 +2874,18 @@ impl Catalog {
         let taken = if track {
             totals_pass(
                 Counters::<MarkBlocks> {
-                    tally: Tally {
-                        low: &mut *low,
-                        high: &mut *high,
-                        carried: &mut *carried,
-                    },
+                    tally: Tally { low: &mut *low, high: &mut *high, carried: &mut *carried },
                     marks: &mut touched[..n_blocks],
                 },
                 segments,
                 fanout,
                 runs,
             );
-            self.take_touched(
-                Tally { low, high, carried },
-                &mut touched[..n_blocks],
-                floor,
-                scan,
-            )
+            self.take_touched(Tally { low, high, carried }, &mut touched[..n_blocks], floor, scan)
         } else {
             totals_pass(
                 Counters::<ScanAll> {
-                    tally: Tally {
-                        low: &mut *low,
-                        high: &mut *high,
-                        carried: &mut *carried,
-                    },
+                    tally: Tally { low: &mut *low, high: &mut *high, carried: &mut *carried },
                     marks: (),
                 },
                 segments,
@@ -3166,11 +2992,7 @@ impl Catalog {
                 share,
             );
         });
-        let mut tally = Tally {
-            low: &mut counts[..n_refs],
-            high: &mut totals[..n_refs],
-            carried,
-        };
+        let mut tally = Tally { low: &mut counts[..n_refs], high: &mut totals[..n_refs], carried };
         let touched = &mut touched[..n_blocks];
         for worker in workers {
             merge_worker(&mut tally, touched, &mut lock(worker), n_blocks);
@@ -3428,23 +3250,13 @@ impl<'a> SurvivorScan<'a> {
         survivors.clear();
         totals.clear();
         hits.clear();
-        Self {
-            survivors,
-            totals,
-            hits,
-            overflow: None,
-        }
+        Self { survivors, totals, hits, overflow: None }
     }
 
     /// The overflow, if any; otherwise the carried survivors merged in
     /// among the others, so that all of them ascend.
     fn finish(self) -> Result<(), SearchError> {
-        let Self {
-            survivors,
-            totals,
-            hits,
-            overflow,
-        } = self;
+        let Self { survivors, totals, hits, overflow } = self;
         if let Some(reference) = overflow {
             hits.clear();
             return Err(SearchError::TotalsOverflow { reference });

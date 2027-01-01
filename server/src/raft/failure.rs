@@ -48,10 +48,7 @@ pub(crate) fn watch(raft: &Raft, ready: Arc<AtomicBool>, log: Log) {
         loop {
             let (failed, stopped) = {
                 let metrics = metrics.borrow_watched();
-                (
-                    cause(&metrics),
-                    matches!(metrics.running_state, Err(Fatal::Stopped)),
-                )
+                (cause(&metrics), matches!(metrics.running_state, Err(Fatal::Stopped)))
             };
             if let Some(cause) = failed {
                 ready.store(false, Relaxed);

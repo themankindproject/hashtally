@@ -18,10 +18,6 @@ impl Posting {
     /// Build a posting.
     #[must_use]
     pub const fn new(hash: u32, reference: u32, time: u32) -> Self {
-        Self {
-            hash,
-            reference,
-            time,
-        }
+        Self { hash, reference, time }
     }
 }

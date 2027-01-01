@@ -81,12 +81,9 @@ fn group(pairs: &[(u32, u32)], cap: Option<usize>) -> Vec<(u32, Vec<u32>)> {
 /// `near_bins` of it, and the bin with the most votes past the tolerance,
 /// the one with the smaller Δ of those that tie.
 fn extras(list: &[ModelBin], best: i64, o: &SearchOptions) -> (Option<u32>, Option<ModelBin>) {
-    let near_votes = o.near_bins.map(|k| {
-        list.iter()
-            .filter(|x| x.0.abs_diff(best) <= u64::from(k))
-            .map(|x| x.1)
-            .sum()
-    });
+    let near_votes = o
+        .near_bins
+        .map(|k| list.iter().filter(|x| x.0.abs_diff(best) <= u64::from(k)).map(|x| x.1).sum());
     let mut second_peak: Option<ModelBin> = None;
     if o.second_peak {
         let tol = u64::from(o.offset_tolerance);
@@ -107,12 +104,7 @@ fn model(
 ) -> Vec<Expected> {
     let mut by_hash: BTreeMap<u32, BTreeMap<u32, Vec<u32>>> = BTreeMap::new();
     for p in rows {
-        by_hash
-            .entry(p.hash)
-            .or_default()
-            .entry(p.reference)
-            .or_default()
-            .push(p.time);
+        by_hash.entry(p.hash).or_default().entry(p.reference).or_default().push(p.time);
     }
     let mut bins: BTreeMap<u32, BTreeMap<i64, (u32, u32, u32)>> = BTreeMap::new();
     for (h, qts) in q {
@@ -142,10 +134,8 @@ fn model(
         if total < u64::from(o.min_total_votes) || !live(r) {
             continue;
         }
-        let list: Vec<(i64, u32, u32, u32)> = b
-            .iter()
-            .map(|(&d, &(n, first, last))| (d, n, first, last))
-            .collect();
+        let list: Vec<(i64, u32, u32, u32)> =
+            b.iter().map(|(&d, &(n, first, last))| (d, n, first, last)).collect();
         let mut best = 0;
         for k in 1..list.len() {
             if list[k].1 > list[best].1 || (list[k].1 == list[best].1 && list[k].0 < list[best].0) {
@@ -157,20 +147,13 @@ fn model(
         }
         let bd = list[best].0;
         let tol = u64::from(o.offset_tolerance);
-        let noise: Vec<f64> = list
-            .iter()
-            .filter(|x| x.0.abs_diff(bd) > tol)
-            .map(|x| f64::from(x.1))
-            .collect();
+        let noise: Vec<f64> =
+            list.iter().filter(|x| x.0.abs_diff(bd) > tol).map(|x| f64::from(x.1)).collect();
         let (noise_mean, noise_std_dev, noise_max) =
             if !noise.is_empty() && noise.len() >= o.min_noise_bins {
                 let m = noise.iter().sum::<f64>() / noise.len() as f64;
                 let v = noise.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / noise.len() as f64;
-                (
-                    m,
-                    v.sqrt(),
-                    noise.iter().copied().fold(0.0, f64::max) as u32,
-                )
+                (m, v.sqrt(), noise.iter().copied().fold(0.0, f64::max) as u32)
             } else {
                 (0.0, 0.0, 0)
             };
@@ -198,11 +181,7 @@ fn model(
 }
 
 fn assert_same(got: &[Candidate], want: &[Expected], what: &str) {
-    assert_eq!(
-        got.len(),
-        want.len(),
-        "{what}: candidate count\n got {got:?}\nwant {want:?}"
-    );
+    assert_eq!(got.len(), want.len(), "{what}: candidate count\n got {got:?}\nwant {want:?}");
     for (g, w) in got.iter().zip(want) {
         assert_eq!(
             (
@@ -228,26 +207,15 @@ fn assert_same(got: &[Candidate], want: &[Expected], what: &str) {
             "{what}: reference {}",
             w.reference
         );
+        assert_eq!(g.near_votes, w.near_votes, "{what}: reference {}", w.reference);
         assert_eq!(
-            g.near_votes, w.near_votes,
-            "{what}: reference {}",
-            w.reference
-        );
-        assert_eq!(
-            g.second_peak
-                .map(|b| (b.delta, b.votes, b.first_time, b.last_time)),
+            g.second_peak.map(|b| (b.delta, b.votes, b.first_time, b.last_time)),
             w.second_peak,
             "{what}: reference {}",
             w.reference
         );
-        for (a, b) in [
-            (g.noise.mean, w.noise_mean),
-            (g.noise.std_dev, w.noise_std_dev),
-        ] {
-            assert!(
-                (a - b).abs() <= 1e-9 * a.abs().max(1.0),
-                "{what}: {a} vs {b}"
-            );
+        for (a, b) in [(g.noise.mean, w.noise_mean), (g.noise.std_dev, w.noise_std_dev)] {
+            assert!((a - b).abs() <= 1e-9 * a.abs().max(1.0), "{what}: {a} vs {b}");
         }
     }
 }
@@ -255,11 +223,7 @@ fn assert_same(got: &[Candidate], want: &[Expected], what: &str) {
 /// Hash index to hash. `spread` maps indices over the whole `u32` range
 /// (an odd multiplier is a bijection), so lookups cross every radix bucket.
 fn hash_of(index: u32, spread: bool) -> u32 {
-    if spread {
-        index.wrapping_mul(0x9E37_79B1) ^ 0x5A5A_0000
-    } else {
-        index
-    }
+    if spread { index.wrapping_mul(0x9E37_79B1) ^ 0x5A5A_0000 } else { index }
 }
 
 /// Rows of `refs` references over `hashes` hashes; some `(hash, reference)`
@@ -367,11 +331,8 @@ fn matches_the_model_on_random_catalogs() {
         let mut gap_incremental = Catalog::new();
         gap_incremental.set_ref_coding(RefCoding::Gaps);
         for r in 0..refs {
-            let mine: Vec<(u32, u32)> = rows
-                .iter()
-                .filter(|p| p.reference == r)
-                .map(|p| (p.hash, p.time))
-                .collect();
+            let mine: Vec<(u32, u32)> =
+                rows.iter().filter(|p| p.reference == r).map(|p| (p.hash, p.time)).collect();
             assert_eq!(builder.add(mine.iter().copied()), r);
             assert_eq!(gap_builder.add(mine.iter().copied()), r);
             assert_eq!(gap_incremental.add(mine.iter().copied()), r);
@@ -379,16 +340,8 @@ fn matches_the_model_on_random_catalogs() {
         }
         let built = builder.build();
         let gap_built = gap_builder.build();
-        assert!(
-            gap_built
-                .segments()
-                .all(|s| s.ref_coding() == RefCoding::Gaps)
-        );
-        assert!(
-            gap_incremental
-                .segments()
-                .all(|s| s.ref_coding() == RefCoding::Gaps)
-        );
+        assert!(gap_built.segments().all(|s| s.ref_coding() == RefCoding::Gaps));
+        assert!(gap_incremental.segments().all(|s| s.ref_coding() == RefCoding::Gaps));
         let n_query = 1 + rng.below(400) as usize;
         let pairs = random_query(&mut rng, hashes, n_query, spread);
         let cap = [Some(64), None, Some(2)][case % 3];
@@ -408,18 +361,12 @@ fn matches_the_model_on_random_catalogs() {
                 let got = cat.search(&query, o, &mut scratch).unwrap();
                 assert_same(&got, &want, &format!("case {case} options {oi} {name}"));
                 seconds += got.iter().filter(|c| c.second_peak.is_some()).count();
-                wider += got
-                    .iter()
-                    .filter(|c| c.near_votes.is_some_and(|n| n > c.votes))
-                    .count();
+                wider += got.iter().filter(|c| c.near_votes.is_some_and(|n| n > c.votes)).count();
                 full += usize::from(o.top_k.is_some_and(|k| k > 0 && got.len() == k));
             }
         }
     }
-    assert!(
-        seconds > 0 && wider > 0 && full > 0,
-        "{seconds} {wider} {full}"
-    );
+    assert!(seconds > 0 && wider > 0 && full > 0, "{seconds} {wider} {full}");
 }
 
 #[test]
@@ -437,10 +384,7 @@ fn search_with_hands_out_the_bins_the_candidates_came_from() {
         cat.search_with(&query, o, &mut scratch, |s| {
             assert!(last_ref.is_none_or(|l| l < s.reference), "survivors ascend");
             last_ref = Some(s.reference);
-            assert!(
-                s.bins.windows(2).all(|w| w[0].delta < w[1].delta),
-                "bins ascend"
-            );
+            assert!(s.bins.windows(2).all(|w| w[0].delta < w[1].delta), "bins ascend");
             assert_eq!(s.bins.iter().map(|b| b.votes).sum::<u32>(), s.total_votes);
             assert_eq!(
                 Some(s.candidate(o)),
@@ -464,12 +408,7 @@ type Live = BTreeMap<u32, Vec<Posting>>;
 fn reference_rows(rng: &mut Rng, hashes: u32) -> Vec<(u32, u32)> {
     let n = 50 + rng.below(400) as usize;
     (0..n)
-        .map(|_| {
-            (
-                hash_of(rng.below(u64::from(hashes)) as u32, true),
-                rng.below(3_000) as u32,
-            )
-        })
+        .map(|_| (hash_of(rng.below(u64::from(hashes)) as u32, true), rng.below(3_000) as u32))
         .collect()
 }
 
@@ -536,43 +475,19 @@ fn additions_removals_and_compaction_match_the_model() {
     }
     assert!(!cat.remove(31));
     let mut scratch = Scratch::new();
-    check_against_model(
-        &cat,
-        &live,
-        &mut scratch,
-        "before compaction",
-        &mut rng,
-        hashes,
-    );
+    check_against_model(&cat, &live, &mut scratch, "before compaction", &mut rng, hashes);
     assert!(cat.segment_count() > 1);
     cat.compact_deltas();
     assert!(cat.segment_count() <= 2);
-    check_against_model(
-        &cat,
-        &live,
-        &mut scratch,
-        "after compact_deltas",
-        &mut rng,
-        hashes,
-    );
+    check_against_model(&cat, &live, &mut scratch, "after compact_deltas", &mut rng, hashes);
     cat.compact();
     assert_eq!(cat.segment_count(), 1);
-    assert_eq!(
-        cat.posting_count(),
-        live.values().map(Vec::len).sum::<usize>()
-    );
+    assert_eq!(cat.posting_count(), live.values().map(Vec::len).sum::<usize>());
     check_against_model(&cat, &live, &mut scratch, "after compact", &mut rng, hashes);
     // Keep adding after compaction; ids continue.
     let next = add_reference(&mut cat, &mut live, &mut rng, hashes);
     assert_eq!(next, refs + 40);
-    check_against_model(
-        &cat,
-        &live,
-        &mut scratch,
-        "after compaction and add",
-        &mut rng,
-        hashes,
-    );
+    check_against_model(&cat, &live, &mut scratch, "after compaction and add", &mut rng, hashes);
 }
 
 #[test]
@@ -625,30 +540,18 @@ fn random_mutation_sequences_match_the_model() {
         cat.compact();
         assert!(cat.segment_count() <= 1);
         assert!(cat.segments().all(|s| s.ref_coding() == cat.ref_coding()));
-        assert_eq!(
-            cat.posting_count(),
-            live.values().map(Vec::len).sum::<usize>()
-        );
-        check_against_model(
-            &cat,
-            &live,
-            &mut scratch,
-            &format!("seq {seq} end"),
-            &mut rng,
-            hashes,
-        );
+        assert_eq!(cat.posting_count(), live.values().map(Vec::len).sum::<usize>());
+        check_against_model(&cat, &live, &mut scratch, &format!("seq {seq} end"), &mut rng, hashes);
     }
 }
 
 #[test]
 fn results_are_deterministic_and_scratch_is_reusable_across_catalogs() {
     let mut rng = Rng(99);
-    let a = Catalog::from_segment(Segment::from_postings(random_rows(
-        &mut rng, 40, 100, 3_000, true,
-    )));
-    let b = Catalog::from_segment(Segment::from_postings(random_rows(
-        &mut rng, 5, 100, 500, false,
-    )));
+    let a =
+        Catalog::from_segment(Segment::from_postings(random_rows(&mut rng, 40, 100, 3_000, true)));
+    let b =
+        Catalog::from_segment(Segment::from_postings(random_rows(&mut rng, 5, 100, 500, false)));
     let query = Query::from_pairs(random_query(&mut rng, 100, 200, true), Some(64));
     let o = SearchOptions::default();
     let mut s1 = Scratch::new();
@@ -666,9 +569,8 @@ fn results_are_deterministic_and_scratch_is_reusable_across_catalogs() {
 #[test]
 fn a_panicking_visitor_leaves_the_scratch_clean() {
     let mut rng = Rng(5);
-    let cat = Catalog::from_segment(Segment::from_postings(random_rows(
-        &mut rng, 20, 100, 2_000, true,
-    )));
+    let cat =
+        Catalog::from_segment(Segment::from_postings(random_rows(&mut rng, 20, 100, 2_000, true)));
     let query = Query::from_pairs(random_query(&mut rng, 100, 200, true), Some(64));
     let o = SearchOptions::default();
     let mut scratch = Scratch::new();
@@ -696,11 +598,8 @@ fn a_panicking_add_many_leaves_the_catalog_alone() {
     for _ in 0..6 {
         add_reference(&mut cat, &mut live, &mut rng, 100);
     }
-    let (refs, segments, postings) = (
-        cat.reference_count(),
-        cat.segment_count(),
-        cat.posting_count(),
-    );
+    let (refs, segments, postings) =
+        (cat.reference_count(), cat.segment_count(), cat.posting_count());
     let good = cat.clone();
     let before = cat.segment(0).unwrap().clone();
     for panic_at in [0usize, 1, 3] {
@@ -722,14 +621,7 @@ fn a_panicking_add_many_leaves_the_catalog_alone() {
     // And it still takes a batch afterwards.
     let ids = add_batch(&mut cat, &mut live, &mut rng, 100);
     assert_eq!(ids.first().copied(), Some(refs as u32));
-    check_against_model(
-        &cat,
-        &live,
-        &mut Scratch::new(),
-        "after a panic",
-        &mut rng,
-        100,
-    );
+    check_against_model(&cat, &live, &mut Scratch::new(), "after a panic", &mut rng, 100);
 }
 
 #[test]
@@ -758,15 +650,7 @@ fn empty_inputs_yield_no_candidates() {
     assert_eq!(cat.search(&miss, &o, &mut scratch).unwrap().len(), 0);
     let hit = cat.search(&q, &o, &mut scratch).unwrap();
     assert_eq!(hit.len(), 1);
-    assert_eq!(
-        (
-            hit[0].reference,
-            hit[0].delta,
-            hit[0].votes,
-            hit[0].total_votes
-        ),
-        (0, -2, 1, 1)
-    );
+    assert_eq!((hit[0].reference, hit[0].delta, hit[0].votes, hit[0].total_votes), (0, -2, 1, 1));
 }
 
 #[test]
@@ -797,9 +681,7 @@ fn from_segment_keeps_the_callers_ids_and_continues_after_the_largest() {
     assert!(cat.is_live(3), "ids without postings are live");
     assert_eq!(cat.add([(9, 9)]), 6);
     let q = Query::from_pairs([(2, 0)], Some(64));
-    let got = cat
-        .search(&q, &SearchOptions::default(), &mut Scratch::new())
-        .unwrap();
+    let got = cat.search(&q, &SearchOptions::default(), &mut Scratch::new()).unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].reference, 5);
 }
@@ -826,13 +708,7 @@ fn vote_bounds_are_enforced_after_the_totals_pass() {
     capped.fanout = Some(64);
     capped.max_votes = 1_000;
     let err = cat.search(&q, &capped, &mut s).unwrap_err();
-    assert_eq!(
-        err,
-        SearchError::TooManyVotes {
-            votes: 64 * 65_000 + 10 * 65_000,
-            max: 1_000
-        }
-    );
+    assert_eq!(err, SearchError::TooManyVotes { votes: 64 * 65_000 + 10 * 65_000, max: 1_000 });
     // A generous limit with a small fanout runs it.
     let mut generous = capped;
     generous.fanout = Some(2);
@@ -843,14 +719,8 @@ fn vote_bounds_are_enforced_after_the_totals_pass() {
     // The scratch is still clean after both errors: a small search behaves
     // normally, and so does a fresh scratch.
     let small = Query::from_pairs([(5, 0)], Some(64));
-    let got = cat
-        .search(&small, &SearchOptions::default(), &mut s)
-        .unwrap();
-    assert_eq!(
-        got,
-        cat.search(&small, &SearchOptions::default(), &mut Scratch::new())
-            .unwrap()
-    );
+    let got = cat.search(&small, &SearchOptions::default(), &mut s).unwrap();
+    assert_eq!(got, cat.search(&small, &SearchOptions::default(), &mut Scratch::new()).unwrap());
     assert_eq!(got.len(), 2);
     assert_eq!(got[0].total_votes, 64);
     assert_eq!(got[1].total_votes, 10);
@@ -875,10 +745,7 @@ fn a_removed_reference_cannot_overflow_the_search() {
         SearchError::TotalsOverflow { reference: 0 }
     );
     assert!(cat.remove(0));
-    assert!(
-        cat.posting_count() > 70_000,
-        "postings stay until compaction"
-    );
+    assert!(cat.posting_count() > 70_000, "postings stay until compaction");
     let got = cat.search(&q, &o, &mut s).unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!((got[0].reference, got[0].total_votes), (1, 10 * 65_000));
@@ -906,18 +773,12 @@ fn a_search_of_many_references_finds_every_survivor_every_time() {
     let few = Query::from_pairs([(5u32, 0u32)], None);
     let many = Query::from_pairs([(5u32, 0u32), (6, 0), (7, 0)], None);
     let with = |hashes: core::ops::RangeInclusive<u32>| -> Vec<u32> {
-        (0..70_000u32)
-            .filter(|id| hashes.contains(&(id % 100)))
-            .collect()
+        (0..70_000u32).filter(|id| hashes.contains(&(id % 100))).collect()
     };
     for round in 0..3 {
         for (query, want) in [(&few, with(5..=5)), (&many, with(5..=7))] {
-            let got: Vec<u32> = cat
-                .search(query, &o, &mut s)
-                .unwrap()
-                .iter()
-                .map(|c| c.reference)
-                .collect();
+            let got: Vec<u32> =
+                cat.search(query, &o, &mut s).unwrap().iter().map(|c| c.reference).collect();
             assert_eq!(got, want, "round {round}");
         }
     }
@@ -932,9 +793,7 @@ fn a_query_with_no_kept_times_casts_no_votes() {
     cat.add(rows.iter().copied());
     let mut s = Scratch::new();
     let none = Query::from_pairs(rows.iter().copied(), Some(0));
-    let got = cat
-        .search(&none, &SearchOptions::default(), &mut s)
-        .unwrap();
+    let got = cat.search(&none, &SearchOptions::default(), &mut s).unwrap();
     assert_eq!(got.len(), 0);
     let all = Query::from_pairs(rows.iter().copied(), Some(64));
     let got = cat.search(&all, &SearchOptions::default(), &mut s).unwrap();
@@ -959,16 +818,13 @@ fn fanout_boundaries_match_the_model() {
         }
     }
     let cat = Catalog::from_segment(Segment::from_postings(rows.clone()));
-    let pairs: Vec<(u32, u32)> = (0..12u32)
-        .flat_map(|h| (0..=(h % 3)).map(move |t| (h, t)))
-        .collect();
+    let pairs: Vec<(u32, u32)> =
+        (0..12u32).flat_map(|h| (0..=(h % 3)).map(move |t| (h, t))).collect();
     let query = Query::from_pairs(pairs.iter().copied(), None);
     let grouped = group(&pairs, None);
     let clean = dedup(&rows);
     let mut scratch = Scratch::new();
-    let fanouts = [
-        0usize, 1, 2, 63, 64, 65, 100, 254, 255, 256, 257, 300, 699, 700, 701,
-    ];
+    let fanouts = [0usize, 1, 2, 63, 64, 65, 100, 254, 255, 256, 257, 300, 699, 700, 701];
     for fanout in fanouts.into_iter().map(Some).chain([None]) {
         let o = options(fanout, 1, 2, 10, usize::MAX);
         let want = model(&clean, |_| true, &grouped, &o);
@@ -989,13 +845,7 @@ fn edge_time(rng: &mut Rng, base: u32, span: u32) -> u32 {
 /// the model, on one search thread and on several.
 #[test]
 fn matches_the_model_at_the_ends_of_the_value_ranges() {
-    const BASES: [u32; 5] = [
-        0,
-        (1 << 31) - 1_000,
-        1 << 31,
-        u32::MAX - 2_000,
-        u32::MAX - 3,
-    ];
+    const BASES: [u32; 5] = [0, (1 << 31) - 1_000, 1 << 31, u32::MAX - 2_000, u32::MAX - 3];
     let mut rng = Rng(0xED6E_5EED_0BAD_F00D);
     let mut scratch = Scratch::new();
     // Candidates whose best Δ does not fit 32 bits: the test reaches the
@@ -1033,11 +883,8 @@ fn matches_the_model_at_the_ends_of_the_value_ranges() {
         let mut incremental = Catalog::new();
         incremental.set_ref_coding(RefCoding::Gaps);
         for r in 0..refs {
-            let mine: Vec<(u32, u32)> = rows
-                .iter()
-                .filter(|p| p.reference == r)
-                .map(|p| (p.hash, p.time))
-                .collect();
+            let mine: Vec<(u32, u32)> =
+                rows.iter().filter(|p| p.reference == r).map(|p| (p.hash, p.time)).collect();
             builder.add(mine.iter().copied());
             incremental.add(mine);
         }
@@ -1058,10 +905,7 @@ fn matches_the_model_at_the_ends_of_the_value_ranges() {
                     let want = model(&clean, |_| true, &grouped, &o);
                     let got = built.search(&query, &o, &mut scratch).unwrap();
                     assert_same(&got, &want, &format!("{what} builder"));
-                    wide += got
-                        .iter()
-                        .filter(|c| i32::try_from(c.delta).is_err())
-                        .count();
+                    wide += got.iter().filter(|c| i32::try_from(c.delta).is_err()).count();
                     let want = model(&clean, |r| Some(r) != removed, &grouped, &o);
                     let got = incremental.search(&query, &o, &mut scratch).unwrap();
                     assert_same(&got, &want, &format!("{what} incremental"));

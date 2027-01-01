@@ -29,10 +29,8 @@ fn key_of(r: u32) -> [u8; 16] {
 }
 
 fn archived(scratch: &TempDir, every: Duration) -> Config {
-    let mut config = Config::new(Source::Store {
-        path: scratch.join("store"),
-        wal: scratch.join("wal"),
-    });
+    let mut config =
+        Config::new(Source::Store { path: scratch.join("store"), wal: scratch.join("wal") });
     config.search_threads = 2;
     config.log = Log::off();
     config.tokens = Some(credentials::credentials().token_source());
@@ -76,11 +74,7 @@ macro_rules! until {
             if $cond {
                 break;
             }
-            assert!(
-                started.elapsed() < Duration::from_secs(30),
-                "timed out waiting for {}",
-                $what
-            );
+            assert!(started.elapsed() < Duration::from_secs(30), "timed out waiting for {}", $what);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }};
@@ -104,55 +98,32 @@ async fn read_archive(dir: &Path, from: u64, to: u64) -> (Vec<Entry>, Vec<Chunk>
 /// The record of the write of reference `r`: an upsert at version 1.
 fn assert_is_the_write_of(entry: &Entry, r: u32, lsn: u64) {
     assert_eq!(entry.id.index, lsn);
-    assert_eq!(
-        (entry.id.term, entry.id.node),
-        (1, 1),
-        "a node that leads its own log"
-    );
+    assert_eq!((entry.id.term, entry.id.node), (1, 1), "a node that leads its own log");
     assert_eq!(entry.kind, 1, "an upsert");
     let p = &entry.payload;
     assert_eq!(p[..16], key_of(r), "its key");
-    assert_eq!(
-        u64::from_le_bytes(p[16..24].try_into().unwrap()),
-        1,
-        "its version"
-    );
-    assert_eq!(
-        u32::from_le_bytes(p[24..28].try_into().unwrap()),
-        300,
-        "its rows"
-    );
+    assert_eq!(u64::from_le_bytes(p[16..24].try_into().unwrap()), 1, "its version");
+    assert_eq!(u32::from_le_bytes(p[24..28].try_into().unwrap()), 300, "its rows");
     assert_eq!(p[28..], body(&rows(r)), "the rows it was given");
 }
 
 #[tokio::test]
 async fn a_node_ships_its_log_and_a_restart_continues_the_archive_where_it_ended() {
     let scratch = TempDir::new("restart");
-    let node = Node::start(archived(&scratch, Duration::from_millis(100)))
-        .await
-        .expect("a node");
+    let node = Node::start(archived(&scratch, Duration::from_millis(100))).await.expect("a node");
     let router = node.router();
-    until!(
-        "it leads",
-        metric(&router, "hashtally_archive_log_active").await == 1.0
-    );
+    until!("it leads", metric(&router, "hashtally_archive_log_active").await == 1.0);
     for r in 0..10 {
         assert_eq!(put(&router, r).await, u64::from(r) + 1);
     }
-    until!(
-        "the archive holds the log",
-        metric(&router, "hashtally_archive_log_lsn").await == 10.0
-    );
+    until!("the archive holds the log", metric(&router, "hashtally_archive_log_lsn").await == 10.0);
     until!(
         "nothing waits",
         metric(&router, "hashtally_archive_log_lag_entries").await == 0.0
             && metric(&router, "hashtally_archive_log_lag_seconds").await == 0.0
     );
     assert!(metric(&router, "hashtally_archive_log_uploads_total").await >= 1.0);
-    assert_eq!(
-        metric(&router, "hashtally_archive_log_errors_total").await,
-        0.0
-    );
+    assert_eq!(metric(&router, "hashtally_archive_log_errors_total").await, 0.0);
     let (entries, _) = read_archive(&scratch.join("archive"), 1, 10).await;
     assert_eq!(entries.len(), 10);
     for (at, entry) in entries.iter().enumerate() {
@@ -167,9 +138,8 @@ async fn a_node_ships_its_log_and_a_restart_continues_the_archive_where_it_ended
     assert_eq!(entries.len(), 13);
 
     // Another run over the same files continues the archive and writes nothing twice.
-    let node = Node::start(archived(&scratch, Duration::from_millis(100)))
-        .await
-        .expect("a node again");
+    let node =
+        Node::start(archived(&scratch, Duration::from_millis(100))).await.expect("a node again");
     let router = node.router();
     until!(
         "it has read the archive's end",
@@ -191,11 +161,7 @@ async fn a_node_ships_its_log_and_a_restart_continues_the_archive_where_it_ended
     let mut sorted = after.clone();
     sorted.sort_by_key(|c| (c.last, c.first));
     for pair in sorted.windows(2) {
-        assert_eq!(
-            pair[1].first,
-            pair[0].last + 1,
-            "no gap and no overlap: {after:?}"
-        );
+        assert_eq!(pair[1].first, pair[0].last + 1, "no gap and no overlap: {after:?}");
     }
     assert!(after.len() > chunks.len());
 }
@@ -214,10 +180,7 @@ async fn the_log_stays_on_the_node_while_the_archive_cannot_take_it_and_goes_whe
     for r in 0..3 {
         put(&router, r).await;
     }
-    until!(
-        "the archive holds 3",
-        metric(&router, "hashtally_archive_log_lsn").await == 3.0
-    );
+    until!("the archive holds 3", metric(&router, "hashtally_archive_log_lsn").await == 3.0);
 
     // The archive goes away: its directory is a file, as a bucket that does not answer.
     let away = scratch.join("archive.away");
@@ -240,29 +203,20 @@ async fn the_log_stays_on_the_node_while_the_archive_cannot_take_it_and_goes_whe
         metric(&router, "hashtally_wal_first_lsn").await <= 3.0,
         "the log was purged past the archive"
     );
-    assert_eq!(
-        metric(&router, "hashtally_archive_log_lag_entries").await,
-        37.0
-    );
+    assert_eq!(metric(&router, "hashtally_archive_log_lag_entries").await, 37.0);
     assert!(metric(&router, "hashtally_archive_log_lag_seconds").await > 0.3);
     assert_eq!(metric(&router, "hashtally_archive_log_lsn").await, 3.0);
 
     // The archive comes back: it is shipped, and the log goes up to the checkpoint.
     std::fs::remove_file(scratch.join("archive")).unwrap();
     std::fs::rename(&away, scratch.join("archive")).unwrap();
-    until!(
-        "the archive holds all",
-        metric(&router, "hashtally_archive_log_lsn").await == 40.0
-    );
+    until!("the archive holds all", metric(&router, "hashtally_archive_log_lsn").await == 40.0);
     until!(
         "the log is purged behind the checkpoint",
         metric(&router, "hashtally_wal_first_lsn").await >= 30.0
     );
     // The archiver says so once the purge it asked for is done.
-    until!(
-        "nothing waits",
-        metric(&router, "hashtally_archive_log_lag_seconds").await == 0.0
-    );
+    until!("nothing waits", metric(&router, "hashtally_archive_log_lag_seconds").await == 0.0);
     // What was kept is what was archived: the archive reads as the writes.
     node.stop().await;
     let (entries, _) = read_archive(&scratch.join("archive"), 1, 40).await;
@@ -290,10 +244,6 @@ async fn a_node_without_an_archive_purges_as_it_always_did_and_reports_no_archiv
         metric(&router, "hashtally_wal_first_lsn").await >= 30.0
     );
     let (_, text) = get(&router, "/metrics").await;
-    assert!(
-        !String::from_utf8(text)
-            .unwrap()
-            .contains("hashtally_archive")
-    );
+    assert!(!String::from_utf8(text).unwrap().contains("hashtally_archive"));
     node.stop().await;
 }

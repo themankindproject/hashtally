@@ -5,31 +5,20 @@ use crate::wal::Options;
 
 /// A record of position-dependent bytes that are never zero.
 fn payload(i: u64, len: usize) -> Vec<u8> {
-    (0..len)
-        .map(|j| (i as u8).wrapping_mul(31).wrapping_add(j as u8) | 1)
-        .collect()
+    (0..len).map(|j| (i as u8).wrapping_mul(31).wrapping_add(j as u8) | 1).collect()
 }
 
 /// A log of `count` records from position `first`: terms rise every five records,
 /// payloads vary in length.
 async fn log_of(dir: &Path, first: u64, count: u64) -> Wal {
     let wal = Wal::open(dir, Options::default()).expect("a log");
-    let payloads: Vec<(u64, Vec<u8>)> = (first..first + count)
-        .map(|i| (i, payload(i, 10 + (i % 7) as usize * 9)))
-        .collect();
+    let payloads: Vec<(u64, Vec<u8>)> =
+        (first..first + count).map(|i| (i, payload(i, 10 + (i % 7) as usize * 9))).collect();
     let records: Vec<Record<'_>> = payloads
         .iter()
-        .map(|(i, p)| Record {
-            term: 1 + i / 5,
-            node: 1 + i % 3,
-            kind: (i % 4) as u8,
-            payload: p,
-        })
+        .map(|(i, p)| Record { term: 1 + i / 5, node: 1 + i % 3, kind: (i % 4) as u8, payload: p })
         .collect();
-    wal.append_at(first, &records)
-        .expect("an append")
-        .await
-        .expect("durable");
+    wal.append_at(first, &records).expect("an append").await.expect("durable");
     wal
 }
 
@@ -44,10 +33,7 @@ fn chunk(first: u64, last: u64, tail: u32) -> Chunk {
 #[test]
 fn a_key_names_the_run_and_the_tail_and_sorts_as_the_last_position_does() {
     let c = chunk(100, 250, 0x00ab_cdef);
-    assert_eq!(
-        c.key(),
-        "log/00000000000000000250-00000000000000000100-00abcdef"
-    );
+    assert_eq!(c.key(), "log/00000000000000000250-00000000000000000100-00abcdef");
     assert_eq!(Chunk::parse(&c.key()), Some(c));
     assert_eq!(c.len(), 151);
     let one = chunk(0, 0, 0);
@@ -99,29 +85,15 @@ fn what_is_not_exactly_a_key_is_not_a_chunk() {
 #[test]
 fn the_end_of_the_archive_is_the_chunk_that_reaches_furthest() {
     assert_eq!(end(&[]), None);
-    let chunks = [
-        chunk(1, 50, 1),
-        chunk(40, 90, 2),
-        chunk(60, 70, 3),
-        chunk(1, 90, 2),
-    ];
+    let chunks = [chunk(1, 50, 1), chunk(40, 90, 2), chunk(60, 70, 3), chunk(1, 90, 2)];
     assert_eq!(end(&chunks).unwrap().last, 90);
 }
 
 #[test]
 fn a_cover_takes_each_position_from_one_chunk_and_names_a_gap() {
-    let chunks = [
-        chunk(1, 10, 1),
-        chunk(11, 20, 2),
-        chunk(21, 30, 3),
-        chunk(31, 40, 4),
-    ];
+    let chunks = [chunk(1, 10, 1), chunk(11, 20, 2), chunk(21, 30, 3), chunk(31, 40, 4)];
     let range = |from, to| -> Vec<(u64, u64)> {
-        cover(&chunks, from, to)
-            .unwrap()
-            .iter()
-            .map(|c| (c.first, c.last))
-            .collect()
+        cover(&chunks, from, to).unwrap().iter().map(|c| (c.first, c.last)).collect()
     };
     assert_eq!(range(1, 40), [(1, 10), (11, 20), (21, 30), (31, 40)]);
     // Only the chunks the range touches.
@@ -153,19 +125,12 @@ fn overlapping_and_contained_chunks_are_covered_by_the_fewest_whichever_order_th
         chunk(131, 140, 7),
     ];
     let want = |from, to| -> Vec<(u64, u64)> {
-        cover(&chunks, from, to)
-            .unwrap()
-            .iter()
-            .map(|c| (c.first, c.last))
-            .collect()
+        cover(&chunks, from, to).unwrap().iter().map(|c| (c.first, c.last)).collect()
     };
     assert_eq!(want(1, 140), [(1, 50), (51, 120), (100, 130), (131, 140)]);
     let mut reversed = chunks;
     reversed.reverse();
-    assert_eq!(
-        cover(&reversed, 1, 140).unwrap(),
-        cover(&chunks, 1, 140).unwrap()
-    );
+    assert_eq!(cover(&reversed, 1, 140).unwrap(), cover(&chunks, 1, 140).unwrap());
     // A window inside several chunks reads the one that reaches furthest.
     assert_eq!(want(72, 74), [(51, 120)]);
     assert_eq!(want(80, 125), [(51, 120), (100, 130)]);
@@ -177,10 +142,7 @@ fn overlapping_and_contained_chunks_are_covered_by_the_fewest_whichever_order_th
             let picked = cover(&chunks, from, to).unwrap();
             let mut next = from;
             for c in &picked {
-                assert!(
-                    c.first <= next && c.last >= next,
-                    "{from}..{to}: {c:?} at {next}"
-                );
+                assert!(c.first <= next && c.last >= next, "{from}..{to}: {c:?} at {next}");
                 next = c.last + 1;
             }
             assert!(next > to, "{from}..{to} reaches {next}");
@@ -201,17 +163,10 @@ async fn archive_of(
     let mut chunks = Vec::new();
     let mut at = first;
     while at < end {
-        let staged = stage(
-            wal,
-            span(wal, at, (at + size).min(end)),
-            &dir.join("stage/chunk"),
-        )
-        .expect("a chunk is staged");
+        let staged = stage(wal, span(wal, at, (at + size).min(end)), &dir.join("stage/chunk"))
+            .expect("a chunk is staged");
         assert_eq!(staged.chunk.first, at);
-        archive
-            .put_if_absent(&staged.chunk.key(), &dir.join("stage/chunk"))
-            .await
-            .expect("a put");
+        archive.put_if_absent(&staged.chunk.key(), &dir.join("stage/chunk")).await.expect("a put");
         at = staged.chunk.last + 1;
         chunks.push(staged.chunk);
     }
@@ -249,15 +204,7 @@ async fn a_log_is_staged_shipped_and_read_back_as_it_was_for_any_window() {
     let (archive, chunks) = archive_of(&dir, &wal, 0, 40, 7).await;
     assert_eq!(chunks.len(), 6);
     assert_eq!(chunks.last().unwrap().last, 39);
-    for (from, to) in [
-        (0, 39),
-        (0, 0),
-        (6, 7),
-        (7, 8),
-        (13, 30),
-        (39, 39),
-        (20, 20),
-    ] {
+    for (from, to) in [(0, 39), (0, 0), (6, 7), (7, 8), (13, 30), (39, 39), (20, 20)] {
         let got = read_all(&archive, &dir, &chunks, from, to).await.unwrap();
         assert_eq!(got, &whole[from as usize..=to as usize], "{from}..={to}");
     }
@@ -267,11 +214,7 @@ async fn a_log_is_staged_shipped_and_read_back_as_it_was_for_any_window() {
     // Listing after a position gives the chunks that reach past it.
     for (after, want) in [(0, 6), (5, 6), (6, 5), (7, 5), (13, 4), (38, 1), (39, 0)] {
         let got = list(&archive, Some(after)).await.unwrap();
-        assert_eq!(
-            got.len(),
-            want,
-            "after {after}: a chunk that ends at {after} is not after it"
-        );
+        assert_eq!(got.len(), want, "after {after}: a chunk that ends at {after} is not after it");
         assert!(got.iter().all(|c| c.last > after));
     }
     assert_eq!(end(&listed).unwrap().last, 39);
@@ -284,44 +227,16 @@ async fn a_chunk_over_the_byte_cap_ends_where_the_cap_does_and_a_big_record_is_a
     let big = vec![7u8; 5000];
     let small = vec![9u8; 30];
     let records = [
-        Record {
-            term: 1,
-            node: 1,
-            kind: 1,
-            payload: &small,
-        },
-        Record {
-            term: 1,
-            node: 1,
-            kind: 1,
-            payload: &small,
-        },
-        Record {
-            term: 1,
-            node: 1,
-            kind: 1,
-            payload: &big,
-        },
-        Record {
-            term: 1,
-            node: 1,
-            kind: 1,
-            payload: &small,
-        },
+        Record { term: 1, node: 1, kind: 1, payload: &small },
+        Record { term: 1, node: 1, kind: 1, payload: &small },
+        Record { term: 1, node: 1, kind: 1, payload: &big },
+        Record { term: 1, node: 1, kind: 1, payload: &small },
     ];
     wal.append(&records).unwrap().await.unwrap();
     let first = wal.span(1..5, 130).unwrap();
-    assert_eq!(
-        (first.first, first.end),
-        (1, 3),
-        "two small ones fit a cap of 130"
-    );
+    assert_eq!((first.first, first.end), (1, 3), "two small ones fit a cap of 130");
     let second = wal.span(3..5, 130).unwrap();
-    assert_eq!(
-        (second.first, second.end),
-        (3, 4),
-        "a record over the cap goes alone"
-    );
+    assert_eq!((second.first, second.end), (3, 4), "a record over the cap goes alone");
     std::fs::create_dir_all(dir.join("stage")).unwrap();
     let staged = stage(&wal, second, &dir.join("stage/chunk")).unwrap();
     assert_eq!(staged.chunk.len(), 1);
@@ -330,33 +245,18 @@ async fn a_chunk_over_the_byte_cap_ends_where_the_cap_does_and_a_big_record_is_a
         HEADER_LEN + (HEAD_LEN + 5000) as u64,
         "the bytes are the header and the record"
     );
-    assert_eq!(
-        std::fs::metadata(dir.join("stage/chunk")).unwrap().len(),
-        staged.bytes
-    );
+    assert_eq!(std::fs::metadata(dir.join("stage/chunk")).unwrap().len(), staged.bytes);
 }
 
 #[tokio::test]
 async fn a_chunk_is_staged_in_the_segment_format_of_the_level_the_log_writes_at() {
     let dir = TempDir::new("chunk-level");
     let level = crate::release::Level::default();
-    let wal = Wal::open(
-        dir.join("wal"),
-        Options {
-            level: level.clone(),
-            ..Options::default()
-        },
-    )
-    .unwrap();
+    let wal =
+        Wal::open(dir.join("wal"), Options { level: level.clone(), ..Options::default() }).unwrap();
     let body = vec![5u8; 40];
-    let records: Vec<Record<'_>> = (0..4)
-        .map(|_| Record {
-            term: 1,
-            node: 1,
-            kind: 1,
-            payload: &body,
-        })
-        .collect();
+    let records: Vec<Record<'_>> =
+        (0..4).map(|_| Record { term: 1, node: 1, kind: 1, payload: &body }).collect();
     wal.append(&records).unwrap().await.unwrap();
     std::fs::create_dir_all(dir.join("stage")).unwrap();
     // The format is the two bytes after the magic: of a group that is not
@@ -393,10 +293,7 @@ async fn a_chunk_that_is_not_what_its_key_says_is_refused_wherever_it_is_damaged
     let key = chunks[0].key();
     let object = dir.join("archive").join(&key);
     let pristine = std::fs::read(&object).unwrap();
-    assert_eq!(
-        read_all(&archive, &dir, &chunks, 1, 6).await.unwrap().len(),
-        6
-    );
+    assert_eq!(read_all(&archive, &dir, &chunks, 1, 6).await.unwrap().len(), 6);
     let refused = |why: &str, got: Result<Vec<Entry>, Error>| {
         assert!(matches!(got, Err(Error::Corrupt { .. })), "{why}: {got:?}");
     };
@@ -407,31 +304,19 @@ async fn a_chunk_that_is_not_what_its_key_says_is_refused_wherever_it_is_damaged
         let mut damaged = pristine.clone();
         damaged[at] ^= 0x01;
         std::fs::write(&object, &damaged).unwrap();
-        refused(
-            &format!("byte {at}"),
-            read_all(&archive, &dir, &chunks, 1, 6).await,
-        );
-        refused(
-            &format!("byte {at}, a window"),
-            read_all(&archive, &dir, &chunks, 3, 3).await,
-        );
+        refused(&format!("byte {at}"), read_all(&archive, &dir, &chunks, 1, 6).await);
+        refused(&format!("byte {at}, a window"), read_all(&archive, &dir, &chunks, 3, 3).await);
     }
     // Cut short at every length.
     for len in 0..pristine.len() {
         std::fs::write(&object, &pristine[..len]).unwrap();
-        refused(
-            &format!("cut at {len}"),
-            read_all(&archive, &dir, &chunks, 1, 6).await,
-        );
+        refused(&format!("cut at {len}"), read_all(&archive, &dir, &chunks, 1, 6).await);
     }
     // Bytes after the last record.
     let mut longer = pristine.clone();
     longer.extend_from_slice(&[0; 5]);
     std::fs::write(&object, &longer).unwrap();
-    refused(
-        "trailing bytes",
-        read_all(&archive, &dir, &chunks, 1, 6).await,
-    );
+    refused("trailing bytes", read_all(&archive, &dir, &chunks, 1, 6).await);
     std::fs::write(&object, &pristine).unwrap();
     assert!(read_all(&archive, &dir, &chunks, 1, 6).await.is_ok());
 
@@ -455,35 +340,19 @@ async fn a_term_that_goes_back_is_refused_and_chunks_that_do_not_meet_are_a_gap(
     let wal = Wal::open(dir.join("wal"), Options::default()).unwrap();
     let records: Vec<Record<'_>> = [1u64, 1, 2, 2, 1, 1]
         .iter()
-        .map(|&term| Record {
-            term,
-            node: 1,
-            kind: 1,
-            payload: b"x",
-        })
+        .map(|&term| Record { term, node: 1, kind: 1, payload: b"x" })
         .collect();
     wal.append(&records).unwrap().await.unwrap();
     let (archive, chunks) = archive_of(&dir, &wal, 1, 7, 3).await;
     // The terms go back from 2 to 1 inside the second chunk.
-    assert!(matches!(
-        read_all(&archive, &dir, &chunks, 1, 6).await,
-        Err(Error::Corrupt { .. })
-    ));
+    assert!(matches!(read_all(&archive, &dir, &chunks, 1, 6).await, Err(Error::Corrupt { .. })));
     // Across two chunks too, when the first is read.
-    assert!(matches!(
-        read_all(&archive, &dir, &chunks, 1, 3)
-            .await
-            .map(|e| e.len()),
-        Ok(3)
-    ));
+    assert!(matches!(read_all(&archive, &dir, &chunks, 1, 3).await.map(|e| e.len()), Ok(3)));
     // A reader given chunks that do not reach the end says where it stopped.
     let mut reader = Reader::new(&archive, chunks[..1].to_vec(), 1, 6, dir.join("read"));
     std::fs::create_dir_all(dir.join("read")).unwrap();
     assert_eq!(reader.next_batch().await.unwrap().unwrap().len(), 3);
-    assert!(matches!(
-        reader.next_batch().await,
-        Err(Error::Gap { at: 4 })
-    ));
+    assert!(matches!(reader.next_batch().await, Err(Error::Gap { at: 4 })));
 }
 
 #[tokio::test]
@@ -497,10 +366,7 @@ async fn chunks_that_overlap_are_read_once_from_the_chunk_that_covers_each_posit
     // [0,9] and [0,14] and [5,19] and [20,29]: two leaders and a retry.
     for (from, to) in [(0, 10), (0, 15), (5, 20), (20, 30)] {
         let staged = stage(&wal, span(&wal, from, to), &dir.join("stage/chunk")).unwrap();
-        archive
-            .put_if_absent(&staged.chunk.key(), &dir.join("stage/chunk"))
-            .await
-            .unwrap();
+        archive.put_if_absent(&staged.chunk.key(), &dir.join("stage/chunk")).await.unwrap();
         chunks.push(staged.chunk);
     }
     let got = read_all(&archive, &dir, &chunks, 0, 29).await.unwrap();
@@ -509,10 +375,7 @@ async fn chunks_that_overlap_are_read_once_from_the_chunk_that_covers_each_posit
     let again = stage(&wal, span(&wal, 5, 20), &dir.join("stage/chunk")).unwrap();
     assert_eq!(again.chunk, chunks[2]);
     assert_eq!(
-        archive
-            .put_if_absent(&again.chunk.key(), &dir.join("stage/chunk"))
-            .await
-            .unwrap(),
+        archive.put_if_absent(&again.chunk.key(), &dir.join("stage/chunk")).await.unwrap(),
         crate::archive::Stored::Existing
     );
     assert_eq!(list(&archive, None).await.unwrap().len(), 4);
@@ -525,9 +388,6 @@ async fn objects_under_the_prefix_that_are_not_chunks_are_left_out_of_a_listing(
     let (archive, chunks) = archive_of(&dir, &wal, 1, 5, 2).await;
     std::fs::write(dir.join("junk"), b"not a chunk").unwrap();
     archive.put("log/README", &dir.join("junk")).await.unwrap();
-    archive
-        .put("log/00000000000000000002", &dir.join("junk"))
-        .await
-        .unwrap();
+    archive.put("log/00000000000000000002", &dir.join("junk")).await.unwrap();
     assert_eq!(list(&archive, None).await.unwrap(), chunks);
 }

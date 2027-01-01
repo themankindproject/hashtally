@@ -27,9 +27,7 @@ fn store_of_segments(dir: &Path) {
     let mut store = CatalogStore::create(dir).expect("a store");
     // Each far smaller than the one before, so that no merge joins them.
     for (key, count) in [(1, 20_000), (2, 2_000), (3, 200), (4, 20)] {
-        store
-            .upsert([key; 16], 1, rows(u32::from(key), count))
-            .expect("an upsert");
+        store.upsert([key; 16], 1, rows(u32::from(key), count)).expect("an upsert");
     }
     store.remove_key([3; 16], 2).expect("a removal");
     store.set_metadata(b"position".to_vec());
@@ -69,10 +67,7 @@ fn compaction_leaves_one_segment_and_changes_no_answer() {
     assert_eq!(store.catalog().segment_count(), 1);
     assert_eq!(store.catalog().posting_count(), postings - 200);
     assert_eq!(answers(&store), before);
-    assert_eq!(
-        Manifest::read(&temp.0).expect("a manifest").metadata(),
-        b"position"
-    );
+    assert_eq!(Manifest::read(&temp.0).expect("a manifest").metadata(), b"position");
     // The keys are kept: an older version of one is still ignored.
     let ignored = store.upsert([2; 16], 0, rows(2, 10)).expect("an upsert");
     assert_eq!(format!("{ignored:?}"), "Ignored");

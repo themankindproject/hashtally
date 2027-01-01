@@ -36,10 +36,8 @@ impl Server {
             .expect("the server starts");
         let lines = Arc::new(Mutex::new(Vec::new()));
         let (send, listening) = std::sync::mpsc::channel();
-        let streams: [Box<dyn Read + Send>; 2] = [
-            Box::new(child.stdout.take().unwrap()),
-            Box::new(child.stderr.take().unwrap()),
-        ];
+        let streams: [Box<dyn Read + Send>; 2] =
+            [Box::new(child.stdout.take().unwrap()), Box::new(child.stderr.take().unwrap())];
         let readers = streams
             .into_iter()
             .map(|stream| {
@@ -52,27 +50,17 @@ impl Server {
                         {
                             let _ = send.send(addr);
                         }
-                        lines
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push(line);
+                        lines.lock().unwrap_or_else(PoisonError::into_inner).push(line);
                     }
                 })
             })
             .collect();
-        let addr = listening
-            .recv_timeout(Duration::from_secs(90))
-            .unwrap_or_else(|_| {
-                let _ = child.kill();
-                let lines = lines.lock().unwrap_or_else(PoisonError::into_inner);
-                panic!("the server did not listen:\n{}", lines.join("\n"))
-            });
-        Self {
-            child,
-            addr,
-            lines,
-            readers,
-        }
+        let addr = listening.recv_timeout(Duration::from_secs(90)).unwrap_or_else(|_| {
+            let _ = child.kill();
+            let lines = lines.lock().unwrap_or_else(PoisonError::into_inner);
+            panic!("the server did not listen:\n{}", lines.join("\n"))
+        });
+        Self { child, addr, lines, readers }
     }
 
     /// Start a node over the catalog of `scratch`, made with one reference if
@@ -85,11 +73,9 @@ impl Server {
         let mut args: Vec<&OsStr> = vec!["--dir".as_ref(), dir.as_ref()];
         args.extend(["--listen", "127.0.0.1:0", "--search-threads", "2"].map(OsStr::new));
         args.extend(["--poll-ms", "60000"].map(OsStr::new));
-        for (flag, path) in [
-            ("--tls-cert", &files.cert),
-            ("--tls-key", &files.key),
-            ("--tokens", &files.tokens),
-        ] {
+        for (flag, path) in
+            [("--tls-cert", &files.cert), ("--tls-key", &files.key), ("--tokens", &files.tokens)]
+        {
             args.extend([OsStr::new(flag), path.as_ref()]);
         }
         args.extend(extra.iter().map(OsStr::new));
@@ -98,10 +84,7 @@ impl Server {
 
     /// The lines the process has written so far.
     pub fn lines(&self) -> Vec<String> {
-        self.lines
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.lines.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// [`Server::lines`] as one text.

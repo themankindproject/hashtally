@@ -6,18 +6,14 @@ use alloc::vec::Vec;
 use std::path::PathBuf;
 
 fn rows(rng: &mut Rng) -> Vec<(u32, u32)> {
-    (0..20 + rng.below(80))
-        .map(|_| (rng.below(70) as u32, rng.below(400) as u32))
-        .collect()
+    (0..20 + rng.below(80)).map(|_| (rng.below(70) as u32, rng.below(400) as u32)).collect()
 }
 
 /// Everything a search can see of a catalog.
 fn state(catalog: &Catalog) -> (Vec<Vec<Posting>>, Vec<bool>) {
     (
         catalog.segments().map(|s| s.postings().collect()).collect(),
-        (0..catalog.reference_count() as u32)
-            .map(|id| catalog.is_live(id))
-            .collect(),
+        (0..catalog.reference_count() as u32).map(|id| catalog.is_live(id)).collect(),
     )
 }
 
@@ -74,10 +70,7 @@ fn copies_a_directory_and_then_only_what_changed() {
     let after = sync(&src, &dst).expect("a third sync");
     assert!(after.manifest_replaced);
     assert_eq!(after.generation, 2);
-    let new: Vec<_> = segment_files(&src)
-        .into_iter()
-        .filter(|n| !before.contains(n))
-        .collect();
+    let new: Vec<_> = segment_files(&src).into_iter().filter(|n| !before.contains(n)).collect();
     assert_eq!(after.files_copied, new.len());
     let mapped = Catalog::map_dir(&dst).expect("the replica");
     assert_eq!(state(&mapped), state(store.catalog()));
@@ -88,10 +81,7 @@ fn copies_a_directory_and_then_only_what_changed() {
     let report = crate::verify::dir(&dst);
     assert_eq!(report.faults.len(), stale, "{:?}", report.faults);
     assert!(
-        report
-            .faults
-            .iter()
-            .all(|fault| fault.kind == crate::verify::FaultKind::Unnamed),
+        report.faults.iter().all(|fault| fault.kind == crate::verify::FaultKind::Unnamed),
         "{:?}",
         report.faults
     );
@@ -99,10 +89,7 @@ fn copies_a_directory_and_then_only_what_changed() {
     assert_eq!(segment_files(&dst), segment_files(&src));
     let report = crate::verify::dir(&dst);
     assert!(report.is_clean(), "{:?}", report.faults);
-    assert_eq!(
-        state(&Catalog::map_dir(&dst).expect("the replica")),
-        state(&mapped)
-    );
+    assert_eq!(state(&Catalog::map_dir(&dst).expect("the replica")), state(&mapped));
 }
 
 /// A source created again from nothing names its files as the first one
@@ -167,10 +154,7 @@ fn refuses_keys_that_contradict_the_manifest() {
     std::fs::write(src.join(MANIFEST), bytes).expect("the manifest is replaced");
     let err = sync(&src, &dst).expect_err("the sync refuses");
     assert!(matches!(err, StorageError::Corrupt(m) if m.contains("later record")));
-    assert_eq!(
-        std::fs::read(dst.join(MANIFEST)).expect("the replica's manifest"),
-        before
-    );
+    assert_eq!(std::fs::read(dst.join(MANIFEST)).expect("the replica's manifest"), before);
     crate::MappedDir::map_trusted(&dst).expect("the replica opens");
 }
 
@@ -189,10 +173,8 @@ fn refuses_a_damaged_source_file() {
     store.add(rows(&mut rng)).expect("an addition");
     store.save().expect("a save");
     let held = segment_files(&dst);
-    let new = segment_files(&src)
-        .into_iter()
-        .find(|n| !held.contains(n))
-        .expect("a new segment file");
+    let new =
+        segment_files(&src).into_iter().find(|n| !held.contains(n)).expect("a new segment file");
     // Windows refuses to rewrite a file while a mapping of it is open.
     drop(store);
     let path = src.join(&new);
@@ -270,10 +252,7 @@ fn copies_read_only_source_files() {
     set_mode(0o644);
     assert_eq!(synced.expect("a sync").files_copied, files.len());
     for name in &files {
-        let mode = fs::metadata(dst.join(name))
-            .expect("a copy")
-            .permissions()
-            .mode();
+        let mode = fs::metadata(dst.join(name)).expect("a copy").permissions().mode();
         assert_ne!(mode & 0o200, 0, "{name} is the replica's to write");
     }
     let mapped = Catalog::map_dir(&dst).expect("the replica");
@@ -347,16 +326,12 @@ fn links_a_finished_checkpoint_and_the_link_outlives_its_source() {
     // A checkpoint, with a change between its freeze and its finish
     // that is not in it.
     for n in 0..4u8 {
-        store
-            .upsert([n; 16], 2, rows(&mut rng))
-            .expect("a replacement");
+        store.upsert([n; 16], 2, rows(&mut rng)).expect("a replacement");
     }
     store.set_metadata(b"position 14".to_vec());
     let checkpoint = store.checkpoint().expect("a checkpoint");
     let (frozen, frozen_keys) = (state(store.catalog()), store.keys().clone());
-    store
-        .upsert([99u8; 16], 1, rows(&mut rng))
-        .expect("a later upsert");
+    store.upsert([99u8; 16], 1, rows(&mut rng)).expect("a later upsert");
     let written = checkpoint.write().expect("a write");
     let saved = store.finish(written).expect("a finish");
 
@@ -365,17 +340,11 @@ fn links_a_finished_checkpoint_and_the_link_outlives_its_source() {
     assert_eq!(linked.generation, saved.generation);
     assert_eq!(linked.store_id, Some(store.store_id()));
     assert_eq!(linked.files_linked, files.len());
-    let bytes: u64 = files
-        .iter()
-        .map(|name| fs::metadata(src.join(name)).expect("a file").len())
-        .sum();
+    let bytes: u64 =
+        files.iter().map(|name| fs::metadata(src.join(name)).expect("a file").len()).sum();
     assert_eq!(linked.bytes_linked, bytes);
     assert_eq!(named(&dst), files);
-    assert_eq!(
-        catalog_files(&dst).len(),
-        files.len() + 1,
-        "and the manifest"
-    );
+    assert_eq!(catalog_files(&dst).len(), files.len() + 1, "and the manifest");
     assert_eq!(
         fs::read(dst.join(MANIFEST)).expect("the pin's manifest"),
         fs::read(src.join(MANIFEST)).expect("the source's manifest")
@@ -415,10 +384,7 @@ fn links_a_finished_checkpoint_and_the_link_outlives_its_source() {
     }
     let report = crate::verify::dir(&dst);
     assert!(report.is_clean(), "{:?}", report.faults);
-    assert_eq!(
-        state(&crate::Catalog::map_dir(&dst).expect("the pin")),
-        frozen
-    );
+    assert_eq!(state(&crate::Catalog::map_dir(&dst).expect("the pin")), frozen);
     // A catalog mapped from the pin is not disturbed either.
     let mapped = crate::Catalog::map_dir(&dst).expect("the pin");
     drop(store);
@@ -480,24 +446,14 @@ fn starts_over_when_the_source_saves_meanwhile() {
     // Every segment file the first manifest named is gone from the
     // source; its key files stay named by the second.
     let segments = |names: Vec<String>| -> Vec<String> {
-        names
-            .into_iter()
-            .filter(|n| n.starts_with("seg-"))
-            .collect()
+        names.into_iter().filter(|n| n.starts_with("seg-")).collect()
     };
     assert!(segments(named(&src)).iter().all(|n| !first.contains(n)));
     assert!(segments(first).iter().all(|n| !src.join(n).exists()));
     assert_eq!(named(&dst), named(&src));
     let report = crate::verify::dir(&dst);
-    assert!(
-        report.is_clean(),
-        "no link of the first manifest stays: {:?}",
-        report.faults
-    );
-    assert_eq!(
-        state(&crate::Catalog::map_dir(&dst).expect("the pin")),
-        state(store.catalog())
-    );
+    assert!(report.is_clean(), "no link of the first manifest stays: {:?}", report.faults);
+    assert_eq!(state(&crate::Catalog::map_dir(&dst).expect("the pin")), state(store.catalog()));
 }
 
 /// A link the file system refuses, or a source that is not a catalog,
@@ -509,11 +465,9 @@ fn a_failed_link_leaves_nothing_behind() {
     let store = keyed_store(&src, &mut rng);
     let files = named(&src);
     assert!(files.len() > 3);
-    for kind in [
-        io::ErrorKind::Unsupported,
-        io::ErrorKind::CrossesDevices,
-        io::ErrorKind::PermissionDenied,
-    ] {
+    for kind in
+        [io::ErrorKind::Unsupported, io::ErrorKind::CrossesDevices, io::ErrorKind::PermissionDenied]
+    {
         // Every link from the third on fails. On Windows
         // `PermissionDenied` is also how a file being removed answers,
         // so there the call starts over until its attempts are spent.
@@ -526,10 +480,7 @@ fn a_failed_link_leaves_nothing_behind() {
             fs::hard_link(from, to)
         })
         .expect_err("the links from the third on fail");
-        assert!(
-            matches!(&err, StorageError::Io(e) if e.kind() == kind),
-            "{kind}: {err}"
-        );
+        assert!(matches!(&err, StorageError::Io(e) if e.kind() == kind), "{kind}: {err}");
         assert_eq!(catalog_files(&dst), Vec::<String>::new(), "{kind}");
     }
     let linked = link(&src, &dst).expect("a link");
@@ -542,10 +493,7 @@ fn a_failed_link_leaves_nothing_behind() {
     sync(&src, &lost_src).expect("a copy of the source");
     fs::remove_file(lost_src.join(&files[1])).expect("a file goes");
     let err = link(&lost_src, &lost_dst).expect_err("a missing file");
-    assert!(
-        matches!(&err, StorageError::Io(e) if e.kind() == io::ErrorKind::NotFound),
-        "{err}"
-    );
+    assert!(matches!(&err, StorageError::Io(e) if e.kind() == io::ErrorKind::NotFound), "{err}");
     assert_eq!(catalog_files(&lost_dst), Vec::<String>::new());
 
     // A file that is not the length its entry declares.
@@ -561,10 +509,7 @@ fn a_failed_link_leaves_nothing_behind() {
     assert_eq!(named(&src), files);
 
     let err = link(scratch.0.join("nothing"), scratch.0.join("nowhere")).expect_err("no manifest");
-    assert!(
-        matches!(&err, StorageError::Io(e) if e.kind() == io::ErrorKind::NotFound),
-        "{err}"
-    );
+    assert!(matches!(&err, StorageError::Io(e) if e.kind() == io::ErrorKind::NotFound), "{err}");
     drop(store);
 }
 
@@ -599,9 +544,6 @@ fn replaces_nothing_in_the_destination() {
     assert_eq!(catalog_files(&other), [files[files.len() - 1].clone()]);
 
     let held = CatalogStore::create(scratch.0.join("held")).expect("a store");
-    assert!(matches!(
-        link(&src, scratch.0.join("held")),
-        Err(StorageError::Locked)
-    ));
+    assert!(matches!(link(&src, scratch.0.join("held")), Err(StorageError::Locked)));
     drop(held);
 }

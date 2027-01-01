@@ -44,16 +44,10 @@ fn describe(what: &str, catalog: &Catalog) {
 }
 
 fn main() {
-    let args: Vec<usize> = std::env::args()
-        .skip(1)
-        .map(|a| a.parse().expect("integer"))
-        .collect();
+    let args: Vec<usize> = std::env::args().skip(1).map(|a| a.parse().expect("integer")).collect();
     let arg = |i: usize, default: usize| args.get(i).copied().unwrap_or(default);
-    let shape = Shape {
-        refs: arg(0, 20_000),
-        per_ref: arg(1, 3_000),
-        hashes: arg(2, 3_600_000) as u64,
-    };
+    let shape =
+        Shape { refs: arg(0, 20_000), per_ref: arg(1, 3_000), hashes: arg(2, 3_600_000) as u64 };
 
     let mut catalog = build(&shape);
     grow_and_compact(&mut catalog, &shape, arg(3, 2_000));
@@ -173,22 +167,14 @@ fn snapshot(catalog: &Catalog) {
         bytes
     });
     let gib = bytes.len() as f64 / (1u64 << 30) as f64;
-    println!(
-        "snapshot: {gib:.3} GiB\n  write_to: {:.2} s ({:.2} GiB/s)",
-        secs(t),
-        gib / secs(t)
-    );
+    println!("snapshot: {gib:.3} GiB\n  write_to: {:.2} s ({:.2} GiB/s)", secs(t), gib / secs(t));
     let (back, t) = timed(|| Catalog::read_from(bytes.as_slice()).expect("a valid snapshot"));
     println!("  read_from: {:.2} s ({:.2} GiB/s)", secs(t), gib / secs(t));
     assert_eq!(back.posting_count(), catalog.posting_count());
     drop(back);
     let (back, t) =
         timed(|| Catalog::read_from_trusted(bytes.as_slice()).expect("a valid snapshot"));
-    println!(
-        "  read_from_trusted: {:.2} s ({:.2} GiB/s)",
-        secs(t),
-        gib / secs(t)
-    );
+    println!("  read_from_trusted: {:.2} s ({:.2} GiB/s)", secs(t), gib / secs(t));
     assert_eq!(back.posting_count(), catalog.posting_count());
     drop(back);
     map_snapshot(&bytes, catalog);
@@ -204,11 +190,7 @@ fn search(catalog: &Catalog, shape: &Shape) {
         let mut grouped = Vec::new();
         for _ in 0..20 {
             grouped.clear();
-            grouped.extend(
-                queries
-                    .iter()
-                    .map(|q| Query::from_pairs(q.iter().copied(), Some(64))),
-            );
+            grouped.extend(queries.iter().map(|q| Query::from_pairs(q.iter().copied(), Some(64))));
         }
         grouped
     });
@@ -265,12 +247,10 @@ fn make_pairs(n: usize, shape: &Shape) -> Vec<Vec<(u32, u32)>> {
                 .map(|(h, t)| (h, t - t0))
                 .collect();
             let noise = pairs.len() / 2;
-            pairs.extend((0..noise).map(|_| {
-                (
-                    rng.below(shape.hashes) as u32,
-                    rng.below(u64::from(WINDOW)) as u32,
-                )
-            }));
+            pairs
+                .extend((0..noise).map(|_| {
+                    (rng.below(shape.hashes) as u32, rng.below(u64::from(WINDOW)) as u32)
+                }));
             pairs
         })
         .collect()

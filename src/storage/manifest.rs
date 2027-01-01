@@ -280,15 +280,10 @@ impl Manifest {
     pub fn live_count(&self) -> usize {
         let n = self.reference_count as usize;
         let (whole, rest) = (n / 8, n % 8);
-        let full: usize = self.live[..whole]
-            .iter()
-            .map(|b| b.count_ones() as usize)
-            .sum();
+        let full: usize = self.live[..whole].iter().map(|b| b.count_ones() as usize).sum();
         // Bits past the last id are not ids, whatever the file holds there.
-        let last = self
-            .live
-            .get(whole)
-            .map_or(0, |&b| (b & ((1u8 << rest) - 1)).count_ones() as usize);
+        let last =
+            self.live.get(whole).map_or(0, |&b| (b & ((1u8 << rest) - 1)).count_ones() as usize);
         full + last
     }
 
@@ -319,9 +314,7 @@ impl Manifest {
         // Saturating: the counts are only checked against the segment
         // files when a catalog is loaded, and a manifest read on its own
         // may hold any.
-        self.entries
-            .iter()
-            .fold(0u64, |n, e| n.saturating_add(e.postings))
+        self.entries.iter().fold(0u64, |n, e| n.saturating_add(e.postings))
     }
 
     /// Write the manifest, in format 2 whatever format it was read from.
@@ -331,11 +324,7 @@ impl Manifest {
         w.write_all(MAGIC)?;
         w.write_all(&VERSION.to_le_bytes())?;
         ck.word(u64::from(VERSION));
-        for word in [
-            self.generation,
-            self.reference_count,
-            self.entries.len() as u64,
-        ] {
+        for word in [self.generation, self.reference_count, self.entries.len() as u64] {
             ck.word(word);
             w.write_all(&word.to_le_bytes())?;
         }
@@ -405,11 +394,7 @@ impl Manifest {
             sections.push((KEY_FILES, REQUIRED, Cow::Owned(bytes)));
         }
         for section in &self.unknown {
-            sections.push((
-                section.tag,
-                section.flags,
-                Cow::Borrowed(section.bytes.as_slice()),
-            ));
+            sections.push((section.tag, section.flags, Cow::Borrowed(section.bytes.as_slice())));
         }
         sections
     }
@@ -483,27 +468,16 @@ impl ManifestEntry {
                 |(min, max)| format!("references {min} to {max}"),
             )
         };
-        let SegmentShape {
-            hashes,
-            postings,
-            ids,
-        } = shape;
+        let SegmentShape { hashes, postings, ids } = shape;
         if hashes != self.keys {
-            Some(format!(
-                "holds {hashes} hashes, its manifest entry declares {}",
-                self.keys
-            ))
+            Some(format!("holds {hashes} hashes, its manifest entry declares {}", self.keys))
         } else if postings != self.postings {
             Some(format!(
                 "holds {postings} postings, its manifest entry declares {}",
                 self.postings
             ))
         } else if ids != self.ids {
-            Some(format!(
-                "holds {}, its manifest entry declares {}",
-                range(ids),
-                range(self.ids)
-            ))
+            Some(format!("holds {}, its manifest entry declares {}", range(ids), range(self.ids)))
         } else {
             None
         }
@@ -541,12 +515,8 @@ pub(super) fn is_temp(name: &str) -> bool {
 fn file_id(name: &str, prefix: &str, suffix: &str) -> Option<u32> {
     let digits = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
     let spelled = digits.len() == 8
-        && digits
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    spelled
-        .then(|| u32::from_str_radix(digits, 16).ok())
-        .flatten()
+        && digits.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    spelled.then(|| u32::from_str_radix(digits, 16).ok()).flatten()
 }
 
 /// The generation of the manifest that starts with `head`, or `None` when
@@ -565,15 +535,10 @@ fn check_files(
     key_files: &[KeyFile],
     next_file: u32,
 ) -> Result<(), StorageError> {
-    let mut files: Vec<u32> = entries
-        .iter()
-        .map(|e| e.file)
-        .chain(key_files.iter().map(|k| k.file))
-        .collect();
+    let mut files: Vec<u32> =
+        entries.iter().map(|e| e.file).chain(key_files.iter().map(|k| k.file)).collect();
     if files.iter().any(|&file| file >= next_file) {
-        return Err(StorageError::Corrupt(
-            "a segment file id at or past the next one",
-        ));
+        return Err(StorageError::Corrupt("a segment file id at or past the next one"));
     }
     files.sort_unstable();
     if files.windows(2).any(|pair| pair[0] == pair[1]) {
@@ -728,11 +693,7 @@ fn read_sections<'a>(
             _ if flags & REQUIRED != 0 || flags & !(REQUIRED | KEEP) != 0 => {
                 return Err(StorageError::UnsupportedFeature(tag));
             }
-            _ => sections.unknown.push(Section {
-                tag,
-                flags,
-                bytes: body.to_vec(),
-            }),
+            _ => sections.unknown.push(Section { tag, flags, bytes: body.to_vec() }),
         }
         at = end + pad_len(len as u64);
     }
@@ -744,9 +705,7 @@ fn read_sections<'a>(
 /// its count gives.
 fn read_key_files(body: &[u8], reference_count: u64) -> Result<Vec<KeyFile>, StorageError> {
     if !body.len().is_multiple_of(KEY_ENTRY) {
-        return Err(StorageError::Corrupt(
-            "the key file section is not whole entries",
-        ));
+        return Err(StorageError::Corrupt("the key file section is not whole entries"));
     }
     let mut key_files: Vec<KeyFile> = Vec::with_capacity(body.len() / KEY_ENTRY);
     for entry in body.as_chunks::<KEY_ENTRY>().0 {
@@ -754,16 +713,9 @@ fn read_key_files(body: &[u8], reference_count: u64) -> Result<Vec<KeyFile>, Sto
         let (file, first, count) = (word(0), word(4), word(8));
         let bytes = u64::from_le_bytes(entry[16..24].try_into().expect("8 bytes"));
         if word(12) != 0 {
-            return Err(StorageError::Corrupt(
-                "a key file entry's zero word is not zero",
-            ));
+            return Err(StorageError::Corrupt("a key file entry's zero word is not zero"));
         }
-        let key_file = KeyFile {
-            file,
-            first,
-            count,
-            bytes,
-        };
+        let key_file = KeyFile { file, first, count, bytes };
         let after = key_files.last().map_or(0, KeyFile::end);
         if count == 0
             || bytes != keys::file_len(count)
@@ -804,9 +756,7 @@ fn read_entry(
         return Err(StorageError::Corrupt("an inverted reference range"));
     }
     if postings > 0 && u64::from(max) >= reference_count {
-        return Err(StorageError::Corrupt(
-            "a segment references an id outside the id space",
-        ));
+        return Err(StorageError::Corrupt("a segment references an id outside the id space"));
     }
     Ok(ManifestEntry {
         file,
@@ -856,16 +806,11 @@ fn check(bytes: &[u8]) -> Result<Checked<'_>, StorageError> {
     ] {
         ck.word(word);
     }
-    let (store_id, section_count) = if version == 1 {
-        (0, 0)
-    } else {
-        read_extension(head, &mut ck)?
-    };
+    let (store_id, section_count) =
+        if version == 1 { (0, 0) } else { read_extension(head, &mut ck)? };
     let n_refs = reference_count as usize;
     let bitmap_len = n_refs.div_ceil(8);
-    let bitmap = bytes
-        .get(header..header + bitmap_len)
-        .ok_or(StorageError::Truncated)?;
+    let bitmap = bytes.get(header..header + bitmap_len).ok_or(StorageError::Truncated)?;
     ck.words(bitmap);
     let after = header + bitmap_len + pad_len((header + bitmap_len) as u64);
     let (body, end) = section(bytes, after, n_segments as usize, ENTRY)?;
@@ -875,21 +820,10 @@ fn check(bytes: &[u8]) -> Result<Checked<'_>, StorageError> {
         .iter()
         .map(|entry| read_entry(entry, reference_count, &mut ck))
         .collect::<Result<Vec<_>, _>>()?;
-    let (
-        Sections {
-            metadata,
-            key_files,
-            unknown,
-        },
-        end,
-    ) = read_sections(bytes, end, section_count, reference_count, &mut ck)?;
-    let stored = bytes
-        .get(end..end.saturating_add(8))
-        .ok_or(StorageError::Truncated)?;
-    if !sums_match(
-        &u64::from_le_bytes(stored.try_into().expect("8 bytes")),
-        &ck.finish(),
-    ) {
+    let (Sections { metadata, key_files, unknown }, end) =
+        read_sections(bytes, end, section_count, reference_count, &mut ck)?;
+    let stored = bytes.get(end..end.saturating_add(8)).ok_or(StorageError::Truncated)?;
+    if !sums_match(&u64::from_le_bytes(stored.try_into().expect("8 bytes")), &ck.finish()) {
         return Err(StorageError::Checksum);
     }
     check_files(&entries, &key_files, next_file)?;
@@ -954,14 +888,7 @@ mod tests {
                     ids: Some((0, 4)),
                     removals: 0,
                 },
-                ManifestEntry {
-                    file: 8,
-                    bytes: 32,
-                    keys: 0,
-                    postings: 0,
-                    ids: None,
-                    removals: 0,
-                },
+                ManifestEntry { file: 8, bytes: 32, keys: 0, postings: 0, ids: None, removals: 0 },
             ],
         }
     }
@@ -979,18 +906,12 @@ mod tests {
         assert_eq!(m.posting_count(), 50);
         let e = m.entries()[0];
         assert_eq!(e.file_name(), "seg-00000003.afs");
-        assert_eq!(
-            (e.bytes(), e.hash_count(), e.posting_count()),
-            (1_000, 10, 50)
-        );
+        assert_eq!((e.bytes(), e.hash_count(), e.posting_count()), (1_000, 10, 50));
         assert_eq!(e.references(), Some((0, 4)));
         assert_eq!(m.entries()[1].references(), None);
         assert_eq!(Manifest::FILE_NAME, "MANIFEST");
         assert_eq!(m.format_version(), 2);
-        assert_eq!(
-            m.store_id(),
-            Some(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210)
-        );
+        assert_eq!(m.store_id(), Some(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210));
         assert_eq!(m.metadata(), b"lsn 0/16B3748");
         let debug = alloc::format!("{m:?}");
         assert!(debug.contains("live_count: 4") && !debug.contains("true"));
@@ -1027,10 +948,7 @@ mod tests {
         assert_eq!(m.format_version(), 1);
         assert_eq!(m.store_id(), None);
         assert_eq!(m.metadata(), b"");
-        assert_eq!(
-            (m.generation(), m.reference_count(), m.live_count()),
-            (3, 34, 31)
-        );
+        assert_eq!((m.generation(), m.reference_count(), m.live_count()), (3, 34, 31));
         assert!(!m.is_live(2) && m.is_live(3) && !m.is_live(34));
         // Rewritten, it is format 2 and reads the same apart from the id.
         let mut rewritten = Vec::new();
@@ -1055,10 +973,7 @@ mod tests {
         for at in [41, metadata_at + 3, key_file_at, key_file_at + 4] {
             let mut flipped = bytes.clone();
             flipped[at] ^= 1;
-            assert!(
-                matches!(read(&flipped), Err(StorageError::Checksum)),
-                "byte {at}"
-            );
+            assert!(matches!(read(&flipped), Err(StorageError::Checksum)), "byte {at}");
         }
         let mut more_sections = bytes.clone();
         more_sections[56] = 200;
@@ -1079,10 +994,7 @@ mod tests {
         for key_files in [
             alloc::vec![KeyFile::new(2, 1, 3), KeyFile::new(4, 3, 1)],
             alloc::vec![KeyFile::new(2, 3, 3)],
-            alloc::vec![KeyFile {
-                bytes: 7,
-                ..KeyFile::new(2, 1, 3)
-            }],
+            alloc::vec![KeyFile { bytes: 7, ..KeyFile::new(2, 1, 3) }],
             alloc::vec![KeyFile::new(2, 1, 0)],
         ] {
             let mut m = sample();
@@ -1104,11 +1016,7 @@ mod tests {
 
     fn with_unknown(tag: u32, flags: u32) -> Manifest {
         let mut m = sample();
-        m.unknown = alloc::vec![Section {
-            tag,
-            flags,
-            bytes: b"from a later version".to_vec(),
-        }];
+        m.unknown = alloc::vec![Section { tag, flags, bytes: b"from a later version".to_vec() }];
         m
     }
 
@@ -1171,10 +1079,7 @@ mod tests {
         let mut bytes = Vec::new();
         sample().write(&mut bytes).unwrap();
         for cut in [0, 4, 40, bytes.len() - 1] {
-            assert!(
-                matches!(read(&bytes[..cut]), Err(StorageError::Truncated)),
-                "{cut} bytes"
-            );
+            assert!(matches!(read(&bytes[..cut]), Err(StorageError::Truncated)), "{cut} bytes");
         }
         let mut flipped = bytes.clone();
         flipped[HEADER] ^= 1;
@@ -1184,10 +1089,7 @@ mod tests {
         assert!(matches!(read(&bad_magic), Err(StorageError::BadMagic)));
         let mut later = bytes;
         later[4] = 3;
-        assert!(matches!(
-            read(&later),
-            Err(StorageError::UnsupportedVersion(3))
-        ));
+        assert!(matches!(read(&later), Err(StorageError::UnsupportedVersion(3))));
         // A flag this version does not know.
         let mut flagged = sample();
         flagged.ref_coding = RefCoding::Packed;

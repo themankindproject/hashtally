@@ -44,11 +44,7 @@ pub fn catalog() -> &'static Catalog {
     CATALOG.get_or_init(|| {
         let mut catalog = Catalog::new();
         let refs: Vec<Vec<(u32, u32)>> = (0..8u32)
-            .map(|r| {
-                (0..64u32)
-                    .map(|i| ((i * 7 + r * 13) % 97, 100 + i * 5))
-                    .collect()
-            })
+            .map(|r| (0..64u32).map(|i| ((i * 7 + r * 13) % 97, 100 + i * 5)).collect())
             .collect();
         catalog.add_many(refs);
         catalog

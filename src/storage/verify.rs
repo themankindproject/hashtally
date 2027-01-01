@@ -124,10 +124,7 @@ impl fmt::Display for FaultKind {
             Self::Missing => f.write_str("missing"),
             Self::Unreadable(kind) => write!(f, "cannot be read: {kind}"),
             Self::WrongLength { declared, found } => {
-                write!(
-                    f,
-                    "is {found} bytes, its manifest entry declares {declared}"
-                )
+                write!(f, "is {found} bytes, its manifest entry declares {declared}")
             }
             Self::Truncated => f.write_str("the file ends early"),
             Self::Checksum => f.write_str("checksum mismatch"),
@@ -199,10 +196,7 @@ impl fmt::Display for FaultKind {
 #[cfg_attr(docsrs, doc(cfg(feature = "mmap")))]
 #[must_use]
 pub fn dir(dir: impl AsRef<Path>) -> Report {
-    let mut check = Checker {
-        dir: dir.as_ref(),
-        report: Report::default(),
-    };
+    let mut check = Checker { dir: dir.as_ref(), report: Report::default() };
     if let Some(manifest) = check.manifest() {
         check.segments(&manifest);
         check.keys(&manifest);
@@ -219,10 +213,7 @@ struct Checker<'a> {
 
 impl Checker<'_> {
     fn fault(&mut self, file: impl Into<String>, kind: FaultKind) {
-        self.report.faults.push(Fault {
-            file: file.into(),
-            kind,
-        });
+        self.report.faults.push(Fault { file: file.into(), kind });
     }
 
     /// A file of `bytes` passed every check made of it.

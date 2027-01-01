@@ -55,10 +55,7 @@ impl MemArchive {
     /// An archive whose objects are stamped by `clock`, to the second as S3's
     /// are.
     pub(crate) fn with_clock(clock: &SimClock) -> Self {
-        Self {
-            objects: Arc::default(),
-            clock: Some(clock.clone()),
-        }
+        Self { objects: Arc::default(), clock: Some(clock.clone()) }
     }
 
     /// Put an object without a file to read it from, as a test that sets up a
@@ -73,9 +70,7 @@ impl MemArchive {
     }
 
     fn now(&self) -> SystemTime {
-        self.clock
-            .as_ref()
-            .map_or_else(SystemTime::now, SimClock::now)
+        self.clock.as_ref().map_or_else(SystemTime::now, SimClock::now)
     }
 }
 
@@ -107,9 +102,7 @@ impl Archive for MemArchive {
             .objects()
             .get(key)
             .map(|(bytes, _)| bytes.clone())
-            .ok_or_else(|| Error::NotFound {
-                key: key.to_owned(),
-            })?;
+            .ok_or_else(|| Error::NotFound { key: key.to_owned() })?;
         fs::write(path, &bytes).map_err(|e| Error::io("write", path, e))?;
         Ok(bytes.len() as u64)
     }

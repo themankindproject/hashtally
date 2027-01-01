@@ -42,10 +42,7 @@ const FLAGS: [&str; 16] = [
 ];
 
 fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("a runtime")
+    tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime")
 }
 
 pub(super) fn archive(dir: &Path) -> DirArchive {
@@ -54,11 +51,7 @@ pub(super) fn archive(dir: &Path) -> DirArchive {
 
 /// The archived checkpoints, oldest first.
 pub(super) fn points(dir: &Path) -> Vec<Point> {
-    runtime().block_on(async {
-        checkpoints::list(&archive(dir), None)
-            .await
-            .expect("a listing")
-    })
+    runtime().block_on(async { checkpoints::list(&archive(dir), None).await.expect("a listing") })
 }
 
 /// The chunks of the log, with the archive's time for each.
@@ -81,15 +74,8 @@ pub(super) fn end(dir: &Path) -> Option<u64> {
 /// One write: a reference at a version, or its removal.
 #[derive(Clone, Debug)]
 enum Op {
-    Put {
-        n: u32,
-        version: u64,
-        rows: Vec<(u32, u32)>,
-    },
-    Remove {
-        n: u32,
-        version: u64,
-    },
+    Put { n: u32, version: u64, rows: Vec<(u32, u32)> },
+    Remove { n: u32, version: u64 },
 }
 
 #[derive(Clone, Debug)]
@@ -111,11 +97,7 @@ const KEYS: u32 = 40;
 
 impl Writer {
     pub(super) fn new(seed: u64) -> Self {
-        Self {
-            rng: Rng(seed),
-            versions: vec![0; KEYS as usize],
-            live: vec![false; KEYS as usize],
-        }
+        Self { rng: Rng(seed), versions: vec![0; KEYS as usize], live: vec![false; KEYS as usize] }
     }
 
     fn next(&mut self) -> Op {
@@ -132,11 +114,8 @@ impl Writer {
             return Op::Remove { n, version };
         }
         self.live[at] = true;
-        let rows = if n % 10 == 9 {
-            self.rng.rows(4_150)
-        } else {
-            self.rng.rows(24 + n as usize % 40)
-        };
+        let rows =
+            if n % 10 == 9 { self.rng.rows(4_150) } else { self.rng.rows(24 + n as usize % 40) };
         Op::Put { n, version, rows }
     }
 }
@@ -161,12 +140,7 @@ fn send(group: &Group, id: u64, op: &Op) -> u64 {
                     std::thread::sleep(Duration::from_millis(20));
                     continue;
                 }
-                assert_eq!(
-                    answer.status,
-                    200,
-                    "{}",
-                    String::from_utf8_lossy(&answer.body)
-                );
+                assert_eq!(answer.status, 200, "{}", String::from_utf8_lossy(&answer.body));
                 let body: Value = serde_json::from_slice(&answer.body).expect("JSON");
                 return body["lsn"].as_u64().expect("a position");
             }
@@ -183,12 +157,7 @@ pub(super) fn round(group: &Group, id: u64, writer: &mut Writer, count: usize) -
             let lsn = send(group, id, &op);
             let acked = SystemTime::now();
             std::thread::sleep(Duration::from_millis(5 + writer.rng.next() % 20));
-            Written {
-                op,
-                lsn,
-                sent,
-                acked,
-            }
+            Written { op, lsn, sent, acked }
         })
         .collect()
 }
@@ -215,9 +184,9 @@ pub(super) fn model_at(written: &[Written], position: u64) -> Vec<Digest> {
         .map(|(n, (version, mut rows))| {
             rows.sort_unstable();
             rows.dedup();
-            let checksum = rows.iter().fold(0u64, |sum, &(h, t)| {
-                sum.wrapping_add(ReferenceDigest::row_checksum(h, t))
-            });
+            let checksum = rows
+                .iter()
+                .fold(0u64, |sum, &(h, t)| sum.wrapping_add(ReferenceDigest::row_checksum(h, t)));
             (key(n), version, rows.len() as u64, checksum)
         })
         .collect();
@@ -251,11 +220,7 @@ fn held_by(group: &Group, id: u64) -> Vec<Digest> {
                 bytes,
                 line["version"].as_u64().expect("a version"),
                 line["rows"].as_u64().expect("rows"),
-                line["checksum"]
-                    .as_str()
-                    .expect("a checksum")
-                    .parse()
-                    .expect("a number"),
+                line["checksum"].as_str().expect("a checksum").parse().expect("a number"),
             )
         })
         .collect();
@@ -291,43 +256,26 @@ fn level_of(dir: &Path) -> (u16, Option<u16>) {
     let meta = manifest.metadata();
     assert_eq!(&meta[..4], b"HTCP", "{meta:?}");
     let format = u16::from_le_bytes([meta[4], meta[5]]);
-    (
-        format,
-        (format >= 3).then(|| u16::from_le_bytes([meta[32], meta[33]])),
-    )
+    (format, (format >= 3).then(|| u16::from_le_bytes([meta[32], meta[33]])))
 }
 
 /// Run `hashtally-server restore` with `args`: its exit code, the lines of
 /// JSON it printed and what it said on stderr.
 fn command(args: &[String]) -> (Option<i32>, Vec<Value>, String) {
-    let output = Command::new(BINARY)
-        .arg("restore")
-        .args(args)
-        .output()
-        .expect("the command runs");
+    let output = Command::new(BINARY).arg("restore").args(args).output().expect("the command runs");
     let lines = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|l| l.starts_with('{'))
         .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{l}: {e}")))
         .collect();
-    (
-        output.status.code(),
-        lines,
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+    (output.status.code(), lines, String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
 fn event<'a>(lines: &'a [Value], name: &str) -> &'a Value {
-    lines
-        .iter()
-        .find(|l| l["event"] == name)
-        .unwrap_or_else(|| panic!("no {name} in {lines:?}"))
+    lines.iter().find(|l| l["event"] == name).unwrap_or_else(|| panic!("no {name} in {lines:?}"))
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "one group walked through, start to end"
-)]
+#[allow(clippy::too_many_lines, reason = "one group walked through, start to end")]
 #[test]
 fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other_addresses_after_all_three_nodes_are_lost()
  {
@@ -366,9 +314,8 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
     group.start(first, false);
     written.extend(round(&group, second, &mut writer, 30));
     group.applied(written.last().unwrap().lsn);
-    group.wait("the third archived checkpoint", |_| {
-        (points(&archive_dir).len() >= 3).then_some(())
-    });
+    group
+        .wait("the third archived checkpoint", |_| (points(&archive_dir).len() >= 3).then_some(()));
     // The group is finalized here: its log holds the entry, the checkpoints
     // archived after it are of the format that records the level, and a restore
     // to a position before it must come out at the level before.
@@ -379,10 +326,7 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
     group.pause(second);
     let others: Vec<u64> = [1, 2, 3].into_iter().filter(|&id| id != second).collect();
     let third = group.wait("another leader", |g| {
-        others
-            .iter()
-            .copied()
-            .find(|&id| g.status(id)["group"]["state"] == "leader")
+        others.iter().copied().find(|&id| g.status(id)["group"]["state"] == "leader")
     });
     stage("a third leader");
     written.extend(round(&group, third, &mut writer, 30));
@@ -392,14 +336,9 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
     group.wait("the fourth archived checkpoint", |_| {
         (points(&archive_dir).len() >= 4).then_some(())
     });
-    group.wait("the archive to hold the log", |_| {
-        end(&archive_dir).filter(|&e| e >= last)
-    });
+    group.wait("the archive to hold the log", |_| end(&archive_dir).filter(|&e| e >= last));
     let leader = group.elected();
-    assert!(
-        group.status(leader)["group"]["term"].as_u64() >= Some(3),
-        "leaders came and went"
-    );
+    assert!(group.status(leader)["group"]["term"].as_u64() >= Some(3), "leaders came and went");
     // The group's own digests are the model's: the writes were applied as the
     // model says.
     assert_eq!(held_by(&group, leader), model_at(&written, last));
@@ -418,13 +357,7 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
     // Fifty positions.
     let out = keep.0.join("out");
     let mut rng = Rng(5);
-    let mut positions = vec![
-        oldest,
-        log_end,
-        oldest + 1,
-        newest,
-        (newest + 1).min(log_end),
-    ];
+    let mut positions = vec![oldest, log_end, oldest + 1, newest, (newest + 1).min(log_end)];
     positions.extend(archived.iter().map(|p| p.index));
     while positions.len() < 50 {
         positions.push(oldest + rng.next() % (log_end - oldest + 1));
@@ -465,22 +398,13 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
             .iter()
             .filter(|(c, _)| c.last >= lsn)
             .map(|&(_, modified)| modified)
-            .chain(
-                archived
-                    .iter()
-                    .filter(|p| p.index >= lsn)
-                    .map(|p| p.modified),
-            )
+            .chain(archived.iter().filter(|p| p.index >= lsn).map(|p| p.modified))
             .min()
             .expect("the archive holds every write")
     };
     let delay = written
         .iter()
-        .map(|w| {
-            archived_at(w.lsn)
-                .duration_since(w.acked)
-                .unwrap_or_default()
-        })
+        .map(|w| archived_at(w.lsn).duration_since(w.acked).unwrap_or_default())
         .max()
         .unwrap();
     eprintln!("the archive held every write within {delay:?} of its answer");
@@ -488,19 +412,11 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
     let tolerance = Duration::from_millis(100);
     let slack = delay + GRAIN + tolerance;
     let from = archived[0].modified + GRAIN + Duration::from_millis(1);
-    let newest_at = objects
-        .iter()
-        .map(|&(_, m)| m)
-        .chain(archived.iter().map(|p| p.modified))
-        .max()
-        .unwrap();
-    let span = newest_at
-        .duration_since(from)
-        .expect("time passes")
-        .as_millis() as u64;
-    let mut times: Vec<SystemTime> = (0..49)
-        .map(|_| from + Duration::from_millis(rng.next() % span.max(1)))
-        .collect();
+    let newest_at =
+        objects.iter().map(|&(_, m)| m).chain(archived.iter().map(|p| p.modified)).max().unwrap();
+    let span = newest_at.duration_since(from).expect("time passes").as_millis() as u64;
+    let mut times: Vec<SystemTime> =
+        (0..49).map(|_| from + Duration::from_millis(rng.next() % span.max(1))).collect();
     times.push(newest_at + GRAIN);
     times.sort();
     let mut previous = 0;
@@ -510,22 +426,14 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
         let position = summary.restored.expect("restored").position.index;
         assert!(position >= previous, "{position} after {previous}");
         previous = position;
-        let newest_sent = written
-            .iter()
-            .filter(|w| w.lsn <= position)
-            .map(|w| w.sent)
-            .max();
+        let newest_sent = written.iter().filter(|w| w.lsn <= position).map(|w| w.sent).max();
         assert!(
             newest_sent.is_none_or(|sent| sent <= at + tolerance),
             "a write sent after {} is in the restore to it (position {position})",
             restore::time::format(at)
         );
-        let wanted = written
-            .iter()
-            .filter(|w| w.acked + slack <= at)
-            .map(|w| w.lsn)
-            .max()
-            .unwrap_or(0);
+        let wanted =
+            written.iter().filter(|w| w.acked + slack <= at).map(|w| w.lsn).max().unwrap_or(0);
         assert!(
             position >= wanted,
             "a write answered over {slack:?} before {} is missing (restored {position}, wanted {wanted})",
@@ -545,9 +453,7 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
     let mut config = Config::new(ArchiveBackend::Dir(archive_dir.clone()), Target::Latest);
     config.checkpoint = Some(out.clone());
     config.members.insert(9, "10.0.0.9:7000".into());
-    let error = runtime()
-        .block_on(restore::run(&config))
-        .expect_err("a stranger");
+    let error = runtime().block_on(restore::run(&config)).expect_err("a stranger");
     assert!(matches!(error, restore::Error::Usage(_)), "{error}");
     assert!(error.to_string().contains("not a member"), "{error}");
     assert!(!out.exists(), "nothing was left");
@@ -572,11 +478,7 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
     // The latest point, as one checkpoint: the output says the vote term to seed.
     let checkpoint = keep.0.join("checkpoint");
     let mut args: Vec<String> = archive_flags.to_vec();
-    args.extend([
-        "--latest".into(),
-        "--checkpoint".into(),
-        checkpoint.display().to_string(),
-    ]);
+    args.extend(["--latest".into(), "--checkpoint".into(), checkpoint.display().to_string()]);
     args.extend(moved.clone());
     let (code, lines, stderr) = command(&args);
     assert_eq!(code, Some(0), "{stderr}");
@@ -584,10 +486,7 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
     assert_eq!(restored["index"].as_u64(), Some(log_end));
     assert_eq!(restored["group"], true);
     let vote_term = restored["vote_term"].as_u64().expect("a vote term");
-    assert!(
-        vote_term >= 4,
-        "above every term the leaders had: {vote_term}"
-    );
+    assert!(vote_term >= 4, "above every term the leaders had: {vote_term}");
     assert_eq!(held(&checkpoint), model_at(&written, log_end));
 
     // Node 1 is seeded from the checkpoint by the seed command; nodes 2 and 3
@@ -599,11 +498,7 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
         1,
         &["--vote-term", &vote_term.to_string()],
     );
-    assert!(
-        seeded.status.success(),
-        "{}",
-        String::from_utf8_lossy(&seeded.stderr)
-    );
+    assert!(seeded.status.success(), "{}", String::from_utf8_lossy(&seeded.stderr));
     for id in [2u64, 3] {
         let mut args: Vec<String> = archive_flags.to_vec();
         args.extend([
@@ -619,10 +514,7 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
         args.extend(moved.clone());
         let (code, lines, stderr) = command(&args);
         assert_eq!(code, Some(0), "{stderr}");
-        assert_eq!(
-            event(&lines, "restored")["vote_term"].as_u64(),
-            Some(vote_term)
-        );
+        assert_eq!(event(&lines, "restored")["vote_term"].as_u64(), Some(vote_term));
         assert_eq!(event(&lines, "restore_seeded")["node"].as_u64(), Some(id));
         assert!(
             !PathBuf::from(format!("{}.restore", again.path(id, "store").display())).exists(),
@@ -637,10 +529,7 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
     }
     let leader = again.elected();
     for id in [1, 2, 3] {
-        assert!(
-            again.status(id)["group"]["term"].as_u64() >= Some(vote_term),
-            "node {id}"
-        );
+        assert!(again.status(id)["group"]["term"].as_u64() >= Some(vote_term), "node {id}");
         assert_eq!(
             held_by(&again, id),
             model_at(&written, log_end),
@@ -664,17 +553,9 @@ fn a_group_archive_restores_to_fifty_positions_and_times_and_to_a_group_on_other
         end(&new_archive).filter(|&e| e >= end_now)
     });
     for id in [1, 2, 3] {
-        assert_eq!(
-            again.counter(id, "hashtally_archive_log_blocked"),
-            0,
-            "node {id}"
-        );
+        assert_eq!(again.counter(id, "hashtally_archive_log_blocked"), 0, "node {id}");
     }
-    let first_chunk = chunks(&new_archive)
-        .iter()
-        .map(|(c, _)| c.first)
-        .min()
-        .unwrap();
+    let first_chunk = chunks(&new_archive).iter().map(|(c, _)| c.first).min().unwrap();
     assert_eq!(
         first_chunk,
         log_end + 1,

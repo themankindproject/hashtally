@@ -103,9 +103,7 @@ impl State {
     }
 
     fn silence(&self) -> Duration {
-        self.epoch
-            .elapsed()
-            .saturating_sub(Duration::from_micros(self.heard.load(Relaxed)))
+        self.epoch.elapsed().saturating_sub(Duration::from_micros(self.heard.load(Relaxed)))
     }
 
     /// Make the place in `waiting` that the answer to request `id` is handed
@@ -170,12 +168,7 @@ impl Mux {
         let reader = tokio::spawn(read_answers(conn, state.clone()));
         let mut tasks = Tasks::default();
         tasks.add(reader.abort_handle());
-        Ok(Self {
-            out,
-            state,
-            next: AtomicU64::new(1),
-            _tasks: tasks,
-        })
+        Ok(Self { out, state, next: AtomicU64::new(1), _tasks: tasks })
     }
 
     fn broken(&self) -> bool {
@@ -187,16 +180,8 @@ impl Mux {
     async fn call(&self, batch: &Bytes, wait: Duration) -> Delivered {
         let id = self.next.fetch_add(1, Relaxed);
         let mut answer = self.state.register(id)?;
-        let _waiting = Waiting {
-            state: &self.state,
-            id,
-        };
-        if self
-            .out
-            .send(wire::encode_forward(id, batch))
-            .await
-            .is_err()
-        {
+        let _waiting = Waiting { state: &self.state, id };
+        if self.out.send(wire::encode_forward(id, batch)).await.is_err() {
             self.state.fail("the connection to the leader closed");
             return Err("the connection to the leader closed".into());
         }
@@ -307,8 +292,7 @@ impl Forwarder {
             return;
         };
         // Not a link that has been made since: it is the one that was seen.
-        self.current
-            .compare_and_swap(&Some(link.clone()), None::<Arc<Link>>);
+        self.current.compare_and_swap(&Some(link.clone()), None::<Arc<Link>>);
         link.mux.state.fail(why);
     }
 
@@ -335,9 +319,8 @@ impl Forwarder {
         if let Some(link) = held(self) {
             return Ok(link);
         }
-        let addr = members
-            .address(leader)
-            .ok_or_else(|| format!("node {leader} is not a member"))?;
+        let addr =
+            members.address(leader).ok_or_else(|| format!("node {leader} is not a member"))?;
         match Mux::connect(&self.net, &addr).await {
             Ok(mux) => {
                 let link = Arc::new(Link { leader, addr, mux });
@@ -377,15 +360,12 @@ impl Forwarder {
             // The leader's own node is stopping, not this one.
             Ok(Err(Refusal::Stopped(why))) => {
                 stats.forward_failures.fetch_add(1, Relaxed);
-                Err(Refusal::Unreachable(format!(
-                    "the leader is stopping: {why}"
-                )))
+                Err(Refusal::Unreachable(format!("the leader is stopping: {why}")))
             }
             Ok(answer) => answer,
             Err(why) => {
                 // Not this connection again.
-                self.current
-                    .compare_and_swap(&Some(link), None::<Arc<Link>>);
+                self.current.compare_and_swap(&Some(link), None::<Arc<Link>>);
                 unreachable(why)
             }
         }
@@ -402,20 +382,13 @@ pub(super) async fn serve(shared: &Shared, body: Bytes) -> io::Result<Out> {
         // A leader without room takes nothing more; a node that does not lead
         // says so, whatever its room.
         Ok(batch) => {
-            let refusal = if shared.raft.is_leader() {
-                shared.room.refusal()
-            } else {
-                None
-            };
+            let refusal = if shared.raft.is_leader() { shared.room.refusal() } else { None };
             match refusal {
                 Some(why) => Err(Refusal::NoRoom(why)),
                 None => append(&shared.raft, &batch).await,
             }
         }
-        Err(e) => Err(Refusal::Invalid {
-            too_large: e.is_too_large(),
-            message: e.to_string(),
-        }),
+        Err(e) => Err(Refusal::Invalid { too_large: e.is_too_large(), message: e.to_string() }),
     };
     if answer.is_err() {
         shared.net.stats.forwards_refused.fetch_add(1, Relaxed);

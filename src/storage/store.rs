@@ -316,14 +316,8 @@ impl CatalogStore {
         // next save the manifest on disk still names it.
         let named = named_files(&manifest.entries, &manifest.key_files);
         sweep(dir, &named);
-        let mut store = Self::new(
-            dir,
-            catalog,
-            Some(manifest.generation),
-            manifest.next_file,
-            named,
-            lock,
-        );
+        let mut store =
+            Self::new(dir, catalog, Some(manifest.generation), manifest.next_file, named, lock);
         // A directory of format 1 has no id: the store keeps the one
         // `new` drew, and its first save writes it.
         if let Some(id) = manifest.store_id() {
@@ -610,12 +604,7 @@ impl CatalogStore {
             self.merging.push(file);
             (self.dir.clone(), file)
         });
-        Some(StoreMerge {
-            merge,
-            file,
-            settings: self.settings,
-            store_id: self.store_id,
-        })
+        Some(StoreMerge { merge, file, settings: self.settings, store_id: self.store_id })
     }
 
     /// Put the result of a merge taken from this store in place of the
@@ -639,9 +628,7 @@ impl CatalogStore {
             merged.discard();
             return Ok(false);
         }
-        let StoreMerged {
-            ticket, part, file, ..
-        } = merged;
+        let StoreMerged { ticket, part, file, .. } = merged;
         if let Some((_, file)) = file {
             self.merging.retain(|&out| out != file);
         }
@@ -727,11 +714,7 @@ impl CatalogStore {
             let after = files_of(&self.catalog);
             // A checkpoint in flight names the files of the parts it froze,
             // whatever has become of them since.
-            let pinned: &[u32] = if self.flight.busy() {
-                &self.pinned
-            } else {
-                &[]
-            };
+            let pinned: &[u32] = if self.flight.busy() { &self.pinned } else { &[] };
             for file in before {
                 if !after.contains(&file) && !self.named.contains(&file) && !pinned.contains(&file)
                 {
@@ -907,11 +890,7 @@ impl MappedDir {
 
     fn load(dir: &Path, trusted: bool) -> Result<Self, StorageError> {
         let (catalog, manifest, keys) = load(dir, trusted)?;
-        Ok(Self {
-            catalog,
-            manifest,
-            keys,
-        })
+        Ok(Self { catalog, manifest, keys })
     }
 }
 
@@ -961,10 +940,7 @@ fn load(dir: &Path, trusted: bool) -> Result<(Catalog, Manifest, Keys), StorageE
             }
         }
     }
-    Err(exhausted(
-        gone,
-        "a segment file the manifest names is missing",
-    ))
+    Err(exhausted(gone, "a segment file the manifest names is missing"))
 }
 
 /// Read the key files `manifest` names, of a catalog whose liveness is
@@ -1060,9 +1036,7 @@ fn map_all(
             Err(e) => return Err(e),
         };
         if entry.mismatch(SegmentShape::of(&segment, ids)).is_some() {
-            return Err(StorageError::Corrupt(
-                "a segment does not match its manifest entry",
-            ));
+            return Err(StorageError::Corrupt("a segment does not match its manifest entry"));
         }
         let Some(ids) = ids else { continue };
         parts.push(Part {
@@ -1085,9 +1059,7 @@ fn disk_generation(dir: &Path) -> io::Result<Option<u64>> {
     // wrote, and the error is what keeps this store from replacing it.
     let mut head = [0u8; manifest::GENERATION_END];
     file.read_exact(&mut head)?;
-    manifest::generation(&head)
-        .map(Some)
-        .ok_or_else(|| io::Error::other("not a catalog manifest"))
+    manifest::generation(&head).map(Some).ok_or_else(|| io::Error::other("not a catalog manifest"))
 }
 
 /// Take the write lock of `dir`: an exclusive lock on its `LOCK` file,
@@ -1147,11 +1119,7 @@ pub(crate) fn claim_new(dir: &Path) -> Result<(File, usize), StorageError> {
 /// [`StorageError::Conflict`] unless the manifest in `dir` is still at
 /// generation `on_disk`, the one this store last read or wrote.
 fn unchanged(dir: &Path, on_disk: Option<u64>) -> Result<(), StorageError> {
-    if disk_generation(dir)? == on_disk {
-        Ok(())
-    } else {
-        Err(StorageError::Conflict)
-    }
+    if disk_generation(dir)? == on_disk { Ok(()) } else { Err(StorageError::Conflict) }
 }
 
 pub(crate) fn named_files(entries: &[ManifestEntry], key_files: &[KeyFile]) -> Vec<u32> {
@@ -1204,10 +1172,7 @@ pub(crate) fn unneeded(dir: &Path, keep: &[u32], merging: &[u32]) -> Vec<PathBuf
 /// Remove `files`, each one that can be removed; the others stay for the
 /// next sweep. Returns the number removed.
 pub(crate) fn remove_files(files: &[PathBuf]) -> usize {
-    files
-        .iter()
-        .filter(|file| fs::remove_file(file).is_ok())
-        .count()
+    files.iter().filter(|file| fs::remove_file(file).is_ok()).count()
 }
 
 /// Create `path`, write it with `fill` and, when it must be `durable`,
@@ -1317,9 +1282,7 @@ impl MergeParts for DirMerger<'_> {
         sides: &[(&Segment, Option<&F>)],
         coding: RefCoding,
     ) -> Result<Option<Part>, StorageError> {
-        let total = sides
-            .iter()
-            .fold(0usize, |n, (segment, _)| n.saturating_add(segment.len()));
+        let total = sides.iter().fold(0usize, |n, (segment, _)| n.saturating_add(segment.len()));
         if total < self.spill {
             return Ok(Part::of_merge(Segment::merge_all(sides, coding)));
         }
@@ -1352,10 +1315,7 @@ fn merge_into_file<F: Fn(u32) -> bool + Sync>(
 ) -> Result<Option<Part>, StorageError> {
     let name = dir.join(manifest::segment_name(file));
     let temp = dir.join(manifest::temp_name(file));
-    let settings = Settings {
-        sync: false,
-        ..settings
-    };
+    let settings = Settings { sync: false, ..settings };
     let written = merge_to_file(sides, &temp, coding, settings)?;
     if written.ids.is_none() {
         // Every posting was a removed reference's: no part, no file.
@@ -1369,10 +1329,7 @@ fn merge_into_file<F: Fn(u32) -> bool + Sync>(
     let (segment, held) = map_segment(&name, true).inspect_err(|_| {
         let _ = fs::remove_file(&name);
     })?;
-    Ok(held.map(|held| Part {
-        file,
-        ..Part::new(segment, held)
-    }))
+    Ok(held.map(|held| Part { file, ..Part::new(segment, held) }))
 }
 
 /// Bytes a merge on a thread of its own writes between two syncs of its
@@ -1427,10 +1384,7 @@ impl StoreMerge {
                 self.merge.run_with(&mut OneFile {
                     dir,
                     file: *file,
-                    settings: Settings {
-                        sync_every: Some(MERGE_SYNC_EVERY),
-                        ..self.settings
-                    },
+                    settings: Settings { sync_every: Some(MERGE_SYNC_EVERY), ..self.settings },
                 })
             }),
         };
@@ -1457,10 +1411,7 @@ impl core::fmt::Debug for StoreMerged {
         f.debug_struct("StoreMerged")
             .field(
                 "postings",
-                &self
-                    .part
-                    .as_ref()
-                    .map(|part| part.as_ref().map(|p| p.segment.len())),
+                &self.part.as_ref().map(|part| part.as_ref().map(|p| p.segment.len())),
             )
             .field("file", &self.file)
             .finish_non_exhaustive()
@@ -1471,10 +1422,7 @@ impl StoreMerged {
     /// The postings of the result, or `None` for a merge that failed.
     #[must_use]
     pub fn postings(&self) -> Option<usize> {
-        self.part
-            .as_ref()
-            .ok()
-            .map(|part| part.as_ref().map_or(0, |part| part.segment.len()))
+        self.part.as_ref().ok().map(|part| part.as_ref().map_or(0, |part| part.segment.len()))
     }
 
     /// Give the result up without installing it, removing the segment file
@@ -1598,11 +1546,7 @@ struct Sink {
 
 impl Sink {
     fn new(file: File, after: Option<u64>) -> Self {
-        Self {
-            file,
-            after,
-            written: 0,
-        }
+        Self { file, after, written: 0 }
     }
 }
 

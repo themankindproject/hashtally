@@ -98,9 +98,7 @@ where
         loop {
             match tokio::time::timeout(wait, body.frame()).await {
                 Err(_) => {
-                    let _ = send
-                        .send(Err("timed out waiting for the digests".into()))
-                        .await;
+                    let _ = send.send(Err("timed out waiting for the digests".into())).await;
                     return;
                 }
                 Ok(None) => return,
@@ -118,10 +116,7 @@ where
             }
         }
     });
-    Lines {
-        chunks,
-        buffer: Vec::new(),
-    }
+    Lines { chunks, buffer: Vec::new() }
 }
 
 impl Lines {
@@ -174,9 +169,7 @@ impl DigestReport {
 
 /// The key of a digest line: the text between the quotes after `"key":`.
 fn key_of(line: &str) -> &str {
-    line.strip_prefix("{\"key\":\"")
-        .and_then(|rest| rest.split('"').next())
-        .unwrap_or(line)
+    line.strip_prefix("{\"key\":\"").and_then(|rest| rest.split('"').next()).unwrap_or(line)
 }
 
 fn example(report: &mut DigestReport, text: String) {
@@ -209,12 +202,8 @@ pub(super) async fn digests<H: Side, T: Side>(
     let mut report = DigestReport::default();
     let mut hash = Context::new(&SHA256);
     let (mut left, mut right) = (
-        a.next()
-            .await
-            .map_err(|e| format!("{}: {e}", here.name()))?,
-        b.next()
-            .await
-            .map_err(|e| format!("{}: {e}", there.name()))?,
+        a.next().await.map_err(|e| format!("{}: {e}", here.name()))?,
+        b.next().await.map_err(|e| format!("{}: {e}", there.name()))?,
     );
     loop {
         // The side whose key is smaller, or both, is taken next.
@@ -247,19 +236,13 @@ pub(super) async fn digests<H: Side, T: Side>(
                 hash.update(x.as_bytes());
                 hash.update(b"\n");
             }
-            left = a
-                .next()
-                .await
-                .map_err(|e| format!("{}: {e}", here.name()))?;
+            left = a.next().await.map_err(|e| format!("{}: {e}", here.name()))?;
         }
         if take_right {
             if right.is_some() {
                 report.other_lines += 1;
             }
-            right = b
-                .next()
-                .await
-                .map_err(|e| format!("{}: {e}", there.name()))?;
+            right = b.next().await.map_err(|e| format!("{}: {e}", there.name()))?;
         }
     }
     report.sha256 = hex(hash.finish().as_ref());
@@ -297,11 +280,7 @@ pub(super) async fn record<S: Side>(
         let answer = asked(side, &search.body, query).await.map_err(named)?;
         answers.push((search.body.clone(), answer));
     }
-    Ok(Recorded {
-        name: side.name(),
-        digests: digests.into(),
-        answers,
-    })
+    Ok(Recorded { name: side.name(), digests: digests.into(), answers })
 }
 
 #[allow(
@@ -330,17 +309,10 @@ impl Side for Recorded {
 /// The digests of `side`, hashed and counted: a report with nothing to compare
 /// them with, which a model of the writes can still check by the SHA-256.
 pub(super) async fn fingerprint<S: Side>(side: &S, threads: usize) -> Result<DigestReport, String> {
-    let mut lines = side
-        .digests(threads)
-        .await
-        .map_err(|e| format!("{}: {e}", side.name()))?;
+    let mut lines = side.digests(threads).await.map_err(|e| format!("{}: {e}", side.name()))?;
     let mut report = DigestReport::default();
     let mut hash = Context::new(&SHA256);
-    while let Some(line) = lines
-        .next()
-        .await
-        .map_err(|e| format!("{}: {e}", side.name()))?
-    {
+    while let Some(line) = lines.next().await.map_err(|e| format!("{}: {e}", side.name()))? {
         report.lines += 1;
         hash.update(line.as_bytes());
         hash.update(b"\n");
@@ -388,11 +360,7 @@ fn normalized(answer: &Answer) -> Value {
     if answer.status != 200 {
         return Value::Null;
     }
-    let mut candidates = answer
-        .body
-        .get("candidates")
-        .cloned()
-        .unwrap_or(Value::Null);
+    let mut candidates = answer.body.get("candidates").cloned().unwrap_or(Value::Null);
     if let Value::Array(list) = &mut candidates {
         for candidate in list {
             if let Value::Object(fields) = candidate {
@@ -428,18 +396,14 @@ pub(super) async fn searches<H: Side, T: Side>(
 ) -> Result<SearchReport, String> {
     let mut report = SearchReport::default();
     for (n, search) in queries.iter().enumerate() {
-        let a = asked(here, &search.body, query)
-            .await
-            .map_err(|e| format!("{}: {e}", here.name()))?;
+        let a =
+            asked(here, &search.body, query).await.map_err(|e| format!("{}: {e}", here.name()))?;
         let b = asked(there, &search.body, query)
             .await
             .map_err(|e| format!("{}: {e}", there.name()))?;
         report.run += 1;
-        let candidates = a
-            .body
-            .get("candidates")
-            .and_then(Value::as_array)
-            .filter(|_| a.status == 200);
+        let candidates =
+            a.body.get("candidates").and_then(Value::as_array).filter(|_| a.status == 200);
         if candidates.is_some_and(|c| !c.is_empty()) {
             report.with_candidates += 1;
         }
@@ -447,8 +411,7 @@ pub(super) async fn searches<H: Side, T: Side>(
             report.clips += 1;
             let wanted = Uuid(key).to_string();
             if candidates.is_some_and(|list| {
-                list.iter()
-                    .any(|c| c.get("key").and_then(Value::as_str) == Some(wanted.as_str()))
+                list.iter().any(|c| c.get("key").and_then(Value::as_str) == Some(wanted.as_str()))
             }) {
                 report.found_source += 1;
             }
@@ -481,11 +444,7 @@ pub(super) async fn searches<H: Side, T: Side>(
 }
 
 fn count(answer: &Answer) -> usize {
-    answer
-        .body
-        .get("candidates")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len)
+    answer.body.get("candidates").and_then(Value::as_array).map_or(0, Vec::len)
 }
 
 #[cfg(test)]
@@ -530,23 +489,13 @@ mod tests {
     }
 
     fn side(name: &'static str, lines: Vec<String>) -> Fixed {
-        Fixed {
-            name,
-            lines,
-            answer: |_| Answer {
-                status: 200,
-                body: Value::Null,
-                lsn: None,
-            },
-        }
+        Fixed { name, lines, answer: |_| Answer { status: 200, body: Value::Null, lsn: None } }
     }
 
     #[tokio::test]
     async fn digests_that_agree_are_equal_and_hashed_once() {
         let all: Vec<String> = (1..=5).map(|k| line(k, 1, u64::from(k))).collect();
-        let report = digests(&side("a", all.clone()), &side("b", all), (1, 1))
-            .await
-            .unwrap();
+        let report = digests(&side("a", all.clone()), &side("b", all), (1, 1)).await.unwrap();
         assert!(report.equal(), "{report:?}");
         assert_eq!((report.lines, report.other_lines), (5, 5));
         // The SHA-256 of the five lines, each with its newline.
@@ -563,16 +512,10 @@ mod tests {
         let here = vec![line(1, 1, 1), line(2, 1, 2), line(4, 1, 4), line(6, 2, 6)];
         // 2 differs in its checksum, 3 is only there, 4 is only here, 5 is only
         // there, and 6 differs in its version.
-        let there = vec![
-            line(1, 1, 1),
-            line(2, 1, 99),
-            line(3, 1, 3),
-            line(5, 1, 5),
-            line(6, 1, 6),
-        ];
-        let report = digests(&side("restored", here), &side("follower", there), (1, 1))
-            .await
-            .unwrap();
+        let there =
+            vec![line(1, 1, 1), line(2, 1, 99), line(3, 1, 3), line(5, 1, 5), line(6, 1, 6)];
+        let report =
+            digests(&side("restored", here), &side("follower", there), (1, 1)).await.unwrap();
         assert!(!report.equal());
         assert_eq!(
             (report.differing, report.only_here, report.only_there),
@@ -587,43 +530,28 @@ mod tests {
     #[tokio::test]
     async fn a_side_with_no_lines_against_one_with_lines_differs_by_all_of_them() {
         let some: Vec<String> = (1..=3).map(|k| line(k, 1, 1)).collect();
-        let report = digests(&side("a", Vec::new()), &side("b", some.clone()), (1, 1))
-            .await
-            .unwrap();
-        assert_eq!(
-            (report.lines, report.other_lines, report.only_there),
-            (0, 3, 3)
-        );
-        let report = digests(&side("a", Vec::new()), &side("b", Vec::new()), (1, 1))
-            .await
-            .unwrap();
+        let report =
+            digests(&side("a", Vec::new()), &side("b", some.clone()), (1, 1)).await.unwrap();
+        assert_eq!((report.lines, report.other_lines, report.only_there), (0, 3, 3));
+        let report = digests(&side("a", Vec::new()), &side("b", Vec::new()), (1, 1)).await.unwrap();
         assert!(report.equal() && report.lines == 0);
     }
 
     #[tokio::test]
     async fn an_answer_that_ends_in_the_middle_of_a_line_is_an_error_and_not_an_answer() {
-        let mut cut = lines(
-            Full::new(Bytes::from("{\"key\":\"00\n{\"key\":\"1")),
-            Duration::from_secs(5),
-        );
+        let mut cut =
+            lines(Full::new(Bytes::from("{\"key\":\"00\n{\"key\":\"1")), Duration::from_secs(5));
         assert_eq!(cut.next().await.unwrap().as_deref(), Some("{\"key\":\"00"));
         let e = cut.next().await.unwrap_err();
         assert!(e.contains("middle of a line"), "{e}");
     }
 
     fn answered(status: u16, body: &str, lsn: Option<u64>) -> Answer {
-        Answer {
-            status,
-            body: serde_json::from_str(body).unwrap(),
-            lsn,
-        }
+        Answer { status, body: serde_json::from_str(body).unwrap(), lsn }
     }
 
     fn query(source: bool) -> Query {
-        Query {
-            body: vec![0; 16],
-            source: source.then_some([7; 16]),
-        }
+        Query { body: vec![0; 16], source: source.then_some([7; 16]) }
     }
 
     const FOUND: &str = r#"{"lsn":9,"candidates":[{"key":"07070707-0707-0707-0707-070707070707","reference":4,"total_votes":9,"delta":3}]}"#;
@@ -632,113 +560,73 @@ mod tests {
 
     #[tokio::test]
     async fn searches_equal_but_for_the_id_a_node_gave_a_reference_are_equal() {
-        let here = Fixed {
-            answer: |_| answered(200, FOUND, None),
-            ..side("restored", Vec::new())
-        };
+        let here = Fixed { answer: |_| answered(200, FOUND, None), ..side("restored", Vec::new()) };
         let there = Fixed {
             answer: |_| answered(200, FOUND_AS_REFERENCE_11, Some(9)),
             ..side("follower", Vec::new())
         };
-        let report = searches(&here, &there, &[query(true), query(false)], "", Some(9))
-            .await
-            .unwrap();
+        let report =
+            searches(&here, &there, &[query(true), query(false)], "", Some(9)).await.unwrap();
         assert!(report.equal_all(), "{report:?}");
         assert_eq!(
-            (
-                report.run,
-                report.with_candidates,
-                report.clips,
-                report.found_source
-            ),
+            (report.run, report.with_candidates, report.clips, report.found_source),
             (2, 2, 1, 1)
         );
     }
 
     #[tokio::test]
     async fn a_search_whose_votes_differ_is_a_difference_and_one_of_another_position_is_a_move() {
-        let here = Fixed {
-            answer: |_| answered(200, FOUND, None),
-            ..side("restored", Vec::new())
-        };
+        let here = Fixed { answer: |_| answered(200, FOUND, None), ..side("restored", Vec::new()) };
         let fewer = Fixed {
             answer: |_| answered(200, FOUND_WITH_FEWER_VOTES, Some(9)),
             ..side("follower", Vec::new())
         };
-        let report = searches(&here, &fewer, &[query(true)], "", Some(9))
-            .await
-            .unwrap();
+        let report = searches(&here, &fewer, &[query(true)], "", Some(9)).await.unwrap();
         assert!(!report.equal_all());
         assert_eq!((report.differing, report.moved, report.equal), (1, 0, 0));
-        assert!(
-            report.examples[0].contains("search 0"),
-            "{:?}",
-            report.examples
-        );
+        assert!(report.examples[0].contains("search 0"), "{:?}", report.examples);
 
-        let moved = Fixed {
-            answer: |_| answered(200, FOUND, Some(10)),
-            ..side("follower", Vec::new())
-        };
-        let report = searches(&here, &moved, &[query(true)], "", Some(9))
-            .await
-            .unwrap();
+        let moved =
+            Fixed { answer: |_| answered(200, FOUND, Some(10)), ..side("follower", Vec::new()) };
+        let report = searches(&here, &moved, &[query(true)], "", Some(9)).await.unwrap();
         assert!(!report.equal_all());
         assert_eq!((report.differing, report.moved, report.equal), (0, 1, 0));
         // Without a position to hold the other side to, it is the answers.
-        let report = searches(&here, &moved, &[query(true)], "", None)
-            .await
-            .unwrap();
+        let report = searches(&here, &moved, &[query(true)], "", None).await.unwrap();
         assert!(report.equal_all(), "{report:?}");
     }
 
     #[tokio::test]
     async fn a_recorded_side_compares_as_the_side_it_was_recorded_from() {
         let all: Vec<String> = (1..=3).map(|k| line(k, 1, u64::from(k))).collect();
-        let here = Fixed {
-            answer: |_| answered(200, FOUND, None),
-            ..side("restored", all.clone())
-        };
+        let here =
+            Fixed { answer: |_| answered(200, FOUND, None), ..side("restored", all.clone()) };
         let queries = [query(true)];
         let recorded = record(&here, 1, &queries, "").await.unwrap();
         assert_eq!(recorded.name(), "restored");
 
-        let same = digests(&recorded, &side("other", all), (1, 1))
-            .await
-            .unwrap();
+        let same = digests(&recorded, &side("other", all), (1, 1)).await.unwrap();
         assert!(same.equal() && same.lines == 3, "{same:?}");
-        let short = digests(&recorded, &side("other", vec![line(1, 1, 1)]), (1, 1))
-            .await
-            .unwrap();
+        let short = digests(&recorded, &side("other", vec![line(1, 1, 1)]), (1, 1)).await.unwrap();
         assert_eq!(short.only_here, 2, "{short:?}");
 
         let fewer = Fixed {
             answer: |_| answered(200, FOUND_WITH_FEWER_VOTES, None),
             ..side("other", Vec::new())
         };
-        let report = searches(&recorded, &fewer, &queries, "", None)
-            .await
-            .unwrap();
+        let report = searches(&recorded, &fewer, &queries, "", None).await.unwrap();
         assert_eq!((report.differing, report.found_source), (1, 1));
     }
 
     #[tokio::test]
     async fn a_status_that_differs_is_a_difference() {
-        let here = Fixed {
-            answer: |_| answered(200, FOUND, None),
-            ..side("restored", Vec::new())
-        };
+        let here = Fixed { answer: |_| answered(200, FOUND, None), ..side("restored", Vec::new()) };
         let refused = Fixed {
             answer: |_| answered(422, r#"{"error":"too many votes"}"#, None),
             ..side("follower", Vec::new())
         };
-        let report = searches(&here, &refused, &[query(false)], "", None)
-            .await
-            .unwrap();
+        let report = searches(&here, &refused, &[query(false)], "", None).await.unwrap();
         assert_eq!((report.differing, report.equal), (1, 0));
-        assert!(
-            !SearchReport::default().equal_all(),
-            "nothing run is not equal"
-        );
+        assert!(!SearchReport::default().equal_all(), "nothing run is not equal");
     }
 }

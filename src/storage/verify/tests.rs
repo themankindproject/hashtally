@@ -12,9 +12,7 @@ fn key(n: u64) -> Key {
 
 fn rows(rng: &mut Rng) -> Vec<(u32, u32)> {
     let n = 20 + rng.below(80) as usize;
-    (0..n)
-        .map(|_| (rng.below(60) as u32, rng.below(500) as u32))
-        .collect()
+    (0..n).map(|_| (rng.below(60) as u32, rng.below(500) as u32)).collect()
 }
 
 /// A saved directory of keyed references in three saves: several
@@ -35,9 +33,7 @@ fn saved_dir(scratch: &TempDir, keys: u64) -> PathBuf {
         store.upsert(key(n), 1, rows(&mut rng)).expect("an upsert");
     }
     store.save().expect("the second save");
-    store
-        .upsert(key(2), 2, rows(&mut rng))
-        .expect("a replacement");
+    store.upsert(key(2), 2, rows(&mut rng)).expect("a replacement");
     assert!(store.remove_key(key(3), 2).expect("a removal"));
     store.save().expect("the third save");
     dir
@@ -49,11 +45,7 @@ fn verify(dir: &Path) -> Report {
 
 /// The file and kind of each fault, for comparing.
 fn found(report: &Report) -> Vec<(&str, &FaultKind)> {
-    report
-        .faults
-        .iter()
-        .map(|fault| (fault.file.as_str(), &fault.kind))
-        .collect()
+    report.faults.iter().map(|fault| (fault.file.as_str(), &fault.kind)).collect()
 }
 
 fn named(dir: &Path, prefix: &str) -> Vec<String> {
@@ -113,10 +105,7 @@ fn a_clean_directory_reports_no_faults() {
     let dir = saved_dir(&scratch, 12);
     let segments = named(&dir, "seg-");
     let key_files = named(&dir, "keys-");
-    assert!(
-        segments.len() > 1 && key_files.len() > 1,
-        "{segments:?} {key_files:?}"
-    );
+    assert!(segments.len() > 1 && key_files.len() > 1, "{segments:?} {key_files:?}");
     let report = verify(&dir);
     assert_eq!(found(&report), [], "a clean directory");
     assert!(report.is_clean());
@@ -124,13 +113,9 @@ fn a_clean_directory_reports_no_faults() {
     assert_eq!(manifest, &Manifest::read(&dir).expect("the manifest"));
     assert_eq!(manifest.metadata(), b"position 1");
     let files: Vec<&String> = segments.iter().chain(&key_files).collect();
-    let bytes: u64 = files
-        .iter()
-        .map(|name| fs::metadata(dir.join(name)).expect("a file").len())
-        .sum::<u64>()
-        + fs::metadata(dir.join(MANIFEST))
-            .expect("the manifest")
-            .len();
+    let bytes: u64 =
+        files.iter().map(|name| fs::metadata(dir.join(name)).expect("a file").len()).sum::<u64>()
+            + fs::metadata(dir.join(MANIFEST)).expect("the manifest").len();
     assert_eq!(report.files_verified, files.len() + 1);
     assert_eq!(report.bytes_verified, bytes);
     MappedDir::map(&dir).expect("a directory that verifies maps");
@@ -148,24 +133,16 @@ fn verifying_takes_no_lock_and_changes_nothing() {
     assert_eq!(contents(&dir), before, "the files and their times");
     // The store has the directory still: a second one is refused, and
     // the store saves.
-    assert!(matches!(
-        CatalogStore::open(&dir),
-        Err(StorageError::Locked)
-    ));
-    store
-        .upsert(key(99), 1, [(1, 1), (2, 2)])
-        .expect("an upsert");
+    assert!(matches!(CatalogStore::open(&dir), Err(StorageError::Locked)));
+    store.upsert(key(99), 1, [(1, 1), (2, 2)]).expect("an upsert");
     store.save().expect("a save after the verification");
     drop(store);
 
     // Without a lock file there is none afterwards either, and read-only
     // files verify.
     fs::remove_file(dir.join(manifest::LOCK)).expect("the lock file");
-    let files: Vec<PathBuf> = fs::read_dir(&dir)
-        .expect("the directory")
-        .flatten()
-        .map(|entry| entry.path())
-        .collect();
+    let files: Vec<PathBuf> =
+        fs::read_dir(&dir).expect("the directory").flatten().map(|entry| entry.path()).collect();
     for path in &files {
         let mut permissions = fs::metadata(path).expect("metadata").permissions();
         permissions.set_readonly(true);
@@ -199,10 +176,7 @@ fn a_directory_without_a_catalog_has_the_one_fault() {
     fs::write(&file, b"not a directory").expect("a file");
     let report = verify(&file);
     assert!(
-        matches!(
-            found(&report)[..],
-            [(MANIFEST, FaultKind::Unreadable(_) | FaultKind::Missing)]
-        ),
+        matches!(found(&report)[..], [(MANIFEST, FaultKind::Unreadable(_) | FaultKind::Missing)]),
         "{:?}",
         report.faults
     );
@@ -219,43 +193,22 @@ fn a_directory_without_a_catalog_has_the_one_fault() {
 
 #[test]
 fn a_fault_reads_as_the_file_and_what_is_wrong() {
-    let fault = |file: &str, kind: FaultKind| Fault {
-        file: file.into(),
-        kind,
-    };
+    let fault = |file: &str, kind: FaultKind| Fault { file: file.into(), kind };
     let later = "a live reference has a key with a later record";
     for (fault, want) in [
         (fault(MANIFEST, FaultKind::Missing), "MANIFEST: missing"),
         (
-            fault(
-                "seg-00000001.afs",
-                FaultKind::Unreadable(io::ErrorKind::PermissionDenied),
-            ),
+            fault("seg-00000001.afs", FaultKind::Unreadable(io::ErrorKind::PermissionDenied)),
             "seg-00000001.afs: cannot be read: permission denied",
         ),
         (
-            fault(
-                "seg-00000003.afs",
-                FaultKind::WrongLength {
-                    declared: 96,
-                    found: 88,
-                },
-            ),
+            fault("seg-00000003.afs", FaultKind::WrongLength { declared: 96, found: 88 }),
             "seg-00000003.afs: is 88 bytes, its manifest entry declares 96",
         ),
+        (fault(MANIFEST, FaultKind::Truncated), "MANIFEST: the file ends early"),
+        (fault("keys-00000005.afk", FaultKind::Checksum), "keys-00000005.afk: checksum mismatch"),
         (
-            fault(MANIFEST, FaultKind::Truncated),
-            "MANIFEST: the file ends early",
-        ),
-        (
-            fault("keys-00000005.afk", FaultKind::Checksum),
-            "keys-00000005.afk: checksum mismatch",
-        ),
-        (
-            fault(
-                MANIFEST,
-                FaultKind::Invalid("unsupported format version 9".into()),
-            ),
+            fault(MANIFEST, FaultKind::Invalid("unsupported format version 9".into())),
             "MANIFEST: unsupported format version 9",
         ),
         (
@@ -287,9 +240,7 @@ fn each_kind_of_file_is_checked() {
         let len = fs::metadata(dir.join(name)).expect("a file").len();
         // One byte flipped, in the middle of the contents.
         let report = damaged(&dir, name, |b| b[len as usize / 2] ^= 0x10, || verify(&dir));
-        let [fault] = &report.faults[..] else {
-            panic!("{name} flipped: {:?}", report.faults)
-        };
+        let [fault] = &report.faults[..] else { panic!("{name} flipped: {:?}", report.faults) };
         assert_eq!(fault.file, name);
         assert!(
             matches!(
@@ -299,9 +250,7 @@ fn each_kind_of_file_is_checked() {
             "{name} flipped: {fault}"
         );
         let report = damaged(&dir, name, |b| b.truncate(b.len() - 9), || verify(&dir));
-        let [fault] = &report.faults[..] else {
-            panic!("{name} cut: {:?}", report.faults)
-        };
+        let [fault] = &report.faults[..] else { panic!("{name} cut: {:?}", report.faults) };
         assert_eq!(fault.file, name);
         if name == MANIFEST {
             assert_ne!(fault.kind, FaultKind::Missing, "{fault}");
@@ -310,35 +259,22 @@ fn each_kind_of_file_is_checked() {
             let found = len - 9;
             assert_eq!(fault.kind, FaultKind::WrongLength { declared, found });
         }
-        let report = damaged(
-            &dir,
-            name,
-            |b| b.extend_from_slice(&[0; 8]),
-            || verify(&dir),
-        );
-        let [fault] = &report.faults[..] else {
-            panic!("{name} grown: {:?}", report.faults)
-        };
+        let report = damaged(&dir, name, |b| b.extend_from_slice(&[0; 8]), || verify(&dir));
+        let [fault] = &report.faults[..] else { panic!("{name} grown: {:?}", report.faults) };
         assert_eq!(fault.file, name);
         if name != MANIFEST {
             let (declared, found) = (len, len + 8);
             assert_eq!(fault.kind, FaultKind::WrongLength { declared, found });
         }
         let report = damaged(&dir, name, Vec::clear, || verify(&dir));
-        let [fault] = &report.faults[..] else {
-            panic!("{name} emptied: {:?}", report.faults)
-        };
+        let [fault] = &report.faults[..] else { panic!("{name} emptied: {:?}", report.faults) };
         assert_eq!(fault.file, name);
         let path = dir.join(name);
         let good = fs::read(&path).expect("the file");
         fs::remove_file(&path).expect("the file goes");
         let report = verify(&dir);
         fs::write(&path, good).expect("the file comes back");
-        assert_eq!(
-            found(&report),
-            [(name, &FaultKind::Missing)],
-            "{name} removed"
-        );
+        assert_eq!(found(&report), [(name, &FaultKind::Missing)], "{name} removed");
         // Damage does not outlive the test of it.
         assert_eq!(found(&verify(&dir)), [], "{name} put back");
     }
@@ -364,31 +300,20 @@ fn a_file_that_is_not_the_one_its_entry_describes_is_named() {
         verify(&dir)
     };
     let report = say(&|e| e.keys += 1);
-    let [fault] = &report.faults[..] else {
-        panic!("{:?}", report.faults)
-    };
+    let [fault] = &report.faults[..] else { panic!("{:?}", report.faults) };
     assert_eq!(fault.file, name);
-    assert!(
-        matches!(&fault.kind, FaultKind::Disagrees(why) if why.contains("hashes")),
-        "{fault}"
-    );
+    assert!(matches!(&fault.kind, FaultKind::Disagrees(why) if why.contains("hashes")), "{fault}");
     let report = say(&|e| e.postings += 1);
-    let [fault] = &report.faults[..] else {
-        panic!("{:?}", report.faults)
-    };
+    let [fault] = &report.faults[..] else { panic!("{:?}", report.faults) };
     assert!(
         matches!(&fault.kind, FaultKind::Disagrees(why) if why.contains("postings")),
         "{fault}"
     );
     let report = say(&|e| {
-        e.ids = e
-            .ids
-            .map(|(min, max)| (min, max.saturating_sub(1).max(min)));
+        e.ids = e.ids.map(|(min, max)| (min, max.saturating_sub(1).max(min)));
     });
     if entry.ids.is_some_and(|(min, max)| max > min) {
-        let [fault] = &report.faults[..] else {
-            panic!("{:?}", report.faults)
-        };
+        let [fault] = &report.faults[..] else { panic!("{:?}", report.faults) };
         assert!(
             matches!(&fault.kind, FaultKind::Disagrees(why) if why.contains("references")),
             "{fault}"
@@ -408,11 +333,8 @@ fn every_fault_is_reported() {
     let segments = named(&dir, "seg-");
     let key_files = named(&dir, "keys-");
     let manifest = Manifest::read(&dir).expect("the manifest");
-    let in_order: Vec<String> = manifest
-        .entries()
-        .iter()
-        .map(manifest::ManifestEntry::file_name)
-        .collect();
+    let in_order: Vec<String> =
+        manifest.entries().iter().map(manifest::ManifestEntry::file_name).collect();
     // Two segments damaged in different ways, a key file removed.
     let (first, last) = (&in_order[0], &in_order[in_order.len() - 1]);
     let flip = |name: &str| {
@@ -439,13 +361,7 @@ fn every_fault_is_reported() {
     assert!(segments.len() >= 2 && first != last);
     let mut want: Vec<(String, FaultKind)> = vec![
         (first.clone(), FaultKind::Checksum),
-        (
-            last.clone(),
-            FaultKind::WrongLength {
-                declared: len + 8,
-                found: len,
-            },
-        ),
+        (last.clone(), FaultKind::WrongLength { declared: len + 8, found: len }),
         (key_files[1].clone(), FaultKind::Missing),
         ("MANIFEST.tmp".into(), FaultKind::Leftover),
         ("keys-0000fffe.afk".into(), FaultKind::Unnamed),
@@ -454,11 +370,8 @@ fn every_fault_is_reported() {
     ];
     // The first segment's fault may be any of the checks that the flip
     // trips; the rest are exact.
-    let got: Vec<(String, FaultKind)> = report
-        .faults
-        .iter()
-        .map(|fault| (fault.file.clone(), fault.kind.clone()))
-        .collect();
+    let got: Vec<(String, FaultKind)> =
+        report.faults.iter().map(|fault| (fault.file.clone(), fault.kind.clone())).collect();
     assert_eq!(got.len(), want.len(), "{:?}", report.faults);
     want[0].1 = got[0].1.clone();
     assert_eq!(got, want);
@@ -466,10 +379,7 @@ fn every_fault_is_reported() {
     assert!(!report.is_clean());
     // The files that passed are counted, the others are not: the
     // manifest, the segments but two, and the key files but one.
-    assert_eq!(
-        report.files_verified,
-        1 + (segments.len() - 2) + (key_files.len() - 1)
-    );
+    assert_eq!(report.files_verified, 1 + (segments.len() - 2) + (key_files.len() - 1));
     // The manifest is still the one read.
     assert_eq!(report.manifest, Some(manifest));
 }
@@ -480,12 +390,8 @@ fn the_keys_are_checked_against_the_liveness() {
     let scratch = TempDir::new("verify-keys");
     let dir = scratch.0.join("store");
     let mut store = CatalogStore::create(&dir).expect("a fresh directory");
-    store
-        .upsert(key(1), 1, [(1, 1), (2, 2)])
-        .expect("an upsert");
-    store
-        .upsert(key(1), 2, [(1, 1), (3, 3)])
-        .expect("a replacement");
+    store.upsert(key(1), 1, [(1, 1), (2, 2)]).expect("an upsert");
+    store.upsert(key(1), 2, [(1, 1), (3, 3)]).expect("a replacement");
     store.save().expect("a save");
     drop(store);
     assert_eq!(found(&verify(&dir)), []);
@@ -498,9 +404,7 @@ fn the_keys_are_checked_against_the_liveness() {
     manifest.write(&mut bytes).expect("the manifest");
     fs::write(dir.join(MANIFEST), bytes).expect("the manifest is replaced");
     let report = verify(&dir);
-    let [fault] = &report.faults[..] else {
-        panic!("{:?}", report.faults)
-    };
+    let [fault] = &report.faults[..] else { panic!("{:?}", report.faults) };
     assert_eq!(fault.file, ".");
     assert!(
         matches!(&fault.kind, FaultKind::Disagrees(why) if why.contains("later record")),
@@ -512,10 +416,7 @@ fn the_keys_are_checked_against_the_liveness() {
     // the missing file.
     let key_file = named(&dir, "keys-").remove(0);
     fs::remove_file(dir.join(&key_file)).expect("the key file goes");
-    assert_eq!(
-        found(&verify(&dir)),
-        [(key_file.as_str(), &FaultKind::Missing)]
-    );
+    assert_eq!(found(&verify(&dir)), [(key_file.as_str(), &FaultKind::Missing)]);
 }
 
 #[test]
@@ -525,11 +426,7 @@ fn a_section_a_store_could_not_keep_is_a_fault() {
     let manifest = Manifest::read(&dir).expect("the manifest");
     let with = |flags: u32| {
         let mut manifest = manifest.clone();
-        manifest.unknown.push(Section {
-            tag: 77,
-            flags,
-            bytes: b"a later version's".to_vec(),
-        });
+        manifest.unknown.push(Section { tag: 77, flags, bytes: b"a later version's".to_vec() });
         let mut bytes = Vec::new();
         manifest.write(&mut bytes).expect("the manifest");
         fs::write(dir.join(MANIFEST), bytes).expect("the manifest is replaced");
@@ -601,11 +498,7 @@ fn a_directory_is_clean_exactly_when_it_maps() {
         fs::write(dir.join(name), &good).expect("the file again");
         // Bytes no check reads exist (a manifest's removals words); a
         // flip that nothing notices is the exception.
-        assert!(
-            unnoticed < good.len() / 4 + 16,
-            "{name}: {unnoticed} of {}",
-            good.len()
-        );
+        assert!(unnoticed < good.len() / 4 + 16, "{name}: {unnoticed} of {}", good.len());
     }
     assert_eq!(found(&verify(&dir)), []);
     Catalog::map_dir(&dir).expect("the directory");

@@ -126,10 +126,9 @@ fn refusal(status: StatusCode, reason: &'static str, error: impl Into<String>) -
 
 /// The `Retry-After` of a 503, added to the refusal's body.
 fn retry(mut response: Response) -> Response {
-    response.headers_mut().insert(
-        axum::http::header::RETRY_AFTER,
-        axum::http::HeaderValue::from_static("1"),
-    );
+    response
+        .headers_mut()
+        .insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from_static("1"));
     response
 }
 
@@ -398,10 +397,7 @@ fn group(app: &App) -> Result<&Group, Response> {
 
 fn id_of(id: &str) -> Result<u64, Response> {
     id.parse().map_err(|_| {
-        error(
-            StatusCode::BAD_REQUEST,
-            "the node id is a whole number, an unsigned 64-bit integer",
-        )
+        error(StatusCode::BAD_REQUEST, "the node id is a whole number, an unsigned 64-bit integer")
     })
 }
 
@@ -422,11 +418,7 @@ fn is_address(addr: &str) -> bool {
 /// state machine is whole.
 fn usable(app: &App) -> Result<&Group, Response> {
     let group = group(app)?;
-    if app.ready.load(Relaxed) {
-        Ok(group)
-    } else {
-        Err(unavailable("not ready"))
-    }
+    if app.ready.load(Relaxed) { Ok(group) } else { Err(unavailable("not ready")) }
 }
 
 /// `GET /v1/admin/members`: the membership as this node knows it.
@@ -440,10 +432,7 @@ pub(crate) async fn members(State(app): State<Arc<App>>) -> Response {
 
 /// `PUT /v1/admin/members/{id}`: make the node a member at the address in the
 /// body: a learner if it is none, at that address if it is one.
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "extractors are taken by value"
-)]
+#[allow(clippy::needless_pass_by_value, reason = "extractors are taken by value")]
 pub(crate) async fn put_member(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
@@ -486,10 +475,7 @@ pub(crate) async fn put_member(
 }
 
 /// `POST /v1/admin/members/{id}/promote`: make the learner a voter.
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "extractors are taken by value"
-)]
+#[allow(clippy::needless_pass_by_value, reason = "extractors are taken by value")]
 pub(crate) async fn promote(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
@@ -526,10 +512,7 @@ pub(crate) async fn remove_member(State(app): State<Arc<App>>, Path(id): Path<St
 
 /// `POST /v1/admin/transfer-leader`: hand leadership to a voter, the one in
 /// `to` or else the one nearest the leader's log that answers it.
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "extractors are taken by value"
-)]
+#[allow(clippy::needless_pass_by_value, reason = "extractors are taken by value")]
 pub(crate) async fn transfer_leader(
     State(app): State<Arc<App>>,
     params: Result<UrlQuery<TransferParams>, QueryRejection>,
@@ -543,12 +526,10 @@ pub(crate) async fn transfer_leader(
         Err(e) => return error(StatusCode::BAD_REQUEST, e.body_text()),
     };
     match group.transfer_leader(params.to).await {
-        Ok(handoff) => Json(Moved {
-            changed: handoff.moved,
-            to: handoff.to,
-            members: group.members(),
-        })
-        .into_response(),
+        Ok(handoff) => {
+            Json(Moved { changed: handoff.moved, to: handoff.to, members: group.members() })
+                .into_response()
+        }
         Err(refused) => answer(&app, refused, params.to.unwrap_or(0)),
     }
 }
@@ -583,11 +564,7 @@ pub(crate) async fn finalize(State(app): State<Arc<App>>) -> Response {
 /// The answer to a change: the membership as the node now has it.
 fn changed(app: &App, group: &Group, made: Result<bool, Refused>, id: u64) -> Response {
     match made {
-        Ok(changed) => Json(Changed {
-            changed,
-            members: group.members(),
-        })
-        .into_response(),
+        Ok(changed) => Json(Changed { changed, members: group.members() }).into_response(),
         Err(refused) => answer(app, refused, id),
     }
 }

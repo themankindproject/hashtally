@@ -64,9 +64,8 @@ impl Rng {
 /// Reference `r`'s rows, ascending in time.
 fn rows(r: u32, per_ref: usize, hashes: u64) -> Vec<(u32, u32)> {
     let mut rng = Rng(u64::from(r).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let mut rows: Vec<(u32, u32)> = (0..per_ref)
-        .map(|_| (rng.below(hashes) as u32, rng.below(32_000) as u32))
-        .collect();
+    let mut rows: Vec<(u32, u32)> =
+        (0..per_ref).map(|_| (rng.below(hashes) as u32, rng.below(32_000) as u32)).collect();
     rows.sort_unstable_by_key(|&(_, t)| t);
     rows
 }
@@ -74,12 +73,7 @@ fn rows(r: u32, per_ref: usize, hashes: u64) -> Vec<(u32, u32)> {
 fn percentiles(mut micros: Vec<f64>) -> String {
     micros.sort_by(f64::total_cmp);
     let at = |p: f64| micros[((micros.len() - 1) as f64 * p).round() as usize];
-    format!(
-        "p50 {:>8.1} us   p90 {:>8.1} us   p99 {:>8.1} us",
-        at(0.5),
-        at(0.9),
-        at(0.99)
-    )
+    format!("p50 {:>8.1} us   p90 {:>8.1} us   p99 {:>8.1} us", at(0.5), at(0.9), at(0.99))
 }
 
 /// The key of reference `r`.
@@ -95,14 +89,7 @@ fn uuid(key: &Key) -> String {
     for byte in key {
         write!(hex, "{byte:02x}").unwrap();
     }
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
 /// One request on a keep-alive connection; the status and the body.
@@ -181,9 +168,7 @@ fn build(path: &std::path::Path, refs: u32, per_ref: usize, hashes: u64) {
     let started = Instant::now();
     let mut store = CatalogStore::create(path).unwrap();
     for r in 0..refs {
-        store
-            .upsert(key_of(r), 1 + u64::from(r), rows(r, per_ref, hashes))
-            .unwrap();
+        store.upsert(key_of(r), 1 + u64::from(r), rows(r, per_ref, hashes)).unwrap();
     }
     store.compact().unwrap();
     store.save().unwrap();
@@ -209,10 +194,8 @@ fn samples(
             let take = (query_rows * 2 / 3).min(all.len());
             let start = rng.below((all.len() - take + 1) as u64) as usize;
             let shift = all[start].1;
-            let mut pairs: Vec<(u32, u32)> = all[start..start + take]
-                .iter()
-                .map(|&(hash, time)| (hash, time - shift))
-                .collect();
+            let mut pairs: Vec<(u32, u32)> =
+                all[start..start + take].iter().map(|&(hash, time)| (hash, time - shift)).collect();
             while pairs.len() < query_rows {
                 pairs.push((rng.below(hashes) as u32, rng.below(30_000) as u32));
             }
@@ -243,9 +226,7 @@ fn measure(
             let mut options = SearchOptions::default();
             options.min_total_votes = vote_floor(sample.pairs.len(), 16, 0.02).max(2);
             let started = Instant::now();
-            let found = catalog
-                .search(&query, &options, &mut scratch)
-                .expect("a search");
+            let found = catalog.search(&query, &options, &mut scratch).expect("a search");
             let direct = micros(started);
             std::hint::black_box(found);
             let started = Instant::now();
@@ -298,11 +279,7 @@ fn server_mean(conn: &mut BufReader<TcpStream>, searches: usize) -> f64 {
     let sum: f64 = text
         .lines()
         .filter_map(|l| {
-            l.strip_prefix("hashtally_search_seconds_sum")?
-                .rsplit_once(' ')?
-                .1
-                .parse::<f64>()
-                .ok()
+            l.strip_prefix("hashtally_search_seconds_sum")?.rsplit_once(' ')?.1.parse::<f64>().ok()
         })
         .sum();
     sum * 1e6 / searches as f64
@@ -341,9 +318,7 @@ fn digests(conn: &mut BufReader<TcpStream>, threads: usize) -> Digests {
         "GET /v1/admin/digests?threads={threads} HTTP/1.1\r\nhost: bench\r\nauthorization: Bearer {}\r\n\r\n",
         token(Role::Admin)
     );
-    conn.get_mut()
-        .write_all(request.as_bytes())
-        .expect("a write");
+    conn.get_mut().write_all(request.as_bytes()).expect("a write");
     let mut line = String::new();
     conn.read_line(&mut line).expect("a status line");
     assert_eq!(&line[9..12], "200", "{line}");
@@ -366,9 +341,7 @@ fn digests(conn: &mut BufReader<TcpStream>, threads: usize) -> Digests {
         first.get_or_insert_with(|| started.elapsed());
         let mut chunk = vec![0; size + 2];
         conn.read_exact(&mut chunk).expect("a chunk");
-        lines += String::from_utf8_lossy(&chunk[..size])
-            .matches('\n')
-            .count();
+        lines += String::from_utf8_lossy(&chunk[..size]).matches('\n').count();
         bytes += size;
     }
     Digests {
@@ -384,9 +357,7 @@ fn digests(conn: &mut BufReader<TcpStream>, threads: usize) -> Digests {
 /// and key, and the authority a client trusts.
 fn certificates(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, String) {
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "overhead benchmark authority");
+    params.distinguished_name.push(DnType::CommonName, "overhead benchmark authority");
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
     let authority = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
@@ -467,15 +438,9 @@ fn token_check() {
     let tokens = Tokens::of(&TOKENS).unwrap();
     let long = "z".repeat(256);
     let cases: [(&str, &[u8]); 4] = [
-        (
-            "the first token of the list",
-            token(Role::Search).as_bytes(),
-        ),
+        ("the first token of the list", token(Role::Search).as_bytes()),
         ("the last", token(Role::Metrics).as_bytes()),
-        (
-            "one it has not",
-            b"a-token-of-43-characters-that-no-node-has-0",
-        ),
+        ("one it has not", b"a-token-of-43-characters-that-no-node-has-0"),
         ("one of 256 characters it has not", long.as_bytes()),
     ];
     println!("  checking a token, ns a call (best of 5 runs of 1,000,000):");
@@ -498,15 +463,9 @@ fn median(values: &[f64]) -> f64 {
     values[values.len() / 2]
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "the run, from the catalog to the last table"
-)]
+#[allow(clippy::too_many_lines, reason = "the run, from the catalog to the last table")]
 fn main() {
-    let args: Vec<usize> = std::env::args()
-        .skip(1)
-        .map(|a| a.parse().expect("integer"))
-        .collect();
+    let args: Vec<usize> = std::env::args().skip(1).map(|a| a.parse().expect("integer")).collect();
     let arg = |i: usize, default: usize| args.get(i).copied().unwrap_or(default);
     let (refs, per_ref, hashes) = (arg(0, 20_000) as u32, arg(1, 500), arg(2, 450_000) as u64);
     let (queries, query_rows) = (arg(3, 400), arg(4, 750));
@@ -519,33 +478,23 @@ fn main() {
     std::fs::create_dir_all(&dir).unwrap();
     build(&path, refs, per_ref, hashes);
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let mut config = Config::new(Source::Dir {
-        path: path.clone(),
-        sync_from: None,
-    });
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let mut config = Config::new(Source::Dir { path: path.clone(), sync_from: None });
     config.search_threads = 1;
     // The results are the output: no log lines among them.
     config.log = Log::off();
     config.tokens = Some(TokenSource::Fixed(Tokens::of(&TOKENS).unwrap()));
     let node = Arc::new(runtime.block_on(Node::start(config)).expect("a node"));
     // The plain leg: the node's routes on a listener of this example's own.
-    let listener = runtime
-        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-        .unwrap();
+    let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let addr = listener.local_addr().unwrap();
     let router = node.router();
     runtime.spawn(async move { axum::serve(listener, router).await });
     // The TLS leg: the library's listener.
     let (cert, key, ca) = certificates(&dir);
     let tls = ClientTls::load(&cert, &key).expect("the certificate and key load");
-    let secure_listener = runtime
-        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-        .unwrap();
+    let secure_listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let secure_addr = secure_listener.local_addr().unwrap();
     let serving = node.clone();
     let secure_task = runtime.spawn(async move {
@@ -574,10 +523,7 @@ fn main() {
     println!("  HTTP adds {added:.1} us at the median");
     if with_tls {
         println!("  over TLS 1.3    {}", percentiles(timings.tls.clone()));
-        println!(
-            "  empty over TLS  {}",
-            percentiles(timings.tls_empty.clone())
-        );
+        println!("  empty over TLS  {}", percentiles(timings.tls_empty.clone()));
         println!(
             "  TLS adds {:.1} us at the median to a search and {:.1} us to an empty request",
             median(&timings.tls) - median(&timings.http),

@@ -73,10 +73,7 @@ fn months_before(secs: u64, months: u32) -> u64 {
 
 /// Why a checkpoint is kept. A checkpoint may be kept for several reasons.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "five reasons that hold independently"
-)]
+#[allow(clippy::struct_excessive_bools, reason = "five reasons that hold independently")]
 pub struct Why {
     /// It was written within the window (and the margin).
     pub window: bool,
@@ -136,9 +133,7 @@ impl Kept {
     /// Whether the description under `key` is kept.
     #[must_use]
     pub fn keeps(&self, key: &str) -> bool {
-        self.checkpoints
-            .binary_search_by(|k| k.key.as_str().cmp(key))
-            .is_ok()
+        self.checkpoints.binary_search_by(|k| k.key.as_str().cmp(key)).is_ok()
     }
 
     /// The position below which no log is kept: the log after it is, to the
@@ -243,12 +238,7 @@ pub fn plan<'a>(
             why,
         })
         .collect();
-    Kept {
-        now,
-        window: policy.window,
-        checkpoints,
-        floor,
-    }
+    Kept { now, window: policy.window, checkpoints, floor }
 }
 
 /// Mark the last checkpoint of each period (`period` maps a time to the number
@@ -287,11 +277,7 @@ mod tests {
 
     fn point(index: u64, modified: u64) -> Point {
         Point {
-            key: point_key(Position {
-                term: 1,
-                node: 1,
-                index,
-            }),
+            key: point_key(Position { term: 1, node: 1, index }),
             index,
             term: 1,
             modified: at(modified),
@@ -318,22 +304,13 @@ mod tests {
             days_from_civil(2028, 2, 29) as u64 * DAY + 5 * HOUR
         );
         let march_31 = days_from_civil(2027, 3, 31) as u64 * DAY;
-        assert_eq!(
-            months_before(march_31, 1),
-            days_from_civil(2027, 2, 28) as u64 * DAY
-        );
+        assert_eq!(months_before(march_31, 1), days_from_civil(2027, 2, 28) as u64 * DAY);
         // Twelve months before a leap day is the day before the 1st of March.
         let leap_day = days_from_civil(2028, 2, 29) as u64 * DAY + 1;
-        assert_eq!(
-            months_before(leap_day, 12),
-            days_from_civil(2027, 2, 28) as u64 * DAY + 1
-        );
+        assert_eq!(months_before(leap_day, 12), days_from_civil(2027, 2, 28) as u64 * DAY + 1);
         // Across a year, and before the epoch.
         let jan = days_from_civil(2027, 1, 15) as u64 * DAY;
-        assert_eq!(
-            months_before(jan, 13),
-            days_from_civil(2025, 12, 15) as u64 * DAY
-        );
+        assert_eq!(months_before(jan, 13), days_from_civil(2025, 12, 15) as u64 * DAY);
         assert_eq!(months_before(DAY, 24), 0);
         assert_eq!(month_of(START_2027), 2027 * 12);
         assert_eq!(month_of(START_2027 - 1), 2026 * 12 + 11);
@@ -345,28 +322,17 @@ mod tests {
         let points: Vec<Point> = (0..10).map(|i| point(100 + i, now - i * HOUR)).collect();
         let kept = plan(&points, at(now), &Policy::default(), |_| true);
         assert_eq!(kept.checkpoints().len(), 10);
-        assert_eq!(
-            kept.log_floor(),
-            None,
-            "no checkpoint is older than the window"
-        );
+        assert_eq!(kept.log_floor(), None, "no checkpoint is older than the window");
         assert!(kept.checkpoints().iter().all(|k| k.why.window));
         // Any position from the first checkpoint on is restorable.
         assert_eq!(kept.checkpoint_for(100).map(|k| k.index), Some(100));
         assert_eq!(kept.checkpoint_for(250).map(|k| k.index), Some(109));
-        assert!(
-            kept.checkpoint_for(99).is_none(),
-            "nothing before the first"
-        );
+        assert!(kept.checkpoint_for(99).is_none(), "nothing before the first");
     }
 
     #[test]
     fn the_anchor_is_the_newest_checkpoint_written_before_the_window() {
-        let policy = Policy {
-            daily: Duration::ZERO,
-            monthly: 0,
-            ..Policy::default()
-        };
+        let policy = Policy { daily: Duration::ZERO, monthly: 0, ..Policy::default() };
         let now = START_2027 + 40 * DAY;
         let edge = now - (14 * DAY + HOUR); // where the window opens
         let points = vec![
@@ -399,33 +365,21 @@ mod tests {
     #[test]
     fn the_newest_checkpoint_is_kept_however_old() {
         let now = START_2027 + 400 * DAY;
-        for policy in [
-            Policy::default(),
-            Policy {
-                daily: Duration::ZERO,
-                monthly: 0,
-                ..Policy::default()
-            },
-        ] {
+        for policy in
+            [Policy::default(), Policy { daily: Duration::ZERO, monthly: 0, ..Policy::default() }]
+        {
             let points = vec![point(5, START_2027), point(9, START_2027 + DAY)];
             let kept = plan(&points, at(now), &policy, |_| true);
             let newest = kept.checkpoints().last().expect("a checkpoint");
             assert_eq!(newest.index, 9);
             assert!(newest.why.newest && newest.why.anchor);
-            assert_eq!(
-                plan(&points[..0], at(now), &policy, |_| true).checkpoints(),
-                []
-            );
+            assert_eq!(plan(&points[..0], at(now), &policy, |_| true).checkpoints(), []);
         }
     }
 
     #[test]
     fn an_anchor_that_cannot_be_restored_from_is_kept_and_the_one_before_it_too() {
-        let policy = Policy {
-            daily: Duration::ZERO,
-            monthly: 0,
-            ..Policy::default()
-        };
+        let policy = Policy { daily: Duration::ZERO, monthly: 0, ..Policy::default() };
         let now = START_2027 + 40 * DAY;
         let edge = now - (14 * DAY + HOUR);
         let points = vec![
@@ -437,11 +391,7 @@ mod tests {
         let broken = point(30, 0).key;
         let kept = plan(&points, at(now), &policy, |p| p.key != broken);
         assert_eq!(indexes(&kept), [20, 30, 40]);
-        assert_eq!(
-            kept.log_floor(),
-            Some(20),
-            "the log is kept from the usable one"
-        );
+        assert_eq!(kept.log_floor(), Some(20), "the log is kept from the usable one");
         // Nothing usable before the window: all the log is kept.
         let none = plan(&points, at(now), &policy, |p| p.index >= 40);
         assert_eq!(none.log_floor(), None);
@@ -450,11 +400,7 @@ mod tests {
 
     #[test]
     fn a_checkpoint_written_out_of_order_does_not_move_the_floor_below_it() {
-        let policy = Policy {
-            daily: Duration::ZERO,
-            monthly: 0,
-            ..Policy::default()
-        };
+        let policy = Policy { daily: Duration::ZERO, monthly: 0, ..Policy::default() };
         let now = START_2027 + 40 * DAY;
         let edge = now - (14 * DAY + HOUR);
         // A node that lagged wrote position 90 after position 100.
@@ -465,11 +411,7 @@ mod tests {
             point(110, edge + HOUR),
         ];
         let kept = plan(&points, at(now), &policy, |_| true);
-        assert_eq!(
-            kept.log_floor(),
-            Some(100),
-            "the highest position before the window"
-        );
+        assert_eq!(kept.log_floor(), Some(100), "the highest position before the window");
         assert_eq!(indexes(&kept), [100, 110]);
     }
 
@@ -521,12 +463,7 @@ mod tests {
         fn minus_months(self, months: u32) -> Self {
             let total = self.year * 12 + self.month.cast_signed() - 1 - months.cast_signed();
             let (year, month) = (total.div_euclid(12), (total.rem_euclid(12) + 1) as u32);
-            Self {
-                year,
-                month,
-                day: self.day.min(Self::month_length(year, month)),
-                ..self
-            }
+            Self { year, month, day: self.day.min(Self::month_length(year, month)), ..self }
         }
     }
 
@@ -547,11 +484,7 @@ mod tests {
                 kept.insert(p.index);
             }
         }
-        let anchor = points
-            .iter()
-            .filter(|(p, _)| age(p) > window)
-            .map(|(p, _)| p.index)
-            .max();
+        let anchor = points.iter().filter(|(p, _)| age(p) > window).map(|(p, _)| p.index).max();
         kept.extend(anchor);
         kept.extend(points.iter().map(|(p, _)| p.index).max());
         let monthly_cutoff = now_civil.minus_months(policy.monthly);
@@ -583,13 +516,7 @@ mod tests {
     /// first day to the end, each against the rules done the long way.
     #[test]
     fn three_simulated_years_keep_exactly_what_the_rules_name() {
-        let mut civil = Civil {
-            year: 2027,
-            month: 1,
-            day: 1,
-            hour: 0,
-            minute: 0,
-        };
+        let mut civil = Civil { year: 2027, month: 1, day: 1, hour: 0, minute: 0 };
         let total: u64 = 3 * 365 * 96 + 96; // three years, one a leap year
         let mut points = Vec::new();
         for i in 0..total {
@@ -618,11 +545,7 @@ mod tests {
         let (when, size) = *sizes.last().expect("sizes");
         assert_eq!(size, 1_348 + 1 + 20 + 10, "{size} kept at {when:?}");
         // A policy that keeps nothing but the window.
-        let narrow = Policy {
-            daily: Duration::ZERO,
-            monthly: 0,
-            ..policy
-        };
+        let narrow = Policy { daily: Duration::ZERO, monthly: 0, ..policy };
         let (p, c) = &points[points.len() - 1];
         let now = (secs(p.modified) + 300, c.plus_minutes(5));
         let kept = plan(points.iter().map(|(p, _)| p), at(now.0), &narrow, |_| true);

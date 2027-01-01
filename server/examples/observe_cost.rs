@@ -45,9 +45,8 @@ impl Rng {
 
 fn rows(r: u32, per_ref: usize, hashes: u64) -> Vec<(u32, u32)> {
     let mut rng = Rng(u64::from(r).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let mut rows: Vec<(u32, u32)> = (0..per_ref)
-        .map(|_| (rng.below(hashes) as u32, rng.below(32_000) as u32))
-        .collect();
+    let mut rows: Vec<(u32, u32)> =
+        (0..per_ref).map(|_| (rng.below(hashes) as u32, rng.below(32_000) as u32)).collect();
     rows.sort_unstable_by_key(|&(_, t)| t);
     rows
 }
@@ -74,10 +73,8 @@ fn bodies(
             let take = (query_rows * 2 / 3).min(all.len());
             let start = rng.below((all.len() - take + 1) as u64) as usize;
             let shift = all[start].1;
-            let mut pairs: Vec<(u32, u32)> = all[start..start + take]
-                .iter()
-                .map(|&(hash, time)| (hash, time - shift))
-                .collect();
+            let mut pairs: Vec<(u32, u32)> =
+                all[start..start + take].iter().map(|&(hash, time)| (hash, time - shift)).collect();
             while pairs.len() < query_rows {
                 pairs.push((rng.below(hashes) as u32, rng.below(30_000) as u32));
             }
@@ -125,13 +122,9 @@ fn search(conn: &mut BufReader<TcpStream>, body: &[u8]) -> u16 {
 }
 
 fn get(conn: &mut BufReader<TcpStream>, path: &str, role: Option<Role>) -> (u16, Vec<u8>) {
-    let auth = role.map_or_else(String::new, |role| {
-        format!("authorization: Bearer {}\r\n", token(role))
-    });
-    exchange(
-        conn,
-        format!("GET {path} HTTP/1.1\r\nhost: bench\r\n{auth}\r\n").as_bytes(),
-    )
+    let auth =
+        role.map_or_else(String::new, |role| format!("authorization: Bearer {}\r\n", token(role)));
+    exchange(conn, format!("GET {path} HTTP/1.1\r\nhost: bench\r\n{auth}\r\n").as_bytes())
 }
 
 /// Nanoseconds each thread of this process has been on a CPU, by thread id
@@ -142,11 +135,7 @@ fn cpu() -> HashMap<u32, u64> {
         return all;
     };
     for task in tasks.flatten() {
-        let Some(tid) = task
-            .file_name()
-            .to_str()
-            .and_then(|t| t.parse::<u32>().ok())
-        else {
+        let Some(tid) = task.file_name().to_str().and_then(|t| t.parse::<u32>().ok()) else {
             continue;
         };
         if let Ok(text) = std::fs::read_to_string(task.path().join("schedstat"))
@@ -190,10 +179,7 @@ fn timed(text: &str, family: &str) -> (f64, f64) {
 }
 
 fn main() {
-    let args: Vec<usize> = std::env::args()
-        .skip(1)
-        .map(|a| a.parse().expect("integer"))
-        .collect();
+    let args: Vec<usize> = std::env::args().skip(1).map(|a| a.parse().expect("integer")).collect();
     let arg = |i: usize, default: usize| args.get(i).copied().unwrap_or(default);
     let (refs, per_ref, hashes) = (arg(0, 4_000) as u32, arg(1, 500), arg(2, 450_000) as u64);
     let (queries, query_rows, passes, scrapes) =
@@ -204,29 +190,19 @@ fn main() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut store = CatalogStore::create(&path).unwrap();
     for r in 0..refs {
-        store
-            .upsert(key_of(r), 1 + u64::from(r), rows(r, per_ref, hashes))
-            .unwrap();
+        store.upsert(key_of(r), 1 + u64::from(r), rows(r, per_ref, hashes)).unwrap();
     }
     store.compact().unwrap();
     store.save().unwrap();
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let mut config = Config::new(Source::Dir {
-        path: path.clone(),
-        sync_from: None,
-    });
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let mut config = Config::new(Source::Dir { path: path.clone(), sync_from: None });
     config.search_threads = 1;
     config.log = Log::off();
     config.tokens = Some(TokenSource::Fixed(Tokens::of(&TOKENS).unwrap()));
     let node = Arc::new(runtime.block_on(Node::start(config)).expect("a node"));
-    let listener = runtime
-        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-        .unwrap();
+    let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let addr = listener.local_addr().unwrap();
     let router = node.router();
     runtime.spawn(async move { axum::serve(listener, router).await });

@@ -25,10 +25,7 @@ impl Contact {
     /// for its lease and up to one more for the draw, so a leader that was
     /// silent for two has no successor yet and is not there.
     pub(crate) fn new(election_max: Duration) -> Self {
-        Self {
-            started: Instant::now(),
-            patience: election_max * 2,
-        }
+        Self { started: Instant::now(), patience: election_max * 2 }
     }
 
     /// How long a leader may be silent.

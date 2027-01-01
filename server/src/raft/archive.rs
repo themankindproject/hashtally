@@ -26,9 +26,7 @@ pub(crate) struct GroupHost {
 
 impl std::fmt::Debug for GroupHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GroupHost")
-            .field("node", &self.node)
-            .finish_non_exhaustive()
+        f.debug_struct("GroupHost").field("node", &self.node).finish_non_exhaustive()
     }
 }
 
@@ -40,17 +38,8 @@ impl GroupHost {
         node: u64,
         contact: Contact,
     ) -> io::Result<Self> {
-        let dir = machine
-            .pins_dir()
-            .parent()
-            .map_or_else(|| PathBuf::from("."), Path::to_owned);
-        Ok(Self {
-            work: work_dir(&dir)?,
-            raft,
-            machine,
-            node,
-            contact,
-        })
+        let dir = machine.pins_dir().parent().map_or_else(|| PathBuf::from("."), Path::to_owned);
+        Ok(Self { work: work_dir(&dir)?, raft, machine, node, contact })
     }
 }
 
@@ -71,10 +60,7 @@ pub(super) fn role_of(
             }
         }
         ServerState::Follower | ServerState::Learner => Role::Follower {
-            rank: members
-                .iter()
-                .filter(|&&member| member < node && Some(member) != leader)
-                .count(),
+            rank: members.iter().filter(|&&member| member < node && Some(member) != leader).count(),
         },
         ServerState::Candidate | ServerState::Shutdown => Role::Idle,
     }
@@ -89,10 +75,8 @@ impl Host for GroupHost {
         let metrics = self.raft.metrics();
         let metrics = metrics.borrow_watched();
         let membership = metrics.membership_config.membership();
-        let members: BTreeSet<u64> = membership
-            .voter_ids()
-            .chain(membership.non_write_voter_ids())
-            .collect();
+        let members: BTreeSet<u64> =
+            membership.voter_ids().chain(membership.non_write_voter_ids()).collect();
         let leader = leader_in(&metrics, self.contact);
         if leader.is_none() && metrics.current_leader.is_some() {
             // Its leader has gone and no other is elected: it does as a node
@@ -128,9 +112,7 @@ impl Host for GroupHost {
         if newer_than.is_some_and(|newer| index <= newer) {
             return ready(Ok(None));
         }
-        let taken = std::fs::metadata(pinned.path())
-            .and_then(|meta| meta.modified())
-            .ok();
+        let taken = std::fs::metadata(pinned.path()).and_then(|meta| meta.modified()).ok();
         ready(Ok(Some(Held::new(pinned.path().to_owned(), taken, pinned))))
     }
 }
@@ -161,22 +143,13 @@ mod tests {
     #[test]
     fn learners_follow_and_an_unknown_leader_leaves_no_one_out() {
         let all = members(&[1, 2, 3, 4]);
-        assert_eq!(
-            role_of(4, ServerState::Learner, Some(1), &all),
-            Role::Follower { rank: 2 }
-        );
-        assert_eq!(
-            role_of(3, ServerState::Follower, None, &all),
-            Role::Follower { rank: 2 }
-        );
+        assert_eq!(role_of(4, ServerState::Learner, Some(1), &all), Role::Follower { rank: 2 });
+        assert_eq!(role_of(3, ServerState::Follower, None, &all), Role::Follower { rank: 2 });
     }
 
     #[test]
     fn a_leader_with_company_is_the_leader_and_without_it_is_alone() {
-        assert_eq!(
-            role_of(1, ServerState::Leader, Some(1), &members(&[1, 2, 3])),
-            Role::Leader
-        );
+        assert_eq!(role_of(1, ServerState::Leader, Some(1), &members(&[1, 2, 3])), Role::Leader);
         assert_eq!(
             role_of(1, ServerState::Leader, Some(1), &members(&[1])),
             Role::Alone,

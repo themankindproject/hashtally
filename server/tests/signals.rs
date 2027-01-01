@@ -67,21 +67,13 @@ fn starting(scratch: &Path) -> (Node, PathBuf, Vec<u8>) {
         .args(["--tls-cert", fifo.to_str().unwrap()])
         .args(["--tls-key", files.key.to_str().unwrap()])
         .args(["--tokens", files.tokens.to_str().unwrap()])
-        .args([
-            "--credentials-poll-ms",
-            "0",
-            "--drain-ms",
-            "0",
-            "--allow-keyless",
-        ])
+        .args(["--credentials-poll-ms", "0", "--drain-ms", "0", "--allow-keyless"])
         .stdout(Stdio::piped())
         .spawn()
         .expect("the server");
     let node = Node(child);
     // SIGHUP and SIGTERM.
-    until("the handlers", || {
-        catches(node.0.id(), 1) && catches(node.0.id(), 15)
-    });
+    until("the handlers", || catches(node.0.id(), 1) && catches(node.0.id(), 15));
     (node, fifo, certificate)
 }
 
@@ -99,9 +91,7 @@ fn sighup_during_the_start_does_not_end_the_node() {
     signal_then_release(&node, "-HUP", &fifo, &certificate);
     let lines = BufReader::new(node.0.stdout.take().expect("stdout")).lines();
     assert!(
-        lines
-            .map_while(Result::ok)
-            .any(|line| line.contains(r#""event":"listening""#)),
+        lines.map_while(Result::ok).any(|line| line.contains(r#""event":"listening""#)),
         "the node did not listen"
     );
 }
@@ -113,12 +103,7 @@ fn sigterm_during_the_start_ends_the_node_cleanly() {
     signal_then_release(&node, "-TERM", &fifo, &certificate);
     until("the exit", || node.0.try_wait().expect("a wait").is_some());
     let mut out = String::new();
-    node.0
-        .stdout
-        .take()
-        .expect("stdout")
-        .read_to_string(&mut out)
-        .expect("the log");
+    node.0.stdout.take().expect("stdout").read_to_string(&mut out).expect("the log");
     assert!(node.0.wait().expect("the exit").success(), "{out}");
     assert!(out.contains("stopped_while_starting"), "{out}");
     assert!(!out.contains(r#""event":"listening""#), "{out}");

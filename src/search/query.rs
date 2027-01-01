@@ -44,9 +44,8 @@ impl Query {
         let input_rows = rows.len();
         // A stable sort by hash groups a hash's rows in input order, which
         // makes "first N" deterministic.
-        let hash_bits = rows.iter().fold(0, |bits, &(hash, _)| {
-            bits.max(u32::BITS - hash.leading_zeros())
-        });
+        let hash_bits =
+            rows.iter().fold(0, |bits, &(hash, _)| bits.max(u32::BITS - hash.leading_zeros()));
         crate::util::sort::radix_sort_by_key(
             &mut rows,
             &mut Vec::new(),
@@ -57,9 +56,8 @@ impl Query {
         // The groups are counted first, so the arrays are allocated once
         // at their final size.
         let same_hash = |a: &(u32, u32), b: &(u32, u32)| a.0 == b.0;
-        let (groups, kept) = rows
-            .chunk_by(same_hash)
-            .fold((0usize, 0usize), |(groups, kept), group| {
+        let (groups, kept) =
+            rows.chunk_by(same_hash).fold((0usize, 0usize), |(groups, kept), group| {
                 (groups + 1, kept + group.len().min(cap))
             });
         let mut hashes = Vec::with_capacity(groups);
@@ -72,13 +70,7 @@ impl Query {
             offsets.push(times.len());
         }
         let latest = times.iter().copied().max().unwrap_or(0);
-        Self {
-            hashes,
-            offsets,
-            times,
-            latest,
-            input_rows,
-        }
+        Self { hashes, offsets, times, latest, input_rows }
     }
 
     /// The distinct hashes, ascending.

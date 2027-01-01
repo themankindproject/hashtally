@@ -76,8 +76,7 @@ impl DirArchive {
         let mut from = File::open(src).map_err(|e| Error::io("open", src, e))?;
         let mut to = File::create(tmp.path()).map_err(|e| Error::io("create", tmp.path(), e))?;
         copy(&mut from, &mut to, self.pace.as_deref()).map_err(|e| Error::io("copy", src, e))?;
-        to.sync_all()
-            .map_err(|e| Error::io("sync", tmp.path(), e))?;
+        to.sync_all().map_err(|e| Error::io("sync", tmp.path(), e))?;
         drop(to);
 
         let dest = self.root.join(key);
@@ -123,15 +122,11 @@ impl DirArchive {
                 // Made by another writer, or an object is in the way.
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                     if !dir.is_dir() {
-                        return Err(Error::Conflict {
-                            key: key.to_owned(),
-                        });
+                        return Err(Error::Conflict { key: key.to_owned() });
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::NotADirectory => {
-                    return Err(Error::Conflict {
-                        key: key.to_owned(),
-                    });
+                    return Err(Error::Conflict { key: key.to_owned() });
                 }
                 Err(e) => return Err(Error::io("create", &dir, e)),
             }
@@ -144,27 +139,19 @@ impl DirArchive {
         let mut from = match File::open(&src) {
             Ok(file) => file,
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                return Err(Error::NotFound {
-                    key: key.to_owned(),
-                });
+                return Err(Error::NotFound { key: key.to_owned() });
             }
             Err(e) => return Err(Error::io("open", &src, e)),
         };
-        let is_file = from
-            .metadata()
-            .map_err(|e| Error::io("stat", &src, e))?
-            .is_file();
+        let is_file = from.metadata().map_err(|e| Error::io("stat", &src, e))?.is_file();
         if !is_file {
             // A directory is a prefix of other keys, not an object.
-            return Err(Error::NotFound {
-                key: key.to_owned(),
-            });
+            return Err(Error::NotFound { key: key.to_owned() });
         }
         let tmp = TempFile::new(part_path(dest));
         let mut to = File::create(tmp.path()).map_err(|e| Error::io("create", tmp.path(), e))?;
         let size = io::copy(&mut from, &mut to).map_err(|e| Error::io("copy", &src, e))?;
-        to.sync_all()
-            .map_err(|e| Error::io("sync", tmp.path(), e))?;
+        to.sync_all().map_err(|e| Error::io("sync", tmp.path(), e))?;
         drop(to);
         tmp.publish(dest)?;
         Ok(size)
@@ -300,11 +287,7 @@ fn is_dir(path: &Path) -> bool {
 }
 
 fn info(key: String, meta: &fs::Metadata) -> ObjectInfo {
-    ObjectInfo {
-        key,
-        size: meta.len(),
-        modified: meta.modified().unwrap_or(UNIX_EPOCH),
-    }
+    ObjectInfo { key, size: meta.len(), modified: meta.modified().unwrap_or(UNIX_EPOCH) }
 }
 
 /// What a rename or link onto `dest` failing says about the key.
@@ -313,9 +296,7 @@ fn publish_error(key: &str, dest: &Path, e: io::Error) -> Error {
         ErrorKind::IsADirectory
         | ErrorKind::DirectoryNotEmpty
         | ErrorKind::NotADirectory
-        | ErrorKind::AlreadyExists => Error::Conflict {
-            key: key.to_owned(),
-        },
+        | ErrorKind::AlreadyExists => Error::Conflict { key: key.to_owned() },
         _ => Error::io("rename", dest, e),
     }
 }
@@ -373,11 +354,8 @@ impl Archive for DirArchive {
         if let Some(after) = start_after {
             check_prefix(after)?;
         }
-        let (this, prefix, after) = (
-            self.clone(),
-            prefix.to_owned(),
-            start_after.map(str::to_owned),
-        );
+        let (this, prefix, after) =
+            (self.clone(), prefix.to_owned(), start_after.map(str::to_owned));
         blocking(move || this.scan(&prefix, after.as_deref())).await
     }
 

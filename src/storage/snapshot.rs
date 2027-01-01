@@ -168,10 +168,7 @@ pub(crate) struct WordSum {
 impl WordSum {
     pub(crate) fn new() -> Self {
         let seed = Checksum::new().0;
-        Self {
-            lanes: core::array::from_fn(|i| seed.wrapping_add(i as u64)),
-            words: 0,
-        }
+        Self { lanes: core::array::from_fn(|i| seed.wrapping_add(i as u64)), words: 0 }
     }
 
     #[inline]
@@ -233,11 +230,7 @@ pub(crate) struct ByteSum {
 #[cfg(feature = "mmap")]
 impl ByteSum {
     pub(crate) fn new() -> Self {
-        Self {
-            sum: WordSum::new(),
-            carry: [0; 8],
-            held: 0,
-        }
+        Self { sum: WordSum::new(), carry: [0; 8], held: 0 }
     }
 
     pub(crate) fn feed(&mut self, mut bytes: &[u8]) {
@@ -484,24 +477,14 @@ fn read_index<R: Read>(r: &mut R, n_keys: usize, layout: Layout) -> Result<Index
     };
     let mults = read_u8s(r, n_keys)?;
     read_pad(r, n_keys as u64)?;
-    Ok(Index {
-        keys,
-        offsets,
-        ref_offsets,
-        mults,
-        layout,
-    })
+    Ok(Index { keys, offsets, ref_offsets, mults, layout })
 }
 
 /// Append exactly `n` bytes from `r` to `out`, which has room for them:
 /// the reader fills the spare capacity itself, with no buffer in between.
 fn read_into<R: Read>(r: &mut R, out: &mut Vec<u8>, n: usize) -> Result<(), StorageError> {
     let got = r.by_ref().take(n as u64).read_to_end(out)?;
-    if got == n {
-        Ok(())
-    } else {
-        Err(StorageError::Truncated)
-    }
+    if got == n { Ok(()) } else { Err(StorageError::Truncated) }
 }
 
 /// Read `n` values of `bits` packed, summed as little-endian 64-bit
@@ -522,11 +505,7 @@ fn read_packed<R: Read>(
         let take = remaining.min(CHUNK);
         // The last block leaves room for the slack as well, which
         // `Packed::from_bytes` then appends without moving the array.
-        let room = if take == remaining {
-            take + Packed::SLACK
-        } else {
-            take
-        };
+        let room = if take == remaining { take + Packed::SLACK } else { take };
         grow(&mut out, room, remaining.saturating_add(Packed::SLACK));
         let at = out.len();
         read_into(r, &mut out, take)?;
@@ -574,16 +553,10 @@ impl Head {
     pub(crate) fn bytes(&self) -> [u8; HEADER] {
         let mut out = [0u8; HEADER];
         let mut w = out.as_mut_slice();
-        write_header(
-            &mut w,
-            SEGMENT_MAGIC,
-            self.fields(),
-            self.keys,
-            self.postings,
-        )
-        .and_then(|()| w.write_all(&range_word(self.range).to_le_bytes()))
-        .and_then(|()| w.write_all(&self.ref_bits.to_le_bytes()))
-        .expect("the header is 48 bytes");
+        write_header(&mut w, SEGMENT_MAGIC, self.fields(), self.keys, self.postings)
+            .and_then(|()| w.write_all(&range_word(self.range).to_le_bytes()))
+            .and_then(|()| w.write_all(&self.ref_bits.to_le_bytes()))
+            .expect("the header is 48 bytes");
         out
     }
 
@@ -595,14 +568,7 @@ impl Head {
         if time_bits > u32::BITS {
             return Err(StorageError::Corrupt("a width exceeds 32 bits"));
         }
-        Ok(Self {
-            time_bits,
-            refs,
-            keys,
-            postings,
-            range,
-            ref_bits,
-        })
+        Ok(Self { time_bits, refs, keys, postings, range, ref_bits })
     }
 
     /// The four checksums that close the snapshot, from those of its
@@ -690,10 +656,7 @@ fn write_segment<W: Write>(seg: &Segment, w: &mut W) -> std::io::Result<()> {
     };
     w.write_all(&head.bytes())?;
     let mut sums = [0u64; 3];
-    for (bytes, sum) in [seg.times().data(), seg.refs().data()]
-        .into_iter()
-        .zip(&mut sums)
-    {
+    for (bytes, sum) in [seg.times().data(), seg.refs().data()].into_iter().zip(&mut sums) {
         *sum = packed_sum(bytes);
         w.write_all(bytes)?;
         w.write_all(&[0u8; 8][..pad_len(bytes.len() as u64)])?;
@@ -720,9 +683,7 @@ fn segment_counts(head: &Head) -> Result<(usize, usize, (usize, u32)), StorageEr
         }
         Layout::Gaps => {
             if head.ref_bits > refs::bound_bits(n_post, n_keys) {
-                return Err(StorageError::Corrupt(
-                    "more references than the postings can code",
-                ));
+                return Err(StorageError::Corrupt("more references than the postings can code"));
             }
             (head.ref_bits, 1)
         }
@@ -758,9 +719,7 @@ fn segment_counts(head: &Head) -> Result<(usize, usize, (usize, u32)), StorageEr
 /// hold.
 fn check_id_space(ids: Ids, n_refs: usize) -> Result<(), StorageError> {
     if ids.is_some_and(|(_, max)| max as usize >= n_refs) {
-        return Err(StorageError::Corrupt(
-            "a posting references an id outside the id space",
-        ));
+        return Err(StorageError::Corrupt("a posting references an id outside the id space"));
     }
     Ok(())
 }
@@ -794,13 +753,7 @@ fn read_segment<R: Read>(r: &mut R, check: Check) -> Result<(Segment, Ids), Stor
     if full && !sums_match(&stored, &(times_sum.finish(), refs_sum.finish())) {
         return Err(StorageError::Checksum);
     }
-    finish_segment(
-        &head,
-        index,
-        (Refs::new(refs, head.refs), times),
-        check,
-        |_, _| true,
-    )
+    finish_segment(&head, index, (Refs::new(refs, head.refs), times), check, |_, _| true)
 }
 
 /// Segments with at least this many postings have their runs checked on
@@ -823,13 +776,7 @@ fn finish_segment(
     checksum: impl FnOnce(&Refs, &Packed) -> bool + Send,
 ) -> Result<(Segment, Ids), StorageError> {
     let ids = check_segment(head, &index, (&refs, &times), check, checksum)?;
-    let Index {
-        keys,
-        offsets,
-        ref_offsets,
-        mults,
-        ..
-    } = index;
+    let Index { keys, offsets, ref_offsets, mults, .. } = index;
     let segment = Segment::from_parts(keys, (&offsets, &ref_offsets, &mults), refs, times, ids);
     Ok((segment, ids))
 }
@@ -855,19 +802,9 @@ fn check_segment(
     check: Check,
     checksum: impl FnOnce(&Refs, &Packed) -> bool + Send,
 ) -> Result<Ids, StorageError> {
-    let Index {
-        keys,
-        offsets,
-        ref_offsets,
-        mults,
-        ..
-    } = index;
-    let checked = check_index(
-        keys,
-        offsets,
-        ref_offsets,
-        (times.len(), refs.bit_len(), refs.layout()),
-    );
+    let Index { keys, offsets, ref_offsets, mults, .. } = index;
+    let checked =
+        check_index(keys, offsets, ref_offsets, (times.len(), refs.bit_len(), refs.layout()));
     let side = || checksum(refs, times);
     // A segment without postings has no reference range.
     let stored = (head.postings > 0).then_some(head.range);
@@ -952,28 +889,21 @@ fn check_index(
         }
     };
     if !spans {
-        return Err(StorageError::Corrupt(
-            "reference offsets do not span the references",
-        ));
+        return Err(StorageError::Corrupt("reference offsets do not span the references"));
     }
     let fits = match layout {
         // Every run starts at its first posting times the width, which
         // the bit count bounds.
         Layout::Packed(_) => true,
-        Layout::Gaps => offsets
-            .windows(2)
-            .zip(ref_offsets.windows(2))
-            .all(|(run, bits)| {
-                let coded = bits[1].wrapping_sub(bits[0]);
-                bits[0] <= bits[1]
-                    && coded >= refs::MIN_RUN_BITS
-                    && coded <= refs::max_run_bits(run[1] - run[0])
-            }),
+        Layout::Gaps => offsets.windows(2).zip(ref_offsets.windows(2)).all(|(run, bits)| {
+            let coded = bits[1].wrapping_sub(bits[0]);
+            bits[0] <= bits[1]
+                && coded >= refs::MIN_RUN_BITS
+                && coded <= refs::max_run_bits(run[1] - run[0])
+        }),
     };
     if !fits {
-        return Err(StorageError::Corrupt(
-            "a run's references do not fit its postings",
-        ));
+        return Err(StorageError::Corrupt("a run's references do not fit its postings"));
     }
     Ok(())
 }
@@ -1030,10 +960,8 @@ fn walk_runs<T: Send, P: Pass<Out = Walk>>(
             *lock(&walks[task - 1]) = Some(simd::run(piece(bounds[task - 1]..=bounds[task])));
         }
     });
-    let out = side_out
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner)
-        .expect("task 0 ran `side`");
+    let out =
+        side_out.into_inner().unwrap_or_else(PoisonError::into_inner).expect("task 0 ran `side`");
     let mut mults = Vec::with_capacity(n_keys);
     let mut ids: Ids = None;
     for walk in walks {
@@ -1270,9 +1198,7 @@ pub(crate) fn live_bitmap(live: &[bool]) -> Vec<u8> {
 
 /// The liveness of `n` ids from `bitmap`.
 pub(crate) fn live_of_bitmap(bitmap: &[u8], n: usize) -> Vec<bool> {
-    (0..n)
-        .map(|i| bitmap[i / 8] & (1 << (i % 8)) != 0)
-        .collect()
+    (0..n).map(|i| bitmap[i / 8] & (1 << (i % 8)) != 0).collect()
 }
 
 /// What a catalog snapshot's header holds: the live table, the segment
@@ -1301,13 +1227,7 @@ fn read_catalog_head<R: Read>(r: &mut R) -> Result<CatalogHead, StorageError> {
         return Err(StorageError::Checksum);
     }
     let live = live_of_bitmap(&bitmap, n_refs);
-    Ok((
-        live,
-        n_segments as usize,
-        end as usize + 8,
-        coding,
-        Removals(fields.1),
-    ))
+    Ok((live, n_segments as usize, end as usize + 8, coding, Removals(fields.1)))
 }
 
 #[cfg(feature = "mmap")]
@@ -1360,9 +1280,7 @@ mod mapped {
         }
         let packed =
             Packed::mapped(Arc::clone(map), start, n, bits, lazy).ok_or(StorageError::Truncated)?;
-        *r = r
-            .get(packed.data().len()..)
-            .ok_or(StorageError::Truncated)?;
+        *r = r.get(packed.data().len()..).ok_or(StorageError::Truncated)?;
         Ok(packed)
     }
 
@@ -1394,14 +1312,7 @@ mod mapped {
         let index = read_index(&mut r, n_keys, head.refs)?;
         let stored = read_footer(&mut r, &head, &index)?;
         let refs = Refs::new(refs, head.refs);
-        Ok(Parsed {
-            head,
-            index,
-            refs,
-            times,
-            stored,
-            end: at(r),
-        })
+        Ok(Parsed { head, index, refs, times, stored, end: at(r) })
     }
 
     /// The check of the two packed arrays against their stored sums, for
@@ -1410,10 +1321,7 @@ mod mapped {
     fn summing(stored: (u64, u64), check: Check) -> impl FnOnce(&Refs, &Packed) -> bool + Send {
         move |refs, times| {
             check == Check::Trusted
-                || super::sums_match(
-                    &stored,
-                    &(packed_sum(times.data()), packed_sum(refs.data())),
-                )
+                || super::sums_match(&stored, &(packed_sum(times.data()), packed_sum(refs.data())))
         }
     }
 
@@ -1427,14 +1335,7 @@ mod mapped {
         check: Check,
         lazy: bool,
     ) -> Result<(Segment, Ids, usize), StorageError> {
-        let Parsed {
-            head,
-            index,
-            refs,
-            times,
-            stored,
-            end,
-        } = parse_at(map, pos, lazy)?;
+        let Parsed { head, index, refs, times, stored, end } = parse_at(map, pos, lazy)?;
         let (seg, ids) =
             finish_segment(&head, index, (refs, times), check, summing(stored, check))?;
         Ok((seg, ids, end))
@@ -1445,14 +1346,7 @@ mod mapped {
     /// and no array is kept, which is what a check of a large file wants.
     pub(super) fn shape(path: &Path) -> Result<SegmentShape, StorageError> {
         let map = map_file(path, false)?;
-        let Parsed {
-            head,
-            index,
-            refs,
-            times,
-            stored,
-            end,
-        } = parse_at(&map, 0, true)?;
+        let Parsed { head, index, refs, times, stored, end } = parse_at(&map, 0, true)?;
         at_end(&map, end)?;
         let ids = check_segment(
             &head,
@@ -1461,11 +1355,7 @@ mod mapped {
             Check::Full,
             summing(stored, Check::Full),
         )?;
-        Ok(SegmentShape {
-            hashes: index.keys.len() as u64,
-            postings: times.len() as u64,
-            ids,
-        })
+        Ok(SegmentShape { hashes: index.keys.len() as u64, postings: times.len() as u64, ids })
     }
 
     pub(super) fn catalog(path: &Path, check: Check) -> Result<Catalog, StorageError> {
@@ -1594,11 +1484,7 @@ pub(crate) struct SegmentShape {
 impl SegmentShape {
     /// What `segment` holds, with the range of its references `ids`.
     pub(crate) fn of(segment: &Segment, ids: Ids) -> Self {
-        Self {
-            hashes: segment.hash_count() as u64,
-            postings: segment.len() as u64,
-            ids,
-        }
+        Self { hashes: segment.hash_count() as u64, postings: segment.len() as u64, ids }
     }
 }
 

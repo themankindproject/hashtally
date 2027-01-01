@@ -16,9 +16,8 @@ fn references(rng: &mut Rng, n: usize) -> Vec<Vec<(u32, u32)>> {
                 0 => 0,
                 _ => 1 + rng.below(40) as usize,
             };
-            let mut rows: Vec<(u32, u32)> = (0..len)
-                .map(|_| (rng.below(300) as u32, rng.below(200) as u32))
-                .collect();
+            let mut rows: Vec<(u32, u32)> =
+                (0..len).map(|_| (rng.below(300) as u32, rng.below(200) as u32)).collect();
             if len > 0 && rng.below(4) == 0 {
                 rows.push(rows[0]);
             }
@@ -45,11 +44,7 @@ fn files(dir: &Path) -> Vec<String> {
 fn assert_same(got: &Catalog, want: &Catalog, what: &str) {
     assert_eq!(got.reference_count(), want.reference_count(), "{what}: ids");
     assert_eq!(got.live_count(), want.live_count(), "{what}: live");
-    assert_eq!(
-        got.segment_count(),
-        want.segment_count(),
-        "{what}: segments"
-    );
+    assert_eq!(got.segment_count(), want.segment_count(), "{what}: segments");
     for (a, b) in got.segments().zip(want.segments()) {
         assert_eq!(a, b, "{what}: the segment");
     }
@@ -68,10 +63,8 @@ fn builds_what_the_catalog_builder_builds() {
         plain.add(rows.iter().copied());
     }
     let want = plain.build();
-    let query = Query::from_pairs(
-        refs[7].iter().copied().chain(refs[200].iter().copied()),
-        Some(64),
-    );
+    let query =
+        Query::from_pairs(refs[7].iter().copied().chain(refs[200].iter().copied()), Some(64));
     let options = SearchOptions::default();
     let found = want.search(&query, &options, &mut Scratch::new()).unwrap();
     let scratch = TempDir::new("same");
@@ -85,10 +78,7 @@ fn builds_what_the_catalog_builder_builds() {
         }
         let store = builder.finish().unwrap();
         assert_same(store.catalog(), &want, "built");
-        let got = store
-            .catalog()
-            .search(&query, &options, &mut Scratch::new())
-            .unwrap();
+        let got = store.catalog().search(&query, &options, &mut Scratch::new()).unwrap();
         assert_eq!(got, found, "{threads} threads: candidates");
         assert_eq!(files(&dir).len(), 2, "the manifest and one segment");
         drop(store);
@@ -117,13 +107,7 @@ fn empty_and_small_builds() {
     assert_eq!(store.catalog().live_count(), 5);
     assert_eq!(store.catalog().segment_count(), 0);
     drop(store);
-    assert_eq!(
-        CatalogStore::open(&dir)
-            .unwrap()
-            .catalog()
-            .reference_count(),
-        5
-    );
+    assert_eq!(CatalogStore::open(&dir).unwrap().catalog().reference_count(), 5);
 
     let dir = scratch.0.join("one-chunk");
     let mut rng = Rng(0x0C40);
@@ -134,11 +118,7 @@ fn empty_and_small_builds() {
         builder.add(rows.iter().copied()).unwrap();
         plain.add(rows.iter().copied());
     }
-    assert_same(
-        builder.finish().unwrap().catalog(),
-        &plain.build(),
-        "one chunk",
-    );
+    assert_same(builder.finish().unwrap().catalog(), &plain.build(), "one chunk");
     // A directory with a catalog is refused.
     assert!(CatalogStore::builder(&dir).is_err());
 }
@@ -197,14 +177,9 @@ fn a_builder_out_of_ids_says_so_and_can_be_finished() {
     let mut builder = CatalogStore::builder(scratch.0.join("store")).expect("a builder");
     builder.upsert([1; 16], 1, [(1, 1)]).expect("an id");
     builder.next = u32::MAX;
-    for refused in [
-        builder.add([(2, 2)]).map(drop),
-        builder.upsert([1; 16], 2, [(2, 2)]).map(drop),
-    ] {
-        assert!(
-            matches!(refused, Err(StorageError::IdsExhausted)),
-            "{refused:?}"
-        );
+    for refused in [builder.add([(2, 2)]).map(drop), builder.upsert([1; 16], 2, [(2, 2)]).map(drop)]
+    {
+        assert!(matches!(refused, Err(StorageError::IdsExhausted)), "{refused:?}");
     }
     builder.next = 1;
     let store = builder.finish().expect("the catalog");
@@ -261,10 +236,7 @@ fn assert_same_keyed(got: &CatalogStore, want: &CatalogStore, queries: &[Query],
     for id in 0..want.reference_count() as u32 {
         assert_eq!(got.is_live(id), want.is_live(id), "{what}: id {id} live");
     }
-    let options = SearchOptions {
-        min_total_votes: 2,
-        ..SearchOptions::default()
-    };
+    let options = SearchOptions { min_total_votes: 2, ..SearchOptions::default() };
     for (i, query) in queries.iter().enumerate() {
         let found = want.search(query, &options, &mut Scratch::new()).unwrap();
         assert!(!found.is_empty(), "{what}: query {i} finds something");
@@ -322,9 +294,7 @@ fn upserts_build_what_a_store_makes() {
         builder.settings.threads = threads;
         builder.chunk_postings(chunk);
         for ((key, version, rows), answer) in calls.iter().zip(&answers) {
-            let got = builder
-                .upsert(*key, *version, rows.iter().copied())
-                .unwrap();
+            let got = builder.upsert(*key, *version, rows.iter().copied()).unwrap();
             assert_eq!(got, *answer, "{what}: the answer");
         }
         let store = builder.finish().unwrap();
@@ -336,21 +306,13 @@ fn upserts_build_what_a_store_makes() {
         drop(store);
 
         // Saved with its keys: a reader sees them, and a store opens them.
-        assert_eq!(
-            MappedDir::map(&dir).unwrap().keys,
-            *want.keys(),
-            "{what}: mapped"
-        );
+        assert_eq!(MappedDir::map(&dir).unwrap().keys, *want.keys(), "{what}: mapped");
         let mut store = CatalogStore::open(&dir).unwrap();
         assert_same_keyed(&store, &want, &queries, &format!("{what}, opened"));
 
         // A compaction drops the rows of the references the calls replaced.
         store.compact().unwrap();
-        assert_eq!(
-            store.catalog().posting_count(),
-            live_postings,
-            "{what}: compacted"
-        );
+        assert_eq!(store.catalog().posting_count(), live_postings, "{what}: compacted");
         assert_same_keyed(&store, &want, &queries, &format!("{what}, compacted"));
 
         // The store goes on from the keys: the version the key has is
@@ -360,13 +322,8 @@ fn upserts_build_what_a_store_makes() {
         let old = want.keys().id(key).unwrap();
         let same = store.upsert(*key, latest, rows.iter().copied()).unwrap();
         assert_eq!(same, Upsert::Ignored, "{what}");
-        let next = store
-            .upsert(*key, latest + 1, rows.iter().copied())
-            .unwrap();
-        assert!(
-            matches!(next, Upsert::Replaced { old: o, .. } if o == old),
-            "{what}"
-        );
+        let next = store.upsert(*key, latest + 1, rows.iter().copied()).unwrap();
+        assert!(matches!(next, Upsert::Replaced { old: o, .. } if o == old), "{what}");
     }
 }
 
@@ -388,24 +345,14 @@ fn keyed_and_keyless_references_share_ids() {
     assert_eq!(upsert.unwrap(), Upsert::Ignored);
     let store = builder.finish().unwrap();
     let keys = store.keys();
-    assert_eq!(
-        (keys.key(0), keys.key(1), keys.key(2)),
-        (None, Some(&[7; 16]), None)
-    );
-    assert_eq!(
-        (keys.id(&[7; 16]), keys.version(&[7; 16])),
-        (Some(3), Some(4))
-    );
+    assert_eq!((keys.key(0), keys.key(1), keys.key(2)), (None, Some(&[7; 16]), None));
+    assert_eq!((keys.id(&[7; 16]), keys.version(&[7; 16])), (Some(3), Some(4)));
     assert_eq!(store.catalog().reference_count(), 4);
     assert_eq!(store.catalog().live_count(), 3);
     drop(store);
     let opened = CatalogStore::open(&dir).unwrap();
     assert_eq!(opened.keys().id(&[7; 16]), Some(3));
-    assert_eq!(
-        opened.keys().version_of(1),
-        Some(3),
-        "the replaced record is kept"
-    );
+    assert_eq!(opened.keys().version_of(1), Some(3), "the replaced record is kept");
 
     let dir = scratch.0.join("keyless");
     let mut builder = CatalogStore::builder(&dir).unwrap();

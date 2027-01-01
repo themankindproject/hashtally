@@ -46,11 +46,8 @@ fn write_rows(
     let mut time = 0u32;
     for _ in 0..count {
         time += 1 + (rng.next() % 8) as u32;
-        let hash = if hashes == 0 {
-            rng.next() as u32
-        } else {
-            Rng(rng.next() % hashes).next() as u32
-        };
+        let hash =
+            if hashes == 0 { rng.next() as u32 } else { Rng(rng.next() % hashes).next() as u32 };
         let mut row = [0u8; 32];
         row[..16].copy_from_slice(wire);
         row[16..20].copy_from_slice(&hash.to_le_bytes());
@@ -68,27 +65,15 @@ fn main() -> io::Result<()> {
         std::process::exit(2);
     };
     let rows: u64 = rows.parse().expect("ROWS is a number");
-    let hashes: u64 = args
-        .next()
-        .map_or(rows / 20, |n| n.parse().expect("HASHES is a number"));
-    let sink: Box<dyn Write> = if file == "-" {
-        Box::new(io::stdout().lock())
-    } else {
-        Box::new(File::create(&file)?)
-    };
+    let hashes: u64 = args.next().map_or(rows / 20, |n| n.parse().expect("HASHES is a number"));
+    let sink: Box<dyn Write> =
+        if file == "-" { Box::new(io::stdout().lock()) } else { Box::new(File::create(&file)?) };
     let mut out = BufWriter::with_capacity(4 << 20, sink);
 
     out.write_all(&[4])?;
-    for text in [
-        "audio_id",
-        "hash",
-        "t_anchor",
-        "index_version",
-        "UUID",
-        "UInt32",
-        "UInt32",
-        "UInt64",
-    ] {
+    for text in
+        ["audio_id", "hash", "t_anchor", "index_version", "UUID", "UInt32", "UInt32", "UInt64"]
+    {
         out.write_all(&[text.len() as u8])?;
         out.write_all(text.as_bytes())?;
     }
@@ -100,11 +85,7 @@ fn main() -> io::Result<()> {
         let mut wire = [0u8; 16];
         wire[..8].copy_from_slice(&rng.next().to_le_bytes());
         wire[8..].copy_from_slice(&rng.next().to_le_bytes());
-        let count = if references % 5_000 == 0 {
-            1_000_000
-        } else {
-            500 + rng.next() % 7_000
-        };
+        let count = if references % 5_000 == 0 { 1_000_000 } else { 500 + rng.next() % 7_000 };
         // A millisecond clock, as bvrm's versions are.
         let version = 1_785_000_000_000 + references * 1_000;
         if references % 6 == 0 {

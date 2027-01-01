@@ -30,11 +30,7 @@ fn rows(samples: &[f32]) -> Vec<(u32, u32)> {
     let fingerprint = Wang::default()
         .extract(samples, SampleRate::HZ_8000)
         .expect("at least a few seconds of audio");
-    fingerprint
-        .hashes
-        .iter()
-        .map(|h| (h.hash, h.t_anchor))
-        .collect()
+    fingerprint.hashes.iter().map(|h| (h.hash, h.t_anchor)).collect()
 }
 
 /// `secs` seconds of audio that depend only on `seed`: three tones that
@@ -56,11 +52,8 @@ fn track(seed: u64, secs: usize) -> Vec<f32> {
                 }
             }
             let t = i as f64 / RATE as f64;
-            let tone = tones
-                .iter()
-                .map(|hz| (std::f64::consts::TAU * hz * t).sin())
-                .sum::<f64>()
-                / 3.0;
+            let tone =
+                tones.iter().map(|hz| (std::f64::consts::TAU * hz * t).sin()).sum::<f64>() / 3.0;
             (0.8 * tone + 0.05 * (uniform() - 0.5)) as f32
         })
         .collect()
@@ -73,11 +66,7 @@ fn main() {
     let mut builder = Catalog::builder();
     let ids: Vec<u32> = tracks.iter().map(|t| builder.add(rows(t))).collect();
     let catalog = builder.build();
-    println!(
-        "catalog: {} references, {} postings",
-        ids.len(),
-        catalog.posting_count()
-    );
+    println!("catalog: {} references, {} postings", ids.len(), catalog.posting_count());
 
     // The query: ten seconds of the second track from 20 s on, with
     // another track playing quietly underneath.
@@ -92,9 +81,7 @@ fn main() {
     let mut options = SearchOptions::default();
     options.min_total_votes = vote_floor(pairs.len(), 16, 0.02);
 
-    let found = catalog
-        .search(&query, &options, &mut Scratch::new())
-        .expect("valid options");
+    let found = catalog.search(&query, &options, &mut Scratch::new()).expect("valid options");
     let frames_per_sec = RATE as f64 / HOP as f64;
     for c in &found {
         println!(

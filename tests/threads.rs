@@ -58,17 +58,13 @@ fn catalog() -> Catalog {
     let mut builder = Catalog::builder();
     for i in 0..45u32 {
         builder.add(
-            rows(u64::from(i) + 1, 12_000, 4_000, 500)
-                .into_iter()
-                .map(|p| (p.hash, p.time + i)),
+            rows(u64::from(i) + 1, 12_000, 4_000, 500).into_iter().map(|p| (p.hash, p.time + i)),
         );
     }
     let mut cat = builder.build();
     for i in 45..200u32 {
         cat.add(
-            rows(u64::from(i) + 1, 8_000, 4_000, 500)
-                .into_iter()
-                .map(|p| (p.hash, p.time + i)),
+            rows(u64::from(i) + 1, 8_000, 4_000, 500).into_iter().map(|p| (p.hash, p.time + i)),
         );
     }
     for id in (0..200u32).step_by(9) {
@@ -77,10 +73,7 @@ fn catalog() -> Catalog {
     // A merge takes threads from 2^20 postings on, and each compaction
     // merges everything it is given: the base for `compact`, the deltas
     // for `compact_deltas`.
-    assert!(
-        cat.posting_count() > 1 << 20,
-        "both compactions take threads"
-    );
+    assert!(cat.posting_count() > 1 << 20, "both compactions take threads");
     cat
 }
 
@@ -109,11 +102,7 @@ fn work(big: &[u8], base: &Catalog) -> Output {
     let mut compacted = base.clone();
     compacted.compact();
     let candidates = compacted
-        .search(
-            &query(4_000),
-            &SearchOptions::default(),
-            &mut Scratch::new(),
-        )
+        .search(&query(4_000), &SearchOptions::default(), &mut Scratch::new())
         .expect("a search within the vote limit");
     assert!(!candidates.is_empty(), "the query finds something");
     Output {

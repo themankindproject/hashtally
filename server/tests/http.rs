@@ -35,9 +35,7 @@ fn store(dir: &Path, refs: u32) -> CatalogStore {
     let mut store = CatalogStore::create(dir).expect("a store");
     store.set_spill_postings(0);
     for r in 0..refs {
-        store
-            .upsert(key_of(r), VERSION + u64::from(r), rows(r))
-            .expect("an upsert");
+        store.upsert(key_of(r), VERSION + u64::from(r), rows(r)).expect("an upsert");
     }
     store.save().expect("a save");
     store
@@ -64,10 +62,7 @@ fn config(source: Source) -> Config {
 }
 
 fn dir_source(path: &Path) -> Source {
-    Source::Dir {
-        path: path.to_owned(),
-        sync_from: None,
-    }
+    Source::Dir { path: path.to_owned(), sync_from: None }
 }
 
 /// The configuration `file` names, for the directory `dir`, as the command
@@ -81,9 +76,7 @@ fn configured(scratch: &Path, dir: &Path, file: &str) -> Config {
         "--dir".to_owned(),
         dir.display().to_string(),
     ];
-    let mut config = Config::from_args(args)
-        .expect("a configuration")
-        .expect("no help");
+    let mut config = Config::from_args(args).expect("a configuration").expect("no help");
     config.poll = Duration::from_millis(20);
     config.search_threads = 2;
     config.log = Log::off();
@@ -119,11 +112,7 @@ async fn get_json(router: &Router, uri: &str) -> Value {
 }
 
 async fn metrics(router: &Router) -> String {
-    let (status, text) = call(
-        router,
-        Request::get("/metrics").body(Body::empty()).unwrap(),
-    )
-    .await;
+    let (status, text) = call(router, Request::get("/metrics").body(Body::empty()).unwrap()).await;
     assert_eq!(status, StatusCode::OK);
     String::from_utf8(text).unwrap()
 }
@@ -135,11 +124,7 @@ async fn wait_for(router: &Router, field: &str, want: u64) {
         if status[field].as_u64() == Some(want) {
             return;
         }
-        assert!(
-            Instant::now() < until,
-            "{field} stayed at {}",
-            status[field]
-        );
+        assert!(Instant::now() < until, "{field} stayed at {}", status[field]);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -152,10 +137,7 @@ fn best(found: &Value) -> (String, i64) {
         .iter()
         .max_by_key(|c| c["votes"].as_u64())
         .expect("a candidate");
-    (
-        best["key"].as_str().expect("a key").to_owned(),
-        best["delta"].as_i64().unwrap(),
-    )
+    (best["key"].as_str().expect("a key").to_owned(), best["delta"].as_i64().unwrap())
 }
 
 /// The key of reference `r` and the Δ of a clip of it.
@@ -194,11 +176,7 @@ fn in_process(
     key_of_reference: impl Fn(u32) -> Option<String>,
 ) -> Vec<Seen> {
     catalog
-        .search(
-            &Query::from_pairs(pairs.iter().copied(), max_times),
-            options,
-            &mut Scratch::new(),
-        )
+        .search(&Query::from_pairs(pairs.iter().copied(), max_times), options, &mut Scratch::new())
         .expect("a search")
         .iter()
         .map(|c| {
@@ -217,16 +195,10 @@ fn in_process(
 fn assert_error(status: StatusCode, headers: &HeaderMap, bytes: &[u8], want: StatusCode) {
     assert_eq!(status, want, "{}", String::from_utf8_lossy(bytes));
     let content_type = headers[header::CONTENT_TYPE].to_str().unwrap();
-    assert!(
-        content_type.starts_with("application/json"),
-        "{content_type}"
-    );
+    assert!(content_type.starts_with("application/json"), "{content_type}");
     let error: Value = serde_json::from_slice(bytes).expect("an error body in JSON");
     assert_eq!(error.as_object().unwrap().len(), 1, "{error}");
-    assert!(
-        error["error"].as_str().is_some_and(|m| !m.is_empty()),
-        "{error}"
-    );
+    assert!(error["error"].as_str().is_some_and(|m| !m.is_empty()), "{error}");
 }
 
 /// The candidates over HTTP are the ones the catalog gives in process,
@@ -248,9 +220,7 @@ async fn a_search_answers_as_the_catalog_does() {
         assert_eq!(found["lsn"], Value::Null, "there is no log yet");
         let mut options = SearchOptions::default();
         options.min_total_votes = vote_floor(pairs.len(), 16, 0.02).max(2);
-        let want = in_process(&catalog, &pairs, Some(64), &options, |id| {
-            Some(uuid(&key_of(id)))
-        });
+        let want = in_process(&catalog, &pairs, Some(64), &options, |id| Some(uuid(&key_of(id))));
         assert_eq!(seen(&found), want, "reference {r}");
     }
     let (status, found) = search(&router, "/v1/search", &[]).await;
@@ -309,11 +279,7 @@ async fn bad_input_is_a_400() {
         ("/v1/search?preset=nope", rows_ok.clone(), None),
         ("/v1/search?fanout=many", rows_ok.clone(), None),
         ("/v1/search?min_best_votes=-1", rows_ok.clone(), None),
-        (
-            "/v1/search?preset=default&preset=default",
-            rows_ok.clone(),
-            None,
-        ),
+        ("/v1/search?preset=default&preset=default", rows_ok.clone(), None),
         ("/v1/search", rows_ok.clone(), Some("soon")),
         ("/v1/search", rows_ok.clone(), Some("-5")),
         ("/v1/search", rows_ok.clone(), Some("")),
@@ -329,10 +295,7 @@ async fn bad_input_is_a_400() {
     }
     // The answer to an unknown preset says which there are.
     let (_, found) = search(&router, "/v1/search?preset=nope", &clip(0)).await;
-    assert!(
-        found["error"].as_str().unwrap().contains("default"),
-        "{found}"
-    );
+    assert!(found["error"].as_str().unwrap().contains("default"), "{found}");
     refused += 1;
     // A malformed key.
     for uri in ["/v1/refs/nope", "/v1/refs/5a5a5a5a5a5a5a5a5a5a5a5a00000000"] {
@@ -345,8 +308,7 @@ async fn bad_input_is_a_400() {
     let line = format!("hashtally_searches_total{{outcome=\"bad_request\"}} {refused}");
     assert!(text.lines().any(|l| l == line), "{line} in\n{text}");
     assert!(
-        text.lines()
-            .any(|l| l == "hashtally_search_seconds_count{preset=\"default\"} 0"),
+        text.lines().any(|l| l == "hashtally_search_seconds_count{preset=\"default\"} 0"),
         "{text}"
     );
     node.stop().await;
@@ -363,9 +325,7 @@ async fn a_body_over_the_limit_is_a_413() {
     let node = Node::start(config).await.expect("a node");
     let router = node.router();
     for len in [801, 8_000, 8_001] {
-        let request = Request::post("/v1/search")
-            .body(Body::from(vec![0; len]))
-            .unwrap();
+        let request = Request::post("/v1/search").body(Body::from(vec![0; len])).unwrap();
         let (status, headers, bytes) = call_full(&router, request).await;
         assert_error(status, &headers, &bytes, StatusCode::PAYLOAD_TOO_LARGE);
     }
@@ -387,9 +347,7 @@ async fn a_refused_search_is_a_422_and_a_late_one_a_504() {
     let node = Node::start(served).await.expect("a node");
     let router = node.router();
     // A vote limit of one vote: the search runs and refuses the histogram.
-    let request = Request::post("/v1/search")
-        .body(Body::from(body(&clip(0))))
-        .unwrap();
+    let request = Request::post("/v1/search").body(Body::from(body(&clip(0)))).unwrap();
     let (status, headers, bytes) = call_full(&router, request).await;
     assert_error(status, &headers, &bytes, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(String::from_utf8_lossy(&bytes).contains("votes"));
@@ -443,9 +401,7 @@ async fn a_node_that_cannot_take_a_search_is_a_503() {
         .map(|_| {
             let (router, pairs) = (router.clone(), heavy.clone());
             tokio::spawn(async move {
-                let request = Request::post("/v1/search")
-                    .body(Body::from(body(&pairs)))
-                    .unwrap();
+                let request = Request::post("/v1/search").body(Body::from(body(&pairs))).unwrap();
                 call_full(&router, request).await
             })
         })
@@ -463,19 +419,14 @@ async fn a_node_that_cannot_take_a_search_is_a_503() {
             other => panic!("{other}"),
         }
     }
-    assert!(
-        answered >= 1 && busy >= 1,
-        "{answered} answered, {busy} refused"
-    );
+    assert!(answered >= 1 && busy >= 1, "{answered} answered, {busy} refused");
     let line = format!("hashtally_searches_total{{outcome=\"rejected\"}} {busy}");
     let text = metrics(&router).await;
     assert!(text.lines().any(|l| l == line), "{line} in\n{text}");
 
     // Not ready: a drain, or a start that is not over.
     node.set_ready(false);
-    let request = Request::post("/v1/search")
-        .body(Body::from(body(&clip(0))))
-        .unwrap();
+    let request = Request::post("/v1/search").body(Body::from(body(&clip(0)))).unwrap();
     let (status, headers, bytes) = call_full(&router, request).await;
     assert_error(status, &headers, &bytes, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(headers[header::RETRY_AFTER], "1");
@@ -483,24 +434,13 @@ async fn a_node_that_cannot_take_a_search_is_a_503() {
     let (status, headers, bytes) = call_full(&router, lookup.body(Body::empty()).unwrap()).await;
     assert_error(status, &headers, &bytes, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(headers[header::RETRY_AFTER], "1");
-    let (status, _) = call(
-        &router,
-        Request::get("/readyz").body(Body::empty()).unwrap(),
-    )
-    .await;
+    let (status, _) = call(&router, Request::get("/readyz").body(Body::empty()).unwrap()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    let (status, _) = call(
-        &router,
-        Request::get("/healthz").body(Body::empty()).unwrap(),
-    )
-    .await;
+    let (status, _) = call(&router, Request::get("/healthz").body(Body::empty()).unwrap()).await;
     assert_eq!(status, StatusCode::OK, "alive while not ready");
     let text = metrics(&router).await;
     assert!(text.lines().any(|l| l == "hashtally_ready 0"), "{text}");
-    assert!(
-        text.lines().any(|l| l == "hashtally_catalog_generation 1"),
-        "{text}"
-    );
+    assert!(text.lines().any(|l| l == "hashtally_catalog_generation 1"), "{text}");
     node.stop().await;
 }
 
@@ -520,11 +460,8 @@ async fn the_old_paths_are_gone() {
         ("POST", "/v1/nothing"),
         ("GET", "/"),
     ] {
-        let request = Request::builder()
-            .method(method)
-            .uri(uri)
-            .body(Body::from(body(&clip(0))))
-            .unwrap();
+        let request =
+            Request::builder().method(method).uri(uri).body(Body::from(body(&clip(0)))).unwrap();
         let (status, headers, bytes) = call_full(&router, request).await;
         assert_error(status, &headers, &bytes, StatusCode::NOT_FOUND);
     }
@@ -535,11 +472,7 @@ async fn the_old_paths_are_gone() {
         ("POST", "/v1/refs/5a5a5a5a-5a5a-5a5a-5a5a-5a5a00000000"),
         ("POST", "/healthz"),
     ] {
-        let request = Request::builder()
-            .method(method)
-            .uri(uri)
-            .body(Body::empty())
-            .unwrap();
+        let request = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
         let (status, headers, bytes) = call_full(&router, request).await;
         assert_error(status, &headers, &bytes, StatusCode::METHOD_NOT_ALLOWED);
     }
@@ -549,11 +482,7 @@ async fn the_old_paths_are_gone() {
         let (status, _) = call(&router, Request::get(uri).body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::OK, "{uri}");
     }
-    assert!(
-        metrics(&router)
-            .await
-            .contains("hashtally_catalog_live_references 3")
-    );
+    assert!(metrics(&router).await.contains("hashtally_catalog_live_references 3"));
     node.stop().await;
 }
 
@@ -607,34 +536,19 @@ async fn presets_and_overrides_choose_the_options() {
         }
     };
     // No options at all: the default preset, here strict.
-    let strict = in_process(
-        &catalog,
-        &pairs,
-        Some(64),
-        &options(100, 100, Some(64)),
-        named,
-    );
+    let strict = in_process(&catalog, &pairs, Some(64), &options(100, 100, Some(64)), named);
     assert_eq!(strict.len(), 1);
     assert_eq!(ask("").await, strict);
     assert_eq!(ask("?preset=strict").await, strict);
     // Another preset.
     let loose = in_process(&catalog, &pairs, None, &options(2, 0, None), named);
-    assert!(
-        loose.len() > 5,
-        "a floor of two lets many references through"
-    );
+    assert!(loose.len() > 5, "a floor of two lets many references through");
     assert_eq!(ask("?preset=loose").await, loose);
     // A preset with a floor proportional to the query: 3, or 1% of 400 rows.
     let per_row = in_process(&catalog, &pairs, Some(64), &options(4, 0, Some(64)), named);
     assert_eq!(ask("?preset=per_row").await, per_row);
     // An option of the query replaces the preset's; the rest is the preset's.
-    let relaxed = in_process(
-        &catalog,
-        &pairs,
-        Some(64),
-        &options(2, 100, Some(64)),
-        named,
-    );
+    let relaxed = in_process(&catalog, &pairs, Some(64), &options(2, 100, Some(64)), named);
     assert_eq!(ask("?min_total_votes=2").await, relaxed);
     assert_eq!(ask("?preset=strict&min_total_votes=2").await, relaxed);
     let both = in_process(&catalog, &pairs, None, &options(2, 0, None), named);
@@ -653,10 +567,7 @@ async fn presets_and_overrides_choose_the_options() {
     let floor = in_process(&catalog, &pairs, Some(64), &options(2, 0, Some(64)), named);
     assert_eq!(ask("?min_total_votes=0&min_best_votes=0").await, floor);
     // A best-bin floor nothing reaches leaves no candidate.
-    assert_eq!(
-        ask("?preset=loose&min_best_votes=100000").await,
-        Vec::<Seen>::new()
-    );
+    assert_eq!(ask("?preset=loose&min_best_votes=100000").await, Vec::<Seen>::new());
     // An unknown preset is refused, and the others are not hurt.
     let (status, _) = search(&router, "/v1/search?preset=Loose", &pairs).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -671,11 +582,7 @@ fn extras(found: &Value) -> Vec<(u64, Value, Value)> {
         .expect("candidates")
         .iter()
         .map(|c| {
-            (
-                c["reference"].as_u64().unwrap(),
-                c["near_votes"].clone(),
-                c["second_peak"].clone(),
-            )
+            (c["reference"].as_u64().unwrap(), c["near_votes"].clone(), c["second_peak"].clone())
         })
         .collect()
 }
@@ -725,11 +632,7 @@ async fn the_scoring_extras_come_back_when_asked() {
     options.near_bins = Some(1);
     options.second_peak = true;
     let want: Vec<(u64, Value, Value)> = catalog
-        .search(
-            &Query::from_pairs(pairs.iter().copied(), None),
-            &options,
-            &mut Scratch::new(),
-        )
+        .search(&Query::from_pairs(pairs.iter().copied(), None), &options, &mut Scratch::new())
         .expect("a search")
         .iter()
         .map(|c| {
@@ -741,25 +644,12 @@ async fn the_scoring_extras_come_back_when_asked() {
                     "last_time": bin.last_time,
                 })
             });
-            (
-                u64::from(c.reference),
-                c.near_votes.map_or(Value::Null, Value::from),
-                peak,
-            )
+            (u64::from(c.reference), c.near_votes.map_or(Value::Null, Value::from), peak)
         })
         .collect();
-    assert!(
-        want.len() > 5,
-        "a floor of two lets many references through"
-    );
-    assert!(
-        want.iter().any(|(_, _, peak)| !peak.is_null()),
-        "some candidate has a second peak"
-    );
-    for query in [
-        "?preset=extras",
-        "?preset=loose&near_bins=1&second_peak=true",
-    ] {
+    assert!(want.len() > 5, "a floor of two lets many references through");
+    assert!(want.iter().any(|(_, _, peak)| !peak.is_null()), "some candidate has a second peak");
+    for query in ["?preset=extras", "?preset=loose&near_bins=1&second_peak=true"] {
         let (status, found) = search(&router, &format!("/v1/search{query}"), &pairs).await;
         assert_eq!(status, StatusCode::OK, "{query}: {found}");
         assert_eq!(extras(&found), want, "{query}");
@@ -771,12 +661,7 @@ async fn the_scoring_extras_come_back_when_asked() {
     let (_, plain) = search(&router, "/v1/search?preset=loose", &pairs).await;
     assert!(has(&plain, "near_votes").into_iter().all(|there| !there));
     assert!(has(&plain, "second_peak").into_iter().all(|there| !there));
-    let (_, off) = search(
-        &router,
-        "/v1/search?preset=extras&second_peak=false",
-        &pairs,
-    )
-    .await;
+    let (_, off) = search(&router, "/v1/search?preset=extras&second_peak=false", &pairs).await;
     assert!(has(&off, "near_votes").into_iter().all(|there| there));
     assert!(has(&off, "second_peak").into_iter().all(|there| !there));
     node.stop().await;
@@ -815,16 +700,10 @@ async fn the_default_preset_is_the_one_named() {
     assert_eq!(plain, 1, "the built-in default is the strict floor of 16");
     let loose = count(args(&["--config", &file])).await;
     assert!(loose > 5, "{loose}");
-    assert_eq!(
-        count(args(&["--config", &file, "--default-preset", "strict"])).await,
-        1
-    );
+    assert_eq!(count(args(&["--config", &file, "--default-preset", "strict"])).await, 1);
     // The preset called default can be replaced, and the built-in one is
     // still there beside others.
-    assert_eq!(
-        count(args(&["--config", &file, "--default-preset", "default"])).await,
-        1
-    );
+    assert_eq!(count(args(&["--config", &file, "--default-preset", "default"])).await, 1);
 }
 
 /// `GET /v1/refs/{key}`: live or not, its version and its rows; 404 for
@@ -855,23 +734,13 @@ async fn a_reference_is_looked_up_by_key() {
 
     // A replaced reference: the new version and rows; a removed key is still
     // known, not live, at the version of its removal.
-    writer
-        .upsert(key_of(4), VERSION + 500, rows(4).into_iter().take(120))
-        .expect("an upsert");
-    assert!(
-        writer
-            .remove_key(key_of(5), VERSION + 600)
-            .expect("a removal")
-    );
+    writer.upsert(key_of(4), VERSION + 500, rows(4).into_iter().take(120)).expect("an upsert");
+    assert!(writer.remove_key(key_of(5), VERSION + 600).expect("a removal"));
     writer.save().expect("a save");
     wait_for(&router, "generation", 2).await;
     let found = get_json(&router, &path(4)).await;
     assert_eq!(
-        (
-            found["live"].clone(),
-            found["version"].clone(),
-            found["rows"].clone()
-        ),
+        (found["live"].clone(), found["version"].clone(), found["rows"].clone()),
         (true.into(), (VERSION + 500).into(), 120.into())
     );
     let found = get_json(&router, &path(5)).await;
@@ -884,11 +753,7 @@ async fn a_reference_is_looked_up_by_key() {
     wait_for(&router, "generation", 3).await;
     let found = get_json(&router, &path(50)).await;
     assert_eq!(
-        (
-            found["live"].clone(),
-            found["version"].clone(),
-            found["rows"].clone()
-        ),
+        (found["live"].clone(), found["version"].clone(), found["rows"].clone()),
         (true.into(), 7.into(), 300.into())
     );
     node.stop().await;
@@ -901,9 +766,7 @@ async fn a_catalog_without_keys_is_refused_unless_allowed() {
     let scratch = TempDir::new("keyless");
     let dir = scratch.0.join("catalog");
     drop(keyless_store(&dir, 6));
-    let err = Node::start(config(dir_source(&dir)))
-        .await
-        .expect_err("keyless");
+    let err = Node::start(config(dir_source(&dir))).await.expect_err("keyless");
     assert!(err.contains("6 of 6 live references have no key"), "{err}");
     assert!(err.contains("--allow-keyless"), "{err}");
 
@@ -920,10 +783,7 @@ async fn a_catalog_without_keys_is_refused_unless_allowed() {
     // No key is known.
     let (status, error) = get(&router, "/v1/refs/5a5a5a5a-5a5a-5a5a-5a5a-5a5a00000003").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(
-        error["error"].as_str().unwrap().contains("no keys"),
-        "{error}"
-    );
+    assert!(error["error"].as_str().unwrap().contains("no keys"), "{error}");
     node.stop().await;
 
     // Some of the references keyed and some not is as bad.
@@ -931,18 +791,14 @@ async fn a_catalog_without_keys_is_refused_unless_allowed() {
     let mut writer = keyless_store(&mixed, 4);
     writer.upsert(key_of(9), 1, rows(9)).expect("an upsert");
     writer.save().expect("a save");
-    let err = Node::start(config(dir_source(&mixed)))
-        .await
-        .expect_err("mixed");
+    let err = Node::start(config(dir_source(&mixed))).await.expect_err("mixed");
     assert!(err.contains("4 of 5 live references have no key"), "{err}");
     // Removing the references without keys makes it servable.
     for id in 0..4 {
         assert!(writer.remove(id));
     }
     writer.save().expect("a save");
-    let node = Node::start(config(dir_source(&mixed)))
-        .await
-        .expect("a node");
+    let node = Node::start(config(dir_source(&mixed))).await.expect("a node");
     let (_, found) = search(&node.router(), "/v1/search", &clip(9)).await;
     assert_eq!(best(&found), expect_best(9));
     node.stop().await;
@@ -960,28 +816,18 @@ async fn a_reload_without_keys_is_refused() {
     writer.add(rows(5)).expect("an addition");
     writer.save().expect("a save");
     let until = Instant::now() + Duration::from_secs(10);
-    while !metrics(&router)
-        .await
-        .lines()
-        .any(|l| l == "hashtally_reload_errors_total 1")
-    {
+    while !metrics(&router).await.lines().any(|l| l == "hashtally_reload_errors_total 1") {
         assert!(Instant::now() < until, "the refusal is counted");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(get_json(&router, "/status").await["generation"], 1);
-    assert_eq!(
-        best(&search(&router, "/v1/search", &clip(2)).await.1),
-        expect_best(2)
-    );
+    assert_eq!(best(&search(&router, "/v1/search", &clip(2)).await.1), expect_best(2));
     // A save with the reference keyed is loaded.
     assert!(writer.remove(5));
     writer.upsert(key_of(6), 1, rows(6)).expect("an upsert");
     writer.save().expect("a save");
     wait_for(&router, "generation", 3).await;
-    assert_eq!(
-        best(&search(&router, "/v1/search", &clip(6)).await.1),
-        expect_best(6)
-    );
+    assert_eq!(best(&search(&router, "/v1/search", &clip(6)).await.1), expect_best(6));
     node.stop().await;
 }
 
@@ -994,19 +840,11 @@ async fn a_new_generation_is_swapped_in() {
     let mut writer = store(&dir, 10);
     let node = Node::start(config(dir_source(&dir))).await.expect("a node");
     let router = node.router();
-    assert_eq!(
-        best(&search(&router, "/v1/search", &clip(3)).await.1),
-        expect_best(3)
-    );
+    assert_eq!(best(&search(&router, "/v1/search", &clip(3)).await.1), expect_best(3));
     let (_, found) = search(&router, "/v1/search", &clip(10)).await;
-    assert!(
-        found["candidates"].as_array().unwrap().is_empty(),
-        "not yet added"
-    );
+    assert!(found["candidates"].as_array().unwrap().is_empty(), "not yet added");
 
-    writer
-        .upsert(key_of(10), VERSION + 10, rows(10))
-        .expect("an upsert");
+    writer.upsert(key_of(10), VERSION + 10, rows(10)).expect("an upsert");
     writer.save().expect("a save");
     wait_for(&router, "generation", 2).await;
     let (_, found) = search(&router, "/v1/search", &clip(10)).await;
@@ -1024,36 +862,21 @@ async fn a_replica_syncs_and_prunes() {
     let scratch = TempDir::new("replica");
     let (src, dst) = (scratch.0.join("writer"), scratch.0.join("replica"));
     let mut writer = store(&src, 12);
-    let node = Node::start(config(Source::Dir {
-        path: dst.clone(),
-        sync_from: Some(src.clone()),
-    }))
-    .await
-    .expect("a node");
+    let node = Node::start(config(Source::Dir { path: dst.clone(), sync_from: Some(src.clone()) }))
+        .await
+        .expect("a node");
     let router = node.router();
-    assert_eq!(
-        best(&search(&router, "/v1/search", &clip(5)).await.1),
-        expect_best(5)
-    );
+    assert_eq!(best(&search(&router, "/v1/search", &clip(5)).await.1), expect_best(5));
 
-    writer
-        .upsert(key_of(12), VERSION + 12, rows(12))
-        .expect("an upsert");
+    writer.upsert(key_of(12), VERSION + 12, rows(12)).expect("an upsert");
     assert!(writer.remove(5));
     writer.compact().expect("a compaction");
     writer.save().expect("a save");
     wait_for(&router, "generation", 2).await;
-    assert_eq!(
-        best(&search(&router, "/v1/search", &clip(12)).await.1),
-        expect_best(12)
-    );
+    assert_eq!(best(&search(&router, "/v1/search", &clip(12)).await.1), expect_best(12));
     let (_, found) = search(&router, "/v1/search", &clip(5)).await;
     assert!(
-        found["candidates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|c| c["reference"] != 5),
+        found["candidates"].as_array().unwrap().iter().all(|c| c["reference"] != 5),
         "a removed reference"
     );
     // The replica holds the files its manifest names and no others.
@@ -1125,9 +948,7 @@ async fn a_new_snapshot_is_swapped_in() {
 #[tokio::test(flavor = "multi_thread")]
 async fn no_catalog_no_node() {
     let scratch = TempDir::new("empty");
-    let err = Node::start(config(dir_source(&scratch.0)))
-        .await
-        .expect_err("no manifest");
+    let err = Node::start(config(dir_source(&scratch.0))).await.expect_err("no manifest");
     assert!(err.contains("MANIFEST"), "{err}");
 }
 
@@ -1147,28 +968,17 @@ fn digests_of(bytes: &[u8]) -> Vec<Digest> {
     text.lines()
         .map(|line| {
             let json: Value = serde_json::from_str(line).expect("a line of JSON");
-            let names: Vec<&str> = json
-                .as_object()
-                .expect("an object")
-                .keys()
-                .map(String::as_str)
-                .collect();
+            let names: Vec<&str> =
+                json.as_object().expect("an object").keys().map(String::as_str).collect();
             assert_eq!(names, ["checksum", "key", "rows", "version"], "{line}");
-            assert!(
-                line.starts_with(r#"{"key":""#) && !line.contains(' '),
-                "compact: {line}"
-            );
+            assert!(line.starts_with(r#"{"key":""#) && !line.contains(' '), "compact: {line}");
             let number = |name: &str| json[name].as_u64().expect("a number");
             Digest {
                 key: json["key"].as_str().expect("a string").to_owned(),
                 version: number("version"),
                 rows: number("rows"),
                 // A string, so that no reader rounds it.
-                checksum: json["checksum"]
-                    .as_str()
-                    .expect("a string")
-                    .parse()
-                    .expect("digits"),
+                checksum: json["checksum"].as_str().expect("a string").parse().expect("digits"),
             }
         })
         .collect()
@@ -1201,11 +1011,7 @@ async fn the_digests_are_the_live_keyed_references_sorted_by_key() {
     let scratch = TempDir::new("digests");
     let dir = scratch.0.join("catalog");
     let mut writer = store(&dir, 12);
-    assert!(
-        writer
-            .remove_key(key_of(5), VERSION + 600)
-            .expect("a removal")
-    );
+    assert!(writer.remove_key(key_of(5), VERSION + 600).expect("a removal"));
     writer.save().expect("a save");
     let node = Node::start(config(dir_source(&dir))).await.expect("a node");
     let router = node.router();
@@ -1226,18 +1032,12 @@ async fn the_digests_are_the_live_keyed_references_sorted_by_key() {
 
     // A reference added and saved is in the answer once the node has
     // loaded it, and the headers say which load.
-    writer
-        .upsert(key_of(20), VERSION + 20, rows(20))
-        .expect("an upsert");
+    writer.upsert(key_of(20), VERSION + 20, rows(20)).expect("an upsert");
     writer.save().expect("a save");
     wait_for(&router, "version", 2).await;
     let (_, headers, bytes) = digests(&router, "").await;
     assert_eq!(headers["x-catalog-version"], "2");
-    let want: Vec<Digest> = (0..12)
-        .filter(|&r| r != 5)
-        .chain([20])
-        .map(naive_digest)
-        .collect();
+    let want: Vec<Digest> = (0..12).filter(|&r| r != 5).chain([20]).map(naive_digest).collect();
     assert_eq!(digests_of(&bytes), want);
     node.stop().await;
 }
@@ -1248,11 +1048,7 @@ async fn the_digests_are_the_live_keyed_references_sorted_by_key() {
 #[tokio::test(flavor = "multi_thread")]
 async fn nodes_with_the_same_data_give_the_same_digests() {
     let scratch = TempDir::new("digests-same");
-    let (a_dir, b_dir, c_dir) = (
-        scratch.0.join("a"),
-        scratch.0.join("b"),
-        scratch.0.join("c"),
-    );
+    let (a_dir, b_dir, c_dir) = (scratch.0.join("a"), scratch.0.join("b"), scratch.0.join("c"));
     store(&a_dir, 10);
     // B: the references in the other order, each first at an older version
     // with other rows, rows shuffled and repeated, merged and saved.
@@ -1263,8 +1059,7 @@ async fn nodes_with_the_same_data_give_the_same_digests() {
         let mut again = rows(r);
         again.reverse();
         again.extend(rows(r).into_iter().take(40));
-        b.upsert(key_of(r), VERSION + u64::from(r), again)
-            .expect("an upsert");
+        b.upsert(key_of(r), VERSION + u64::from(r), again).expect("an upsert");
     }
     b.compact().expect("a compaction");
     b.save().expect("a save");
@@ -1276,8 +1071,7 @@ async fn nodes_with_the_same_data_give_the_same_digests() {
         if r == 4 {
             mine[17].1 += 1;
         }
-        c.upsert(key_of(r), VERSION + u64::from(r), mine)
-            .expect("an upsert");
+        c.upsert(key_of(r), VERSION + u64::from(r), mine).expect("an upsert");
     }
     c.save().expect("a save");
 
@@ -1296,12 +1090,8 @@ async fn nodes_with_the_same_data_give_the_same_digests() {
     }
     assert_eq!(answers[0], answers[1], "the same data, the same bytes");
     let (a, c) = (digests_of(&answers[0]), digests_of(&answers[2]));
-    let differing: Vec<&str> = a
-        .iter()
-        .zip(&c)
-        .filter(|(a, c)| a != c)
-        .map(|(a, _)| a.key.as_str())
-        .collect();
+    let differing: Vec<&str> =
+        a.iter().zip(&c).filter(|(a, c)| a != c).map(|(a, _)| a.key.as_str()).collect();
     assert_eq!(differing, [uuid(&key_of(4))]);
     let (a4, c4) = (&a[4], &c[4]);
     assert_eq!((a4.version, a4.rows), (c4.version, c4.rows));
@@ -1336,9 +1126,7 @@ async fn one_pass_runs_at_a_time() {
     let dir = scratch.0.join("catalog");
     let mut writer = CatalogStore::create(&dir).expect("a store");
     for r in 0..REFS {
-        writer
-            .upsert(key_of(r), 1, [(r, 0), (r + 1, 1)])
-            .expect("an upsert");
+        writer.upsert(key_of(r), 1, [(r, 0), (r + 1, 1)]).expect("an upsert");
     }
     writer.save().expect("a save");
     let node = Node::start(config(dir_source(&dir))).await.expect("a node");
@@ -1348,9 +1136,7 @@ async fn one_pass_runs_at_a_time() {
     let first = router
         .clone()
         .oneshot(credentials::authorized(
-            Request::get("/v1/admin/digests")
-                .body(Body::empty())
-                .unwrap(),
+            Request::get("/v1/admin/digests").body(Body::empty()).unwrap(),
         ))
         .await
         .expect("an answer");
@@ -1371,10 +1157,7 @@ async fn one_pass_runs_at_a_time() {
         if status == StatusCode::OK {
             break bytes;
         }
-        assert!(
-            Instant::now() < until,
-            "the pass is released when its caller goes"
-        );
+        assert!(Instant::now() < until, "the pass is released when its caller goes");
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     let got = digests_of(&bytes);

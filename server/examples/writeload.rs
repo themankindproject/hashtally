@@ -146,13 +146,10 @@ fn args() -> Result<Args, String> {
 /// The first token of `role` in a tokens file's text: lines of `ROLE TOKEN`,
 /// with comments and blank lines left out.
 fn role_token(text: &str, role: &str) -> Option<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with('#'))
-        .find_map(|line| {
-            let (name, token) = line.split_once(char::is_whitespace)?;
-            (name == role).then(|| token.trim().to_owned())
-        })
+    text.lines().map(str::trim).filter(|line| !line.starts_with('#')).find_map(|line| {
+        let (name, token) = line.split_once(char::is_whitespace)?;
+        (name == role).then(|| token.trim().to_owned())
+    })
 }
 
 /// The client: plain HTTP for `http` URLs, TLS 1.3 that trusts `--ca` for
@@ -178,18 +175,14 @@ fn client(args: &Args) -> Result<Http, String> {
         .map_err(|e| e.to_string())?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let connector = HttpsConnectorBuilder::new()
-        .with_tls_config(config)
-        .https_or_http();
+    let connector = HttpsConnectorBuilder::new().with_tls_config(config).https_or_http();
     let connector = match &args.server_name {
         Some(name) => connector.with_server_name(name.clone()),
         None => connector,
     }
     .enable_http1()
     .build();
-    Ok(Client::builder(TokioExecutor::new())
-        .pool_max_idle_per_host(1024)
-        .build(connector))
+    Ok(Client::builder(TokioExecutor::new()).pool_max_idle_per_host(1024).build(connector))
 }
 
 /// The `.csv` files of `dir`, in name order, each as a search body: its
@@ -239,14 +232,7 @@ fn uuid(key: &[u8; 16]) -> String {
         let _ = write!(hex, "{b:02x}");
         hex
     });
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
 /// The rows of reference `r`: hashes over all of `u32`, a frame apart,
@@ -302,9 +288,7 @@ fn request(args: &Args, i: u64) -> Request<Full<Bytes>> {
         rows(r, args.rows, &mut body);
     }
     authorized(
-        Request::builder()
-            .method(Method::POST)
-            .uri(format!("{}/v1/refs:batch", args.url)),
+        Request::builder().method(Method::POST).uri(format!("{}/v1/refs:batch", args.url)),
         args.write_token.as_deref(),
     )
     .body(Full::new(Bytes::from(body)))
@@ -390,10 +374,7 @@ async fn send(http: &Http, request: Request<Full<Bytes>>) -> String {
                 format!(
                     "{} {}",
                     status.as_u16(),
-                    String::from_utf8_lossy(&body)
-                        .chars()
-                        .take(80)
-                        .collect::<String>()
+                    String::from_utf8_lossy(&body).chars().take(80).collect::<String>()
                 )
             }
         }
@@ -451,9 +432,7 @@ fn start_searches(
                     status.starts_with("error") || status.starts_with(|c: char| c.is_ascii_digit());
                 let mut t = searches.lock().await;
                 t.micros.push(took);
-                *t.statuses
-                    .entry(if failed { status } else { "ok".into() })
-                    .or_default() += 1;
+                *t.statuses.entry(if failed { status } else { "ok".into() }).or_default() += 1;
             }));
         }
         for task in tasks {
@@ -471,9 +450,7 @@ async fn run_writes(
     started: Instant,
 ) {
     let requests = args.refs.div_ceil(args.batch);
-    let end = args
-        .secs
-        .map(|secs| started + Duration::from_secs_f64(secs));
+    let end = args.secs.map(|secs| started + Duration::from_secs_f64(secs));
     let over = move || end.is_some_and(|end| Instant::now() >= end);
     let mut tasks = Vec::new();
     let record = |writes: Arc<Mutex<Tally>>, done: Arc<AtomicU64>, status: String, took: u64| async move {
@@ -500,13 +477,8 @@ async fn run_writes(
     } else {
         let next = Arc::new(AtomicU64::new(0));
         for _ in 0..args.concurrency {
-            let (http, writes, done, next, args) = (
-                http.clone(),
-                writes.clone(),
-                done.clone(),
-                next.clone(),
-                args.clone(),
-            );
+            let (http, writes, done, next, args) =
+                (http.clone(), writes.clone(), done.clone(), next.clone(), args.clone());
             tasks.push(tokio::spawn(async move {
                 loop {
                     let i = next.fetch_add(1, Relaxed);
@@ -516,13 +488,8 @@ async fn run_writes(
                     let request = request(&args, i);
                     let sent = Instant::now();
                     let status = send(&http, request).await;
-                    record(
-                        writes.clone(),
-                        done.clone(),
-                        status,
-                        sent.elapsed().as_micros() as u64,
-                    )
-                    .await;
+                    record(writes.clone(), done.clone(), status, sent.elapsed().as_micros() as u64)
+                        .await;
                 }
             }));
         }
@@ -552,9 +519,8 @@ async fn main() -> ExitCode {
     let searches = Arc::new(Mutex::new(Tally::default()));
     let done = Arc::new(AtomicU64::new(0));
     let started = Instant::now();
-    let searching = args
-        .search_rate
-        .map(|rate| start_searches(&http, &args, rate, &searches, &done, started));
+    let searching =
+        args.search_rate.map(|rate| start_searches(&http, &args, rate, &searches, &done, started));
     run_writes(&http, &args, &writes, &done, started).await;
     if let Some(secs) = args.secs {
         tokio::time::sleep_until((started + Duration::from_secs_f64(secs)).into()).await;
@@ -564,13 +530,7 @@ async fn main() -> ExitCode {
     if let Some(searching) = searching {
         let _ = searching.await;
     }
-    writes
-        .lock()
-        .await
-        .report("writes", elapsed, args.batch, args.rows);
-    searches
-        .lock()
-        .await
-        .report("searches", elapsed, 1, args.rows / 5);
+    writes.lock().await.report("writes", elapsed, args.batch, args.rows);
+    searches.lock().await.report("searches", elapsed, 1, args.rows / 5);
     ExitCode::SUCCESS
 }

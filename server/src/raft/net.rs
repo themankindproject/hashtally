@@ -231,13 +231,7 @@ impl Versions {
         {
             let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
             if seen.len() < MAX_SEEN || seen.contains_key(&node) {
-                seen.insert(
-                    node,
-                    Seen {
-                        release: peer,
-                        at: Instant::now(),
-                    },
-                );
+                seen.insert(node, Seen { release: peer, at: Instant::now() });
             }
         }
         let verdict = release::admits(self.release, self.level.get(), peer);
@@ -281,10 +275,7 @@ impl Versions {
         out.push_str(
             "# HELP hashtally_peer_hellos_refused_total Peer connections refused for their release: more than one away from this node's, or below the level of a finalized group.\n# TYPE hashtally_peer_hellos_refused_total counter\n",
         );
-        for (reason, count) in [
-            ("gap", &self.refused_gap),
-            ("below_level", &self.refused_level),
-        ] {
+        for (reason, count) in [("gap", &self.refused_gap), ("below_level", &self.refused_level)] {
             let _ = writeln!(
                 out,
                 "hashtally_peer_hellos_refused_total{{reason=\"{reason}\"}} {}",
@@ -327,11 +318,7 @@ impl Stats {
     /// The counters in the Prometheus text format.
     pub(crate) fn render(&self, out: &mut String) {
         let counters: [(&str, &str, &AtomicU64); 15] = [
-            (
-                "hashtally_peer_connections_dialed_total",
-                "Connections made to peers.",
-                &self.dialed,
-            ),
+            ("hashtally_peer_connections_dialed_total", "Connections made to peers.", &self.dialed),
             (
                 "hashtally_peer_dial_failures_total",
                 "Connections to peers that failed to open.",

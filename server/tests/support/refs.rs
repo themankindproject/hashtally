@@ -46,10 +46,7 @@ pub fn uuid(key: &Key) -> String {
 
 /// Rows as a body carries them: little-endian `u32` pairs.
 pub fn body(pairs: &[(u32, u32)]) -> Vec<u8> {
-    pairs
-        .iter()
-        .flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
-        .collect()
+    pairs.iter().flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes())).collect()
 }
 
 /// The key of the one reference of a catalog [`seed`] makes, and its UUID.
@@ -58,9 +55,7 @@ pub const KEY_UUID: &str = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
 
 /// `n` rows over 50,000 hashes; [`seed`]'s reference has the first 200.
 pub fn spread(n: u32) -> Vec<(u32, u32)> {
-    (0..n)
-        .map(|i| (i.wrapping_mul(2_654_435_761) % 50_000, 100 + i * 30))
-        .collect()
+    (0..n).map(|i| (i.wrapping_mul(2_654_435_761) % 50_000, 100 + i * 30)).collect()
 }
 
 /// A catalog directory with one reference, which a node serves.
@@ -73,8 +68,6 @@ pub fn seed(dir: &Path) {
 /// The reference `n` of the archive tests: its UUID and its rows, as the write
 /// route takes them.
 pub fn reference(n: u32) -> (String, Vec<u8>) {
-    let rows: Vec<_> = (0..120)
-        .map(|i| ((n * 97 + i * 13) % 30_011, 100 + i * 30))
-        .collect();
+    let rows: Vec<_> = (0..120).map(|i| ((n * 97 + i * 13) % 30_011, 100 + i * 30)).collect();
     (uuid(&key_of(0xA5, n)), body(&rows))
 }

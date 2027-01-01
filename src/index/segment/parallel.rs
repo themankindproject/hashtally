@@ -112,9 +112,8 @@ fn pack_in_pieces(rows: Vec<Posting>, threads: usize, pieces: usize, coding: Ref
                 .expect("every piece is counted")
         })
         .collect();
-    let (max_ref, max_time, keys) = counted
-        .iter()
-        .fold((0, 0, 0), |(r, t, k), c| (r.max(c.0), t.max(c.1), k + c.2));
+    let (max_ref, max_time, keys) =
+        counted.iter().fold((0, 0, 0), |(r, t, k), c| (r.max(c.0), t.max(c.1), k + c.2));
     let time_bits = Packed::bits_for(max_time);
     let layout = Layout::new(coding, max_ref);
     let mut out = Output::with_capacity(keys, rows.len(), time_bits, layout, max_ref);
@@ -215,10 +214,7 @@ impl Segment {
 fn split<F>(sides: &[(&Segment, Option<&F>)], pieces: usize) -> Vec<u64> {
     const END: u64 = 1 << 32;
     let below = |bound: u64| -> usize {
-        sides
-            .iter()
-            .map(|&(s, _)| s.cut_of_key(s.keys_below(bound)).0)
-            .sum()
+        sides.iter().map(|&(s, _)| s.cut_of_key(s.keys_below(bound)).0).sum()
     };
     let total = postings(sides);
     let mut bounds = vec![0];
@@ -255,13 +251,8 @@ pub(super) fn merge_in_pieces<F: Fn(u32) -> bool + Sync>(
     // The second and third passes. A thread that copies a piece frees it
     // before it takes the next, so the pieces in flight at once are about
     // all the memory beyond the joined arrays.
-    let mut out = Output::with_capacity(
-        keys(sides),
-        postings(sides),
-        plan.time_bits,
-        layout,
-        max_ref(sides),
-    );
+    let mut out =
+        Output::with_capacity(keys(sides), postings(sides), plan.time_bits, layout, max_ref(sides));
     let merged = slots::<Parts>(plan.pieces);
     let joined = Mutex::new(out.joined());
     run_tasks(threads, plan.pieces, |piece| {
@@ -317,15 +308,7 @@ impl<'a, F: Fn(u32) -> bool + Sync> Plan<'a, F> {
             scans.extend((0..n).map(|c| (side, cut(c), cut(c + 1))));
         }
         let dealt = slots(scans.len());
-        Self {
-            sides,
-            time_bits,
-            layout,
-            pieces: bounds.len() - 1,
-            cuts,
-            scans,
-            dealt,
-        }
+        Self { sides, time_bits, layout, pieces: bounds.len() - 1, cuts, scans, dealt }
     }
 
     /// The first pass: deal every source's runs out to the pieces, a
@@ -457,14 +440,7 @@ impl Output {
     /// The segment, once every piece is placed; `copied` is the range of
     /// the sources whose runs the pieces may have copied unread.
     fn into_segment(mut self, done: Done, copied: Option<(u32, u32)>) -> Segment {
-        let Done {
-            key_count,
-            postings,
-            ref_bits,
-            ids,
-            ref_shared,
-            time_shared,
-        } = done;
+        let Done { key_count, postings, ref_bits, ids, ref_shared, time_shared } = done;
         for (at, value) in ref_shared {
             self.refs[at] = value;
         }
@@ -605,12 +581,7 @@ struct Bits<'a> {
 
 impl<'a> Bits<'a> {
     fn new(bytes: &'a mut [u8]) -> Self {
-        Self {
-            rest: bytes,
-            at: 0,
-            pending: 0,
-            shared: Vec::new(),
-        }
+        Self { rest: bytes, at: 0, pending: 0, shared: Vec::new() }
     }
 
     /// Place `piece` after the pieces placed so far: its own bytes, and
@@ -672,15 +643,7 @@ struct Place<'a> {
 impl Place<'_> {
     /// Copy `parts` here and free them.
     fn fill(self, parts: Parts) {
-        let Parts {
-            keys,
-            starts,
-            ref_starts,
-            mults,
-            refs,
-            times,
-            ..
-        } = parts;
+        let Parts { keys, starts, ref_starts, mults, refs, times, .. } = parts;
         self.keys.copy_from_slice(&keys);
         for (out, start) in self.starts.iter_mut().zip(starts) {
             *out = start + self.offset;
@@ -839,14 +802,8 @@ mod tests {
         let one = Segment::from_postings(vec![Posting::new(5, 1, 1)]);
         let empty = Segment::default();
         let keeps: [Keep<'_>; 4] = [&|_| true, &|r| r % 3 != 0, &|r| r >= 290, &|_| false];
-        let sets: [&[&Segment]; 6] = [
-            &[&a, &b],
-            &[&a, &b, &c],
-            &[&c, &a],
-            &[&zero, &one],
-            &[&a, &empty],
-            &[&one],
-        ];
+        let sets: [&[&Segment]; 6] =
+            [&[&a, &b], &[&a, &b, &c], &[&c, &a], &[&zero, &one], &[&a, &empty], &[&one]];
         for (n, set) in sets.iter().enumerate() {
             for (k, keep) in keeps.iter().enumerate() {
                 let sides: Vec<(&Segment, Option<&Keep<'_>>)> =
@@ -857,10 +814,7 @@ mod tests {
                     let bounds = split(&sides, 16);
                     assert_eq!(bounds.len(), 17);
                     let below = |b: u64| -> usize {
-                        sides
-                            .iter()
-                            .map(|&(s, _)| s.cut_of_key(s.keys_below(b)).0)
-                            .sum()
+                        sides.iter().map(|&(s, _)| s.cut_of_key(s.keys_below(b)).0).sum()
                     };
                     for w in bounds.windows(2) {
                         let piece = below(w[1]) - below(w[0]);
@@ -909,12 +863,8 @@ mod tests {
             let offsets: Vec<u64> = (0..=n as u64).map(|i| 3 * i).collect();
             let ref_starts: Vec<u64> = (0..=n as u64).map(|i| 50 * i).collect();
             let mults: Vec<u8> = (0..n).map(|i| (i % 7) as u8 + 1).collect();
-            let index = Index {
-                keys: &hashes,
-                offsets: &offsets,
-                ref_starts: &ref_starts,
-                mults: &mults,
-            };
+            let index =
+                Index { keys: &hashes, offsets: &offsets, ref_starts: &ref_starts, mults: &mults };
             let pages = super::super::pages_of(index);
             let find = |table: &[Slot], key: u32| {
                 let mut i = slot_of(key, table.len());
@@ -936,9 +886,8 @@ mod tests {
                 let want = build_table_with(index, &pages, slots);
                 for (threads, stretches) in [(1, 1), (2, 3), (4, 16), (3, 1_000)] {
                     let regions = slots.div_ceil(REGION_SLOTS);
-                    let mut by_region: Vec<Slot> = (0..n)
-                        .map(|k| Slot::new(hashes[k], offsets[k], 3, mults[k], 0))
-                        .collect();
+                    let mut by_region: Vec<Slot> =
+                        (0..n).map(|k| Slot::new(hashes[k], offsets[k], 3, mults[k], 0)).collect();
                     by_region.sort_by_key(|s| slot_of(s.key, slots) / REGION_SLOTS);
                     let mut region_starts = vec![0usize; regions + 1];
                     for s in &by_region {
@@ -997,9 +946,7 @@ mod tests {
         );
         sets.push((0..10_000u32).map(|i| Posting::new(i, i, i)).collect());
         sets.push(
-            (0..5_000u32)
-                .map(|i| Posting::new(i % 97, u32::MAX - i % 3, u32::MAX - i))
-                .collect(),
+            (0..5_000u32).map(|i| Posting::new(i % 97, u32::MAX - i % 3, u32::MAX - i)).collect(),
         );
         sets.push((0..5_000u32).map(|i| Posting::new(i % 50, 0, 0)).collect());
         for (s, rows) in sets.into_iter().enumerate() {

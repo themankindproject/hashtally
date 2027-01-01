@@ -117,18 +117,18 @@ pub(crate) fn stream(app: &Arc<App>, subject: Subject, threads: usize, running: 
         let _running = running;
         let started = Instant::now();
         let mut passed = Pass::default();
-        let outcome = match catch_unwind(AssertUnwindSafe(|| {
-            write_all(&subject, threads, &tx, &mut passed)
-        })) {
-            Ok(Ok(())) => "complete",
-            Ok(Err(Gone(why))) => why,
-            Err(_) => {
-                // Fails the body; a full queue may not take it, and then
-                // the caller is not reading.
-                let _ = tx.try_send(Err(io::Error::other("the digest pass failed")));
-                "panicked"
-            }
-        };
+        let outcome =
+            match catch_unwind(AssertUnwindSafe(|| write_all(&subject, threads, &tx, &mut passed)))
+            {
+                Ok(Ok(())) => "complete",
+                Ok(Err(Gone(why))) => why,
+                Err(_) => {
+                    // Fails the body; a full queue may not take it, and then
+                    // the caller is not reading.
+                    let _ = tx.try_send(Err(io::Error::other("the digest pass failed")));
+                    "panicked"
+                }
+            };
         log(&app, &passed, threads, started.elapsed(), outcome);
     });
     Body::from_stream(Chunks(rx))
@@ -194,12 +194,7 @@ fn write_all(
 /// a string of decimal digits, since a JSON number loses digits above 2^53
 /// in many readers and a checksum that is read wrong can read as equal.
 fn write_line(out: &mut Vec<u8>, digest: &ReferenceDigest) {
-    let ReferenceDigest {
-        key,
-        version,
-        rows,
-        checksum,
-    } = digest;
+    let ReferenceDigest { key, version, rows, checksum } = digest;
     // Writing to a vector cannot fail.
     let _ = writeln!(
         out,

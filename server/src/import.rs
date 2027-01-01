@@ -55,12 +55,8 @@ use crate::uuid::Uuid;
 
 /// The columns of the export, in order, as the header of
 /// `RowBinaryWithNamesAndTypes` names and types them.
-const COLUMNS: [(&str, &str); 4] = [
-    ("audio_id", "UUID"),
-    ("hash", "UInt32"),
-    ("t_anchor", "UInt32"),
-    ("index_version", "UInt64"),
-];
+const COLUMNS: [(&str, &str); 4] =
+    [("audio_id", "UUID"), ("hash", "UInt32"), ("t_anchor", "UInt32"), ("index_version", "UInt64")];
 
 /// Bytes of a row: the UUID (16), `hash` and `t_anchor` (4 each) and
 /// `index_version` (8).
@@ -237,10 +233,7 @@ impl Summary {
             summary: &'a Summary,
         }
         let metadata = Metadata {
-            import: Recorded {
-                source: "clickhouse-rowbinary-with-names-and-types",
-                summary: self,
-            },
+            import: Recorded { source: "clickhouse-rowbinary-with-names-and-types", summary: self },
         };
         serde_json::to_vec(&metadata).expect("a struct of numbers and a word is JSON")
     }
@@ -252,9 +245,7 @@ impl Summary {
         struct Metadata {
             import: Summary,
         }
-        serde_json::from_slice::<Metadata>(metadata)
-            .ok()
-            .map(|m| m.import)
+        serde_json::from_slice::<Metadata>(metadata).ok().map(|m| m.import)
     }
 }
 
@@ -326,12 +317,7 @@ impl fmt::Display for Error {
                  t_anchor UInt32, index_version UInt64: {why}"
             ),
             Self::Truncated { row } => write!(f, "the export ends in the middle of row {row}"),
-            Self::Order {
-                row,
-                key,
-                version,
-                previous,
-            } => write!(
+            Self::Order { row, key, version, previous } => write!(
                 f,
                 "row {row}: audio_id {key} has index_version {version} after {previous}: \
                  the export must be ordered by audio_id, index_version"
@@ -405,9 +391,7 @@ pub fn key_of(wire: &[u8; 16]) -> Key {
 pub fn run(config: &Config) -> Result<Summary, Error> {
     let imported = import(config);
     if let Err(e) = &imported {
-        config
-            .log
-            .error("failed", &[("error", e.to_string().as_str().into())]);
+        config.log.error("failed", &[("error", e.to_string().as_str().into())]);
     }
     imported
 }
@@ -440,10 +424,8 @@ fn import_from(input: impl Read, total: Option<u64>, config: &Config) -> Result<
             ("total_bytes", total.into()),
         ],
     );
-    let mut builder = CatalogStore::builder(&config.dir).map_err(|source| Error::Store {
-        what: "cannot make the catalog directory",
-        source,
-    })?;
+    let mut builder = CatalogStore::builder(&config.dir)
+        .map_err(|source| Error::Store { what: "cannot make the catalog directory", source })?;
     if let Some(rows) = config.chunk_rows {
         builder.chunk_postings(rows);
     }
@@ -468,10 +450,9 @@ fn import_from(input: impl Read, total: Option<u64>, config: &Config) -> Result<
     // manifest is written, with what the import read as its metadata.
     builder.metadata(summary.metadata());
     let build_began = Instant::now();
-    let store = builder.finish().map_err(|source| Error::Store {
-        what: "cannot build the catalog",
-        source,
-    })?;
+    let store = builder
+        .finish()
+        .map_err(|source| Error::Store { what: "cannot build the catalog", source })?;
     let postings = store.catalog().posting_count();
     drop(store);
     let build_took = build_began.elapsed();
@@ -501,10 +482,7 @@ fn import_from(input: impl Read, total: Option<u64>, config: &Config) -> Result<
             ("build_ms", millis(build_took).into()),
             ("verify_ms", millis(verify_began.elapsed()).into()),
             ("elapsed_ms", millis(elapsed).into()),
-            (
-                "rows_per_s",
-                (summary.rows_read as f64 / elapsed.as_secs_f64().max(1e-9)).into(),
-            ),
+            ("rows_per_s", (summary.rows_read as f64 / elapsed.as_secs_f64().max(1e-9)).into()),
         ],
     );
     Ok(summary)
@@ -534,14 +512,10 @@ fn read_rows(
             let have = rest.len();
             row[..have].copy_from_slice(rest);
             input.consume(have);
-            input
-                .read_exact(&mut row[have..])
-                .map_err(|e| match e.kind() {
-                    io::ErrorKind::UnexpectedEof => Error::Truncated {
-                        row: importer.rows_read + 1,
-                    },
-                    _ => io_error("cannot read the export")(e),
-                })?;
+            input.read_exact(&mut row[have..]).map_err(|e| match e.kind() {
+                io::ErrorKind::UnexpectedEof => Error::Truncated { row: importer.rows_read + 1 },
+                _ => io_error("cannot read the export")(e),
+            })?;
             importer.take(&[row])?;
             ROW
         } else {
@@ -583,9 +557,7 @@ fn read_header(input: &mut impl Read) -> Result<u64, Error> {
     }
     for ((name, kind), (found_name, found_kind)) in COLUMNS.iter().zip(names.iter().zip(&types)) {
         if name != found_name {
-            return Err(Error::Header(format!(
-                "column {name} is named {found_name:?}"
-            )));
+            return Err(Error::Header(format!("column {name} is named {found_name:?}")));
         }
         if kind != found_kind {
             return Err(Error::Header(format!(
@@ -727,15 +699,9 @@ impl Importer {
         let added = self
             .builder
             .upsert(key, self.version, self.rows.drain(..))
-            .map_err(|source| Error::Store {
-                what: "cannot add a reference",
-                source,
-            })?;
+            .map_err(|source| Error::Store { what: "cannot add a reference", source })?;
         if !matches!(added, Upsert::Added { .. }) {
-            return Err(Error::Grouping {
-                row: self.began,
-                key: Uuid(key).to_string(),
-            });
+            return Err(Error::Grouping { row: self.began, key: Uuid(key).to_string() });
         }
         self.references += 1;
         self.max_version = self.max_version.max(self.version);
@@ -772,13 +738,7 @@ struct Progress {
 
 impl Progress {
     fn new(every: Duration, started: Instant, header: u64, total: Option<u64>) -> Self {
-        Self {
-            every,
-            started,
-            next: started + every,
-            bytes: header,
-            total,
-        }
+        Self { every, started, next: started + every, bytes: header, total }
     }
 
     /// Log a line if one is due.
@@ -793,9 +753,8 @@ impl Progress {
         self.next = now + self.every;
         let elapsed = now.duration_since(self.started);
         let (bytes, total) = (self.bytes, self.total);
-        let percent = total
-            .filter(|&total| total > 0)
-            .map(|total| bytes as f64 * 100.0 / total as f64);
+        let percent =
+            total.filter(|&total| total > 0).map(|total| bytes as f64 * 100.0 / total as f64);
         log.info(
             "import_progress",
             &[

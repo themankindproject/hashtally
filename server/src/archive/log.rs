@@ -98,10 +98,7 @@ impl Chunk {
     /// The key the chunk is stored under.
     #[must_use]
     pub fn key(&self) -> String {
-        format!(
-            "{PREFIX}{:020}-{:020}-{:08x}",
-            self.last, self.first, self.tail
-        )
+        format!("{PREFIX}{:020}-{:020}-{:08x}", self.last, self.first, self.tail)
     }
 
     /// The chunk a key names; `None` for a key that is not one (the
@@ -116,10 +113,7 @@ impl Chunk {
             return None;
         }
         let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-        let hex = |s: &str| {
-            s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        };
+        let hex = |s: &str| s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
         if !digits(last) || !digits(first) || !hex(tail) {
             return None;
         }
@@ -208,10 +202,7 @@ pub async fn list<A: Archive>(archive: &A, after: Option<u64>) -> Result<Vec<Chu
     // greater one after it: '.' follows '-' in byte order.
     let start = after.map(|n| format!("{PREFIX}{n:020}."));
     let objects = archive.list(PREFIX, start.as_deref()).await?;
-    Ok(objects
-        .iter()
-        .filter_map(|o| Chunk::parse(&o.key))
-        .collect())
+    Ok(objects.iter().filter_map(|o| Chunk::parse(&o.key)).collect())
 }
 
 /// The chunk that reaches furthest, from a listing: where the archive ends.
@@ -229,11 +220,8 @@ pub fn end(chunks: &[Chunk]) -> Option<Chunk> {
 ///
 /// [`Error::Gap`] with the first position no chunk covers.
 pub fn cover(chunks: &[Chunk], from: u64, to: u64) -> Result<Vec<Chunk>, Error> {
-    let mut by_first: Vec<Chunk> = chunks
-        .iter()
-        .copied()
-        .filter(|c| c.last >= from && c.first <= to)
-        .collect();
+    let mut by_first: Vec<Chunk> =
+        chunks.iter().copied().filter(|c| c.last >= from && c.first <= to).collect();
     by_first.sort_unstable_by_key(|c| (c.first, c.last));
     let mut wanted = Vec::new();
     let mut next = from;
@@ -287,14 +275,7 @@ impl<'a, A: Archive> Reader<'a, A> {
         to: u64,
         scratch: impl Into<PathBuf>,
     ) -> Self {
-        Self {
-            archive,
-            chunks: chunks.into(),
-            next: from,
-            to,
-            scratch: scratch.into(),
-            term: 0,
-        }
+        Self { archive, chunks: chunks.into(), next: from, to, scratch: scratch.into(), term: 0 }
     }
 
     /// The records of the next chunk that this reader has not handed out, up to
@@ -316,9 +297,7 @@ impl<'a, A: Archive> Reader<'a, A> {
             return Err(Error::Gap { at: self.next });
         }
         let key = chunk.key();
-        let path = self
-            .scratch
-            .join(format!("chunk-{:020}-{:020}", chunk.last, chunk.first));
+        let path = self.scratch.join(format!("chunk-{:020}-{:020}", chunk.last, chunk.first));
         let fetched = self.archive.get(&key, &path).await;
         let read = fetched.map(|_| ()).map_err(Error::from).and_then(|()| {
             let bytes = std::fs::read(&path).map_err(Error::Io);
@@ -354,10 +333,7 @@ fn decode(
         .ok_or("the object is shorter than a header")?;
     let first = decode_header(header).map_err(str::to_owned)?;
     if first != chunk.first {
-        return Err(format!(
-            "the header says it starts at {first}, the key at {}",
-            chunk.first
-        ));
+        return Err(format!("the header says it starts at {first}, the key at {}", chunk.first));
     }
     let mut entries = Vec::new();
     let mut at = HEADER_LEN as usize;
@@ -486,14 +462,7 @@ pub(crate) fn stage(wal: &Wal, span: wal::Span, path: &Path) -> Result<Staged, S
     }
     out.flush()?;
     let last = last.ok_or(StageError::Missing { at: span.first })?;
-    Ok(Staged {
-        chunk: Chunk {
-            first: span.first,
-            last: last.index,
-            tail,
-        },
-        bytes,
-    })
+    Ok(Staged { chunk: Chunk { first: span.first, last: last.index, tail }, bytes })
 }
 
 #[cfg(test)]

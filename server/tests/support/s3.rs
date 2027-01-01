@@ -13,10 +13,8 @@ use tokio::net::{TcpListener, TcpStream};
 pub fn config(endpoint: &str) -> S3Config {
     let mut config = S3Config::new("wire-bucket");
     config.endpoint = Some(endpoint.to_owned());
-    config.credentials = Some(Credentials::new(
-        "AKIDEXAMPLE",
-        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
-    ));
+    config.credentials =
+        Some(Credentials::new("AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"));
     config.prefix = "pre".to_owned();
     config
 }
@@ -46,10 +44,7 @@ pub fn xml(status: u16, body: &str) -> Reply {
 }
 
 pub fn xml_error(status: u16, code: &str, message: &str) -> Reply {
-    xml(
-        status,
-        &format!("<Error><Code>{code}</Code><Message>{message}</Message></Error>"),
-    )
+    xml(status, &format!("<Error><Code>{code}</Code><Message>{message}</Message></Error>"))
 }
 
 fn decode(s: &str) -> String {
@@ -91,9 +86,7 @@ pub async fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Seen> {
         !headers.contains_key("transfer-encoding"),
         "a body of known size is sent with its length, not chunked: {headers:?}"
     );
-    let len: usize = headers
-        .get("content-length")
-        .map_or(0, |l| l.parse().expect("length"));
+    let len: usize = headers.get("content-length").map_or(0, |l| l.parse().expect("length"));
     let mut body = vec![0; len];
     reader.read_exact(&mut body).await.ok()?;
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
@@ -105,13 +98,7 @@ pub async fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Seen> {
             (decode(k), decode(v))
         })
         .collect();
-    Some(Seen {
-        method,
-        path: decode(path),
-        query,
-        headers,
-        body,
-    })
+    Some(Seen { method, path: decode(path), query, headers, body })
 }
 
 pub async fn write_reply(
@@ -186,10 +173,7 @@ impl Fake {
                 });
             }
         });
-        Self {
-            endpoint: format!("http://{addr}"),
-            bucket,
-        }
+        Self { endpoint: format!("http://{addr}"), bucket }
     }
 
     pub fn with<T>(&self, f: impl FnOnce(&mut Bucket) -> T) -> T {
@@ -231,19 +215,13 @@ fn civil(secs: u64) -> (i64, u32, u32, u64) {
 fn iso(secs: u64) -> String {
     let (y, m, d, _) = civil(secs);
     let r = secs % 86_400;
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000Z",
-        r / 3600,
-        r % 3600 / 60,
-        r % 60
-    )
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000Z", r / 3600, r % 3600 / 60, r % 60)
 }
 
 fn http_date(secs: u64) -> String {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
+    const MONTHS: [&str; 12] =
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let (y, m, d, wd) = civil(secs);
     let r = secs % 86_400;
     format!(
@@ -260,10 +238,7 @@ fn stamp(b: &Bucket) -> u64 {
     if b.clock != 0 {
         return b.clock;
     }
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
 }
 
 /// The keys a page of a listing holds.
@@ -299,12 +274,7 @@ fn answer(bucket: &Mutex<Bucket>, r: &Seen) -> Reply {
             let conditional = r.header("if-none-match") == "*";
             let exists = b.objects.get(&key).map(|(bytes, _)| *bytes != r.body);
             let refused = conditional && exists.is_some();
-            b.writes.push(Put {
-                key: key.clone(),
-                len: r.body.len(),
-                conditional,
-                refused,
-            });
+            b.writes.push(Put { key: key.clone(), len: r.body.len(), conditional, refused });
             if refused {
                 return xml_error(
                     412,
@@ -331,10 +301,7 @@ fn answer(bucket: &Mutex<Bucket>, r: &Seen) -> Reply {
                 .or_else(|| r.query.get("start-after"))
                 .cloned()
                 .unwrap_or_default();
-            let mut keys = b
-                .objects
-                .iter()
-                .filter(|(k, _)| k.starts_with(&prefix) && **k > after);
+            let mut keys = b.objects.iter().filter(|(k, _)| k.starts_with(&prefix) && **k > after);
             let page: Vec<_> = keys.by_ref().take(PAGE).collect();
             let more = keys.next().is_some();
             let mut xml = String::from("<ListBucketResult>");
@@ -355,11 +322,7 @@ fn answer(bucket: &Mutex<Bucket>, r: &Seen) -> Reply {
                 );
             }
             xml.push_str("</ListBucketResult>");
-            (
-                200,
-                vec![("content-type", "application/xml".to_owned())],
-                xml.into_bytes(),
-            )
+            (200, vec![("content-type", "application/xml".to_owned())], xml.into_bytes())
         }
         "GET" => match b.objects.get(&key) {
             Some((bytes, _)) => (200, Vec::new(), bytes.clone()),
@@ -377,9 +340,7 @@ fn answer(bucket: &Mutex<Bucket>, r: &Seen) -> Reply {
             None => (404, vec![("content-length", "0".to_owned())], Vec::new()),
         },
         "DELETE" => {
-            if b.deletes_allowed
-                .is_some_and(|allowed| b.deletes >= allowed)
-            {
+            if b.deletes_allowed.is_some_and(|allowed| b.deletes >= allowed) {
                 return xml_error(403, "AccessDenied", "Access Denied");
             }
             b.deletes += 1;

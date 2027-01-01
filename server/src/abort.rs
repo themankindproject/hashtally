@@ -64,11 +64,7 @@ mod tests {
         }
         let test = std::thread::current();
         let child = Command::new(std::env::current_exe().expect("the test binary"))
-            .args([
-                test.name().expect("the test's name"),
-                "--exact",
-                "--nocapture",
-            ])
+            .args([test.name().expect("the test's name"), "--exact", "--nocapture"])
             .env(CHILD, "1")
             .output()
             .expect("the child");

@@ -90,19 +90,11 @@ mod tests {
         );
         assert_eq!(text(LISTING, "Missing"), None);
         let keys: Vec<_> = elements(LISTING, "Contents")
-            .map(|c| {
-                (
-                    text(c, "Key").unwrap().into_owned(),
-                    text(c, "Size").unwrap().into_owned(),
-                )
-            })
+            .map(|c| (text(c, "Key").unwrap().into_owned(), text(c, "Size").unwrap().into_owned()))
             .collect();
         assert_eq!(
             keys,
-            [
-                ("p/a&b".to_owned(), "12".to_owned()),
-                ("p/c".to_owned(), "0".to_owned())
-            ]
+            [("p/a&b".to_owned(), "12".to_owned()), ("p/c".to_owned(), "0".to_owned())]
         );
         // `Key` is not `KeyCount`.
         assert_eq!(text(LISTING, "Key").as_deref(), Some("p/a&b"));
@@ -131,11 +123,7 @@ mod tests {
         assert_eq!(unescape(&text), text);
         let doubled = format!("<Key>{}</Key>", "&amp;".repeat(1 << 18));
         assert_eq!(super::text(&doubled, "Key").unwrap().len(), 1 << 18);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(10),
-            "{:?}",
-            started.elapsed()
-        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
         // The longest entity is still one; one past it is not.
         assert_eq!(unescape("&#x10FFFF;"), "\u{10FFFF}");
         assert_eq!(unescape("&#x0000041;"), "&#x0000041;");
@@ -145,9 +133,6 @@ mod tests {
     fn reads_an_error_body() {
         let body = "<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message><RequestId>4442587FB7D0A2F9</RequestId></Error>";
         assert_eq!(text(body, "Code").as_deref(), Some("SlowDown"));
-        assert_eq!(
-            text(body, "Message").as_deref(),
-            Some("Please reduce your request rate.")
-        );
+        assert_eq!(text(body, "Message").as_deref(), Some("Please reduce your request rate."));
     }
 }

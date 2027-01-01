@@ -27,9 +27,7 @@ const EVERY: Duration = Duration::from_millis(1500);
 const STAGGER: Duration = Duration::from_millis(800);
 
 fn rows(n: u64) -> Vec<(u32, u32)> {
-    (0..30u32)
-        .map(|i| ((n as u32 * 131 + i * 7) % 9000, i * 10))
-        .collect()
+    (0..30u32).map(|i| ((n as u32 * 131 + i * 7) % 9000, i * 10)).collect()
 }
 
 /// Write the references `refs` through whichever of `nodes` leads; the log
@@ -71,9 +69,7 @@ fn archiver(archive: &MemArchive, node: &Node) -> (Archiver, Arc<Metrics>) {
 }
 
 async fn stop(archiver: Archiver) {
-    tokio::task::spawn_blocking(move || archiver.stop())
-        .await
-        .expect("the archiver stops");
+    tokio::task::spawn_blocking(move || archiver.stop()).await.expect("the archiver stops");
 }
 
 /// The checkpoints of the archive, once there are `count` of them.
@@ -100,14 +96,11 @@ async fn restored(
     dir: &TempDir,
     name: &str,
 ) -> (Description, CatalogStore) {
-    let description = checkpoints::describe(archive, &point.key, dir.path())
-        .await
-        .expect("a description");
+    let description =
+        checkpoints::describe(archive, &point.key, dir.path()).await.expect("a description");
     let dest = dir.path().join(name);
     std::fs::create_dir_all(&dest).expect("a directory");
-    checkpoints::fetch(archive, &description, &dest, 3)
-        .await
-        .expect("the checkpoint is fetched");
+    checkpoints::fetch(archive, &description, &dest, 3).await.expect("the checkpoint is fetched");
     let report = verify::dir(&dest);
     assert!(report.is_clean(), "{:?}", report.faults);
     let store = CatalogStore::open(&dest).expect("it opens");
@@ -120,10 +113,8 @@ async fn a_group_archives_one_checkpoint_at_a_time_from_the_first_follower_in_li
     std::fs::create_dir_all(dir.path()).expect("a directory");
     let (net, nodes) = group(dir.path(), &[1, 2, 3], &raft_config(10, 5)).await;
     let archive = MemArchive::default();
-    let mut archivers: Vec<Option<(Archiver, Arc<Metrics>)>> = nodes
-        .iter()
-        .map(|node| Some(archiver(&archive, node)))
-        .collect();
+    let mut archivers: Vec<Option<(Archiver, Arc<Metrics>)>> =
+        nodes.iter().map(|node| Some(archiver(&archive, node))).collect();
     let mut lsns: Vec<u64> = Vec::new();
 
     // One checkpoint's worth of writes: node 1 leads, so node 2 is the first
@@ -134,10 +125,7 @@ async fn a_group_archives_one_checkpoint_at_a_time_from_the_first_follower_in_li
     let (first, store) = restored(&archive, &points[0], &dir, "restored1").await;
     assert_eq!(first.node, Some(2), "the first follower in line uploads");
     assert!(first.group && first.membership.is_some());
-    assert_eq!(
-        first.live_references as usize,
-        live(&lsns, first.position.index)
-    );
+    assert_eq!(first.live_references as usize, live(&lsns, first.position.index));
     drop(store);
 
     // Nothing is newer: however long it waits, nobody uploads again.
@@ -155,10 +143,7 @@ async fn a_group_archives_one_checkpoint_at_a_time_from_the_first_follower_in_li
     let (second, _) = restored(&archive, &points[1], &dir, "restored2").await;
     assert_eq!(second.node, Some(3));
     assert!(second.position.index > first.position.index);
-    assert_eq!(
-        second.live_references as usize,
-        live(&lsns, second.position.index)
-    );
+    assert_eq!(second.live_references as usize, live(&lsns, second.position.index));
 
     // The leader is cut off and the others elect one of themselves; node 1's
     // archiver is stopped too, so that it is node 3, whichever of the two it
@@ -171,16 +156,9 @@ async fn a_group_archives_one_checkpoint_at_a_time_from_the_first_follower_in_li
     applied_everywhere(&rest, *lsns.last().unwrap()).await;
     let points = points_at_least(&archive, 3).await;
     let (third, _) = restored(&archive, &points[2], &dir, "restored3").await;
-    assert_eq!(
-        third.node,
-        Some(3),
-        "node 3 goes on, as a follower or as the leader"
-    );
+    assert_eq!(third.node, Some(3), "node 3 goes on, as a follower or as the leader");
     assert!(third.position.index > second.position.index);
-    assert_eq!(
-        third.live_references as usize,
-        live(&lsns, third.position.index)
-    );
+    assert_eq!(third.live_references as usize, live(&lsns, third.position.index));
 
     // The leader comes back and every node archives again: whoever it is, a
     // checkpoint comes once the interval has passed, and only one.
@@ -192,18 +170,12 @@ async fn a_group_archives_one_checkpoint_at_a_time_from_the_first_follower_in_li
     let points = points_at_least(&archive, 4).await;
     let (fourth, _) = restored(&archive, &points[3], &dir, "restored4").await;
     assert!(fourth.position.index > third.position.index);
-    assert_eq!(
-        fourth.live_references as usize,
-        live(&lsns, fourth.position.index)
-    );
+    assert_eq!(fourth.live_references as usize, live(&lsns, fourth.position.index));
 
     // Never two uploads within the interval, by whichever nodes: the archive's
     // clock is the group's.
     for pair in points.windows(2) {
-        let gap = pair[1]
-            .modified
-            .duration_since(pair[0].modified)
-            .expect("in order");
+        let gap = pair[1].modified.duration_since(pair[0].modified).expect("in order");
         assert!(
             gap + Duration::from_millis(50) >= EVERY,
             "{} followed {} after {gap:?}",
@@ -212,10 +184,7 @@ async fn a_group_archives_one_checkpoint_at_a_time_from_the_first_follower_in_li
         );
     }
     let mut seen = std::collections::BTreeSet::new();
-    assert!(
-        points.iter().all(|p| seen.insert(p.index)),
-        "a position twice"
-    );
+    assert!(points.iter().all(|p| seen.insert(p.index)), "a position twice");
 
     for slot in &mut archivers {
         if let Some((archiver, _)) = slot.take() {
@@ -241,10 +210,7 @@ async fn a_group_of_one_archives_its_own_checkpoint_every_interval() {
     let points = points_at_least(&archive, 1).await;
     let (first, _) = restored(&archive, &points[0], &dir, "restored1").await;
     assert_eq!((first.node, first.group), (Some(1), true));
-    assert_eq!(
-        first.live_references as usize,
-        live(&lsns, first.position.index)
-    );
+    assert_eq!(first.live_references as usize, live(&lsns, first.position.index));
 
     // And again once the interval has passed, with something newer.
     lsns.extend(write_refs(&nodes, 12..26).await);
@@ -253,23 +219,13 @@ async fn a_group_of_one_archives_its_own_checkpoint_every_interval() {
     let (second, _) = restored(&archive, &points[1], &dir, "restored2").await;
     assert!(second.position.index > first.position.index);
     assert!(
-        points[1]
-            .modified
-            .duration_since(points[0].modified)
-            .unwrap()
-            + Duration::from_millis(50)
+        points[1].modified.duration_since(points[0].modified).unwrap() + Duration::from_millis(50)
             >= EVERY
     );
-    assert_eq!(
-        second.live_references as usize,
-        live(&lsns, second.position.index)
-    );
+    assert_eq!(second.live_references as usize, live(&lsns, second.position.index));
     let mut text = String::new();
     metrics.checkpoint_archive.render(&mut text);
-    assert!(
-        text.contains("hashtally_archive_checkpoints_total 2"),
-        "{text}"
-    );
+    assert!(text.contains("hashtally_archive_checkpoints_total 2"), "{text}");
 
     stop(archiver).await;
     for node in nodes {

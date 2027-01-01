@@ -31,10 +31,7 @@ fn token(random: &SystemRandom) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut bytes = [0u8; 43];
     random.fill(&mut bytes).expect("random bytes");
-    bytes
-        .iter()
-        .map(|b| char::from(ALPHABET[usize::from(b & 63)]))
-        .collect()
+    bytes.iter().map(|b| char::from(ALPHABET[usize::from(b & 63)])).collect()
 }
 
 /// Write `text` to `path`, readable by the owner alone where there are owners.
@@ -56,9 +53,7 @@ fn main() {
     std::fs::create_dir_all(dir).expect("the directory");
 
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "hashtally development authority");
+    params.distinguished_name.push(DnType::CommonName, "hashtally development authority");
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
     let authority = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
@@ -89,8 +84,5 @@ fn main() {
     put(&dir.join("node.pem"), &cert.pem());
     put(&dir.join("node-key.pem"), &key.serialize_pem());
     put(&dir.join("tokens"), &tokens);
-    println!(
-        "wrote ca.pem, node.pem, node-key.pem and tokens to {}",
-        dir.display()
-    );
+    println!("wrote ca.pem, node.pem, node-key.pem and tokens to {}", dir.display());
 }

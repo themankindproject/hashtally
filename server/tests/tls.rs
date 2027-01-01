@@ -51,22 +51,14 @@ impl Server {
     /// (the token of the route's role when there is none).
     fn status(&self, method: &str, path: &str, authorization: Option<&str>) -> u16 {
         let mut client = self.client();
-        let headers: Vec<(&str, String)> = authorization
-            .map(|a| vec![("authorization", a.to_owned())])
-            .unwrap_or_default();
-        client
-            .send(method, path, &headers, &body_for(method, path))
-            .expect("an answer")
-            .status
+        let headers: Vec<(&str, String)> =
+            authorization.map(|a| vec![("authorization", a.to_owned())]).unwrap_or_default();
+        client.send(method, path, &headers, &body_for(method, path)).expect("an answer").status
     }
 }
 
 fn body_for(method: &str, path: &str) -> Vec<u8> {
-    if method == "POST" && path == "/v1/search" {
-        body(&spread(200))
-    } else {
-        Vec::new()
-    }
+    if method == "POST" && path == "/v1/search" { body(&spread(200)) } else { Vec::new() }
 }
 
 /// Wait until `condition` holds, or fail.
@@ -87,10 +79,7 @@ fn replace(path: &Path, text: &str) {
 
 /// A TLS configuration that speaks only 1.2 (rustls has it built, for the
 /// archive's client).
-#[allow(
-    deprecated,
-    reason = "rustls deprecates its ring provider; it is the server's too"
-)]
+#[allow(deprecated, reason = "rustls deprecates its ring provider; it is the server's too")]
 fn tls12_only(ca_pem: &str) -> Arc<rustls::ClientConfig> {
     use rustls::pki_types::{CertificateDer, pem::PemObject};
     let mut roots = rustls::RootCertStore::empty();
@@ -117,9 +106,7 @@ fn the_client_port_speaks_tls_13_and_nothing_else() {
     let mut client = server.client();
     assert_eq!(client.get("/status").expect("an answer").status, 200);
     assert_eq!(client.protocol().as_deref(), Some("TLSv1_3"));
-    let found = client
-        .send("POST", "/v1/search", &[], &body(&spread(200)))
-        .expect("an answer");
+    let found = client.send("POST", "/v1/search", &[], &body(&spread(200))).expect("an answer");
     assert_eq!(found.status, 200);
     let found: Value = serde_json::from_slice(&found.body).unwrap();
     assert_eq!(found["candidates"].as_array().map(Vec::len), Some(1));
@@ -128,9 +115,7 @@ fn the_client_port_speaks_tls_13_and_nothing_else() {
     // answers anything else with an alert, or nothing, and closes.
     let attempt = |request: &[u8]| {
         let mut plain = TcpStream::connect(server.addr).expect("a connection");
-        plain
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
+        plain.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let _ = plain.write_all(request);
         let mut answer = Vec::new();
         let _ = plain.read_to_end(&mut answer);
@@ -172,16 +157,11 @@ fn the_client_port_speaks_tls_13_and_nothing_else() {
     assert!(strange.expect("a connection").get("/healthz").is_err());
 
     // Connections that never finish a handshake hold up no one else.
-    let idle: Vec<TcpStream> = (0..40)
-        .map(|_| TcpStream::connect(server.addr).expect("a connection"))
-        .collect();
+    let idle: Vec<TcpStream> =
+        (0..40).map(|_| TcpStream::connect(server.addr).expect("a connection")).collect();
     let started = Instant::now();
     assert_eq!(server.status("GET", "/readyz", None), 200);
-    assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
     drop(idle);
 
     // What it counted: the handshakes that failed are not the ones that did.
@@ -196,10 +176,7 @@ fn the_client_port_speaks_tls_13_and_nothing_else() {
     };
     assert!(count("ok") >= 3, "{metrics}");
     assert!(count("failed") >= 4, "{metrics}");
-    assert!(
-        !server.events("tls_handshake_failed").is_empty(),
-        "a failed handshake is logged"
-    );
+    assert!(!server.events("tls_handshake_failed").is_empty(), "a failed handshake is logged");
     // Never the caller's address.
     for line in server.lines() {
         if !line.contains("\"event\":\"listening\"") {
@@ -231,20 +208,10 @@ fn nothing_turns_tls_off() {
             .expect("the server")
     };
     // Flags and a key of the file that are not options at all.
-    for flag in [
-        "--insecure",
-        "--no-tls",
-        "--plaintext",
-        "--http",
-        "--disable-tls",
-        "--tls=off",
-    ] {
+    for flag in ["--insecure", "--no-tls", "--plaintext", "--http", "--disable-tls", "--tls=off"] {
         let output = run(&[flag], &[]);
         assert_eq!(output.status.code(), Some(2), "{flag}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("unknown argument"),
-            "{flag}"
-        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unknown argument"), "{flag}");
     }
     let output = run(&["--config", toml.to_str().unwrap()], &[]);
     assert_eq!(output.status.code(), Some(2), "a key of the file");
@@ -258,12 +225,7 @@ fn nothing_turns_tls_off() {
     for (extra, why) in [
         (vec![], "no certificate"),
         (
-            vec![
-                "--tls-cert",
-                files.cert.to_str().unwrap(),
-                "--tls-key",
-                "/no/such/key",
-            ],
+            vec!["--tls-cert", files.cert.to_str().unwrap(), "--tls-key", "/no/such/key"],
             "a key that is not there",
         ),
     ] {
@@ -271,22 +233,14 @@ fn nothing_turns_tls_off() {
         assert_eq!(output.status.code(), Some(1), "{why}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("\"event\":\"failed\""), "{why}: {stdout}");
-        assert!(
-            !stdout.contains("\"event\":\"listening\""),
-            "{why}: {stdout}"
-        );
+        assert!(!stdout.contains("\"event\":\"listening\""), "{why}: {stdout}");
     }
     // A certificate that is not the key's: refused, not served.
     let other = certs::Authority::new("another").issue(&["localhost"]);
     let mismatched = scratch.0.join("mismatched-key.pem");
     std::fs::write(&mismatched, other.1).unwrap();
     let output = run(
-        &[
-            "--tls-cert",
-            files.cert.to_str().unwrap(),
-            "--tls-key",
-            mismatched.to_str().unwrap(),
-        ],
+        &["--tls-cert", files.cert.to_str().unwrap(), "--tls-key", mismatched.to_str().unwrap()],
         &[],
     );
     assert_eq!(output.status.code(), Some(1));
@@ -336,11 +290,7 @@ fn new_tokens_are_taken_on_a_signal_and_by_the_poll_with_no_restart() {
     let message = failed[0]["error"].as_str().unwrap();
     assert!(message.contains("more than 2 tokens"), "{message}");
     assert!(!message.contains(NEW), "{message}");
-    assert_eq!(
-        (search(&server, first), search(&server, NEW)),
-        (200, 401),
-        "unchanged"
-    );
+    assert_eq!((search(&server, first), search(&server, NEW)), (200, 401), "unchanged");
     // The same bad file again, and again: said once.
     server.signal("-HUP");
     server.signal("-HUP");
@@ -352,28 +302,18 @@ fn new_tokens_are_taken_on_a_signal_and_by_the_poll_with_no_restart() {
     replace(&files.tokens, &third);
     server.signal("-HUP");
     until("the new token", || search(&server, NEW) == 200);
-    assert_eq!(
-        (search(&server, first), search(&server, second)),
-        (200, 401)
-    );
+    assert_eq!((search(&server, first), search(&server, second)), (200, 401));
     let reloaded = server.events("credentials_reloaded");
     assert_eq!(reloaded.last().unwrap()["what"], "tokens");
     assert_eq!(reloaded.last().unwrap()["search"], 2);
     // The old one dropped.
-    replace(
-        &files.tokens,
-        &text(&[(Role::Search, NEW)], &[first, second]),
-    );
+    replace(&files.tokens, &text(&[(Role::Search, NEW)], &[first, second]));
     server.signal("-HUP");
     until("the old token to go", || search(&server, first) == 401);
     assert_eq!(search(&server, NEW), 200);
     // The other roles went through every file untouched, and the process is
     // the one that was started.
-    assert_eq!(
-        server.status("GET", "/metrics", None),
-        200,
-        "the metrics token still works"
-    );
+    assert_eq!(server.status("GET", "/metrics", None), 200, "the metrics token still works");
     assert!(server.child.id() == pid && server.events("listening").len() == 1);
     drop(server);
 
@@ -383,19 +323,10 @@ fn new_tokens_are_taken_on_a_signal_and_by_the_poll_with_no_restart() {
     let server = Server::start(&scratch.0, &files, &["--credentials-poll-ms", "50"]);
     assert_eq!(search(&server, NEW), 401);
     replace(&files.tokens, &text(&[(Role::Search, NEW)], &[second]));
-    until("the poll to find the new token", || {
-        search(&server, NEW) == 200
-    });
-    replace(
-        &files.tokens,
-        &text(&[], &[first, second]).replace("search ", "# search "),
-    );
+    until("the poll to find the new token", || search(&server, NEW) == 200);
+    replace(&files.tokens, &text(&[], &[first, second]).replace("search ", "# search "));
     std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(
-        search(&server, NEW),
-        200,
-        "a file with no search token is refused whole"
-    );
+    assert_eq!(search(&server, NEW), 200, "a file with no search token is refused whole");
     assert_eq!(server.events("credentials_reload_failed").len(), 1);
     let metrics = String::from_utf8(server.client().get("/metrics").unwrap().body).unwrap();
     assert!(
@@ -429,20 +360,10 @@ fn a_new_certificate_is_served_from_the_next_connection_with_no_restart() {
     replace(&files.key, &key);
     server.signal("-HUP");
     until("the new certificate", || {
-        trusting(&second.pem())
-            .get("/healthz")
-            .is_ok_and(|a| a.status == 200)
+        trusting(&second.pem()).get("/healthz").is_ok_and(|a| a.status == 200)
     });
-    assert!(
-        trusting(&first).get("/healthz").is_err(),
-        "the old one is not served"
-    );
-    assert_eq!(
-        open.get("/healthz")
-            .expect("the connection that was open")
-            .status,
-        200
-    );
+    assert!(trusting(&first).get("/healthz").is_err(), "the old one is not served");
+    assert_eq!(open.get("/healthz").expect("the connection that was open").status, 200);
     let reloaded = server.events("credentials_reloaded");
     assert_eq!(reloaded.last().unwrap()["what"], "certificate");
 
@@ -451,26 +372,16 @@ fn a_new_certificate_is_served_from_the_next_connection_with_no_restart() {
     let broken = certs::Authority::new("a key that is not the certificate's").issue(&["localhost"]);
     replace(&files.key, &broken.1);
     server.signal("-HUP");
-    until("the failed reload", || {
-        !server.events("credentials_reload_failed").is_empty()
-    });
+    until("the failed reload", || !server.events("credentials_reload_failed").is_empty());
     server.signal("-HUP");
     std::thread::sleep(Duration::from_millis(300));
     let failed = server.events("credentials_reload_failed");
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert_eq!(failed[0]["what"], "certificate");
-    assert!(
-        trusting(&second.pem())
-            .get("/healthz")
-            .is_ok_and(|a| a.status == 200)
-    );
-    let metrics = String::from_utf8(
-        trusting(&second.pem())
-            .send("GET", "/metrics", &[], &[])
-            .unwrap()
-            .body,
-    )
-    .unwrap();
+    assert!(trusting(&second.pem()).get("/healthz").is_ok_and(|a| a.status == 200));
+    let metrics =
+        String::from_utf8(trusting(&second.pem()).send("GET", "/metrics", &[], &[]).unwrap().body)
+            .unwrap();
     assert!(
         metrics
             .contains("hashtally_credentials_reloads_total{what=\"certificate\",outcome=\"ok\"} 1"),

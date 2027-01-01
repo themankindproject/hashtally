@@ -132,21 +132,12 @@ impl Stored for Short {
 
     #[inline]
     fn of(slot: Slot) -> Self {
-        Short {
-            key: slot.key,
-            start_lo: slot.start_lo,
-            len_mult_hi: slot.len_mult_hi,
-        }
+        Short { key: slot.key, start_lo: slot.start_lo, len_mult_hi: slot.len_mult_hi }
     }
 
     #[inline]
     fn slot(self) -> Slot {
-        Slot {
-            key: self.key,
-            start_lo: self.start_lo,
-            len_mult_hi: self.len_mult_hi,
-            refs: 0,
-        }
+        Slot { key: self.key, start_lo: self.start_lo, len_mult_hi: self.len_mult_hi, refs: 0 }
     }
 
     #[inline]
@@ -273,9 +264,7 @@ fn touch_slots<T: Stored>(table: &[T], keys: &[u32]) {
     if slots == 0 {
         return;
     }
-    let acc = keys
-        .iter()
-        .fold(0u32, |acc, &key| acc ^ table[slot_of(key, slots)].len());
+    let acc = keys.iter().fold(0u32, |acc, &key| acc ^ table[slot_of(key, slots)].len());
     core::hint::black_box(acc);
 }
 
@@ -358,8 +347,7 @@ impl<'a> Run<'a> {
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (u32, u32)> + 'a {
         let times = self.segment.times.view();
         let refs = self.segment.refs.run(self.at, self.lo, self.len()).cursor();
-        refs.zip(self.lo..self.hi)
-            .map(move |(reference, i)| (reference, times.get(i)))
+        refs.zip(self.lo..self.hi).map(move |(reference, i)| (reference, times.get(i)))
     }
 }
 
@@ -410,11 +398,7 @@ fn sparse_slots(keys: usize) -> usize {
 /// the dense load and under two at the sparse; a hit costs one or two
 /// probes either way, inside one cache line.
 fn slots_for(keys: usize) -> usize {
-    if keys < SPARSE_KEYS {
-        sparse_slots(keys)
-    } else {
-        dense_slots(keys)
-    }
+    if keys < SPARSE_KEYS { sparse_slots(keys) } else { dense_slots(keys) }
 }
 
 /// What a directory is built from: the sorted keys, where each key's run
@@ -452,12 +436,7 @@ fn pages_of(index: Index<'_>) -> Vec<u64> {
 /// Directory over `index`, in a table of `slots`: [`slots_for`] at the
 /// load a segment's size picks.
 fn build_table_with<T: Stored>(index: Index<'_>, pages: &[u64], slots: usize) -> Vec<T> {
-    let Index {
-        keys,
-        offsets,
-        ref_starts,
-        mults,
-    } = index;
+    let Index { keys, offsets, ref_starts, mults } = index;
     debug_assert_eq!(mults.len(), keys.len());
     if keys.is_empty() {
         return Vec::new();
@@ -663,10 +642,7 @@ impl Writer {
     #[inline]
     fn close(&mut self, hash: u32, start: usize, at: u64, mult: u32) {
         if self.postings() > start {
-            debug_assert!(
-                self.keys.last().is_none_or(|&last| last < hash),
-                "runs out of order"
-            );
+            debug_assert!(self.keys.last().is_none_or(|&last| last < hash), "runs out of order");
             self.keys.push(hash);
             self.starts.push(start as u64);
             if self.layout == Layout::Gaps {
@@ -683,16 +659,11 @@ impl Writer {
     /// a posting or two.
     #[inline(always)]
     fn copy_refs<F>(&mut self, source: &Source<'_, '_, F>, run: Span) {
-        debug_assert!(
-            self.layout.copies(source.refs.layout()),
-            "a run to code again"
-        );
+        debug_assert!(self.layout.copies(source.refs.layout()), "a run to code again");
         let view = source.refs.bits().view();
         match self.layout {
             Layout::Packed(_) => self.refs.extend_from(view, run.lo, run.hi),
-            Layout::Gaps => self
-                .refs
-                .extend_from(view, run.at as usize, run.end as usize),
+            Layout::Gaps => self.refs.extend_from(view, run.at as usize, run.end as usize),
         }
     }
 
@@ -778,22 +749,15 @@ impl Writer {
         sources: &[Source<'_, '_, F>],
         runs: &mut [(usize, Span)],
     ) -> Option<u32> {
-        if runs
-            .iter()
-            .any(|&(source, _)| sources[source].keep.is_some())
-        {
+        if runs.iter().any(|&(source, _)| sources[source].keep.is_some()) {
             return None;
         }
         runs.sort_unstable_by_key(|&(source, run)| sources[source].first(run));
         let copies = matches!(self.layout, Layout::Packed(_))
-            && runs
-                .iter()
-                .all(|&(source, _)| self.layout.copies(sources[source].refs.layout()));
+            && runs.iter().all(|&(source, _)| self.layout.copies(sources[source].refs.layout()));
         if copies {
             let last = |(source, run): (usize, Span)| sources[source].refs.bits().get(run.hi - 1);
-            let ordered = runs
-                .windows(2)
-                .all(|w| last(w[0]) < sources[w[1].0].first(w[1].1));
+            let ordered = runs.windows(2).all(|w| last(w[0]) < sources[w[1].0].first(w[1].1));
             if !ordered {
                 return None;
             }
@@ -803,12 +767,7 @@ impl Writer {
         } else {
             for &(source, run) in &*runs {
                 let at = self.run.len();
-                self.run.extend(
-                    sources[source]
-                        .refs
-                        .run(run.at, run.lo, run.hi - run.lo)
-                        .cursor(),
-                );
+                self.run.extend(sources[source].refs.run(run.at, run.lo, run.hi - run.lo).cursor());
                 if at > 0 && self.run[at] <= self.run[at - 1] {
                     self.run.clear();
                     return None;
@@ -817,8 +776,7 @@ impl Writer {
             self.code_run();
         }
         for &(source, run) in &*runs {
-            self.times
-                .extend_from(sources[source].times, run.lo, run.hi);
+            self.times.extend_from(sources[source].times, run.lo, run.hi);
         }
         // No reference is in two of the runs, so the most postings one has
         // in their union is the most it has in any one of them.
@@ -947,11 +905,7 @@ impl Streaks {
     fn see(&mut self, reference: u32) {
         // Before the first reference the streak is zero, so whatever
         // `last` holds the first one starts a streak of one.
-        self.current = if reference == self.last {
-            self.current.saturating_add(1)
-        } else {
-            1
-        };
+        self.current = if reference == self.last { self.current.saturating_add(1) } else { 1 };
         self.last = reference;
         self.longest = self.longest.max(self.current);
     }
@@ -1075,9 +1029,7 @@ impl<F> Source<'_, '_, F> {
     /// The hash of the next run, or [`Source::DONE`].
     #[inline]
     fn head(&self) -> u64 {
-        self.keys
-            .get(self.next)
-            .map_or(Self::DONE, |&key| u64::from(key))
+        self.keys.get(self.next).map_or(Self::DONE, |&key| u64::from(key))
     }
 
     /// Take the next run; there must be one.
@@ -1088,25 +1040,14 @@ impl<F> Source<'_, '_, F> {
         let run = self.walk.order[k];
         let lo = (run >> 8) as usize;
         // Runs are laid out in key order: one ends where the next begins.
-        let hi = self
-            .walk
-            .order
-            .get(k + 1)
-            .map_or(self.end, |&next| (next >> 8) as usize);
+        let hi = self.walk.order.get(k + 1).map_or(self.end, |&next| (next >> 8) as usize);
         let (at, end) = match self.refs.layout() {
             Layout::Packed(width) => (lo as u64 * u64::from(width), hi as u64 * u64::from(width)),
-            Layout::Gaps => (
-                self.walk.ats[k],
-                self.walk.ats.get(k + 1).copied().unwrap_or(self.end_bit),
-            ),
+            Layout::Gaps => {
+                (self.walk.ats[k], self.walk.ats.get(k + 1).copied().unwrap_or(self.end_bit))
+            }
         };
-        Span {
-            lo,
-            hi,
-            mult: run as u8,
-            at,
-            end,
-        }
+        Span { lo, hi, mult: run as u8, at, end }
     }
 }
 
@@ -1175,13 +1116,10 @@ impl Segment {
         // and probing from them both need them.
         let homes_of = |homes: &mut [usize; LOOKUP_MOST], from: usize| {
             let ahead = &hashes[from.min(n)..(from + batch).min(n)];
-            let acc = homes
-                .iter_mut()
-                .zip(ahead)
-                .fold(0u32, |acc, (home, &hash)| {
-                    *home = slot_of(hash, slots);
-                    acc ^ table[*home].len()
-                });
+            let acc = homes.iter_mut().zip(ahead).fold(0u32, |acc, (home, &hash)| {
+                *home = slot_of(hash, slots);
+                acc ^ table[*home].len()
+            });
             core::hint::black_box(acc);
         };
         let mut homes = [[0usize; LOOKUP_MOST]; 2];
@@ -1244,12 +1182,10 @@ impl Segment {
         self.locate_each(Scalar, hashes, AHEAD, |i, run| {
             let hash = hashes[i];
             let mut at = run.lo;
-            reads
-                .run(run.at, run.lo, run.hi - run.lo)
-                .for_each(|reference| {
-                    f(hash, reference, times.get(at));
-                    at += 1;
-                });
+            reads.run(run.at, run.lo, run.hi - run.lo).for_each(|reference| {
+                f(hash, reference, times.get(at));
+                at += 1;
+            });
         });
     }
 
@@ -1341,11 +1277,7 @@ impl Segment {
     /// [`Reads`]).
     #[inline]
     pub(crate) fn reads(&self) -> Reads<'_> {
-        Reads {
-            refs: self.refs.view(),
-            times: self.times.view(),
-            density: self.density,
-        }
+        Reads { refs: self.refs.view(), times: self.times.view(), density: self.density }
     }
 }
 
@@ -1385,8 +1317,7 @@ impl<'a> Reads<'a> {
         at: u64,
         n: usize,
     ) {
-        self.refs
-            .prefetch::<D, MOST>(decoder, at, n as u64 * u64::from(self.density));
+        self.refs.prefetch::<D, MOST>(decoder, at, n as u64 * u64::from(self.density));
     }
 
     /// Load every cache line of the coded references of a run of `n`
@@ -1396,8 +1327,7 @@ impl<'a> Reads<'a> {
     #[inline]
     pub(crate) fn touch_refs(&self, at: u64, n: usize, reach: usize) -> u32 {
         debug_assert!(n > 0, "a run is never empty");
-        self.refs
-            .touch(at, n as u64 * u64::from(self.density), reach)
+        self.refs.touch(at, n as u64 * u64::from(self.density), reach)
     }
 }
 
@@ -1475,19 +1405,9 @@ impl Segment {
             debug_assert_eq!(ref_starts.len(), keys.len() + 1);
             debug_assert_eq!(ref_starts.last().copied(), Some(refs.bit_len()));
         }
-        assert!(
-            (times.len() as u64) < MAX_POSTINGS,
-            "a segment holds fewer than 2^40 postings"
-        );
-        let directory = build_table(
-            Index {
-                keys: &keys,
-                offsets,
-                ref_starts,
-                mults,
-            },
-            refs.layout(),
-        );
+        assert!((times.len() as u64) < MAX_POSTINGS, "a segment holds fewer than 2^40 postings");
+        let directory =
+            build_table(Index { keys: &keys, offsets, ref_starts, mults }, refs.layout());
         Self::assemble(keys, refs, times, directory, ids)
     }
 
@@ -1500,15 +1420,7 @@ impl Segment {
     ) -> Self {
         let postings = times.len().max(1) as u64;
         let density = u32::try_from(refs.bit_len().div_ceil(postings)).unwrap_or(u32::MAX);
-        Self {
-            keys,
-            refs,
-            times,
-            table,
-            pages,
-            ids,
-            density,
-        }
+        Self { keys, refs, times, table, pages, ids, density }
     }
 
     /// Number of postings.
@@ -1552,9 +1464,7 @@ impl Segment {
     /// Where each key's run starts, then the posting count: `key_count + 1`
     /// values, one directory lookup each, read a batch of keys ahead.
     pub(crate) fn offsets(&self) -> impl Iterator<Item = u64> + '_ {
-        self.index_walk()
-            .map(|(start, _, _)| start)
-            .chain(core::iter::once(self.len() as u64))
+        self.index_walk().map(|(start, _, _)| start).chain(core::iter::once(self.len() as u64))
     }
 
     /// Per key in key order, where its run starts, where its coded
@@ -1564,9 +1474,7 @@ impl Segment {
         self.touch_first();
         self.keys.iter().enumerate().map(|(k, &key)| {
             self.touch_ahead(k);
-            self.table
-                .find(key)
-                .map_or((0, 0, 0), |s| (s.start(), self.ref_at(&s), s.mult()))
+            self.table.find(key).map_or((0, 0, 0), |s| (s.start(), self.ref_at(&s), s.mult()))
         })
     }
 
@@ -1597,9 +1505,7 @@ impl Segment {
             .windows(2)
             .map(|w| {
                 let mut streaks = Streaks::default();
-                refs[w[0] as usize..w[1] as usize]
-                    .iter()
-                    .for_each(|&r| streaks.see(r));
+                refs[w[0] as usize..w[1] as usize].iter().for_each(|&r| streaks.see(r));
                 u8::try_from(streaks.longest).unwrap_or(u8::MAX)
             })
             .collect();
@@ -1618,9 +1524,7 @@ impl Segment {
             }
         }
         ref_starts.push(coded.len() as u64 * width);
-        let ids = refs
-            .iter()
-            .fold(None, |ids, &r| union_ids(ids, Some((r, r))));
+        let ids = refs.iter().fold(None, |ids, &r| union_ids(ids, Some((r, r))));
         Self::from_parts(
             keys.to_vec(),
             (offsets, &ref_starts, &mults),
@@ -1641,13 +1545,8 @@ impl Segment {
                 i = (i + 1) % slots;
             }
             let slot = table[i].slot();
-            table[i] = T::of(Slot::new(
-                hash,
-                slot.start(),
-                u64::from(LONG),
-                slot.mult(),
-                slot.refs,
-            ));
+            table[i] =
+                T::of(Slot::new(hash, slot.start(), u64::from(LONG), slot.mult(), slot.refs));
         }
         match &mut self.table {
             Table::Short(t) => mark(t, hash),
@@ -1667,12 +1566,8 @@ impl Segment {
         }
         offsets.push(self.len() as u64);
         ref_starts.push(self.refs.bit_len());
-        let index = Index {
-            keys: &self.keys,
-            offsets: &offsets,
-            ref_starts: &ref_starts,
-            mults: &mults,
-        };
+        let index =
+            Index { keys: &self.keys, offsets: &offsets, ref_starts: &ref_starts, mults: &mults };
         self.table = Table::build(index, &self.pages, slots, self.refs.layout());
     }
 
@@ -1713,27 +1608,17 @@ impl Segment {
     #[inline]
     fn located(&self, slot: &Slot, hash: u32, at: u64) -> Located {
         let lo = slot.start() as usize;
-        let hi = if slot.len() == LONG {
-            self.end_by_search(hash)
-        } else {
-            lo + slot.len() as usize
-        };
-        Located {
-            lo,
-            hi,
-            mult: slot.mult(),
-            at,
-        }
+        let hi =
+            if slot.len() == LONG { self.end_by_search(hash) } else { lo + slot.len() as usize };
+        Located { lo, hi, mult: slot.mult(), at }
     }
 
     /// End of `hash`'s run through the sorted keys (the start of the next
     /// key's run): the path for runs too long for a slot, and the reference
     /// the fast path is checked against.
     fn end_by_search(&self, hash: u32) -> usize {
-        let k = self
-            .keys
-            .binary_search(&hash)
-            .expect("a key in the directory is in the sorted keys");
+        let k =
+            self.keys.binary_search(&hash).expect("a key in the directory is in the sorted keys");
         match self.keys.get(k + 1) {
             Some(&next) => self.table.find(next).expect("every key has a slot").start() as usize,
             None => self.len(),
@@ -1762,12 +1647,7 @@ impl Segment {
     #[must_use]
     pub fn run(&self, hash: u32) -> Option<Run<'_>> {
         let run = self.locate(hash)?;
-        Some(Run {
-            segment: self,
-            lo: run.lo,
-            hi: run.hi,
-            at: run.at,
-        })
+        Some(Run { segment: self, lo: run.lo, hi: run.hi, at: run.at })
     }
 
     /// Every posting in `(hash, reference, time)` order.
@@ -1798,10 +1678,7 @@ impl Segment {
     /// between neighbours in a run when coded as gaps (see [`RefCoding`]).
     #[must_use]
     pub fn bits(&self) -> (u64, u64) {
-        (
-            self.refs.bit_len(),
-            self.times.len() as u64 * u64::from(self.times.bits()),
-        )
+        (self.refs.bit_len(), self.times.len() as u64 * u64::from(self.times.bits()))
     }
 
     /// Bits per time, the width of the largest.
@@ -1837,10 +1714,7 @@ impl Segment {
     /// Panics if the result would hold 2<sup>40</sup> postings or more.
     #[must_use]
     pub fn merge(left: &Segment, right: &Segment, keep: impl Fn(u32) -> bool + Sync) -> Segment {
-        Self::merge_all(
-            &[(left, Some(&keep)), (right, Some(&keep))],
-            left.ref_coding(),
-        )
+        Self::merge_all(&[(left, Some(&keep)), (right, Some(&keep))], left.ref_coding())
     }
 
     /// A copy without the postings of references `keep` rejects, its
@@ -1909,10 +1783,8 @@ impl Segment {
             time_bits(sides),
             layout,
         );
-        let mut sources: Vec<_> = sides
-            .iter()
-            .map(|&(segment, keep)| segment.source(keep))
-            .collect();
+        let mut sources: Vec<_> =
+            sides.iter().map(|&(segment, keep)| segment.source(keep)).collect();
         merge_sources(&mut out, &mut sources);
         drop(sources);
         out.include(copied_ids(sides));
@@ -1922,10 +1794,7 @@ impl Segment {
     /// The segment of one reference, stored as `coding` says: `rows` are
     /// its `hash << 32 | time` values, ascending and distinct.
     pub(crate) fn from_reference(reference: u32, rows: &[u64], coding: RefCoding) -> Segment {
-        debug_assert!(
-            rows.windows(2).all(|w| w[0] < w[1]),
-            "rows not sorted and unique"
-        );
+        debug_assert!(rows.windows(2).all(|w| w[0] < w[1]), "rows not sorted and unique");
         let max_time = rows.iter().fold(0, |max, &row| max.max(row as u32));
         // Every row could be a hash of its own, so the rows bound the keys:
         // one allocation for them rather than one per doubling.
@@ -1937,10 +1806,7 @@ impl Segment {
             Layout::new(coding, reference),
         );
         for run in rows.chunk_by(|a, b| a >> 32 == b >> 32) {
-            out.push_run(
-                (run[0] >> 32) as u32,
-                run.iter().map(|&row| (reference, row as u32)),
-            );
+            out.push_run((run[0] >> 32) as u32, run.iter().map(|&row| (reference, row as u32)));
         }
         out.finish()
     }
@@ -1966,45 +1832,30 @@ pub(crate) fn measure(rows: &[Posting]) -> (u32, u32, usize) {
 
 /// Postings across `sides`, saturating.
 fn postings<F>(sides: &[(&Segment, Option<&F>)]) -> usize {
-    sides
-        .iter()
-        .fold(0usize, |n, (s, _)| n.saturating_add(s.len()))
+    sides.iter().fold(0usize, |n, (s, _)| n.saturating_add(s.len()))
 }
 
 /// Distinct hashes across `sides`, saturating: an upper bound on a merge's
 /// key count, since a hash in several of them is one key.
 fn keys<F>(sides: &[(&Segment, Option<&F>)]) -> usize {
-    sides
-        .iter()
-        .fold(0usize, |n, (s, _)| n.saturating_add(s.hash_count()))
+    sides.iter().fold(0usize, |n, (s, _)| n.saturating_add(s.hash_count()))
 }
 
 /// The widest times across `sides`: the width of their merge's.
 fn time_bits<F>(sides: &[(&Segment, Option<&F>)]) -> u32 {
-    sides
-        .iter()
-        .map(|&(s, _)| s.times.bits())
-        .max()
-        .unwrap_or(0)
+    sides.iter().map(|&(s, _)| s.times.bits()).max().unwrap_or(0)
 }
 
 /// The bits of coded references across `sides`, saturating: about what
 /// their merge's take.
 fn ref_bits<F>(sides: &[(&Segment, Option<&F>)]) -> u64 {
-    sides
-        .iter()
-        .fold(0u64, |n, (s, _)| n.saturating_add(s.refs.bit_len()))
+    sides.iter().fold(0u64, |n, (s, _)| n.saturating_add(s.refs.bit_len()))
 }
 
 /// The largest reference any of `sides` holds, 0 when none holds one: no
 /// reference of their merge is above it.
 pub(crate) fn max_ref<F>(sides: &[(&Segment, Option<&F>)]) -> u32 {
-    sides
-        .iter()
-        .filter_map(|(s, _)| s.ids)
-        .map(|(_, max)| max)
-        .max()
-        .unwrap_or(0)
+    sides.iter().filter_map(|(s, _)| s.ids).map(|(_, max)| max).max().unwrap_or(0)
 }
 
 /// The layout of a merge of `sides` stored as `coding` says: packed, at
@@ -2017,10 +1868,7 @@ pub(crate) fn layout_of<F>(sides: &[(&Segment, Option<&F>)], coding: RefCoding) 
 /// runs a merge may copy without a look at them: every one of their
 /// postings is in the merge.
 fn copied_ids<F>(sides: &[(&Segment, Option<&F>)]) -> Option<(u32, u32)> {
-    sides
-        .iter()
-        .filter(|(_, keep)| keep.is_none())
-        .fold(None, |ids, (s, _)| union_ids(ids, s.ids))
+    sides.iter().filter(|(_, keep)| keep.is_none()).fold(None, |ids, (s, _)| union_ids(ids, s.ids))
 }
 
 /// About the bits the coded references of `postings` postings in `keys`
@@ -2030,9 +1878,7 @@ fn ref_room(postings: usize, keys: usize, max_ref: u32) -> u64 {
     // A run's first reference at its width, then gaps that are mostly
     // well below it.
     let per_posting = u64::from(Packed::bits_for(max_ref)).max(1);
-    (postings as u64)
-        .saturating_mul(per_posting)
-        .saturating_add(keys as u64 * 10)
+    (postings as u64).saturating_mul(per_posting).saturating_add(keys as u64 * 10)
 }
 
 /// Where a run is: entries `lo..hi` of the times, its multiplicity, and
@@ -2051,10 +1897,7 @@ fn merge_sources<F: Fn(u32) -> bool>(out: &mut Writer, sources: &mut [Source<'_,
     // the index of its source.
     let mut same = Vec::with_capacity(sources.len());
     loop {
-        let hash = sources
-            .iter()
-            .map(Source::head)
-            .fold(Source::<F>::DONE, u64::min);
+        let hash = sources.iter().map(Source::head).fold(Source::<F>::DONE, u64::min);
         if hash == Source::<F>::DONE {
             break;
         }
@@ -2145,11 +1988,7 @@ impl Iterator for Postings<'_> {
             .as_mut()
             .and_then(Iterator::next)
             .expect("a run's references are as many as its postings");
-        let p = Posting {
-            hash: s.keys[self.key],
-            reference,
-            time: self.times.get(self.index),
-        };
+        let p = Posting { hash: s.keys[self.key], reference, time: self.times.get(self.index) };
         self.index += 1;
         Some(p)
     }
@@ -2164,9 +2003,7 @@ impl ExactSizeIterator for Postings<'_> {}
 
 impl fmt::Debug for Postings<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Postings")
-            .field("remaining", &self.len())
-            .finish_non_exhaustive()
+        f.debug_struct("Postings").field("remaining", &self.len()).finish_non_exhaustive()
     }
 }
 

@@ -96,11 +96,7 @@ const EARLY: bool = cfg!(feature = "mutant-early-format");
 /// The format of a WAL segment a node at `level` writes.
 #[must_use]
 pub const fn wal_segment_at(level: u16) -> u16 {
-    if cfg!(feature = "next-formats") && (level >= RELEASE || EARLY) {
-        2
-    } else {
-        1
-    }
+    if cfg!(feature = "next-formats") && (level >= RELEASE || EARLY) { 2 } else { 1 }
 }
 
 /// The format of the metadata of a group's checkpoint a node at `level`
@@ -123,10 +119,7 @@ pub struct Formats {
 /// The formats a node at `level` writes.
 #[must_use]
 pub const fn formats_at(level: u16) -> Formats {
-    Formats {
-        wal_segment: wal_segment_at(level),
-        checkpoint: checkpoint_at(level),
-    }
+    Formats { wal_segment: wal_segment_at(level), checkpoint: checkpoint_at(level) }
 }
 
 /// The level a node writes at, shared by everything on the node that writes
@@ -293,15 +286,9 @@ mod tests {
     fn a_finalized_group_takes_no_release_below_its_level() {
         assert_eq!(admits(RELEASE, RELEASE, RELEASE), Ok(()));
         assert_eq!(admits(RELEASE, RELEASE, RELEASE + 1), Ok(()));
-        assert_eq!(
-            admits(RELEASE, RELEASE, RELEASE - 1),
-            Err(Refusal::BelowLevel(RELEASE))
-        );
+        assert_eq!(admits(RELEASE, RELEASE, RELEASE - 1), Err(Refusal::BelowLevel(RELEASE)));
         let said = Refusal::BelowLevel(RELEASE).describe(RELEASE, RELEASE - 1);
-        assert!(
-            said.contains("finalized") && said.contains("restore"),
-            "{said}"
-        );
+        assert!(said.contains("finalized") && said.contains("restore"), "{said}");
         assert!(Refusal::Gap.describe(RELEASE, 9).contains("more than one"));
     }
 
@@ -322,10 +309,7 @@ mod tests {
         let after = formats_at(RELEASE);
         assert_eq!((before.wal_segment, before.checkpoint), (1, 2));
         assert_eq!(after.checkpoint, 3);
-        assert_eq!(
-            after.wal_segment,
-            if cfg!(feature = "next-formats") { 2 } else { 1 }
-        );
+        assert_eq!(after.wal_segment, if cfg!(feature = "next-formats") { 2 } else { 1 });
         // A release reads what the release before it writes, and what it
         // writes itself, at either level.
         for level in [OLDEST, RELEASE] {
@@ -343,11 +327,7 @@ mod tests {
         // A build two releases on would refuse level 1; this one cannot say so
         // with its own numbers, so the rule is held by its message.
         if OLDEST > 1 {
-            assert!(
-                check(OLDEST - 1)
-                    .unwrap_err()
-                    .contains("Upgrade one release")
-            );
+            assert!(check(OLDEST - 1).unwrap_err().contains("Upgrade one release"));
         }
     }
 }

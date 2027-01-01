@@ -178,9 +178,7 @@ pub(crate) struct Archived {
 
 impl std::fmt::Debug for Archived {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Archived")
-            .field("last", &self.last())
-            .finish_non_exhaustive()
+        f.debug_struct("Archived").field("last", &self.last()).finish_non_exhaustive()
     }
 }
 
@@ -337,10 +335,7 @@ impl Archived {
                 self.errors.load(Relaxed) as f64,
             ),
         ] {
-            let _ = writeln!(
-                out,
-                "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
-            );
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}");
         }
         self.upload.render(
             out,
@@ -481,12 +476,7 @@ impl Handle {
     /// Tests: stop the task where it is, as a crash would: nothing is shipped.
     #[cfg(test)]
     pub(crate) fn crash(&self) {
-        if let Some(task) = self
-            .task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
+        if let Some(task) = self.task.lock().unwrap_or_else(PoisonError::into_inner).take() {
             task.abort();
         }
     }
@@ -494,11 +484,7 @@ impl Handle {
     /// Ship what is left, if this node leads, within the flush time, and stop.
     pub(crate) async fn stop(&self) {
         let _ = self.stop.send(true);
-        let task = self
-            .task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let task = self.task.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(task) = task {
             let _ = task.await;
         }
@@ -531,17 +517,7 @@ pub(crate) struct Parts<A> {
 ///
 /// The staging directory cannot be made.
 pub(crate) fn start<A: Archive + 'static>(parts: Parts<A>) -> std::io::Result<Handle> {
-    let Parts {
-        archive,
-        wal,
-        applied,
-        lead,
-        state,
-        settings,
-        stage,
-        log,
-        advanced,
-    } = parts;
+    let Parts { archive, wal, applied, lead, state, settings, stage, log, advanced } = parts;
     std::fs::create_dir_all(&stage)?;
     for entry in std::fs::read_dir(&stage)? {
         let _ = std::fs::remove_file(entry?.path());
@@ -569,10 +545,7 @@ pub(crate) fn start<A: Archive + 'static>(parts: Parts<A>) -> std::io::Result<Ha
     };
     let (stop, stopped) = watch::channel(false);
     let task = tokio::spawn(task.run(stopped));
-    Ok(Handle {
-        stop,
-        task: Mutex::new(Some(task)),
-    })
+    Ok(Handle { stop, task: Mutex::new(Some(task)) })
 }
 
 impl<A: Archive + 'static> Task<A> {
@@ -645,10 +618,7 @@ impl<A: Archive + 'static> Task<A> {
 
     /// A node that does not ship: read where the archive ends now and then.
     async fn watch(&mut self, now: Instant) {
-        if self
-            .watched
-            .is_none_or(|at| now.duration_since(at) >= self.settings.every)
-        {
+        if self.watched.is_none_or(|at| now.duration_since(at) >= self.settings.every) {
             self.watched = Some(now);
             match self.read_end().await {
                 Ok(()) => self.succeeded(),
@@ -686,11 +656,7 @@ impl<A: Archive + 'static> Task<A> {
             // A chunk's worth waits when the next record does not fit in the
             // span: the bytes waiting pass the cap.
             let full = span.bytes >= self.settings.bytes || span.end <= (self.applied)();
-            let due = all
-                || full
-                || self
-                    .since
-                    .is_some_and(|s| s.elapsed() >= self.settings.every);
+            let due = all || full || self.since.is_some_and(|s| s.elapsed() >= self.settings.every);
             if !due {
                 self.succeeded();
                 return Round::Idle;
@@ -730,9 +696,7 @@ impl<A: Archive + 'static> Task<A> {
     /// is applied, at most a chunk. `None` when nothing is waiting.
     fn next_span(&self) -> Option<wal::Span> {
         let applied = (self.applied)();
-        let from = self
-            .end
-            .map_or_else(|| self.wal.first_index().unwrap_or(0), |e| e.last + 1);
+        let from = self.end.map_or_else(|| self.wal.first_index().unwrap_or(0), |e| e.last + 1);
         if applied < from || applied == 0 {
             return None;
         }
@@ -742,10 +706,8 @@ impl<A: Archive + 'static> Task<A> {
     /// Update what is waiting and since when, for the lag.
     fn note_waiting(&mut self) {
         let applied = (self.applied)();
-        let from = self.end.map_or_else(
-            || self.wal.first_index().unwrap_or(applied + 1),
-            |e| e.last + 1,
-        );
+        let from =
+            self.end.map_or_else(|| self.wal.first_index().unwrap_or(applied + 1), |e| e.last + 1);
         let waiting = applied >= from && applied > 0;
         if !waiting {
             self.since = None;
@@ -764,10 +726,7 @@ impl<A: Archive + 'static> Task<A> {
         } else {
             // The chunks that could be continued from: those that reach
             // the position before the log's first.
-            let from = self
-                .wal
-                .first_index()
-                .or_else(|| self.wal.purged().map(|p| p.index + 1));
+            let from = self.wal.first_index().or_else(|| self.wal.purged().map(|p| p.index + 1));
             from.and_then(|f| f.checked_sub(2))
         };
         let mut found = log::list(&self.archive, after).await?;
@@ -793,22 +752,13 @@ impl<A: Archive + 'static> Task<A> {
         if let Some(log_from) = log_from
             && end.last + 1 < log_from
         {
-            return Err(Block::Gap {
-                archive: end.last,
-                log_from,
-            });
+            return Err(Block::Gap { archive: end.last, log_from });
         }
         let Some(log_last) = log_last else {
-            return Err(Block::Ahead {
-                archive: end.last,
-                log_last: 0,
-            });
+            return Err(Block::Ahead { archive: end.last, log_last: 0 });
         };
         if end.last > log_last {
-            return Err(Block::Ahead {
-                archive: end.last,
-                log_last,
-            });
+            return Err(Block::Ahead { archive: end.last, log_last });
         }
         // Where the log still has the record, it must be the archive's.
         // A record that cannot be read is no proof of another history: the
@@ -877,10 +827,8 @@ impl<A: Archive + 'static> Task<A> {
     fn succeeded(&mut self) {
         self.state.skewed.store(false, Relaxed);
         if self.failures > 0 {
-            self.log.info(
-                "archive_log_recovered",
-                &[("failures", u64::from(self.failures).into())],
-            );
+            self.log
+                .info("archive_log_recovered", &[("failures", u64::from(self.failures).into())]);
             self.failures = 0;
             self.logged = None;
         }
@@ -917,10 +865,7 @@ impl<A: Archive + 'static> Task<A> {
         self.state.blocked.store(true, Relaxed);
         if self.blocked.is_none_or(|at| at.elapsed() >= REPEAT_LOG) {
             self.blocked = Some(Instant::now());
-            self.log.error(
-                "archive_log_blocked",
-                &[("reason", why.to_string().as_str().into())],
-            );
+            self.log.error("archive_log_blocked", &[("reason", why.to_string().as_str().into())]);
         }
     }
 

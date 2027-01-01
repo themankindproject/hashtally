@@ -20,9 +20,7 @@ fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
             return None;
         }
         let (bytes, rest) = rest.split_at(size);
-        let length = bytes
-            .iter()
-            .fold(0usize, |length, &byte| length << 8 | usize::from(byte));
+        let length = bytes.iter().fold(0usize, |length, &byte| length << 8 | usize::from(byte));
         (length, rest)
     };
     (rest.len() >= length).then(|| {
@@ -50,26 +48,17 @@ fn time(tag: u8, text: &[u8]) -> Option<u64> {
         return None;
     }
     let number = |from: usize, to: usize| -> Option<i64> {
-        std::str::from_utf8(digits.get(from..to)?)
-            .ok()?
-            .parse()
-            .ok()
+        std::str::from_utf8(digits.get(from..to)?).ok()?.parse().ok()
     };
     let (year, rest) = match (tag, digits.len()) {
         // RFC 5280: a two-digit year of 50 or more is in the 1900s.
-        (0x17, 12) => (
-            number(0, 2)? + if number(0, 2)? >= 50 { 1900 } else { 2000 },
-            2,
-        ),
+        (0x17, 12) => (number(0, 2)? + if number(0, 2)? >= 50 { 1900 } else { 2000 }, 2),
         (0x18, 14) => (number(0, 4)?, 4),
         _ => return None,
     };
     let (month, day) = (number(rest, rest + 2)?, number(rest + 2, rest + 4)?);
-    let (hour, minute, second) = (
-        number(rest + 4, rest + 6)?,
-        number(rest + 6, rest + 8)?,
-        number(rest + 8, rest + 10)?,
-    );
+    let (hour, minute, second) =
+        (number(rest + 4, rest + 6)?, number(rest + 6, rest + 8)?, number(rest + 8, rest + 10)?);
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || hour > 23
@@ -130,11 +119,7 @@ mod tests {
         params.not_before = date_time_ymd(2020, 1, 1);
         params.not_after = date_time_ymd(end.0, end.1, end.2);
         let key = KeyPair::generate().expect("a key");
-        params
-            .self_signed(&key)
-            .expect("a certificate")
-            .der()
-            .to_vec()
+        params.self_signed(&key).expect("a certificate").der().to_vec()
     }
 
     #[test]
@@ -177,18 +162,10 @@ mod tests {
         // Two digits of year: 50 to 99 are the 1900s, 00 to 49 the 2000s.
         assert_eq!(time(0x17, b"700101000000Z"), Some(0));
         assert_eq!(time(0x17, b"991231235959Z"), Some(946_684_799));
-        assert_eq!(
-            time(0x17, b"691231235959Z"),
-            None,
-            "69 is 1969, before the epoch"
-        );
+        assert_eq!(time(0x17, b"691231235959Z"), None, "69 is 1969, before the epoch");
         assert_eq!(time(0x17, b"491231235959Z"), Some(2_524_607_999));
         assert_eq!(time(0x17, b"7001010000Z"), None, "without its seconds");
-        assert_eq!(
-            time(0x17, b"20300101000000Z"),
-            None,
-            "a year of four digits"
-        );
+        assert_eq!(time(0x17, b"20300101000000Z"), None, "a year of four digits");
         assert_eq!(time(0x17, b"700101000000"), None, "without its Z");
         assert_eq!(time(0x18, b"19691231235959Z"), None, "before 1970");
         assert_eq!(time(0x18, b"20301301000000Z"), None, "a month of 13");

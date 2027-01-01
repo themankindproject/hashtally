@@ -76,9 +76,7 @@ fn key(k: u8) -> [u8; 16] {
 }
 
 fn rows(n: u32, shift: u32) -> Vec<(u32, u32)> {
-    (0..n)
-        .map(|i| ((i * 7 + shift) % 97, 100 + i * 5))
-        .collect()
+    (0..n).map(|i| ((i * 7 + shift) % 97, 100 + i * 5)).collect()
 }
 
 fn main() {
@@ -93,9 +91,7 @@ fn main() {
     one.upsert(&key(1), 7, rows(3, 0));
     let one = one.finish();
     let mut many = BatchBuilder::new();
-    many.upsert(&key(1), 7, rows(5, 0))
-        .remove(&key(2), 9)
-        .upsert(&key(3), 1, rows(2, 4));
+    many.upsert(&key(1), 7, rows(5, 0)).remove(&key(2), 9).upsert(&key(3), 1, rows(2, 4));
     let many = many.finish();
     let mut removal = BatchBuilder::new();
     removal.remove(&key(4), 12);
@@ -104,12 +100,7 @@ fn main() {
     put(out, "batch", "three-operations", &many);
     put(out, "batch", "one-removal", &removal);
     put(out, "batch", "cut-short", &many[..many.len() - 5]);
-    put(
-        out,
-        "batch",
-        "unknown-tag",
-        [&[9u8][..], &many[1..]].concat(),
-    );
+    put(out, "batch", "unknown-tag", [&[9u8][..], &many[1..]].concat());
     let mut huge = one.clone();
     huge[25..29].copy_from_slice(&u32::MAX.to_le_bytes());
     put(out, "batch", "row-count-lies", &huge);
@@ -121,72 +112,30 @@ fn main() {
         .flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
         .collect();
     let uuid = "00000000-0000-4000-8000-000000000001";
-    put(
-        out,
-        "write",
-        "put",
-        [format!("{uuid}\n7\n").as_bytes(), &body].concat(),
-    );
-    put(
-        out,
-        "write",
-        "delete",
-        format!("{uuid}\nversion=9\n").as_bytes(),
-    );
-    put(
-        out,
-        "write",
-        "no-version",
-        [format!("{uuid}\n\n").as_bytes(), &body].concat(),
-    );
-    put(
-        out,
-        "write",
-        "bad-key",
-        [b"not-a-uuid\n7\n".as_slice(), &body].concat(),
-    );
+    put(out, "write", "put", [format!("{uuid}\n7\n").as_bytes(), &body].concat());
+    put(out, "write", "delete", format!("{uuid}\nversion=9\n").as_bytes());
+    put(out, "write", "no-version", [format!("{uuid}\n\n").as_bytes(), &body].concat());
+    put(out, "write", "bad-key", [b"not-a-uuid\n7\n".as_slice(), &body].concat());
     put(
         out,
         "write",
         "odd-body",
-        [
-            format!("{uuid}\n18446744073709551615\n").as_bytes(),
-            &body[..13],
-        ]
-        .concat(),
+        [format!("{uuid}\n18446744073709551615\n").as_bytes(), &body[..13]].concat(),
     );
 
     // A search: query, deadline, position, body.
-    put(
-        out,
-        "search",
-        "default",
-        [b"\n\n\n".as_slice(), &body].concat(),
-    );
+    put(out, "search", "default", [b"\n\n\n".as_slice(), &body].concat());
     put(
         out,
         "search",
         "loose",
-        [
-            b"preset=loose&fanout=3&near_bins=2&second_peak=true\n250\n0\n".as_slice(),
-            &body,
-        ]
-        .concat(),
+        [b"preset=loose&fanout=3&near_bins=2&second_peak=true\n250\n0\n".as_slice(), &body]
+            .concat(),
     );
     put(out, "search", "floors", [b"min_total_votes=4&min_best_votes=2&offset_tolerance=1&min_noise_bins=3&max_times=2\n\n\n".as_slice(), &body].concat());
     put(out, "search", "huge-numbers", [b"min_total_votes=4294967295&fanout=18446744073709551615&offset_tolerance=4294967295&near_bins=4294967295&max_times=18446744073709551615\n\n\n".as_slice(), &body].concat());
-    put(
-        out,
-        "search",
-        "unknown",
-        b"preset=nope&x=1\nsoon\n-1\n".as_slice(),
-    );
-    put(
-        out,
-        "search",
-        "odd-rows",
-        [b"\n\n7\n".as_slice(), &body[..21]].concat(),
-    );
+    put(out, "search", "unknown", b"preset=nope&x=1\nsoon\n-1\n".as_slice());
+    put(out, "search", "odd-rows", [b"\n\n7\n".as_slice(), &body[..21]].concat());
 
     // The peer port.
     for (name, bytes) in [
@@ -280,10 +229,7 @@ fn main() {
         ("pre-vote", frame(4, vote_request)),
         ("offer", frame(6, &offer)),
         ("hello", hello(1, 1, 2, 4)),
-        (
-            "two-frames",
-            [hello(1, 1, 2, 2), frame(2, &heartbeat)].concat(),
-        ),
+        ("two-frames", [hello(1, 1, 2, 2), frame(2, &heartbeat)].concat()),
         ("length-lies", {
             let mut f = frame(2, &heartbeat);
             f[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -313,34 +259,19 @@ fn main() {
         "upload",
         r#"<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key><UploadId>VXBsb2FkIElE&#x41;</UploadId></InitiateMultipartUploadResult>"#,
     );
-    put(
-        out,
-        "s3_xml",
-        "dates",
-        "2026-12-12T16:27:30.000Z\nSun, 06 Nov 1994 08:49:37 GMT",
-    );
+    put(out, "s3_xml", "dates", "2026-12-12T16:27:30.000Z\nSun, 06 Nov 1994 08:49:37 GMT");
     put(
         out,
         "s3_xml",
         "entities",
         "<Error><Code>&#1114112;&amp;&lt;&#x;&#;&</Code><Message>&#xD800;</Message></Error>",
     );
-    put(
-        out,
-        "s3_xml",
-        "unclosed",
-        "<Contents><Key>a</Key><Size>1</Size><Contents><Key>",
-    );
+    put(out, "s3_xml", "unclosed", "<Contents><Key>a</Key><Size>1</Size><Contents><Key>");
     // Found by the target's reading of a long text of ampersands: each looked for
     // its semicolon to the end of the text, so a page of them took time as
     // the square of its length. A few thousand of them are quick either way: the
     // regression test, with sixteen mebibytes, is in archive/s3/xml.rs.
-    put(
-        out,
-        "s3_xml",
-        "ampersands",
-        &format!("<Error><Code>{}</Code></Error>", "&".repeat(4096)),
-    );
+    put(out, "s3_xml", "ampersands", &format!("<Error><Code>{}</Code></Error>", "&".repeat(4096)));
 
     // An archived checkpoint: a real store, its manifest, and the description
     // an upload of it writes.
@@ -348,9 +279,7 @@ fn main() {
     let _ = fs::remove_dir_all(&work);
     let mut store = CatalogStore::create(&work).expect("a store");
     for k in 0..3 {
-        store
-            .upsert(key(k), 1, rows(20, u32::from(k)))
-            .expect("an upsert");
+        store.upsert(key(k), 1, rows(20, u32::from(k))).expect("an upsert");
     }
     // The metadata of a checkpoint at log position 3/1/40, as the server writes it.
     let mut metadata = b"HTCP".to_vec();
@@ -364,11 +293,7 @@ fn main() {
     drop(store);
     let manifest_bytes = fs::read(work.join(Manifest::FILE_NAME)).expect("a manifest");
     let manifest = Manifest::from_bytes(&manifest_bytes).expect("it reads");
-    let position = Position {
-        term: 3,
-        node: 1,
-        index: 40,
-    };
+    let position = Position { term: 3, node: 1, index: 40 };
     let files: Vec<FileRef> = manifest
         .entries()
         .iter()
@@ -400,12 +325,7 @@ fn main() {
         files,
     };
     let json = serde_json::to_vec_pretty(&description).expect("JSON");
-    put(
-        out,
-        "checkpoint",
-        "described",
-        [json.as_slice(), &[0], &manifest_bytes].concat(),
-    );
+    put(out, "checkpoint", "described", [json.as_slice(), &[0], &manifest_bytes].concat());
     let mut grouped = description.clone();
     grouped.group = true;
     grouped.membership = Some(
@@ -415,12 +335,7 @@ fn main() {
         out,
         "checkpoint",
         "grouped",
-        [
-            serde_json::to_vec(&grouped).expect("JSON").as_slice(),
-            &[0],
-            &manifest_bytes,
-        ]
-        .concat(),
+        [serde_json::to_vec(&grouped).expect("JSON").as_slice(), &[0], &manifest_bytes].concat(),
     );
     let mut huge = description.clone();
     huge.files[0].bytes = u64::MAX;
@@ -429,37 +344,17 @@ fn main() {
         out,
         "checkpoint",
         "sizes-overflow",
-        [
-            serde_json::to_vec(&huge).expect("JSON").as_slice(),
-            &[0],
-            &manifest_bytes,
-        ]
-        .concat(),
+        [serde_json::to_vec(&huge).expect("JSON").as_slice(), &[0], &manifest_bytes].concat(),
     );
     let mut unsafe_name = description.clone();
     unsafe_name.files[0].name = "../seg-00000001.afs".into();
-    put(
-        out,
-        "checkpoint",
-        "unsafe-name",
-        serde_json::to_vec(&unsafe_name).expect("JSON"),
-    );
-    put(
-        out,
-        "checkpoint",
-        "metadata",
-        [b"{}".as_slice(), &[0], &metadata].concat(),
-    );
+    put(out, "checkpoint", "unsafe-name", serde_json::to_vec(&unsafe_name).expect("JSON"));
+    put(out, "checkpoint", "metadata", [b"{}".as_slice(), &[0], &metadata].concat());
     let mut grouped_metadata = metadata.clone();
     grouped_metadata[4..6].copy_from_slice(&2u16.to_le_bytes());
     grouped_metadata
         .extend_from_slice(br#"{"log_id":null,"membership":{"configs":[[1]],"nodes":{}}}"#);
-    put(
-        out,
-        "checkpoint",
-        "group-metadata",
-        [b"{}".as_slice(), &[0], &grouped_metadata].concat(),
-    );
+    put(out, "checkpoint", "group-metadata", [b"{}".as_slice(), &[0], &grouped_metadata].concat());
     let _ = point_key(position);
     let _ = fs::remove_dir_all(&work);
 
@@ -472,36 +367,11 @@ fn main() {
         bytes.extend_from_slice(header.as_bytes());
         bytes
     };
-    put(
-        out,
-        "tokens",
-        "search",
-        tokens(0, "Bearer Ptd0DUwVcN6vJ8aW3hNqZgYHuFTLKcm1"),
-    );
-    put(
-        out,
-        "tokens",
-        "search-second",
-        tokens(0, "bearer b2fK5w9Jt3EoaQz7XnLyUvM0dRiGCh4p"),
-    );
-    put(
-        out,
-        "tokens",
-        "write",
-        tokens(1, "Bearer mQ8sLx2pVbNfD6yKtJ3uWaRcHeZ9oG1i"),
-    );
-    put(
-        out,
-        "tokens",
-        "wrong-role",
-        tokens(2, "Bearer mQ8sLx2pVbNfD6yKtJ3uWaRcHeZ9oG1i"),
-    );
-    put(
-        out,
-        "tokens",
-        "padded",
-        tokens(3, "Bearer  R1tWz8KbNxQy4LcVo6SdJmFh2UaEg7pP"),
-    );
+    put(out, "tokens", "search", tokens(0, "Bearer Ptd0DUwVcN6vJ8aW3hNqZgYHuFTLKcm1"));
+    put(out, "tokens", "search-second", tokens(0, "bearer b2fK5w9Jt3EoaQz7XnLyUvM0dRiGCh4p"));
+    put(out, "tokens", "write", tokens(1, "Bearer mQ8sLx2pVbNfD6yKtJ3uWaRcHeZ9oG1i"));
+    put(out, "tokens", "wrong-role", tokens(2, "Bearer mQ8sLx2pVbNfD6yKtJ3uWaRcHeZ9oG1i"));
+    put(out, "tokens", "padded", tokens(3, "Bearer  R1tWz8KbNxQy4LcVo6SdJmFh2UaEg7pP"));
     put(out, "tokens", "two-headers", {
         let mut bytes = tokens(0, "Bearer Ptd0DUwVcN6vJ8aW3hNqZgYHuFTLKcm1");
         bytes.push(0);

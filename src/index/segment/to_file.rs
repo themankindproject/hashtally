@@ -105,13 +105,7 @@ pub(crate) struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self {
-            threads: 0,
-            piece: PIECE,
-            fail_after: None,
-            sync: true,
-            sync_every: None,
-        }
+        Self { threads: 0, piece: PIECE, fail_after: None, sync: true, sync_every: None }
     }
 }
 
@@ -224,10 +218,7 @@ fn write_pieces<F: Fn(u32) -> bool + Sync>(
         high: 0,
         stop: false,
     };
-    let gate = Gate {
-        wake: Condvar::new(),
-        writer: Mutex::new(writer),
-    };
+    let gate = Gate { wake: Condvar::new(), writer: Mutex::new(writer) };
     write_in_pieces(plan, &gate, settings)?;
     let Writer {
         mut starts,
@@ -241,14 +232,9 @@ fn write_pieces<F: Fn(u32) -> bool + Sync>(
         ref_bits,
         high,
         ..
-    } = gate
-        .writer
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner);
+    } = gate.writer.into_inner().unwrap_or_else(PoisonError::into_inner);
     if postings >= MAX_POSTINGS {
-        return Err(std::io::Error::other(
-            "the merged segment holds 2^40 postings or more",
-        ));
+        return Err(std::io::Error::other("the merged segment holds 2^40 postings or more"));
     }
     // No more than the sources hold, which are in this address space.
     let n = usize::try_from(postings).unwrap_or(most);
@@ -319,10 +305,8 @@ struct Writer {
 impl Writer {
     fn place(&mut self, parts: &Parts) -> std::io::Result<()> {
         self.keys.extend_from_slice(&parts.keys);
-        self.starts
-            .extend(parts.starts.iter().map(|&start| start + self.postings));
-        self.ref_starts
-            .extend(parts.ref_starts.iter().map(|&at| at + self.ref_bits));
+        self.starts.extend(parts.starts.iter().map(|&start| start + self.postings));
+        self.ref_starts.extend(parts.ref_starts.iter().map(|&at| at + self.ref_bits));
         self.mults.extend_from_slice(&parts.mults);
         self.ids = union_ids(self.ids, parts.ids);
         self.times.append(&parts.times)?;
@@ -442,12 +426,8 @@ impl Handle {
     /// Create `path`, or empty it, for writing and for reading back what
     /// was written.
     fn create(path: &Path, fail_after: Option<u64>) -> std::io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
+        let file =
+            OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
         Ok(Self::wrap(file, fail_after))
     }
 
@@ -470,10 +450,7 @@ impl Handle {
     /// The same handle, syncing the file's data every `every` bytes it
     /// writes.
     fn syncing(self, every: Option<u64>) -> Self {
-        Self {
-            sync_every: every,
-            ..self
-        }
+        Self { sync_every: every, ..self }
     }
 
     fn put(&mut self, bytes: &[u8]) -> std::io::Result<()> {
@@ -559,13 +536,7 @@ struct Sink {
 
 impl Sink {
     fn new(out: Handle) -> Self {
-        Self {
-            out,
-            sum: ByteSum::new(),
-            at: 0,
-            pending: 0,
-            buf: Vec::new(),
-        }
+        Self { out, sum: ByteSum::new(), at: 0, pending: 0, buf: Vec::new() }
     }
 
     fn put(&mut self, bytes: &[u8]) -> std::io::Result<()> {

@@ -98,11 +98,7 @@ pub(crate) fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, 
 /// When the leaf of a certificate chain ends, in Unix seconds; 0 if it is not
 /// one that can be read.
 fn ends(certified: &CertifiedKey) -> u64 {
-    certified
-        .cert
-        .first()
-        .and_then(|leaf| crate::x509::not_after(leaf))
-        .unwrap_or(0)
+    certified.cert.first().and_then(|leaf| crate::x509::not_after(leaf)).unwrap_or(0)
 }
 
 /// The certificate in force: what every handshake is answered with.
@@ -135,9 +131,7 @@ pub struct ClientTls {
 
 impl fmt::Debug for ClientTls {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ClientTls")
-            .field("cert", &self.cert)
-            .finish_non_exhaustive()
+        f.debug_struct("ClientTls").field("cert", &self.cert).finish_non_exhaustive()
     }
 }
 
@@ -231,10 +225,7 @@ impl ClientTls {
         let (send, incoming) = mpsc::channel(BACKLOG);
         let room = Arc::new(Semaphore::new(max_connections.max(1)));
         let accepting = tokio::spawn(accept_loop(tcp, self.acceptor.clone(), send, auth, room));
-        Listener {
-            incoming,
-            accepting,
-        }
+        Listener { incoming, accepting }
     }
 }
 
@@ -299,10 +290,9 @@ async fn accept_loop(
         // The place among the connections, which the connection keeps to its
         // end; and the place among the handshakes, which it gives back at the
         // end of its own.
-        let (Ok(place), Ok(permit)) = (
-            connections.clone().try_acquire_owned(),
-            room.clone().try_acquire_owned(),
-        ) else {
+        let (Ok(place), Ok(permit)) =
+            (connections.clone().try_acquire_owned(), room.clone().try_acquire_owned())
+        else {
             auth.stats.handshake(Handshake::Shed);
             continue;
         };

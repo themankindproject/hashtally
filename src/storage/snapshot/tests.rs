@@ -65,11 +65,8 @@ fn long_runs_are_checked_at_every_position() {
     // Two runs. The second starts below where the first ends, which
     // is valid: the order holds within a run only.
     let streaks = [1u32, 3, 1, 1, 12, 2, 1, 9, 1, 1, 1, 4, 20, 1, 3];
-    let run: Vec<u32> = streaks
-        .iter()
-        .enumerate()
-        .flat_map(|(r, &n)| (0..n).map(move |_| 7 * r as u32))
-        .collect();
+    let run: Vec<u32> =
+        streaks.iter().enumerate().flat_map(|(r, &n)| (0..n).map(move |_| 7 * r as u32)).collect();
     let n = run.len();
     let refs: Vec<u32> = run.iter().chain(&run[5..]).copied().collect();
     let times: Vec<u32> = (0..refs.len() as u32).map(|i| 3 * i).collect();
@@ -165,9 +162,7 @@ fn mapped_large_segments_are_summed_alongside_the_check() {
     let got = Segment::map_from(&path);
     assert!(matches!(got, Err(StorageError::Corrupt(_))), "{got:?}");
     let mut catalog = Vec::new();
-    crate::Catalog::from_segment(seg.clone())
-        .write_to(&mut catalog)
-        .unwrap();
+    crate::Catalog::from_segment(seg.clone()).write_to(&mut catalog).unwrap();
     catalog.extend_from_slice(&[0; 8]);
     std::fs::write(&path, &catalog).unwrap();
     let got = crate::Catalog::map_from(&path);
@@ -276,10 +271,7 @@ fn full_loads_check_the_values_the_file_stores() {
         .write_to(&mut bytes)
         .unwrap();
     bytes[36..40].copy_from_slice(&3u32.to_le_bytes());
-    assert!(matches!(
-        Segment::read_from_trusted(bytes.as_slice()),
-        Err(StorageError::Checksum)
-    ));
+    assert!(matches!(Segment::read_from_trusted(bytes.as_slice()), Err(StorageError::Checksum)));
     // An inverted range is refused without a posting read.
     bytes[36..40].copy_from_slice(&1u32.to_le_bytes());
     bytes[32..36].copy_from_slice(&2u32.to_le_bytes());
@@ -337,10 +329,7 @@ fn trusted_loads_skip_only_the_checks_that_read_every_posting() {
     good.write_to(&mut bytes).unwrap();
     let mut flipped = bytes.clone();
     flipped[HEADER] ^= 0x10;
-    assert!(matches!(
-        Segment::read_from(flipped.as_slice()),
-        Err(StorageError::Checksum)
-    ));
+    assert!(matches!(Segment::read_from(flipped.as_slice()), Err(StorageError::Checksum)));
     let loaded = Segment::read_from_trusted(flipped.as_slice()).unwrap();
     assert_eq!(loaded.len(), good.len());
     assert_ne!(loaded, good);
@@ -354,10 +343,7 @@ fn trusted_loads_skip_only_the_checks_that_read_every_posting() {
         let mut flipped = bytes.clone();
         flipped[at] ^= 1;
         assert!(
-            matches!(
-                Segment::read_from_trusted(flipped.as_slice()),
-                Err(StorageError::Checksum)
-            ),
+            matches!(Segment::read_from_trusted(flipped.as_slice()), Err(StorageError::Checksum)),
             "byte {at}"
         );
     }
@@ -365,10 +351,7 @@ fn trusted_loads_skip_only_the_checks_that_read_every_posting() {
         let mut flipped = bytes.clone();
         flipped[at] ^= 1;
         assert!(
-            matches!(
-                Segment::read_from_trusted(flipped.as_slice()),
-                Err(StorageError::Checksum)
-            ),
+            matches!(Segment::read_from_trusted(flipped.as_slice()), Err(StorageError::Checksum)),
             "checksum byte {at}"
         );
     }
@@ -448,17 +431,10 @@ fn checksum_is_order_sensitive() {
 /// `ByteSum`, and it moves when any byte does.
 #[test]
 fn lane_sums_do_not_depend_on_the_cuts() {
-    let bytes: Vec<u8> = (0..1_003u32)
-        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
-        .collect();
+    let bytes: Vec<u8> =
+        (0..1_003u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
     let whole = packed_sum(&bytes);
-    for cuts in [
-        &[0usize][..],
-        &[8],
-        &[8, 16],
-        &[24, 40, 64, 1_000],
-        &[32, 96, 104],
-    ] {
+    for cuts in [&[0usize][..], &[8], &[8, 16], &[24, 40, 64, 1_000], &[32, 96, 104]] {
         let mut sum = WordSum::new();
         let mut at = 0;
         for &cut in cuts {

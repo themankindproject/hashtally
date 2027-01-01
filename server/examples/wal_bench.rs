@@ -62,10 +62,7 @@ mod bench {
         let syncs = syncs.clone();
         let options = Options {
             observer: Some(Arc::new(move |r| {
-                syncs
-                    .lock()
-                    .expect("lock")
-                    .push((r.took, r.batches, r.bytes));
+                syncs.lock().expect("lock").push((r.took, r.batches, r.bytes));
             })),
             ..Options::default()
         };
@@ -125,16 +122,10 @@ mod bench {
     /// moods fall on both.
     fn one_caller(dir: &PathBuf, syncs: &Syncs, body: &[u8]) {
         const ROUNDS: usize = 7;
-        let record = Record {
-            term: 1,
-            node: 1,
-            kind: 1,
-            payload: body,
-        };
-        for (name, per_call, calls) in [
-            ("one 33 KiB record", 1, 300),
-            ("1 MiB batch (31 records)", 31, 40),
-        ] {
+        let record = Record { term: 1, node: 1, kind: 1, payload: body };
+        for (name, per_call, calls) in
+            [("one 33 KiB record", 1, 300), ("1 MiB batch (31 records)", 31, 40)]
+        {
             println!(
                 "{name} a call, {ROUNDS} rounds of {calls}, plain write+fdatasync and the log interleaved:"
             );
@@ -173,11 +164,8 @@ mod bench {
                 assert_eq!(sync.len(), calls, "one sync a call when one caller waits");
                 // What the call took beyond its own sync: the write, the checksums, the
                 // hand-off to the sync thread and the wake-up back.
-                let mut over: Vec<Duration> = durable
-                    .iter()
-                    .zip(&sync)
-                    .map(|(d, s)| d.saturating_sub(*s))
-                    .collect();
+                let mut over: Vec<Duration> =
+                    durable.iter().zip(&sync).map(|(d, s)| d.saturating_sub(*s)).collect();
                 all_over.extend(over.iter().copied());
                 raw_p50.push(p50(&mut raw_took));
                 call_p50.push(p50(&mut durable));
@@ -211,29 +199,19 @@ mod bench {
             .map(|_| {
                 let (wal, body) = (wal.clone(), body.to_vec());
                 thread::spawn(move || {
-                    let record = Record {
-                        term: 1,
-                        node: 1,
-                        kind: 1,
-                        payload: &body,
-                    };
+                    let record = Record { term: 1, node: 1, kind: 1, payload: &body };
                     let mut latency = Vec::new();
                     while Instant::now() < deadline {
                         let at = Instant::now();
-                        wal.append(&[record])
-                            .expect("an append")
-                            .wait()
-                            .expect("durable");
+                        wal.append(&[record]).expect("an append").wait().expect("durable");
                         latency.push(at.elapsed());
                     }
                     latency
                 })
             })
             .collect();
-        let latency: Vec<Duration> = threads
-            .into_iter()
-            .flat_map(|t| t.join().expect("a writer"))
-            .collect();
+        let latency: Vec<Duration> =
+            threads.into_iter().flat_map(|t| t.join().expect("a writer")).collect();
         let elapsed = started.elapsed().as_secs_f64();
         let records = latency.len();
         println!(
@@ -261,18 +239,10 @@ mod bench {
         println!("reading, {mib} MiB log:");
         fresh(dir);
         let wal = open(dir, syncs);
-        let record = Record {
-            term: 1,
-            node: 1,
-            kind: 1,
-            payload: body,
-        };
+        let record = Record { term: 1, node: 1, kind: 1, payload: body };
         let batch = vec![record; 31];
         for _ in 0..=mib {
-            wal.append(&batch)
-                .expect("an append")
-                .wait()
-                .expect("durable");
+            wal.append(&batch).expect("an append").wait().expect("durable");
         }
         let last = wal.last_index().expect("records");
         let mut one = Vec::new();

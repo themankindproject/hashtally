@@ -11,10 +11,7 @@
 
 #![cfg(unix)]
 #![allow(clippy::float_cmp, reason = "gauges that hold whole numbers")]
-#![allow(
-    clippy::too_many_lines,
-    reason = "each test walks one story start to end"
-)]
+#![allow(clippy::too_many_lines, reason = "each test walks one story start to end")]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -67,10 +64,7 @@ const ROUND: Duration = Duration::from_millis(450);
 
 /// A node over `dir`'s `store` and `wal`, archiving into `archive`.
 fn node_config(dir: &TempDir, archive: &Path) -> Config {
-    let mut config = Config::new(Source::Store {
-        path: dir.join("store"),
-        wal: dir.join("wal"),
-    });
+    let mut config = Config::new(Source::Store { path: dir.join("store"), wal: dir.join("wal") });
     config.search_threads = 2;
     config.log = Log::off();
     config.tokens = Some(credentials::credentials().token_source());
@@ -108,11 +102,7 @@ struct Writer {
 
 impl Writer {
     fn new(id: usize, seed: u64) -> Self {
-        Self {
-            model: Model::new(id * OWN, OWN),
-            rng: Rng::stream(seed, id as u64),
-            variant: 1,
-        }
+        Self { model: Model::new(id * OWN, OWN), rng: Rng::stream(seed, id as u64), variant: 1 }
     }
 
     fn next(&mut self) -> Op {
@@ -130,29 +120,13 @@ impl Writer {
         let behind =
             |rng: &mut Rng, version: u64| rng.between(version.saturating_sub(3).max(1), version);
         match (self.rng.below(100), known) {
-            (60..=69, Some(k)) => Op::Upsert {
-                key,
-                version: behind(&mut self.rng, k.version),
-                variant,
-            },
-            (70..=84, _) => Op::Remove {
-                key,
-                version: top + self.rng.between(1, 3),
-            },
-            (85..=89, Some(k)) => Op::Remove {
-                key,
-                version: behind(&mut self.rng, k.version),
-            },
-            (90..=99, Some(k)) => Op::Upsert {
-                key,
-                version: k.version,
-                variant,
-            },
-            _ => Op::Upsert {
-                key,
-                version: top + self.rng.between(1, 3),
-                variant,
-            },
+            (60..=69, Some(k)) => {
+                Op::Upsert { key, version: behind(&mut self.rng, k.version), variant }
+            }
+            (70..=84, _) => Op::Remove { key, version: top + self.rng.between(1, 3) },
+            (85..=89, Some(k)) => Op::Remove { key, version: behind(&mut self.rng, k.version) },
+            (90..=99, Some(k)) => Op::Upsert { key, version: k.version, variant },
+            _ => Op::Upsert { key, version: top + self.rng.between(1, 3), variant },
         }
     }
 }
@@ -168,11 +142,8 @@ async fn send(router: &Router, op: Op) -> (Status, u64) {
             .body(Body::empty())
             .unwrap(),
     };
-    let response = router
-        .clone()
-        .oneshot(credentials::authorized(request))
-        .await
-        .expect("an answer");
+    let response =
+        router.clone().oneshot(credentials::authorized(request)).await.expect("an answer");
     assert_eq!(response.status(), StatusCode::OK, "{op:?}");
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -185,9 +156,7 @@ async fn send(router: &Router, op: Op) -> (Status, u64) {
 async fn metric(router: &Router, name: &str) -> f64 {
     let response = router
         .clone()
-        .oneshot(credentials::authorized(
-            Request::get("/metrics").body(Body::empty()).unwrap(),
-        ))
+        .oneshot(credentials::authorized(Request::get("/metrics").body(Body::empty()).unwrap()))
         .await
         .expect("an answer");
     assert_eq!(response.status(), StatusCode::OK);
@@ -239,12 +208,7 @@ async fn write(
                     let (status, lsn) = send(&router, op).await;
                     let acked = SystemTime::now();
                     assert_eq!(status, expected, "{op:?}");
-                    written.push(Written {
-                        op,
-                        lsn,
-                        sent,
-                        acked,
-                    });
+                    written.push(Written { op, lsn, sent, acked });
                     tokio::time::sleep(Duration::from_millis(writer.rng.between(2, 12))).await;
                 }
                 (writer, written)
@@ -259,11 +223,7 @@ async fn write(
     }
     all.sort_by_key(|w| w.lsn);
     for (at, w) in all.iter().enumerate() {
-        assert_eq!(
-            w.lsn,
-            after + 1 + at as u64,
-            "one position a write, none twice: {w:?}"
-        );
+        assert_eq!(w.lsn, after + 1 + at as u64, "one position a write, none twice: {w:?}");
     }
     (writers, all)
 }
@@ -283,14 +243,9 @@ struct Fixture {
 async fn fixture(name: &str, rounds: usize, per_writer: usize, seed: u64) -> Fixture {
     let dir = TempDir::new(name);
     let archive = dir.join("archive");
-    let node = Node::start(node_config(&dir, &archive))
-        .await
-        .expect("a node");
+    let node = Node::start(node_config(&dir, &archive)).await.expect("a node");
     let router = node.router();
-    until!(
-        "it leads",
-        metric(&router, "hashtally_archive_log_active").await == 1.0
-    );
+    until!("it leads", metric(&router, "hashtally_archive_log_active").await == 1.0);
     let mut writers: Vec<Writer> = (0..WRITERS).map(|id| Writer::new(id, seed)).collect();
     let mut written: Vec<Written> = Vec::new();
     let mut archived = 0.0;
@@ -319,12 +274,7 @@ async fn fixture(name: &str, rounds: usize, per_writer: usize, seed: u64) -> Fix
         metric(&router, "hashtally_archive_log_lsn").await >= last as f64
     );
     node.stop().await;
-    Fixture {
-        dir,
-        archive,
-        written,
-        writers,
-    }
+    Fixture { dir, archive, written, writers }
 }
 
 /// What the catalog holds after position `position`, by the model alone: the
@@ -425,10 +375,7 @@ async fn fifty_restores_to_random_positions_and_fifty_to_random_times_equal_the_
     assert_eq!(last, 252);
     let archive = DirArchive::open(&fixture.archive).expect("the archive opens");
     let points = checkpoints::list(&archive, None).await.expect("a listing");
-    assert!(
-        points.len() >= 4,
-        "the node archived its checkpoints: {points:?}"
-    );
+    assert!(points.len() >= 4, "the node archived its checkpoints: {points:?}");
     let (oldest, newest) = (points[0].index, points.last().unwrap().index);
     assert!(oldest > 1 && oldest < last, "{points:?}");
     let before = listing(&fixture.archive).await;
@@ -436,9 +383,7 @@ async fn fifty_restores_to_random_positions_and_fifty_to_random_times_equal_the_
     let mut rng = Rng::new(99);
 
     // The latest point: all that was written.
-    let summary = restore_into(&fixture.archive, Target::Latest, &out)
-        .await
-        .expect("a restore");
+    let summary = restore_into(&fixture.archive, Target::Latest, &out).await.expect("a restore");
     let restored = summary.restored.expect("restored");
     assert_eq!(restored.position.index, last);
     assert_eq!((restored.position.term, restored.position.node), (1, 1));
@@ -462,15 +407,8 @@ async fn fifty_restores_to_random_positions_and_fifty_to_random_times_equal_the_
         let restored = summary.restored.expect("restored");
         assert_eq!(restored.position.index, position);
         assert_eq!(summary.plan.position, position);
-        assert!(
-            summary.plan.point.index <= position,
-            "it starts at or before the target"
-        );
-        assert_eq!(
-            restored.entries,
-            position - summary.plan.point.index,
-            "each record once"
-        );
+        assert!(summary.plan.point.index <= position, "it starts at or before the target");
+        assert_eq!(restored.entries, position - summary.plan.point.index, "each record once");
         cheaper += u64::from(summary.plan.point.index > oldest);
         assert_eq!(
             held(&out.join("store")),
@@ -481,15 +419,8 @@ async fn fifty_restores_to_random_positions_and_fifty_to_random_times_equal_the_
         is_clean(&out.join("store"));
         std::fs::remove_dir_all(&out).unwrap();
     }
-    assert!(
-        cheaper > 10,
-        "restores start from the newest checkpoint before the target"
-    );
-    eprintln!(
-        "{} restores to positions took {:?}",
-        positions.len(),
-        began.elapsed()
-    );
+    assert!(cheaper > 10, "restores start from the newest checkpoint before the target");
+    eprintln!("{} restores to positions took {:?}", positions.len(), began.elapsed());
 
     // Fifty times, on the archive's clock, from the oldest checkpoint's to the
     // newest object's, a grain past each: the first moment of each position the
@@ -498,24 +429,15 @@ async fn fifty_restores_to_random_positions_and_fifty_to_random_times_equal_the_
     // in, everything that was answered a shipping interval and a grain before it
     // is, and a later time never maps to an earlier position.
     let objects = archive.list("log/", None).await.expect("a listing");
-    let newest_at = objects
-        .iter()
-        .map(|o| o.modified)
-        .chain(points.iter().map(|p| p.modified))
-        .max()
-        .unwrap();
+    let newest_at =
+        objects.iter().map(|o| o.modified).chain(points.iter().map(|p| p.modified)).max().unwrap();
     let from = points[0].modified + GRAIN + ms(1);
-    let span = newest_at
-        .duration_since(from)
-        .expect("time passes")
-        .as_millis() as u64;
+    let span = newest_at.duration_since(from).expect("time passes").as_millis() as u64;
     assert!(span > 500, "the archive spans some time: {span} ms");
     // How long after it was answered the archive first held each write, at most:
     // the shipping interval and the upload, as this disk had them.
-    let shipped: Vec<(Chunk, SystemTime)> = objects
-        .iter()
-        .filter_map(|o| Some((Chunk::parse(&o.key)?, o.modified)))
-        .collect();
+    let shipped: Vec<(Chunk, SystemTime)> =
+        objects.iter().filter_map(|o| Some((Chunk::parse(&o.key)?, o.modified))).collect();
     // The positions the archive came to hold, each with when it first did. How
     // many there are is up to the disk and the clock: a round of writes that is
     // shipped at once adds one.
@@ -534,10 +456,7 @@ async fn fifty_restores_to_random_positions_and_fifty_to_random_times_equal_the_
         }
     }
     reached.retain(|&modified, _| modified >= points[0].modified);
-    assert!(
-        reached.len() >= rounds,
-        "each round of writes was archived by itself: {reached:?}"
-    );
+    assert!(reached.len() >= rounds, "each round of writes was archived by itself: {reached:?}");
     let mut times: Vec<SystemTime> = reached.keys().map(|&at| at + GRAIN).collect();
     while times.len() < 49 {
         times.push(from + ms(rng.below(span)));
@@ -555,11 +474,7 @@ async fn fifty_restores_to_random_positions_and_fifty_to_random_times_equal_the_
     };
     let delay = written
         .iter()
-        .map(|w| {
-            archived_at(w.lsn)
-                .duration_since(w.acked)
-                .unwrap_or_default()
-        })
+        .map(|w| archived_at(w.lsn).duration_since(w.acked).unwrap_or_default())
         .max()
         .unwrap();
     eprintln!(
@@ -582,12 +497,7 @@ async fn fifty_restores_to_random_positions_and_fifty_to_random_times_equal_the_
         );
         previous = position;
         spread.insert(position);
-        let newest_sent = written
-            .iter()
-            .take(position as usize)
-            .map(|w| w.sent)
-            .max()
-            .unwrap();
+        let newest_sent = written.iter().take(position as usize).map(|w| w.sent).max().unwrap();
         assert!(
             newest_sent <= at + tolerance,
             "a write sent after {} is in the restore to it (position {position})",
@@ -599,12 +509,8 @@ async fn fifty_restores_to_random_positions_and_fifty_to_random_times_equal_the_
                 "the object that gave the position is older than the time"
             );
         }
-        let expected = written
-            .iter()
-            .filter(|w| w.acked + slack <= at)
-            .map(|w| w.lsn)
-            .max()
-            .unwrap_or(0);
+        let expected =
+            written.iter().filter(|w| w.acked + slack <= at).map(|w| w.lsn).max().unwrap_or(0);
         assert!(
             position >= expected,
             "a write answered over {slack:?} before {} is missing (restored {position}, wanted {expected})",
@@ -623,19 +529,13 @@ async fn fifty_restores_to_random_positions_and_fifty_to_random_times_equal_the_
         reached.values().all(|position| spread.contains(position)),
         "a restore to the moment a position arrived ends at it: {reached:?}, {spread:?}"
     );
-    eprintln!(
-        "{} restores to times took {:?}",
-        times.len(),
-        began.elapsed()
-    );
+    eprintln!("{} restores to times took {:?}", times.len(), began.elapsed());
 
     // Restoring reads the archive and changes nothing in it.
     assert_eq!(listing(&fixture.archive).await, before);
     // A plan makes nothing and costs a listing.
-    let mut config = Restore::new(
-        ArchiveBackend::Dir(fixture.archive.clone()),
-        Target::Position(last - 3),
-    );
+    let mut config =
+        Restore::new(ArchiveBackend::Dir(fixture.archive.clone()), Target::Position(last - 3));
     config.plan_only = true;
     let summary = restore::run(&config).await.expect("a plan");
     assert!(summary.restored.is_none() && !out.exists());
@@ -664,11 +564,7 @@ fn nothing_left(out: &Path) {
     let left: Vec<_> = std::fs::read_dir(out)
         .map(|d| d.flatten().map(|e| e.file_name()).collect())
         .unwrap_or_default();
-    assert!(
-        left.is_empty(),
-        "a refused restore left {left:?} in {}",
-        out.display()
-    );
+    assert!(left.is_empty(), "a refused restore left {left:?} in {}", out.display());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -706,13 +602,9 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
         .chain(points.iter().map(|p| p.modified))
         .min()
         .unwrap();
-    let error = restore_into(
-        &fixture.archive,
-        Target::Time(earliest + GRAIN - ms(1)),
-        &out,
-    )
-    .await
-    .expect_err("early");
+    let error = restore_into(&fixture.archive, Target::Time(earliest + GRAIN - ms(1)), &out)
+        .await
+        .expect_err("early");
     assert!(matches!(error, Error::BeforeOldest { .. }), "{error}");
     assert!(error.to_string().contains("oldest"), "{error}");
     let summary = restore_into(&fixture.archive, Target::Time(earliest + GRAIN), &out)
@@ -721,9 +613,7 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
     assert!(summary.restored.unwrap().position.index >= oldest);
     std::fs::remove_dir_all(&out).unwrap();
     std::fs::create_dir_all(&out).unwrap();
-    let error = restore_into(&fixture.archive, Target::Position(0), &out)
-        .await
-        .expect_err("zero");
+    let error = restore_into(&fixture.archive, Target::Position(0), &out).await.expect_err("zero");
     assert!(matches!(error, Error::BeforeOldest { .. }), "{error}");
     nothing_left(&out);
 
@@ -738,25 +628,15 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
     let error = restore_into_at(&fixture.archive, Target::Position(newest - 1), &out, later)
         .await
         .expect_err("below the only kept checkpoint");
-    assert!(
-        matches!(error, Error::BeforeOldest { oldest, .. } if oldest == newest),
-        "{error}"
-    );
-    let error = restore_into_at(
-        &fixture.archive,
-        Target::Time(earliest + GRAIN),
-        &out,
-        later,
-    )
-    .await
-    .expect_err("before the window");
+    assert!(matches!(error, Error::BeforeOldest { oldest, .. } if oldest == newest), "{error}");
+    let error = restore_into_at(&fixture.archive, Target::Time(earliest + GRAIN), &out, later)
+        .await
+        .expect_err("before the window");
     assert!(matches!(error, Error::Outside(_)), "{error}");
     assert!(error.to_string().contains("window opens"), "{error}");
-    for target in [
-        Target::Position(newest),
-        Target::Position((newest + 1).min(last)),
-        Target::Latest,
-    ] {
+    for target in
+        [Target::Position(newest), Target::Position((newest + 1).min(last)), Target::Latest]
+    {
         let summary = restore_into_at(&fixture.archive, target, &out, later)
             .await
             .expect("from the kept checkpoint on");
@@ -777,24 +657,18 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
         "{error}"
     );
     let late = SystemTime::now() + Duration::from_secs(3600);
-    let error = restore_into(&fixture.archive, Target::Time(late), &out)
-        .await
-        .expect_err("late");
+    let error = restore_into(&fixture.archive, Target::Time(late), &out).await.expect_err("late");
     assert!(matches!(error, Error::PastEnd { .. }), "{error}");
     nothing_left(&out);
 
     // An archive with nothing in it, and an output that is not empty.
     let empty = fixture.dir.join("empty");
     std::fs::create_dir_all(&empty).unwrap();
-    let error = restore_into(&empty, Target::Latest, &out)
-        .await
-        .expect_err("an empty archive");
+    let error = restore_into(&empty, Target::Latest, &out).await.expect_err("an empty archive");
     assert!(matches!(error, Error::NoCheckpoint), "{error}");
     std::fs::create_dir_all(out.join("store")).unwrap();
     std::fs::write(out.join("store").join("file"), b"mine").unwrap();
-    let error = restore_into(&fixture.archive, Target::Latest, &out)
-        .await
-        .expect_err("not empty");
+    let error = restore_into(&fixture.archive, Target::Latest, &out).await.expect_err("not empty");
     assert!(matches!(error, Error::Usage(_)), "{error}");
     assert_eq!(
         std::fs::read(out.join("store").join("file")).unwrap(),
@@ -819,9 +693,8 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
         })
         .expect("a chunk lies inside two checkpoints");
     std::fs::remove_file(gap.join(&hole)).unwrap();
-    let error = restore_into(&gap, Target::Position(target.last + 1), &out)
-        .await
-        .expect_err("a gap");
+    let error =
+        restore_into(&gap, Target::Position(target.last + 1), &out).await.expect_err("a gap");
     match &error {
         Error::Gap { at, .. } => assert_eq!(*at, target.first, "{error}"),
         other => panic!("not a gap: {other}"),
@@ -835,17 +708,12 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
     nothing_left(&out);
     // What lies before the gap, and after the checkpoint past it, still restores.
     let before = target.first - 1;
-    let summary = restore_into(&gap, Target::Position(before), &out)
-        .await
-        .expect("up to the gap");
+    let summary = restore_into(&gap, Target::Position(before), &out).await.expect("up to the gap");
     assert_eq!(held(&out.join("store")), model_at(written, before));
     drop(summary);
     std::fs::remove_dir_all(&out).unwrap();
     std::fs::create_dir_all(&out).unwrap();
-    let past = points
-        .iter()
-        .find(|p| p.index > target.last)
-        .expect("a checkpoint after the gap");
+    let past = points.iter().find(|p| p.index > target.last).expect("a checkpoint after the gap");
     let past = (past.index + 2).min(last);
     restore_into(&gap, Target::Position(past), &out)
         .await
@@ -876,14 +744,10 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
         .map(|(head, tail)| format!("{head}-{:08x}", u32::from_str_radix(tail, 16).unwrap() ^ 1))
         .unwrap();
     std::fs::copy(diverged.join(&key), diverged.join(&twin)).unwrap();
-    let error = restore_into(&diverged, Target::Position(chunk.last), &out)
-        .await
-        .expect_err("diverged");
+    let error =
+        restore_into(&diverged, Target::Position(chunk.last), &out).await.expect_err("diverged");
     assert!(matches!(error, Error::Diverged(_)), "{error}");
-    assert!(
-        error.to_string().contains(&chunk.last.to_string()),
-        "{error}"
-    );
+    assert!(error.to_string().contains(&chunk.last.to_string()), "{error}");
     nothing_left(&out);
 
     // Two checkpoints at one position with different terms are two histories.
@@ -896,9 +760,8 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
         index: point.index,
     });
     std::fs::copy(two.join(&point.key), two.join(other)).unwrap();
-    let error = restore_into(&two, Target::Position(point.index), &out)
-        .await
-        .expect_err("two terms");
+    let error =
+        restore_into(&two, Target::Position(point.index), &out).await.expect_err("two terms");
     assert!(matches!(error, Error::Diverged(_)), "{error}");
     nothing_left(&out);
 
@@ -922,10 +785,7 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
     let error = restore_into(&damaged, Target::Position(chunk_last), &out)
         .await
         .expect_err("a damaged chunk");
-    assert!(
-        matches!(error, Error::Log(_) | Error::Replay(_) | Error::Diverged(_)),
-        "{error}"
-    );
+    assert!(matches!(error, Error::Log(_) | Error::Replay(_) | Error::Diverged(_)), "{error}");
     nothing_left(&out);
 
     let corrupt = fixture.dir.join("corrupt");
@@ -934,11 +794,7 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
     let described = checkpoints::describe(&archive, &points[0].key, &fixture.dir.join("scratch"))
         .await
         .unwrap();
-    let file = described
-        .files
-        .iter()
-        .max_by_key(|f| f.bytes)
-        .expect("files");
+    let file = described.files.iter().max_by_key(|f| f.bytes).expect("files");
     let path = corrupt.join(&file.key);
     let mut bytes = std::fs::read(&path).unwrap();
     let at = bytes.len() / 3;
@@ -947,37 +803,23 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
     let error = restore_into(&corrupt, Target::Position(oldest + 3), &out)
         .await
         .expect_err("a damaged file");
-    assert!(
-        matches!(error, Error::Damaged { .. } | Error::Checkpoint(_)),
-        "{error}"
-    );
+    assert!(matches!(error, Error::Damaged { .. } | Error::Checkpoint(_)), "{error}");
     nothing_left(&out);
 }
 
 /// Run the restore command with `args`: its exit code, stdout and stderr.
 fn command(args: &[&str]) -> (Option<i32>, Vec<serde_json::Value>, String) {
-    let output = Command::new(BINARY)
-        .arg("restore")
-        .args(args)
-        .output()
-        .expect("the command runs");
+    let output = Command::new(BINARY).arg("restore").args(args).output().expect("the command runs");
     let lines = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|l| l.starts_with('{'))
         .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("a line of JSON: {l}: {e}")))
         .collect();
-    (
-        output.status.code(),
-        lines,
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+    (output.status.code(), lines, String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
 fn event<'a>(lines: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
-    lines
-        .iter()
-        .find(|l| l["event"] == name)
-        .unwrap_or_else(|| panic!("no {name} in {lines:?}"))
+    lines.iter().find(|l| l["event"] == name).unwrap_or_else(|| panic!("no {name} in {lines:?}"))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -996,10 +838,7 @@ async fn a_node_that_is_lost_is_restored_by_the_command_and_continues_its_archiv
     // The usage a command line cannot be read as is exit code 2, with the usage.
     let (code, _, stderr) = command(&["--archive-dir", &archive, "--latest"]);
     assert_eq!(code, Some(2));
-    assert!(
-        stderr.contains("an output") && stderr.contains("usage:"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("an output") && stderr.contains("usage:"), "{stderr}");
     let (code, lines, _) = command(&["--help"]);
     assert_eq!(code, Some(0));
     assert_eq!(lines, Vec::<serde_json::Value>::new());
@@ -1039,12 +878,7 @@ async fn a_node_that_is_lost_is_restored_by_the_command_and_continues_its_archiv
     let restored = event(&lines, "restored");
     assert_eq!(restored["index"], last);
     assert_eq!(restored["group"], false);
-    for step in [
-        "restore_planned",
-        "restore_downloaded",
-        "restore_replayed",
-        "restore_saved",
-    ] {
+    for step in ["restore_planned", "restore_downloaded", "restore_replayed", "restore_saved"] {
         event(&lines, step);
     }
     assert_eq!(held(&store), model_at(&written, last));
@@ -1052,9 +886,7 @@ async fn a_node_that_is_lost_is_restored_by_the_command_and_continues_its_archiv
 
     // The node starts over what was restored, holds what it held, and its next
     // write is the next position: the archive continues where it ended.
-    let node = Node::start(node_config(dir, &fixture.archive))
-        .await
-        .expect("a node");
+    let node = Node::start(node_config(dir, &fixture.archive)).await.expect("a node");
     let router = node.router();
     until!(
         "the archiver has read the archive's end",
@@ -1075,22 +907,13 @@ async fn a_node_that_is_lost_is_restored_by_the_command_and_continues_its_archiv
     // And the archive restores to all of it: the history is one.
     std::fs::remove_dir_all(&store).unwrap();
     std::fs::remove_dir_all(&wal).unwrap();
-    restore_into(&fixture.archive, Target::Latest, &dir.join("again"))
-        .await
-        .expect("a restore");
+    restore_into(&fixture.archive, Target::Latest, &dir.join("again")).await.expect("a restore");
     assert_eq!(held(&dir.join("again").join("store")), model_at(&all, end));
     let middle = last + 20;
-    restore_into(
-        &fixture.archive,
-        Target::Position(middle),
-        &dir.join("middle"),
-    )
-    .await
-    .expect("a restore");
-    assert_eq!(
-        held(&dir.join("middle").join("store")),
-        model_at(&all, middle)
-    );
+    restore_into(&fixture.archive, Target::Position(middle), &dir.join("middle"))
+        .await
+        .expect("a restore");
+    assert_eq!(held(&dir.join("middle").join("store")), model_at(&all, middle));
 }
 
 // ------------------------------------------------------------------- the drill
@@ -1111,20 +934,13 @@ impl Live {
     }
 
     fn start_with(fixture: &Fixture, name: &str, extra: &[&str]) -> Self {
-        let (store, wal) = (
-            fixture.dir.join(&format!("{name}-store")),
-            fixture.dir.join(&format!("{name}-wal")),
-        );
+        let (store, wal) =
+            (fixture.dir.join(&format!("{name}-store")), fixture.dir.join(&format!("{name}-wal")));
         copy_archive(&fixture.dir.join("store"), &store);
         copy_archive(&fixture.dir.join("wal"), &wal);
         let creds = fixture.dir.join(&format!("{name}-creds"));
         let mut child = Command::new(BINARY)
-            .args([
-                "--store",
-                store.to_str().unwrap(),
-                "--wal",
-                wal.to_str().unwrap(),
-            ])
+            .args(["--store", store.to_str().unwrap(), "--wal", wal.to_str().unwrap()])
             .args(["--listen", "127.0.0.1:0", "--search-threads", "2"])
             .args(credentials::credentials().flags(&creds))
             .args(extra)
@@ -1137,10 +953,7 @@ impl Live {
         let (send, listening) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             use std::io::BufRead as _;
-            for line in std::io::BufReader::new(stdout)
-                .lines()
-                .map_while(Result::ok)
-            {
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line)
                     && event["event"] == "listening"
                     && let Some(addr) = event["addr"].as_str().and_then(|a| a.parse().ok())
@@ -1149,9 +962,7 @@ impl Live {
                 }
             }
         });
-        let addr = listening
-            .recv_timeout(Duration::from_secs(60))
-            .expect("the node listens");
+        let addr = listening.recv_timeout(Duration::from_secs(60)).expect("the node listens");
         let ca = creds.join("ca.pem");
         std::fs::write(&ca, credentials::credentials().ca_pem()).unwrap();
         Self { child, addr, ca }
@@ -1177,12 +988,7 @@ impl Live {
                 &row_bytes(&rows),
             )
             .expect("an answer");
-        assert_eq!(
-            answer.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&answer.body)
-        );
+        assert_eq!(answer.status, 200, "{}", String::from_utf8_lossy(&answer.body));
     }
 }
 
@@ -1233,13 +1039,13 @@ fn model_sha256(digests: &[([u8; 16], u64, u64, u64)]) -> String {
         )
         .unwrap();
     }
-    ring::digest::digest(&ring::digest::SHA256, text.as_bytes())
-        .as_ref()
-        .iter()
-        .fold(String::new(), |mut out, b| {
+    ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref().iter().fold(
+        String::new(),
+        |mut out, b| {
             write!(out, "{b:02x}").unwrap();
             out
-        })
+        },
+    )
 }
 
 /// A copy of the fixture's archive without its newest checkpoint, so that the latest
@@ -1296,19 +1102,11 @@ async fn the_drill_holds_the_latest_point_to_a_live_node_and_a_random_point_to_i
     assert_eq!(digests.sha256, model_sha256(&model_at(written, last)));
     let searches = latest.searches.as_ref().expect("searches");
     assert_eq!((searches.run, searches.equal), (50, 50), "{searches:?}");
-    assert!(
-        searches.with_candidates > 0 && searches.found_source > 0,
-        "{searches:?}"
-    );
+    assert!(searches.with_candidates > 0 && searches.found_source > 0, "{searches:?}");
     assert!(latest.restore_ms.is_some() && latest.serve_ms.is_some() && latest.phases.is_some());
     assert!(latest.peak_rss_mib.is_none_or(|mib| mib > 0));
     for restore in &verdict.restores {
-        assert_eq!(
-            restore.checks.verifier.status,
-            drill::Status::Pass,
-            "{}",
-            drilled(&verdict)
-        );
+        assert_eq!(restore.checks.verifier.status, drill::Status::Pass, "{}", drilled(&verdict));
         assert_eq!(restore.checks.position.status, drill::Status::Pass);
         assert_eq!(restore.checks.time.status, drill::Status::Pass);
         assert_eq!(restore.checks.restore.status, drill::Status::Pass);
@@ -1325,10 +1123,7 @@ async fn the_drill_holds_the_latest_point_to_a_live_node_and_a_random_point_to_i
     assert_eq!(random.compared_with, Some("older_checkpoint"));
     assert_eq!(random.checks.digests.status, drill::Status::Pass);
     assert_eq!(random.checks.searches.status, drill::Status::Pass);
-    assert_eq!(
-        random.digests.as_ref().unwrap().sha256,
-        model_sha256(&model_at(written, position))
-    );
+    assert_eq!(random.digests.as_ref().unwrap().sha256, model_sha256(&model_at(written, position)));
 
     // What the collector must keep: the oldest position of the window, equal to
     // the model. (Every checkpoint of this archive is in the window, so none is
@@ -1381,10 +1176,7 @@ async fn the_drill_holds_the_latest_point_to_a_live_node_and_a_random_point_to_i
     assert_eq!(json["event"], "drill");
     assert_eq!(json["restores"][1]["position"], points[1].index + 2);
     assert_eq!(json["restores"][0]["searches"]["run"], 12);
-    assert!(
-        stderr.contains("drill_started") && stderr.contains("restore_planned"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("drill_started") && stderr.contains("restore_planned"), "{stderr}");
     nothing_left(&scratch);
 
     // The restore command takes the checkpoint to start from, and says what it
@@ -1399,10 +1191,7 @@ async fn the_drill_holds_the_latest_point_to_a_live_node_and_a_random_point_to_i
         "--plan",
     ]);
     assert_eq!(code, Some(0), "{stderr}");
-    assert_eq!(
-        event(&lines, "restore_planned")["checkpoint"],
-        points[0].index
-    );
+    assert_eq!(event(&lines, "restore_planned")["checkpoint"], points[0].index);
     let (code, _, stderr) = command(&[
         "--archive-dir",
         archived.to_str().unwrap(),
@@ -1412,10 +1201,7 @@ async fn the_drill_holds_the_latest_point_to_a_live_node_and_a_random_point_to_i
         "--plan",
     ]);
     assert_eq!(code, Some(1), "{stderr}");
-    assert!(
-        stderr.contains("keeps no checkpoint at that position"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("keeps no checkpoint at that position"), "{stderr}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1450,27 +1236,15 @@ async fn the_drill_searches_with_the_live_nodes_presets_when_it_is_given_its_fil
     let verdict = drill::run(&config).await;
     assert!(!verdict.pass, "{}", drilled(&verdict));
     let latest = restore_named(&verdict, "latest");
-    assert_eq!(
-        latest.checks.searches.status,
-        drill::Status::Fail,
-        "{}",
-        drilled(&verdict)
-    );
+    assert_eq!(latest.checks.searches.status, drill::Status::Fail, "{}", drilled(&verdict));
     assert_eq!(latest.checks.digests.status, drill::Status::Pass);
     nothing_left(&fixture.dir.join("scratch"));
 }
 
 async fn last_chunk(archive: &Path) -> PathBuf {
-    let listed = DirArchive::open(archive)
-        .unwrap()
-        .list("log/", None)
-        .await
-        .unwrap();
-    let newest = listed
-        .into_iter()
-        .filter_map(|o| Some((Chunk::parse(&o.key)?.last, o.key)))
-        .max()
-        .unwrap();
+    let listed = DirArchive::open(archive).unwrap().list("log/", None).await.unwrap();
+    let newest =
+        listed.into_iter().filter_map(|o| Some((Chunk::parse(&o.key)?.last, o.key))).max().unwrap();
     archive.join(newest.1)
 }
 
@@ -1521,22 +1295,11 @@ async fn the_drill_fails_on_a_damaged_chunk_a_missing_checkpoint_a_digest_that_d
         .args(["--scratch", scratch.to_str().unwrap(), "--threads", "2"])
         .output()
         .expect("the command runs");
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
     let json: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("a verdict even when it failed");
     assert_eq!(json["pass"], false);
-    assert!(
-        json["failures"][0]
-            .as_str()
-            .unwrap()
-            .starts_with("latest.restore: "),
-        "{json}"
-    );
+    assert!(json["failures"][0].as_str().unwrap().starts_with("latest.restore: "), "{json}");
 
     // A missing checkpoint, twice over: every description gone (nothing to start
     // from), and one object that the newest checkpoint names gone.
@@ -1544,11 +1307,7 @@ async fn the_drill_fails_on_a_damaged_chunk_a_missing_checkpoint_a_digest_that_d
     copy_archive(&fixture.archive, &bare);
     std::fs::remove_dir_all(bare.join("checkpoints").join("points")).unwrap();
     let verdict = drill::run(&drill_config(&fixture, &bare, &live)).await;
-    assert!(
-        !verdict.pass && verdict.restores.is_empty(),
-        "{}",
-        drilled(&verdict)
-    );
+    assert!(!verdict.pass && verdict.restores.is_empty(), "{}", drilled(&verdict));
     assert!(
         failure_named(&verdict, "archive: ").contains("no archived checkpoint"),
         "{}",
@@ -1560,19 +1319,14 @@ async fn the_drill_fails_on_a_damaged_chunk_a_missing_checkpoint_a_digest_that_d
     let points = checkpoints::list(&archive, None).await.unwrap();
     let described = std::fs::read(holed.join(&points.last().unwrap().key)).unwrap();
     let description: serde_json::Value = serde_json::from_slice(&described).unwrap();
-    let object = description["files"][0]["key"]
-        .as_str()
-        .expect("a file of the checkpoint")
-        .to_owned();
+    let object =
+        description["files"][0]["key"].as_str().expect("a file of the checkpoint").to_owned();
     std::fs::remove_file(holed.join(&object)).unwrap();
     let verdict = drill::run(&drill_config(&fixture, &holed, &live)).await;
     assert!(!verdict.pass, "{}", drilled(&verdict));
     let failure = failure_named(&verdict, "latest.restore: ");
     eprintln!("{failure}");
-    assert_eq!(
-        restore_named(&verdict, "latest").checks.digests.status,
-        drill::Status::Skipped
-    );
+    assert_eq!(restore_named(&verdict, "latest").checks.digests.status, drill::Status::Skipped);
 
     // A digest that differs: the live node holds another catalog at the same
     // position. The comparison counts the lines that differ, and the searches.
@@ -1581,26 +1335,13 @@ async fn the_drill_fails_on_a_damaged_chunk_a_missing_checkpoint_a_digest_that_d
     let verdict = drill::run(&drill_config(&fixture, &fixture.archive, &different)).await;
     assert!(!verdict.pass, "{}", drilled(&verdict));
     let latest = restore_named(&verdict, "latest");
-    assert_eq!(
-        latest.checks.digests.status,
-        drill::Status::Fail,
-        "{}",
-        drilled(&verdict)
-    );
+    assert_eq!(latest.checks.digests.status, drill::Status::Fail, "{}", drilled(&verdict));
     assert!(latest.digests.as_ref().unwrap().differing > 0);
-    assert_eq!(
-        latest.checks.searches.status,
-        drill::Status::Fail,
-        "{}",
-        drilled(&verdict)
-    );
+    assert_eq!(latest.checks.searches.status, drill::Status::Fail, "{}", drilled(&verdict));
     assert!(failure_named(&verdict, "latest.digests: ").contains("keys differ"));
     // The restore itself, and the random point, are fine.
     assert_eq!(latest.checks.verifier.status, drill::Status::Pass);
-    assert_eq!(
-        restore_named(&verdict, "random").failures(),
-        Vec::<String>::new()
-    );
+    assert_eq!(restore_named(&verdict, "random").failures(), Vec::<String>::new());
 
     // A live node that took a write since: the restore is of an older position,
     // and cannot be compared; it is made again, and the verdict says why.
@@ -1608,16 +1349,9 @@ async fn the_drill_fails_on_a_damaged_chunk_a_missing_checkpoint_a_digest_that_d
     let verdict = drill::run(&drill_config(&fixture, &fixture.archive, &live)).await;
     assert!(!verdict.pass, "{}", drilled(&verdict));
     let failure = failure_named(&verdict, "latest.digests: ");
-    assert!(
-        failure.contains("takes writes") && failure.contains("beyond"),
-        "{failure}"
-    );
+    assert!(failure.contains("takes writes") && failure.contains("beyond"), "{failure}");
     assert_eq!(
-        verdict
-            .restores
-            .iter()
-            .filter(|r| r.name == "latest")
-            .count(),
+        verdict.restores.iter().filter(|r| r.name == "latest").count(),
         1,
         "the restores that were beaten by a write are not verdicts"
     );
@@ -1629,11 +1363,7 @@ async fn the_drill_fails_on_a_damaged_chunk_a_missing_checkpoint_a_digest_that_d
     let verdict = drill::run(&config).await;
     assert!(!verdict.pass, "{}", drilled(&verdict));
     for name in ["latest", "random", "random_older_base"] {
-        assert_eq!(
-            restore_named(&verdict, name).checks.time.status,
-            drill::Status::Fail,
-            "{name}"
-        );
+        assert_eq!(restore_named(&verdict, name).checks.time.status, drill::Status::Fail, "{name}");
         failure_named(&verdict, &format!("{name}.time: "));
     }
     nothing_left(&scratch);
@@ -1662,11 +1392,7 @@ fn memory_of(status: &str) -> Option<Memory> {
             .parse()
             .ok()
     };
-    Some(Memory {
-        hwm: field("VmHWM")?,
-        anon: field("RssAnon")?,
-        file: field("RssFile")?,
-    })
+    Some(Memory { hwm: field("VmHWM")?, anon: field("RssAnon")?, file: field("RssFile")? })
 }
 
 /// What a restore costs on a store of size, and where the time goes. Run it by
@@ -1691,16 +1417,10 @@ fn memory_of(status: &str) -> Option<Memory> {
 #[ignore = "a measurement"]
 fn restore_cost() {
     let env = |name: &str, default: usize| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default)
+        std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     };
-    let (refs, tail, runs) = (
-        env("RESTORE_REFS", 4_000),
-        env("RESTORE_TAIL", 1_000),
-        env("RESTORE_RUNS", 3),
-    );
+    let (refs, tail, runs) =
+        (env("RESTORE_REFS", 4_000), env("RESTORE_TAIL", 1_000), env("RESTORE_RUNS", 3));
     // The values the rows' hashes are drawn from: the library keeps about 24 bytes of
     // heap for each distinct hash of each segment, so the memory of the node that makes
     // the archive, and of a restore, follows this and not the postings alone.
@@ -1708,11 +1428,8 @@ fn restore_cost() {
     // `RESTORE_DRILL=1`: the drill is run on the archive too, against a node that
     // holds the same catalog, and its times are reported.
     let drilling = std::env::var("RESTORE_DRILL").is_ok();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
     let dir = TempDir::new("cost");
     let archive = dir.join("archive");
 
@@ -1736,11 +1453,7 @@ fn restore_cost() {
     let made = runtime.block_on(async {
         let mut config = node_config(&dir, &archive);
         // The drill needs a second checkpoint to start a random point from.
-        config.checkpoint_entries = if drilling {
-            (refs / 2).max(1) as u64
-        } else {
-            refs as u64
-        };
+        config.checkpoint_entries = if drilling { (refs / 2).max(1) as u64 } else { refs as u64 };
         config.checkpoint_every = Duration::ZERO;
         config.max_write_body = 16 << 20;
         config.archive = Some(ArchiveConfig {
@@ -1751,10 +1464,7 @@ fn restore_cost() {
         });
         let node = Node::start(config).await.expect("a node");
         let router = node.router();
-        until!(
-            "it leads",
-            metric(&router, "hashtally_archive_log_active").await == 1.0
-        );
+        until!("it leads", metric(&router, "hashtally_archive_log_active").await == 1.0);
         let started = Instant::now();
         let mut written = 0usize;
         let mut halfway = !drilling;
@@ -1793,9 +1503,7 @@ fn restore_cost() {
             let response = router
                 .clone()
                 .oneshot(credentials::authorized(
-                    Request::post("/v1/refs:batch")
-                        .body(Body::from(body))
-                        .unwrap(),
+                    Request::post("/v1/refs:batch").body(Body::from(body)).unwrap(),
                 ))
                 .await
                 .expect("an answer");
@@ -1913,10 +1621,8 @@ fn restore_cost() {
         assert!(status.success());
         let mut text = String::new();
         std::io::Read::read_to_string(child.stdout.as_mut().unwrap(), &mut text).unwrap();
-        let lines: Vec<serde_json::Value> = text
-            .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect();
+        let lines: Vec<serde_json::Value> =
+            text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
         let downloaded = event(&lines, "restore_downloaded");
         let replayed = event(&lines, "restore_replayed");
         let saved = event(&lines, "restore_saved");
@@ -1964,10 +1670,7 @@ fn restore_cost() {
     // catalog of 2 billion rows; a job that measures a smaller one sets less).
     let limit = env("RESTORE_LIMIT_SECONDS", 1_800) as f64;
     for (run, total) in totals.iter().enumerate() {
-        assert!(
-            *total < limit,
-            "run {run} took {total:.1} s against a limit of {limit} s"
-        );
+        assert!(*total < limit, "run {run} took {total:.1} s against a limit of {limit} s");
     }
     eprintln!("every run took less than the limit of {limit} s");
     if drilling {
@@ -1979,12 +1682,7 @@ fn restore_cost() {
 /// starts from the store and the log of the node that made it: what it costs,
 /// restore by restore and beyond the restores.
 fn drill_cost(runtime: &tokio::runtime::Runtime, dir: TempDir, archive: PathBuf) {
-    let fixture = Fixture {
-        dir,
-        archive,
-        written: Vec::new(),
-        writers: Vec::new(),
-    };
+    let fixture = Fixture { dir, archive, written: Vec::new(), writers: Vec::new() };
     let archive = fixture.archive.clone();
     let live = Live::start(&fixture, "live");
     let mut config = drill_config(&fixture, &archive, &live);

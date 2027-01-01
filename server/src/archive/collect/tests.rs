@@ -20,9 +20,7 @@ fn at(secs: u64) -> SystemTime {
 }
 
 fn secs(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH)
-        .expect("after the epoch")
-        .as_secs()
+    t.duration_since(UNIX_EPOCH).expect("after the epoch").as_secs()
 }
 
 fn file_key(id: u32) -> String {
@@ -34,12 +32,7 @@ fn manifest_key(n: u64) -> String {
 }
 
 fn chunk_key(first: u64, last: u64) -> String {
-    Chunk {
-        first,
-        last,
-        tail: 0xabcd,
-    }
-    .key()
+    Chunk { first, last, tail: 0xabcd }.key()
 }
 
 /// An archive on a clock of its own, with what a simulation puts in it, and a
@@ -54,11 +47,7 @@ pub(crate) struct Sim {
 impl Sim {
     pub(crate) fn new(start: u64) -> Self {
         let clock = SimClock::new(at(start));
-        Self {
-            archive: MemArchive::with_clock(&clock),
-            clock,
-            points: Vec::new(),
-        }
+        Self { archive: MemArchive::with_clock(&clock), clock, points: Vec::new() }
     }
 
     pub(crate) fn now(&self) -> SystemTime {
@@ -70,8 +59,7 @@ impl Sim {
     }
 
     fn file(&self, id: u32) {
-        self.archive
-            .insert(&file_key(id), vec![0; (100 + id % 7) as usize]);
+        self.archive.insert(&file_key(id), vec![0; (100 + id % 7) as usize]);
     }
 
     fn manifest(&self, n: u64) -> String {
@@ -87,11 +75,7 @@ impl Sim {
     /// The description of the checkpoint at `index`, naming `files` and the
     /// manifest `manifest`; it exists from now.
     fn describe(&mut self, index: u64, files: &[u32], manifest: &str) -> Point {
-        let position = Position {
-            term: 1,
-            node: 1,
-            index,
-        };
+        let position = Position { term: 1, node: 1, index };
         let description = Description {
             format: 1,
             position,
@@ -121,14 +105,8 @@ impl Sim {
                 .collect(),
         };
         let key = point_key(position);
-        self.archive
-            .insert(&key, serde_json::to_vec(&description).expect("json"));
-        let point = Point {
-            key,
-            index,
-            term: 1,
-            modified: self.now(),
-        };
+        self.archive.insert(&key, serde_json::to_vec(&description).expect("json"));
+        let point = Point { key, index, term: 1, modified: self.now() };
         self.points.push(point.clone());
         point
     }
@@ -169,12 +147,7 @@ impl Year {
     fn new() -> Self {
         let sim = Sim::new(START);
         sim.file(0);
-        Self {
-            sim,
-            chunks: Vec::new(),
-            orphans: Vec::new(),
-            slots: 0,
-        }
+        Self { sim, chunks: Vec::new(), orphans: Vec::new(), slots: 0 }
     }
 
     /// The next 15 minutes: three chunks, then the checkpoint.
@@ -212,12 +185,8 @@ impl Year {
         let now = self.sim.now();
         let then = now - policy.grace;
         let kept = plan(&self.sim.points, now, policy, |_| true);
-        let ghosts = plan(
-            self.sim.points.iter().filter(|p| p.modified <= then),
-            then,
-            policy,
-            |_| true,
-        );
+        let ghosts =
+            plan(self.sim.points.iter().filter(|p| p.modified <= then), then, policy, |_| true);
         let mut points = BTreeSet::new();
         let mut objects = BTreeSet::new();
         for keep in kept.checkpoints().iter().chain(ghosts.checkpoints()) {
@@ -256,9 +225,7 @@ impl Year {
 fn a_simulated_year_keeps_exactly_what_retention_names() {
     let scratch = TempDir::new("year");
     let policy = Policy::default();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("a runtime");
+    let rt = tokio::runtime::Builder::new_current_thread().build().expect("a runtime");
     let mut year = Year::new();
     let mut collector = collector(&year.sim, policy, &scratch);
     let mut deleted = Report::new(at(0));
@@ -282,11 +249,7 @@ fn a_simulated_year_keeps_exactly_what_retention_names() {
         }
         let (points, objects, chunks) = year.expected(&policy);
         let sim = &year.sim;
-        assert_eq!(
-            rt.block_on(sim.keys(POINTS)),
-            points,
-            "checkpoints at slot {slot}"
-        );
+        assert_eq!(rt.block_on(sim.keys(POINTS)), points, "checkpoints at slot {slot}");
         assert_eq!(
             rt.block_on(sim.keys(FILES))
                 .union(&rt.block_on(sim.keys(MANIFESTS)))
@@ -295,30 +258,15 @@ fn a_simulated_year_keeps_exactly_what_retention_names() {
             objects,
             "objects at slot {slot}"
         );
-        assert_eq!(
-            rt.block_on(sim.keys(log::PREFIX)),
-            chunks,
-            "log at slot {slot}"
-        );
+        assert_eq!(rt.block_on(sim.keys(log::PREFIX)), chunks, "log at slot {slot}");
     }
     assert_eq!(passes, 365 * 2);
     // What a year makes and what is left of it.
     let kept = plan(&year.sim.points, year.sim.now(), &policy, |_| true);
     assert_eq!(year.sim.points.len(), 365 * 96);
-    assert!(
-        (1_340..1_420).contains(&kept.checkpoints().len()),
-        "{}",
-        kept.checkpoints().len()
-    );
-    assert_eq!(
-        deleted.checkpoints_deleted,
-        365 * 96 - rt.block_on(year.sim.keys(POINTS)).len()
-    );
-    assert!(
-        deleted.chunks_deleted > 100_000,
-        "{}",
-        deleted.chunks_deleted
-    );
+    assert!((1_340..1_420).contains(&kept.checkpoints().len()), "{}", kept.checkpoints().len());
+    assert_eq!(deleted.checkpoints_deleted, 365 * 96 - rt.block_on(year.sim.keys(POINTS)).len());
+    assert!(deleted.chunks_deleted > 100_000, "{}", deleted.chunks_deleted);
     // The promise: every position of the window restores, and so does each
     // kept checkpoint outside it.
     rt.block_on(restores(&year.sim, &kept, 200));
@@ -397,13 +345,7 @@ pub(crate) fn small() -> Policy {
 
 /// Everything the archive holds, by key and size.
 pub(crate) async fn state(archive: &MemArchive) -> Vec<(String, u64)> {
-    archive
-        .list("", None)
-        .await
-        .expect("a listing")
-        .into_iter()
-        .map(|o| (o.key, o.size))
-        .collect()
+    archive.list("", None).await.expect("a listing").into_iter().map(|o| (o.key, o.size)).collect()
 }
 
 /// No description names an object that is not there, and what a restore
@@ -411,9 +353,8 @@ pub(crate) async fn state(archive: &MemArchive) -> Vec<(String, u64)> {
 async fn whole(sim: &Sim, kept: &Kept) {
     let scratch = TempDir::new("whole");
     for point in &sim.archive.list(POINTS, None).await.expect("a listing") {
-        let description = checkpoints::describe(&sim.archive, &point.key, &scratch.0)
-            .await
-            .expect("it reads");
+        let description =
+            checkpoints::describe(&sim.archive, &point.key, &scratch.0).await.expect("it reads");
         for key in description.keys() {
             assert!(
                 sim.archive.head(key).await.expect("a head").is_some(),
@@ -439,11 +380,7 @@ async fn a_pass_keeps_the_window_the_days_and_the_anchor_and_deletes_the_rest() 
     // The window (2 days and an hour: 9 checkpoints), the anchor, the daily
     // checkpoints of the three days before it, and the newest is in the window.
     assert_eq!(report.checkpoints_kept, kept.checkpoints().len());
-    assert!(
-        (12..=15).contains(&kept.checkpoints().len()),
-        "{:?}",
-        kept.checkpoints().len()
-    );
+    assert!((12..=15).contains(&kept.checkpoints().len()), "{:?}", kept.checkpoints().len());
     let floor = kept.log_floor().expect("a floor");
     let left = sim.keys(POINTS).await;
     assert!(left.len() >= kept.checkpoints().len());
@@ -454,10 +391,7 @@ async fn a_pass_keeps_the_window_the_days_and_the_anchor_and_deletes_the_rest() 
     // The log below the floor is gone, except the end, and the rest is whole.
     let remaining = log::list(&sim.archive, None).await.expect("a log");
     assert!(remaining.iter().all(|c| c.last > floor));
-    assert_eq!(
-        remaining.len(),
-        chunks.iter().filter(|c| c.1 > floor).count()
-    );
+    assert_eq!(remaining.len(), chunks.iter().filter(|c| c.1 > floor).count());
     whole(&sim, &kept).await;
     // Orphans: the one that waited out the grace went, the young one did not.
     let files = sim.keys(FILES).await;
@@ -470,24 +404,10 @@ async fn a_pass_keeps_the_window_the_days_and_the_anchor_and_deletes_the_rest() 
     // And again, with nothing to do.
     let before = state(&sim.archive).await;
     let again = collector.pass(ALWAYS).await.expect("a pass");
+    assert_eq!((again.checkpoints_deleted, again.objects_deleted, again.chunks_deleted), (0, 0, 0));
     assert_eq!(
-        (
-            again.checkpoints_deleted,
-            again.objects_deleted,
-            again.chunks_deleted
-        ),
-        (0, 0, 0)
-    );
-    assert_eq!(
-        before
-            .iter()
-            .filter(|(k, _)| k.as_str() != CLOCK)
-            .collect::<Vec<_>>(),
-        state(&sim.archive)
-            .await
-            .iter()
-            .filter(|(k, _)| k.as_str() != CLOCK)
-            .collect::<Vec<_>>()
+        before.iter().filter(|(k, _)| k.as_str() != CLOCK).collect::<Vec<_>>(),
+        state(&sim.archive).await.iter().filter(|(k, _)| k.as_str() != CLOCK).collect::<Vec<_>>()
     );
 }
 
@@ -508,11 +428,7 @@ async fn the_newest_checkpoint_and_the_chunk_at_the_end_of_the_log_survive_any_a
     let after = sim.keys(POINTS).await;
     assert!(after.contains(&newest.key), "{after:?}");
     assert!(points.len() >= after.len());
-    assert_eq!(
-        after.len(),
-        1,
-        "only the newest, no daily is 200 days young: {after:?}"
-    );
+    assert_eq!(after.len(), 1, "only the newest, no daily is 200 days young: {after:?}");
     // Its objects are whole.
     let kept = plan(&sim.points, sim.now(), &policy, |_| true);
     whole(&sim, &kept).await;
@@ -557,16 +473,9 @@ async fn an_archive_with_no_description_loses_nothing() {
     sim.chunk(1, 100);
     sim.advance(30 * DAY);
     let before = state(&sim.archive).await;
-    let report = collector(&sim, policy, &scratch)
-        .pass(ALWAYS)
-        .await
-        .expect("a pass");
+    let report = collector(&sim, policy, &scratch).pass(ALWAYS).await.expect("a pass");
     assert_eq!(report.skipped, Some(Skipped::NoCheckpoints));
-    let after: Vec<_> = state(&sim.archive)
-        .await
-        .into_iter()
-        .filter(|(k, _)| k != CLOCK)
-        .collect();
+    let after: Vec<_> = state(&sim.archive).await.into_iter().filter(|(k, _)| k != CLOCK).collect();
     assert_eq!(before, after);
 }
 
@@ -576,38 +485,24 @@ async fn a_description_that_does_not_read_stops_the_deleting_of_objects_only() {
     let policy = small();
     let (sim, _) = ten_days(&policy);
     // A description of a format this build does not know, in the window.
-    let position = Position {
-        term: 1,
-        node: 1,
-        index: 9_000,
-    };
-    sim.archive
-        .insert(&point_key(position), br#"{"format": 99}"#.to_vec());
+    let position = Position { term: 1, node: 1, index: 9_000 };
+    sim.archive.insert(&point_key(position), br#"{"format": 99}"#.to_vec());
     let objects: Vec<_> = state(&sim.archive)
         .await
         .into_iter()
         .filter(|(k, _)| k.starts_with(FILES) || k.starts_with(MANIFESTS))
         .collect();
-    let report = collector(&sim, policy, &scratch)
-        .pass(ALWAYS)
-        .await
-        .expect("a pass");
+    let report = collector(&sim, policy, &scratch).pass(ALWAYS).await.expect("a pass");
     assert_eq!(report.skipped, Some(Skipped::UnreadableDescription));
     assert_eq!(report.objects_deleted, 0);
-    assert!(
-        report.checkpoints_deleted > 0,
-        "expired descriptions still go"
-    );
+    assert!(report.checkpoints_deleted > 0, "expired descriptions still go");
     assert!(report.chunks_deleted > 0, "so does the log below the floor");
     let after: Vec<_> = state(&sim.archive)
         .await
         .into_iter()
         .filter(|(k, _)| k.starts_with(FILES) || k.starts_with(MANIFESTS))
         .collect();
-    assert_eq!(
-        objects, after,
-        "no object is deleted while a description may name it"
-    );
+    assert_eq!(objects, after, "no object is deleted while a description may name it");
 }
 
 #[tokio::test]
@@ -616,18 +511,10 @@ async fn a_kept_checkpoint_that_names_a_missing_object_is_reported_and_is_not_th
     let policy = small();
     let (sim, _) = ten_days(&policy);
     let kept = plan(&sim.points, sim.now(), &policy, |_| true);
-    let anchor = kept
-        .checkpoints()
-        .iter()
-        .find(|k| k.why.anchor)
-        .expect("an anchor")
-        .clone();
+    let anchor = kept.checkpoints().iter().find(|k| k.why.anchor).expect("an anchor").clone();
     // Someone deleted a file of the anchor, a file of no other checkpoint.
     let (_, files, _) = (0, vec![0u32, 10 + ((anchor.index + 5) / 200 - 1) as u32], 0);
-    sim.archive
-        .delete(&file_key(files[1]))
-        .await
-        .expect("a delete");
+    sim.archive.delete(&file_key(files[1])).await.expect("a delete");
     let mut collector = collector(&sim, policy, &scratch);
     let report = collector.pass(ALWAYS).await.expect("a pass");
     assert_eq!(report.dangling, std::slice::from_ref(&anchor.key));
@@ -635,16 +522,9 @@ async fn a_kept_checkpoint_that_names_a_missing_object_is_reported_and_is_not_th
     // The broken checkpoint stays, with the one before it, and the log from that.
     let left = sim.keys(POINTS).await;
     assert!(left.contains(&anchor.key));
-    let before = sim
-        .points
-        .iter()
-        .rev()
-        .find(|p| p.index < anchor.index)
-        .expect("an older checkpoint");
-    assert!(
-        left.contains(&before.key),
-        "the checkpoint before the anchor is kept"
-    );
+    let before =
+        sim.points.iter().rev().find(|p| p.index < anchor.index).expect("an older checkpoint");
+    assert!(left.contains(&before.key), "the checkpoint before the anchor is kept");
     assert_eq!(report.log_floor, Some(before.index));
     let chunks = log::list(&sim.archive, None).await.expect("a log");
     log::cover(&chunks, before.index + 1, log::end(&chunks).unwrap().last).expect("whole");
@@ -696,9 +576,7 @@ impl Probe {
     async fn turn(&self) {
         let seed = self.seed.load(SeqCst);
         if seed != 0 {
-            let n = self
-                .seed
-                .fetch_add(seed.wrapping_mul(2_654_435_761) | 1, SeqCst);
+            let n = self.seed.fetch_add(seed.wrapping_mul(2_654_435_761) | 1, SeqCst);
             for _ in 0..(n >> 7) % 3 {
                 tokio::task::yield_now().await;
             }
@@ -784,11 +662,7 @@ async fn a_collector_killed_at_each_deletion_leaves_a_whole_archive_and_the_next
         // Another collector, or this one again, finishes.
         let mut next = collector(&sim, policy, &scratch);
         next.collect_at(sim.now(), ALWAYS).await.expect("a pass");
-        assert_eq!(
-            state(&sim.archive).await,
-            expected,
-            "after a kill at deletion {k}"
-        );
+        assert_eq!(state(&sim.archive).await, expected, "after a kill at deletion {k}");
     }
 }
 
@@ -797,10 +671,7 @@ async fn two_collectors_at_once_leave_what_one_leaves() {
     let policy = small();
     let scratch = TempDir::new("two-clean");
     let (clean, _) = ten_days(&policy);
-    collector(&clean, policy, &scratch)
-        .collect_at(clean.now(), ALWAYS)
-        .await
-        .expect("a pass");
+    collector(&clean, policy, &scratch).collect_at(clean.now(), ALWAYS).await.expect("a pass");
     let expected = state(&clean.archive).await;
 
     // Two passes that take turns at every request, in a different order each
@@ -811,11 +682,8 @@ async fn two_collectors_at_once_leave_what_one_leaves() {
         let now = sim.now();
         let kept = plan(&sim.points, now, &policy, |_| true);
         let mut a = Collector::new(Probe::new(&sim.archive).turns(round), policy, &scratch.0);
-        let mut b = Collector::new(
-            Probe::new(&sim.archive).turns(round * 7 + 3),
-            policy,
-            &scratch.0,
-        );
+        let mut b =
+            Collector::new(Probe::new(&sim.archive).turns(round * 7 + 3), policy, &scratch.0);
         let (first, second) = tokio::join!(a.collect_at(now, ALWAYS), b.collect_at(now, ALWAYS));
         first.expect("the first");
         second.expect("the second");
@@ -843,25 +711,17 @@ async fn an_object_that_a_new_description_names_while_a_pass_runs_is_not_deleted
     let mut collector = Collector::new(probe, policy, &scratch.0);
     let now = sim.now();
     let manifest = manifest_key(777);
-    let (report, ()) = tokio::join!(
-        async { collector.collect_at(now, ALWAYS).await.expect("a pass") },
-        async {
+    let (report, ()) =
+        tokio::join!(async { collector.collect_at(now, ALWAYS).await.expect("a pass") }, async {
             // The pass is at its second look at the descriptions.
             gate.reached.notified().await;
             sim.archive.insert(&manifest, vec![1; 10]);
             sim.describe(9_000, &[0, 900], &manifest);
             gate.release.notify_one();
-        }
-    );
-    assert!(
-        sim.keys(FILES).await.contains(&file_key(900)),
-        "the adopted file is kept"
-    );
+        });
+    assert!(sim.keys(FILES).await.contains(&file_key(900)), "the adopted file is kept");
     assert!(sim.keys(MANIFESTS).await.contains(&manifest));
-    assert!(
-        report.objects_deleted > 0,
-        "the rest of what was unnamed went"
-    );
+    assert!(report.objects_deleted > 0, "the rest of what was unnamed went");
     assert!(!sim.keys(FILES).await.contains(&file_key(10)));
 }
 
@@ -872,27 +732,16 @@ async fn a_pass_reads_each_description_once_and_none_that_is_deleted() {
     let (mut sim, _) = ten_days(&policy);
     let probe = Probe::new(&sim.archive);
     let mut collector = Collector::new(probe.clone(), policy, &scratch.0);
-    collector
-        .collect_at(sim.now(), ALWAYS)
-        .await
-        .expect("a pass");
+    collector.collect_at(sim.now(), ALWAYS).await.expect("a pass");
     let first = probe.gets.load(SeqCst);
-    let kept = plan(&sim.points, sim.now(), &policy, |_| true)
-        .checkpoints()
-        .len();
+    let kept = plan(&sim.points, sim.now(), &policy, |_| true).checkpoints().len();
     assert!(first >= kept, "{first} reads for {kept} kept");
-    assert!(
-        first <= sim.points.len(),
-        "{first}: the expired are not read"
-    );
+    assert!(first <= sim.points.len(), "{first}: the expired are not read");
     // A quarter of a day later: one more checkpoint, and the clock moved.
     sim.advance(6 * HOUR);
     let manifest = sim.manifest(500);
     sim.describe(9_000, &[0, 10], &manifest);
-    collector
-        .collect_at(sim.now(), ALWAYS)
-        .await
-        .expect("a pass");
+    collector.collect_at(sim.now(), ALWAYS).await.expect("a pass");
     let second = probe.gets.load(SeqCst) - first;
     assert!(
         second <= 2,
@@ -904,15 +753,9 @@ async fn a_pass_reads_each_description_once_and_none_that_is_deleted() {
 async fn the_clock_is_the_archives() {
     let scratch = TempDir::new("clock");
     let sim = Sim::new(START + 1234);
-    assert_eq!(
-        clock(&sim.archive, &scratch.0).await.expect("a clock"),
-        at(START + 1234)
-    );
+    assert_eq!(clock(&sim.archive, &scratch.0).await.expect("a clock"), at(START + 1234));
     sim.advance(500);
-    assert_eq!(
-        clock(&sim.archive, &scratch.0).await.expect("a clock"),
-        at(START + 1734)
-    );
+    assert_eq!(clock(&sim.archive, &scratch.0).await.expect("a clock"), at(START + 1734));
     assert!(sim.archive.head(CLOCK).await.expect("a head").is_some());
     // Nothing is left behind in the scratch directory.
     assert_eq!(fs::read_dir(&scratch.0).expect("a directory").count(), 0);
@@ -924,17 +767,11 @@ async fn a_pass_stops_between_batches_when_told_to() {
     let scratch = TempDir::new("stop");
     let (sim, _) = ten_days(&policy);
     let never: &More = &|| false;
-    let report = collector(&sim, policy, &scratch)
-        .collect_at(sim.now(), never)
-        .await
-        .expect("a pass");
+    let report =
+        collector(&sim, policy, &scratch).collect_at(sim.now(), never).await.expect("a pass");
     assert!(report.interrupted);
     assert_eq!(
-        (
-            report.checkpoints_deleted,
-            report.objects_deleted,
-            report.chunks_deleted
-        ),
+        (report.checkpoints_deleted, report.objects_deleted, report.chunks_deleted),
         (0, 0, 0)
     );
 }
@@ -949,9 +786,7 @@ async fn a_pass_stops_between_batches_when_told_to() {
 fn a_pass_over_a_design_size_archive_costs() {
     let scratch = TempDir::new("design");
     let policy = Policy::DEFAULT;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("a runtime");
+    let rt = tokio::runtime::Builder::new_current_thread().build().expect("a runtime");
     let mut sim = Sim::new(START);
     let stable: Vec<u32> = (0..130).collect();
     for id in &stable {

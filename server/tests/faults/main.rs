@@ -34,10 +34,7 @@ mod cluster;
 mod failover;
 mod history;
 mod membership;
-#[allow(
-    dead_code,
-    reason = "the parts of the crash tests' helper this test does not use"
-)]
+#[allow(dead_code, reason = "the parts of the crash tests' helper this test does not use")]
 #[path = "../crash/power.rs"]
 mod power;
 mod schedule;
@@ -59,10 +56,8 @@ use schedule::{Scenario, Script, Weather};
 use workload::{Nodes, ReadPool, Shared};
 
 fn number(name: &str, default: u64) -> u64 {
-    std::env::var(name).map_or(default, |v| {
-        v.parse()
-            .unwrap_or_else(|_| panic!("{name} is a number, not {v:?}"))
-    })
+    std::env::var(name)
+        .map_or(default, |v| v.parse().unwrap_or_else(|_| panic!("{name} is a number, not {v:?}")))
 }
 
 #[derive(Clone, Debug)]
@@ -95,10 +90,8 @@ fn base_dir() -> PathBuf {
 }
 
 fn server() -> PathBuf {
-    std::env::var_os("FAULTS_SERVER").map_or_else(
-        || PathBuf::from(env!("CARGO_BIN_EXE_hashtally-server")),
-        PathBuf::from,
-    )
+    std::env::var_os("FAULTS_SERVER")
+        .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_hashtally-server")), PathBuf::from)
 }
 
 fn settings(name: &str, script: Script, seconds: u64, replace: bool, binary: PathBuf) -> Settings {
@@ -134,10 +127,7 @@ pub struct Outcome {
 
 impl Outcome {
     fn kinds(&self) -> Vec<String> {
-        self.report["by_kind"]
-            .as_object()
-            .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default()
+        self.report["by_kind"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default()
     }
 }
 
@@ -155,11 +145,7 @@ fn checker(dir: &Path) -> Result<PathBuf, String> {
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/faults/checker"))
         .status()
         .map_err(|e| format!("running go: {e}"))?;
-    if status.success() {
-        Ok(out)
-    } else {
-        Err("the checker did not build".into())
-    }
+    if status.success() { Ok(out) } else { Err("the checker did not build".into()) }
 }
 
 fn check(dir: &Path, history: &Path) -> Result<Value, String> {
@@ -177,10 +163,7 @@ fn check(dir: &Path, history: &Path) -> Result<Value, String> {
     match output.status.code() {
         Some(0 | 1) => serde_json::from_slice(&output.stdout)
             .map_err(|e| format!("the checker's report is not JSON: {e}")),
-        _ => Err(format!(
-            "the checker failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )),
+        _ => Err(format!("the checker failed: {}", String::from_utf8_lossy(&output.stderr))),
     }
 }
 
@@ -189,11 +172,7 @@ fn check(dir: &Path, history: &Path) -> Result<Value, String> {
 fn quiesce(scenario: &Scenario<'_>) -> Result<u64, String> {
     // Nodes whose disks lied may have come to differ for good, and one that finds
     // that out stops: they are not waited for as long.
-    let limit = Duration::from_secs(if scenario.cluster.disk_lies() {
-        30
-    } else {
-        180
-    });
+    let limit = Duration::from_secs(if scenario.cluster.disk_lies() { 30 } else { 180 });
     let snapshot = |c: &Cluster| -> Option<(u64, u64)> {
         let ids = scenario.members.clone();
         let views = c.views(&ids);
@@ -213,9 +192,7 @@ fn quiesce(scenario: &Scenario<'_>) -> Result<u64, String> {
     };
     let started = Instant::now();
     loop {
-        let first = scenario
-            .cluster
-            .wait(limit.saturating_sub(started.elapsed()), snapshot);
+        let first = scenario.cluster.wait(limit.saturating_sub(started.elapsed()), snapshot);
         let Some(first) = first else {
             return Err(format!("the nodes did not come to rest within {limit:?}"));
         };
@@ -248,15 +225,11 @@ fn final_state(scenario: &Scenario<'_>, shared: &Shared, lsn: u64) -> Result<(),
             if workload::lookup(shared, &mut pool, 9000, addr, "final", key, Some(lsn), inv)
                 .is_none()
             {
-                return Err(format!(
-                    "a final lookup of key {key} on node {node} was not answered"
-                ));
+                return Err(format!("a final lookup of key {key} on node {node} was not answered"));
             }
         }
         let lines = digests(scenario.cluster, node)?;
-        shared
-            .history
-            .push(&json!({"e": "digest", "node": node, "lsn": lsn, "lines": lines}));
+        shared.history.push(&json!({"e": "digest", "node": node, "lsn": lsn, "lines": lines}));
     }
     Ok(())
 }
@@ -264,13 +237,9 @@ fn final_state(scenario: &Scenario<'_>, shared: &Shared, lsn: u64) -> Result<(),
 /// The digests of a node as the history has them.
 fn digests(cluster: &Cluster, node: u64) -> Result<Vec<Value>, String> {
     for _ in 0..30 {
-        if let Some(answer) = cluster.request(
-            node,
-            "GET",
-            "/v1/admin/digests",
-            &[],
-            Duration::from_secs(60),
-        ) && answer.status == 200
+        if let Some(answer) =
+            cluster.request(node, "GET", "/v1/admin/digests", &[], Duration::from_secs(60))
+            && answer.status == 200
         {
             let mut lines = Vec::new();
             for line in String::from_utf8_lossy(&answer.body).lines() {
@@ -289,10 +258,7 @@ fn digests(cluster: &Cluster, node: u64) -> Result<Vec<Value>, String> {
     Err(format!("node {node} did not give its digests"))
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "a run is its steps in order, each reported as it ends"
-)]
+#[allow(clippy::too_many_lines, reason = "a run is its steps in order, each reported as it ends")]
 /// Make the cluster, run the workload and the faults, let the group rest, ask
 /// every node what it has, and check the history.
 pub fn run(s: &Settings) -> Result<Outcome, String> {
@@ -360,9 +326,7 @@ pub fn run(s: &Settings) -> Result<Outcome, String> {
         let views = c.views(&members);
         let leader = views.iter().find(|v| v.state == "leader")?;
         (views.len() == 3
-            && views
-                .iter()
-                .all(|v| v.leader == Some(leader.id) && v.voters == members))
+            && views.iter().all(|v| v.leader == Some(leader.id) && v.voters == members))
         .then_some(())
     });
     if formed.is_none() {
@@ -379,29 +343,15 @@ pub fn run(s: &Settings) -> Result<Outcome, String> {
         "the group is formed after {formation:.1} s of the run's {:.1}{}",
         started.elapsed().as_secs_f64(),
         if scenario.slow > 1.5 {
-            format!(
-                "; the machine is slow: times of waits are {:.1} times as long",
-                scenario.slow
-            )
+            format!("; the machine is slow: times of waits are {:.1} times as long", scenario.slow)
         } else {
             String::new()
         }
     );
-    shared.nodes.set(
-        members
-            .iter()
-            .map(|&id| (id, cluster.client_addr(id)))
-            .collect(),
-    );
+    shared.nodes.set(members.iter().map(|&id| (id, cluster.client_addr(id))).collect());
 
-    let pace_w = (
-        number("FAULTS_WRITE_PACE_MIN_MS", 15),
-        number("FAULTS_WRITE_PACE_MAX_MS", 60),
-    );
-    let pace_r = (
-        number("FAULTS_READ_PACE_MIN_MS", 10),
-        number("FAULTS_READ_PACE_MAX_MS", 40),
-    );
+    let pace_w = (number("FAULTS_WRITE_PACE_MIN_MS", 15), number("FAULTS_WRITE_PACE_MAX_MS", 60));
+    let pace_r = (number("FAULTS_READ_PACE_MIN_MS", 10), number("FAULTS_READ_PACE_MAX_MS", 40));
     let result: Result<u64, String> = thread::scope(|scope| {
         let mut threads = Vec::new();
         for th in 0..s.writers as u64 {
@@ -542,13 +492,7 @@ const WRITE_WINDOW_S: f64 = 3.0;
 /// How long a takeover took, in milliseconds, from the detail of the
 /// isolation it was made in (`... node 1 took over in 7952 ms (term 70) ...`).
 fn takeover_ms(detail: &str) -> Option<f64> {
-    detail
-        .split("took over in ")
-        .nth(1)?
-        .split(' ')
-        .next()?
-        .parse()
-        .ok()
+    detail.split("took over in ").nth(1)?.split(' ').next()?.parse().ok()
 }
 
 /// What the long isolations of the leader say of the others: the ones that
@@ -598,100 +542,43 @@ fn coverage(s: &Settings, report: &Value, done: &schedule::Done) -> Vec<String> 
             missing.push(format!("{name}: {got}, at least {at_least} wanted"));
         }
     };
-    want(
-        "writes answered",
-        n(&stats["writes_answered"]),
-        100,
-        &mut missing,
-    );
-    want(
-        "strong reads answered",
-        n(&stats["reads_answered"]["strong"]),
-        50,
-        &mut missing,
-    );
-    want(
-        "session reads answered",
-        n(&stats["reads_answered"]["session"]),
-        10,
-        &mut missing,
-    );
-    want(
-        "lookups answered",
-        n(&stats["reads_answered"]["get"]),
-        10,
-        &mut missing,
-    );
-    want(
-        "final reads answered",
-        n(&stats["reads_answered"]["final"]),
-        1,
-        &mut missing,
-    );
-    want(
-        "keys with digests",
-        n(&stats["digest_keys"]),
-        1,
-        &mut missing,
-    );
+    want("writes answered", n(&stats["writes_answered"]), 100, &mut missing);
+    want("strong reads answered", n(&stats["reads_answered"]["strong"]), 50, &mut missing);
+    want("session reads answered", n(&stats["reads_answered"]["session"]), 10, &mut missing);
+    want("lookups answered", n(&stats["reads_answered"]["get"]), 10, &mut missing);
+    want("final reads answered", n(&stats["reads_answered"]["final"]), 1, &mut missing);
+    want("keys with digests", n(&stats["digest_keys"]), 1, &mut missing);
     let (isolated, killed) = (&stats["faults"]["isolate"], &stats["faults"]["kill"]);
     match s.script {
         Script::Smoke | Script::Random => want("faults", n(isolated), 1, &mut missing),
-        Script::Failover(rounds) | Script::Losses(_, rounds) => want(
-            "leaders lost",
-            n(isolated) + n(killed),
-            u64::from(rounds),
-            &mut missing,
-        ),
+        Script::Failover(rounds) | Script::Losses(_, rounds) => {
+            want("leaders lost", n(isolated) + n(killed), u64::from(rounds), &mut missing);
+        }
         Script::Upgrade | Script::Rollback => {
             // What an upgrade does is its own: every node changed to the new
             // build (and back), leadership handed over, and, for the upgrade,
             // the finalize.
-            let nodes = if s.script == Script::Upgrade {
-                "upgrade"
-            } else {
-                "rollback"
-            };
+            let nodes = if s.script == Script::Upgrade { "upgrade" } else { "rollback" };
             // A node put back by replacing it with one of the release before
             // is a rollback of that node too.
-            let replaced = if s.script == Script::Rollback {
-                n(&stats["faults"]["replace"])
-            } else {
-                0
-            };
+            let replaced =
+                if s.script == Script::Rollback { n(&stats["faults"]["replace"]) } else { 0 };
             want(
                 &format!("{nodes}s of a node"),
                 n(&stats["faults"][nodes]) + replaced,
                 3,
                 &mut missing,
             );
-            want(
-                "hand-offs of leadership",
-                n(&stats["faults"]["transfer"]),
-                1,
-                &mut missing,
-            );
+            want("hand-offs of leadership", n(&stats["faults"]["transfer"]), 1, &mut missing);
             if s.script == Script::Upgrade {
-                want(
-                    "finalizes",
-                    n(&stats["faults"]["finalize"]),
-                    1,
-                    &mut missing,
-                );
+                want("finalizes", n(&stats["faults"]["finalize"]), 1, &mut missing);
             }
             return missing;
         }
     }
     if s.script == Script::Smoke {
-        for kind in [
-            "isolate", "kill", "bridge", "pause", "oneway", "quiet", "transfer",
-        ] {
-            want(
-                &format!("{kind} faults"),
-                n(&stats["faults"][kind]),
-                1,
-                &mut missing,
-            );
+        for kind in ["isolate", "kill", "bridge", "pause", "oneway", "quiet", "transfer"] {
+            want(&format!("{kind} faults"), n(&stats["faults"][kind]), 1, &mut missing);
         }
     }
     want(
@@ -742,12 +629,8 @@ fn assert_clean(outcome: Result<Outcome, String>) {
     let outcome = outcome.unwrap_or_else(|e| panic!("the run failed: {e}"));
     println!("{}", outcome.summary);
     if outcome.anomalies > 0 {
-        let shown: Vec<&Value> = outcome.report["anomalies"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(10)
-            .collect();
+        let shown: Vec<&Value> =
+            outcome.report["anomalies"].as_array().into_iter().flatten().take(10).collect();
         panic!(
             "{} anomalies: {}\nhistory: {}",
             outcome.anomalies,
@@ -826,11 +709,7 @@ fn failover_rounds() {
         );
         lost.extend(outcome.lost.iter().cloned());
         assert_clean(Ok(outcome));
-        println!(
-            "after {} of {rounds} rounds:\n{}",
-            lost.len(),
-            failover::report(&lost)
-        );
+        println!("after {} of {rounds} rounds:\n{}", lost.len(), failover::report(&lost));
         group += 1;
     }
     assert!(
@@ -849,9 +728,7 @@ fn failover_rounds() {
 fn a_disk_that_lies_about_the_log_is_caught() {
     let blackouts = |name: &str, lie: Option<&str>| {
         let mut s = settings(name, Script::Losses(How::Blackout, 5), 0, false, server());
-        s.power = Some(Power {
-            lie: lie.map(str::to_owned),
-        });
+        s.power = Some(Power { lie: lie.map(str::to_owned) });
         run(&s)
     };
     // The same cuts and a disk that does not lie: nothing is lost.
@@ -861,12 +738,7 @@ fn a_disk_that_lies_about_the_log_is_caught() {
         // The segments, not the vote or the purge record beside them: a node
         // that finds one of those torn rightly does not start.
         blackouts("lie-log", Some(".wal")),
-        &[
-            "not-linearizable",
-            "read-misses-write",
-            "duplicate-lsn",
-            "lsn-order",
-        ],
+        &["not-linearizable", "read-misses-write", "duplicate-lsn", "lsn-order"],
     );
 }
 
@@ -877,13 +749,7 @@ fn a_disk_that_lies_about_the_log_is_caught() {
 #[ignore = "nightly: builds the server a second time"]
 fn mutant_that_forgets_its_vote_is_caught() {
     let binary = feature_binary("FAULTS_MUTANT_VOTE_SERVER", "mutant-forget-vote");
-    let mut s = settings(
-        "mutant-vote",
-        Script::Losses(How::PowerCut, 3),
-        0,
-        false,
-        binary,
-    );
+    let mut s = settings("mutant-vote", Script::Losses(How::PowerCut, 3), 0, false, binary);
     s.power = Some(Power::default());
     assert_caught("mutant-forget-vote", run(&s), &["forgotten-vote"]);
 }
@@ -896,13 +762,7 @@ fn feature_binary(env: &str, feature: &str) -> PathBuf {
     }
     let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("feature-{feature}"));
     let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--bin",
-            "hashtally-server",
-        ])
+        .args(["build", "--release", "--locked", "--bin", "hashtally-server"])
         .args(["--features", feature, "--target-dir"])
         .arg(&target)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -949,20 +809,11 @@ fn previous_server() -> PathBuf {
             .arg(&source)
             .status()
             .expect("sh runs");
-        assert!(
-            status.success(),
-            "the commit {rev} could not be taken out of the repository"
-        );
+        assert!(status.success(), "the commit {rev} could not be taken out of the repository");
     }
     let target = base.join("target");
     let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--bin",
-            "hashtally-server",
-        ])
+        .args(["build", "--release", "--locked", "--bin", "hashtally-server"])
         .arg("--target-dir")
         .arg(&target)
         .current_dir(source.join("server"))
@@ -1114,10 +965,7 @@ mod tests {
         let (gaps, notes) = isolation_progress(&[isolation(9.0, &said(7_952), 0)]);
         assert!(gaps.is_empty(), "{gaps:?}");
         assert_eq!(notes.len(), 1);
-        assert!(
-            notes[0].contains("7952 ms") && notes[0].contains("1.0 s"),
-            "{notes:?}"
-        );
+        assert!(notes[0].contains("7952 ms") && notes[0].contains("1.0 s"), "{notes:?}");
         // A takeover that left a good deal of the time, and no write: a finding.
         let (gaps, notes) = isolation_progress(&[isolation(9.0, &said(2_800), 0)]);
         assert_eq!(gaps.len(), 1, "{gaps:?}");

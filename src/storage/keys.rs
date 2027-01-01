@@ -56,12 +56,7 @@ impl KeyFile {
     /// The key file of the `count` records from id `first` on, written
     /// as file `file`.
     pub(crate) fn new(file: u32, first: u32, count: u32) -> Self {
-        Self {
-            file,
-            first,
-            count,
-            bytes: file_len(count),
-        }
+        Self { file, first, count, bytes: file_len(count) }
     }
 
     /// One past the last id of the file.
@@ -121,9 +116,7 @@ pub(crate) fn read(bytes: &[u8], entry: &KeyFile) -> Result<Vec<(Key, u64)>, Sto
     }
     let (first, count) = (word(8), word(12));
     if (first, count) != (entry.first, entry.count) || bytes.len() as u64 != entry.bytes {
-        return Err(StorageError::Corrupt(
-            "a key file does not match its manifest entry",
-        ));
+        return Err(StorageError::Corrupt("a key file does not match its manifest entry"));
     }
     let body_end = HEAD + RECORD * count as usize;
     let body = bytes.get(HEAD..body_end).ok_or(StorageError::Truncated)?;
@@ -131,13 +124,8 @@ pub(crate) fn read(bytes: &[u8], entry: &KeyFile) -> Result<Vec<(Key, u64)>, Sto
     ck.word(u64::from(version));
     ck.word(u64::from(first) | u64::from(count) << 32);
     ck.words(body);
-    let stored = bytes
-        .get(body_end..body_end + 8)
-        .ok_or(StorageError::Truncated)?;
-    if !sums_match(
-        &u64::from_le_bytes(stored.try_into().expect("8 bytes")),
-        &ck.finish(),
-    ) {
+    let stored = bytes.get(body_end..body_end + 8).ok_or(StorageError::Truncated)?;
+    if !sums_match(&u64::from_le_bytes(stored.try_into().expect("8 bytes")), &ck.finish()) {
         return Err(StorageError::Checksum);
     }
     Ok(body
@@ -227,9 +215,7 @@ impl Keys {
     /// unknown or was removed.
     #[must_use]
     pub fn id(&self, key: &Key) -> Option<u32> {
-        self.latest
-            .get(key)
-            .and_then(|latest| latest.live.then_some(latest.id))
+        self.latest.get(key).and_then(|latest| latest.live.then_some(latest.id))
     }
 
     /// The latest version of `key`: of the reference that has it, or of
@@ -296,11 +282,7 @@ impl Keys {
     /// The records of the ids `from..to`, which all have one.
     pub(crate) fn records(&self, from: u32, to: u32) -> Vec<(Key, u64)> {
         (from..to)
-            .map(|id| {
-                *self
-                    .record(id)
-                    .expect("a record for every id of a key file")
-            })
+            .map(|id| *self.record(id).expect("a record for every id of a key file"))
             .collect()
     }
 
@@ -322,21 +304,12 @@ impl Keys {
                 let newer = match keys.latest.get(&key) {
                     None => true,
                     Some(latest) if latest.version == version => {
-                        return Err(StorageError::Corrupt(
-                            "two records of one key at one version",
-                        ));
+                        return Err(StorageError::Corrupt("two records of one key at one version"));
                     }
                     Some(latest) => version > latest.version,
                 };
                 if newer {
-                    keys.latest.insert(
-                        key,
-                        Latest {
-                            version,
-                            id,
-                            live: false,
-                        },
-                    );
+                    keys.latest.insert(key, Latest { version, id, live: false });
                 }
             }
         }
@@ -399,32 +372,17 @@ mod tests {
 
         let mut flipped = bytes.clone();
         flipped[HEAD + 20] ^= 1;
-        assert!(matches!(
-            read(&flipped, &entry),
-            Err(StorageError::Checksum)
-        ));
+        assert!(matches!(read(&flipped, &entry), Err(StorageError::Checksum)));
         let elsewhere = KeyFile::new(5, 11, 3);
-        assert!(matches!(
-            read(&bytes, &elsewhere),
-            Err(StorageError::Corrupt(_))
-        ));
-        assert!(matches!(
-            read(&bytes[..bytes.len() - 1], &entry),
-            Err(StorageError::Corrupt(_))
-        ));
-        assert!(matches!(
-            read(&bytes[..3], &entry),
-            Err(StorageError::Truncated)
-        ));
+        assert!(matches!(read(&bytes, &elsewhere), Err(StorageError::Corrupt(_))));
+        assert!(matches!(read(&bytes[..bytes.len() - 1], &entry), Err(StorageError::Corrupt(_))));
+        assert!(matches!(read(&bytes[..3], &entry), Err(StorageError::Truncated)));
         let mut magic = bytes.clone();
         magic[0] = b'X';
         assert!(matches!(read(&magic, &entry), Err(StorageError::BadMagic)));
         let mut later = bytes;
         later[4] = 2;
-        assert!(matches!(
-            read(&later, &entry),
-            Err(StorageError::UnsupportedVersion(2))
-        ));
+        assert!(matches!(read(&later, &entry), Err(StorageError::UnsupportedVersion(2))));
     }
 
     #[test]
@@ -453,10 +411,7 @@ mod tests {
         // The same keys from their files and the catalog's liveness.
         let live = [false, true, true, false];
         let back = Keys::from_files(
-            [
-                (0, alloc::vec![(key(1), 5)]),
-                (2, alloc::vec![(key(2), 1), (key(1), 6)]),
-            ],
+            [(0, alloc::vec![(key(1), 5)]), (2, alloc::vec![(key(2), 1), (key(1), 6)])],
             &live,
         )
         .unwrap();

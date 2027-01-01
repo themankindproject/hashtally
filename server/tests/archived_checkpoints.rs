@@ -70,16 +70,12 @@ fn pin(store: &Path, into: &Path) -> PathBuf {
 
 fn digests(dir: &Path) -> Vec<ReferenceDigest> {
     let store = CatalogStore::open(dir).expect("a store opens");
-    ReferenceDigests::compute(store.catalog(), store.keys(), 1)
-        .iter()
-        .collect()
+    ReferenceDigests::compute(store.catalog(), store.keys(), 1).iter().collect()
 }
 
 /// What a store that is open holds: the digest of every live reference.
 fn held(store: &CatalogStore) -> Vec<ReferenceDigest> {
-    ReferenceDigests::compute(store.catalog(), store.keys(), 1)
-        .iter()
-        .collect()
+    ReferenceDigests::compute(store.catalog(), store.keys(), 1).iter().collect()
 }
 
 fn is_clean(dir: &Path) {
@@ -100,10 +96,7 @@ async fn checkpoints_go_to_s3_create_only_incremental_and_restore() {
     grow(&mut live, 0..120, 1000);
     let up = Uploader::new(archive.clone(), Some(1), dir.sub("work"));
 
-    let first = up
-        .archive_dir(&pin(&source, &dir.0.join("p1")), None)
-        .await
-        .expect("an upload");
+    let first = up.archive_dir(&pin(&source, &dir.0.join("p1")), None).await.expect("an upload");
     assert!(first.committed);
     let first_bytes = fake.created_bytes();
     assert_eq!(first.uploaded_bytes as usize, first_bytes);
@@ -123,10 +116,8 @@ async fn checkpoints_go_to_s3_create_only_incremental_and_restore() {
 
     fake.clear();
     grow(&mut live, 120..126, 1100);
-    let second = up
-        .archive_dir(&pin(&source, &dir.0.join("p2")), None)
-        .await
-        .expect("a second upload");
+    let second =
+        up.archive_dir(&pin(&source, &dir.0.join("p2")), None).await.expect("a second upload");
     assert!(second.committed && second.kept_files >= 1, "{second:?}");
     let sent = fake.created_bytes();
     assert_eq!(second.uploaded_bytes as usize, sent);
@@ -134,25 +125,17 @@ async fn checkpoints_go_to_s3_create_only_incremental_and_restore() {
 
     // A repeat of the same checkpoint: the archive has it, nothing is written.
     fake.clear();
-    let again = up
-        .archive_dir(&pin(&source, &dir.0.join("p3")), None)
-        .await
-        .expect("a repeat");
+    let again = up.archive_dir(&pin(&source, &dir.0.join("p3")), None).await.expect("a repeat");
     assert!(!again.committed);
     assert!(fake.writes().is_empty());
 
     // The listing pages (four keys a page here), and each checkpoint restores.
     let points = list(&archive, None).await.expect("a listing");
-    assert_eq!(
-        points.iter().map(|p| p.index).collect::<Vec<_>>(),
-        [1000, 1100]
-    );
+    assert_eq!(points.iter().map(|p| p.index).collect::<Vec<_>>(), [1000, 1100]);
     let scratch = dir.sub("scratch");
     let mut expected = [120, 126].into_iter();
     for (i, point) in points.iter().enumerate() {
-        let d = describe(&archive, &point.key, &scratch)
-            .await
-            .expect("a description");
+        let d = describe(&archive, &point.key, &scratch).await.expect("a description");
         let dest = dir.sub(&format!("restored{i}"));
         fetch(&archive, &d, &dest, 3).await.expect("a fetch");
         is_clean(&dest);
@@ -163,10 +146,7 @@ async fn checkpoints_go_to_s3_create_only_incremental_and_restore() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(
-    clippy::many_single_char_names,
-    reason = "node a and node b, their pins and uploaders"
-)]
+#[allow(clippy::many_single_char_names, reason = "node a and node b, their pins and uploaders")]
 async fn two_uploaders_to_s3_leave_one_description_and_clobber_nothing() {
     let dir = TempDir::new("s3-two");
     let fake = Fake::start().await;
@@ -191,30 +171,17 @@ async fn two_uploaders_to_s3_leave_one_description_and_clobber_nothing() {
     let (ra, rb) = tokio::join!(x.archive_dir(&pa, None), y.archive_dir(&pb, None));
     let (ra, rb) = (ra.expect("a"), rb.expect("b"));
     assert_eq!(ra.key, rb.key);
-    assert_eq!(
-        usize::from(ra.committed) + usize::from(rb.committed),
-        1,
-        "{ra:?} {rb:?}"
-    );
-    assert!(
-        fake.with(|b| b.clobbered.is_empty()),
-        "an object was replaced with other bytes"
-    );
+    assert_eq!(usize::from(ra.committed) + usize::from(rb.committed), 1, "{ra:?} {rb:?}");
+    assert!(fake.with(|b| b.clobbered.is_empty()), "an object was replaced with other bytes");
     assert!(fake.writes().iter().all(|w| w.conditional));
-    let descriptions = fake
-        .created()
-        .iter()
-        .filter(|w| w.key.contains("/points/"))
-        .count();
+    let descriptions = fake.created().iter().filter(|w| w.key.contains("/points/")).count();
     assert_eq!(descriptions, 1, "one description was made");
 
     // The loser's attempt at the description was refused by the server.
     let archive = s3(&fake);
     let points = list(&archive, None).await.unwrap();
     assert_eq!(points.len(), 1);
-    let d = describe(&archive, &points[0].key, &dir.sub("s"))
-        .await
-        .unwrap();
+    let d = describe(&archive, &points[0].key, &dir.sub("s")).await.unwrap();
     assert_eq!(d.node, Some(if ra.committed { 1 } else { 2 }));
     let dest = dir.sub("restored");
     fetch(&archive, &d, &dest, 3).await.expect("a fetch");
@@ -245,10 +212,7 @@ async fn a_second_node_uploading_a_position_that_is_archived_is_refused_by_the_s
     // The other node did not see it (its listing was stale): it goes ahead
     // and sends its description, which the server refuses.
     let late = Uploader::new(s3(&fake), Some(2), dir.sub("wb"));
-    let outcome = late
-        .archive_dir(&pin(&b, &dir.0.join("pb")), None)
-        .await
-        .unwrap();
+    let outcome = late.archive_dir(&pin(&b, &dir.0.join("pb")), None).await.unwrap();
     assert!(!outcome.committed);
     let after = fake.with(|bk| bk.objects.clone());
     for (key, (bytes, _)) in &before {
@@ -275,10 +239,7 @@ async fn s3s_refusal_for_the_clock_is_a_named_error_and_is_not_retried() {
     // (A HEAD that is refused has no body to name the cause in, so an upload,
     // which begins with one, says only that it was forbidden; the node's loop
     // lists the archive first, which names it.)
-    let e = up
-        .archive_dir(&pin(&source, &dir.0.join("p")), None)
-        .await
-        .expect_err("refused");
+    let e = up.archive_dir(&pin(&source, &dir.0.join("p")), None).await.expect_err("refused");
     assert!(
         matches!(
             e,
@@ -357,16 +318,10 @@ fn http(
     stream.write_all(body).unwrap();
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("a head")
-        + 4;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("a head") + 4;
     let head = String::from_utf8_lossy(&raw[..split]).into_owned();
     let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    let chunked = head
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked");
+    let chunked = head.to_ascii_lowercase().contains("transfer-encoding: chunked");
     let mut body = raw[split..].to_vec();
     if chunked {
         let mut out = Vec::new();
@@ -389,13 +344,8 @@ fn http(
 
 fn put_ref(addr: SocketAddr, n: u32) {
     let (uuid, body) = reference(n);
-    let (status, answer) = http(
-        addr,
-        "PUT",
-        &format!("/v1/refs/{uuid}"),
-        &[("x-version", "1")],
-        &body,
-    );
+    let (status, answer) =
+        http(addr, "PUT", &format!("/v1/refs/{uuid}"), &[("x-version", "1")], &body);
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&answer));
 }
 
@@ -406,10 +356,7 @@ fn metrics(addr: SocketAddr) -> String {
 async fn until_metric(router: &Router, name: &str, at_least: u64) {
     let started = Instant::now();
     while metric_of(router, name).await < at_least {
-        assert!(
-            started.elapsed() < Duration::from_secs(90),
-            "{name} did not reach {at_least}"
-        );
+        assert!(started.elapsed() < Duration::from_secs(90), "{name} did not reach {at_least}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -418,10 +365,8 @@ async fn until_metric(router: &Router, name: &str, at_least: u64) {
 async fn a_node_with_one_store_archives_its_checkpoints_and_they_restore() {
     let dir = TempDir::new("node");
     let archive_dir = dir.sub("archive");
-    let mut config = Config::new(Source::Store {
-        path: dir.0.join("store"),
-        wal: dir.0.join("wal"),
-    });
+    let mut config =
+        Config::new(Source::Store { path: dir.0.join("store"), wal: dir.0.join("wal") });
     config.search_threads = 2;
     config.log = Log::off();
     config.checkpoint_entries = 4;
@@ -446,10 +391,7 @@ async fn a_node_with_one_store_archives_its_checkpoints_and_they_restore() {
         put_reference(&router, n).await;
     }
     until_metric(&router, "hashtally_archive_checkpoint_last_lsn", 60).await;
-    assert_eq!(
-        metric_of(&router, "hashtally_archive_clock_skewed").await,
-        0
-    );
+    assert_eq!(metric_of(&router, "hashtally_archive_clock_skewed").await, 0);
     assert!(metric_of(&router, "hashtally_archive_checkpoint_last_lsn").await >= 40);
     node.stop().await;
 
@@ -460,9 +402,7 @@ async fn a_node_with_one_store_archives_its_checkpoints_and_they_restore() {
     let all = digests(&dir.0.join("store"));
     assert_eq!(all.len(), 64);
     let newest = points.last().unwrap();
-    let d = describe(&archive, &newest.key, &dir.sub("s"))
-        .await
-        .unwrap();
+    let d = describe(&archive, &newest.key, &dir.sub("s")).await.unwrap();
     let dest = dir.sub("restored");
     fetch(&archive, &d, &dest, 3).await.expect("a fetch");
     is_clean(&dest);
@@ -471,10 +411,7 @@ async fn a_node_with_one_store_archives_its_checkpoints_and_they_restore() {
     assert_eq!(restored.len() as u64, newest.index);
     assert_eq!(d.live_references, newest.index);
     for digest in &restored {
-        assert!(
-            all.contains(digest),
-            "a restored reference the node does not hold"
-        );
+        assert!(all.contains(digest), "a restored reference the node does not hold");
     }
     assert_eq!(d.node, None, "a node with no group has no id");
     assert!(!d.group);
@@ -513,10 +450,7 @@ fn server_args(dir: &TempDir, fake: &Fake) -> Vec<String> {
 
 const KEYS: [(&str, &str); 2] = [
     ("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE"),
-    (
-        "AWS_SECRET_ACCESS_KEY",
-        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
-    ),
+    ("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"),
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -537,36 +471,20 @@ async fn the_server_binary_archives_to_s3_and_what_it_archived_restores() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let text = metrics(server.addr);
-    assert!(
-        sample(
-            &text,
-            "hashtally_archive_checkpoint_newest_timestamp_seconds"
-        )
-        .unwrap()
-            > 0
-    );
+    assert!(sample(&text, "hashtally_archive_checkpoint_newest_timestamp_seconds").unwrap() > 0);
     server.stop();
     assert!(
-        server
-            .lines()
-            .iter()
-            .any(|l| l.contains("\"event\":\"checkpoint_archived\"")),
+        server.lines().iter().any(|l| l.contains("\"event\":\"checkpoint_archived\"")),
         "{}",
         server.log()
     );
     assert!(fake.with(|b| b.clobbered.is_empty()));
-    assert!(
-        fake.writes()
-            .iter()
-            .all(|w| w.conditional && w.key.starts_with("pre/checkpoints/"))
-    );
+    assert!(fake.writes().iter().all(|w| w.conditional && w.key.starts_with("pre/checkpoints/")));
 
     let archive = s3(&fake);
     let points = list(&archive, None).await.expect("a listing");
     let newest = points.last().expect("a checkpoint was archived");
-    let d = describe(&archive, &newest.key, &dir.sub("s"))
-        .await
-        .unwrap();
+    let d = describe(&archive, &newest.key, &dir.sub("s")).await.unwrap();
     let dest = dir.sub("restored");
     fetch(&archive, &d, &dest, 3).await.expect("a fetch");
     is_clean(&dest);
@@ -579,12 +497,7 @@ async fn the_server_binary_archives_to_s3_and_what_it_archived_restores() {
     let _ = fs::remove_dir_all(&wal);
     let output = Command::new(BINARY)
         .args(["restore", "--latest", "--archive-s3-bucket", "wire-bucket"])
-        .args([
-            "--archive-s3-region",
-            "us-east-1",
-            "--archive-s3-endpoint",
-            &fake.endpoint,
-        ])
+        .args(["--archive-s3-region", "us-east-1", "--archive-s3-endpoint", &fake.endpoint])
         .args(["--archive-s3-prefix", "pre", "--store"])
         .arg(&store)
         .arg("--wal")
@@ -592,11 +505,7 @@ async fn the_server_binary_archives_to_s3_and_what_it_archived_restores() {
         .envs(KEYS)
         .output()
         .expect("the restore command runs");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let line = String::from_utf8_lossy(&output.stdout)
         .lines()
         .find(|l| l.contains("\"event\":\"restored\""))
@@ -606,10 +515,7 @@ async fn the_server_binary_archives_to_s3_and_what_it_archived_restores() {
     assert_eq!(line["index"].as_u64(), Some(newest.index), "{line}");
     is_clean(&store);
     assert_eq!(digests(&store).len() as u64, newest.index);
-    assert!(
-        fake.with(|b| b.clobbered.is_empty()),
-        "a restore writes nothing"
-    );
+    assert!(fake.with(|b| b.clobbered.is_empty()), "a restore writes nothing");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -632,10 +538,7 @@ async fn the_server_binary_says_when_s3_refuses_its_clock() {
     }
     let text = metrics(server.addr);
     assert!(sample(&text, "hashtally_archive_clock_skew_errors_total").unwrap() >= 1);
-    assert_eq!(
-        sample(&text, "hashtally_archive_checkpoints_total"),
-        Some(0)
-    );
+    assert_eq!(sample(&text, "hashtally_archive_checkpoints_total"), Some(0));
     let log = server.lines();
     let line = log
         .iter()
@@ -649,15 +552,8 @@ async fn the_server_binary_says_when_s3_refuses_its_clock() {
     fake.with(|b| b.skewed = false);
     let started = Instant::now();
     while sample(&metrics(server.addr), "hashtally_archive_checkpoints_total").unwrap_or(0) < 1 {
-        assert!(
-            started.elapsed() < Duration::from_secs(90),
-            "no recovery:\n{}",
-            server.log()
-        );
+        assert!(started.elapsed() < Duration::from_secs(90), "no recovery:\n{}", server.log());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(
-        sample(&metrics(server.addr), "hashtally_archive_clock_skewed"),
-        Some(0)
-    );
+    assert_eq!(sample(&metrics(server.addr), "hashtally_archive_clock_skewed"), Some(0));
 }

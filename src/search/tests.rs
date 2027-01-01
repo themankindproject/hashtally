@@ -4,12 +4,7 @@ use crate::util::test_util::Rng;
 use alloc::vec;
 
 fn bin(delta: i64, votes: u32) -> Bin {
-    Bin {
-        delta,
-        votes,
-        first_time: 0,
-        last_time: 0,
-    }
+    Bin { delta, votes, first_time: 0, last_time: 0 }
 }
 
 #[test]
@@ -58,16 +53,7 @@ fn bins_slowly(pairs: &[(u32, u32)]) -> Vec<Bin> {
 #[test]
 fn bins_come_out_by_delta_at_every_time() {
     let mut rng = Rng(0x0B17_5EED);
-    let edges = [
-        0,
-        1,
-        2,
-        (1 << 31) - 1,
-        1 << 31,
-        (1 << 31) + 1,
-        u32::MAX - 1,
-        u32::MAX,
-    ];
+    let edges = [0, 1, 2, (1 << 31) - 1, 1 << 31, (1 << 31) + 1, u32::MAX - 1, u32::MAX];
     let mut time = |early: bool| match rng.bits(2) {
         0 if early => (1 << 31) - 1 - rng.bits(3),
         0 => edges[rng.bits(3) as usize],
@@ -78,9 +64,7 @@ fn bins_come_out_by_delta_at_every_time() {
     let (mut narrow_rounds, mut wide_votes) = (0, 0);
     for round in 0..400 {
         let early = round % 2 == 0;
-        let pairs: Vec<(u32, u32)> = (0..round % 60)
-            .map(|_| (time(early), time(early)))
-            .collect();
+        let pairs: Vec<(u32, u32)> = (0..round % 60).map(|_| (time(early), time(early))).collect();
         for &(t, qt) in &pairs {
             let delta = i64::from(t) - i64::from(qt);
             assert_eq!(delta_of(vote(t, qt)), delta);
@@ -99,10 +83,7 @@ fn bins_come_out_by_delta_at_every_time() {
             narrow_rounds += 1;
         }
     }
-    assert!(
-        narrow_rounds >= 200 && wide_votes > 100,
-        "{narrow_rounds}, {wide_votes}"
-    );
+    assert!(narrow_rounds >= 200 && wide_votes > 100, "{narrow_rounds}, {wide_votes}");
 }
 
 /// A search bins as exactly with times at 2³¹ and past it, in the
@@ -112,30 +93,21 @@ fn bins_come_out_by_delta_at_every_time() {
 fn a_search_bins_exactly_at_every_time() {
     let late = [0, 5, (1 << 31) - 1, 1 << 31, u32::MAX - 5, u32::MAX];
     let early = [0, 5, 9, (1 << 31) - 1];
-    let o = SearchOptions {
-        fanout: None,
-        ..SearchOptions::default()
-    };
+    let o = SearchOptions { fanout: None, ..SearchOptions::default() };
     for (times, query_times) in [(late, &early[..]), (late, &late[..])].into_iter().chain(
         [(early, &late[..]), (early, &early[..])].map(|(t, q)| ([t[0], t[1], t[2], t[3], 7, 8], q)),
     ) {
         let rows: Vec<Posting> = times.iter().map(|&t| Posting::new(1, 0, t)).collect();
         let cat = Catalog::from_segment(Segment::from_postings(rows));
         let q = Query::from_pairs(query_times.iter().map(|&qt| (1, qt)), None);
-        let pairs: Vec<(u32, u32)> = times
-            .iter()
-            .flat_map(|&t| query_times.iter().map(move |&qt| (t, qt)))
-            .collect();
+        let pairs: Vec<(u32, u32)> =
+            times.iter().flat_map(|&t| query_times.iter().map(move |&qt| (t, qt))).collect();
         let mut got = Vec::new();
         cat.search_with(&q, &o, &mut Scratch::new(), |s| {
             got.extend_from_slice(s.bins);
         })
         .unwrap();
-        assert_eq!(
-            got,
-            bins_slowly(&pairs),
-            "{times:?} against {query_times:?}"
-        );
+        assert_eq!(got, bins_slowly(&pairs), "{times:?} against {query_times:?}");
     }
 }
 
@@ -147,13 +119,7 @@ fn best_bin_ties_go_to_the_smaller_delta() {
     assert_eq!((c.reference, c.total_votes, c.delta, c.votes), (7, 9, 0, 3));
     // Bins at -5, 4 and 100 lie outside ±2 of 0; below the 10-bin
     // minimum they are counted but not summarised.
-    assert_eq!(
-        c.noise,
-        NoiseStats {
-            bins: 3,
-            ..NoiseStats::default()
-        }
-    );
+    assert_eq!(c.noise, NoiseStats { bins: 3, ..NoiseStats::default() });
     assert!(Candidate::from_bins(0, 0, &[], &o).is_none());
     // Extreme deltas do not overflow the distance.
     let bins = [bin(i64::MIN, 1), bin(i64::MAX, 1)];
@@ -164,11 +130,7 @@ fn best_bin_ties_go_to_the_smaller_delta() {
 
 #[test]
 fn noise_statistics_above_the_minimum() {
-    let o = SearchOptions {
-        min_noise_bins: 3,
-        offset_tolerance: 0,
-        ..SearchOptions::default()
-    };
+    let o = SearchOptions { min_noise_bins: 3, offset_tolerance: 0, ..SearchOptions::default() };
     let bins = [bin(0, 10), bin(1, 1), bin(2, 2), bin(3, 3)];
     let c = Candidate::from_bins(1, 16, &bins, &o).unwrap();
     assert_eq!(c.delta, 0);
@@ -176,10 +138,7 @@ fn noise_statistics_above_the_minimum() {
     assert!((c.noise.mean - 2.0).abs() < 1e-12);
     assert!((c.noise.std_dev - libm::sqrt(2.0 / 3.0)).abs() < 1e-12);
     assert_eq!(c.noise.max, 3);
-    let o = SearchOptions {
-        min_noise_bins: 0,
-        ..o
-    };
+    let o = SearchOptions { min_noise_bins: 0, ..o };
     let c = Candidate::from_bins(1, 10, &[bin(0, 10)], &o).unwrap();
     assert_eq!(c.noise, NoiseStats::default());
 }
@@ -224,58 +183,23 @@ fn the_scoring_extras_come_from_the_bins() {
         second_peak,
         ..off
     };
-    for (k, want) in [
-        (0, 9),
-        (1, 22),
-        (2, 24),
-        (5, 28),
-        (6, 36),
-        (30, 45),
-        (u32::MAX, 45),
-    ] {
+    for (k, want) in [(0, 9), (1, 22), (2, 24), (5, 28), (6, 36), (30, 45), (u32::MAX, 45)] {
         let c = Candidate::from_bins(3, 45, &bins, &with(Some(k), false, 2)).unwrap();
         assert_eq!(c.near_votes, Some(want), "near_bins {k}");
         assert_eq!(c.second_peak, None);
-        assert_eq!(
-            Candidate {
-                near_votes: None,
-                ..c
-            },
-            plain
-        );
+        assert_eq!(Candidate { near_votes: None, ..c }, plain);
     }
-    for (tolerance, want) in [
-        (0, Some(bins[5])),
-        (2, Some(bins[5])),
-        (6, Some(bins[6])),
-        (7, Some(bins[7])),
-        (30, None),
-    ] {
+    for (tolerance, want) in
+        [(0, Some(bins[5])), (2, Some(bins[5])), (6, Some(bins[6])), (7, Some(bins[7])), (30, None)]
+    {
         let c = Candidate::from_bins(3, 45, &bins, &with(None, true, tolerance)).unwrap();
         assert_eq!(c.second_peak, want, "tolerance {tolerance}");
         assert_eq!(c.near_votes, None);
-        assert_eq!(
-            Candidate {
-                second_peak: None,
-                ..c
-            }
-            .near_votes,
-            None
-        );
+        assert_eq!(Candidate { second_peak: None, ..c }.near_votes, None);
     }
     let both = Candidate::from_bins(3, 45, &bins, &with(Some(1), true, 2)).unwrap();
-    assert_eq!(
-        (both.near_votes, both.second_peak),
-        (Some(22), Some(bins[5]))
-    );
-    assert_eq!(
-        Candidate {
-            near_votes: None,
-            second_peak: None,
-            ..both
-        },
-        plain
-    );
+    assert_eq!((both.near_votes, both.second_peak), (Some(22), Some(bins[5])));
+    assert_eq!(Candidate { near_votes: None, second_peak: None, ..both }, plain);
     // A lone bin has no second peak and is all of its own window.
     let lone =
         Candidate::from_bins(0, 5, &[Bin::new(9, 5, 1, 2)], &with(Some(0), true, 2)).unwrap();
@@ -284,10 +208,7 @@ fn the_scoring_extras_come_from_the_bins() {
     // as far apart as they are.
     let huge = [bin(0, u32::MAX), bin(1, 5)];
     let c = Candidate::from_bins(0, u32::MAX, &huge, &with(Some(1), true, 0)).unwrap();
-    assert_eq!(
-        (c.near_votes, c.second_peak),
-        (Some(u32::MAX), Some(huge[1]))
-    );
+    assert_eq!((c.near_votes, c.second_peak), (Some(u32::MAX), Some(huge[1])));
     let ends = [bin(i64::MIN, 3), bin(i64::MAX, 2)];
     let c = Candidate::from_bins(0, 5, &ends, &with(Some(u32::MAX), true, 2)).unwrap();
     assert_eq!((c.near_votes, c.second_peak), (Some(3), Some(ends[1])));
@@ -303,27 +224,17 @@ fn totals_agree_across_fanouts_and_paths() {
     let cat = Catalog::from_segment(Segment::from_postings(rows));
     let q = Query::from_pairs((0..3).map(|t| (7, t)), None);
     let mut s = Scratch::new();
-    for (fanout, want0, want1) in [
-        (Some(3), 9, 9),
-        (Some(64), 192, 30),
-        (Some(100), 300, 30),
-        (None, 450, 30),
-    ] {
-        let o = SearchOptions {
-            fanout,
-            ..SearchOptions::default()
-        };
+    for (fanout, want0, want1) in
+        [(Some(3), 9, 9), (Some(64), 192, 30), (Some(100), 300, 30), (None, 450, 30)]
+    {
+        let o = SearchOptions { fanout, ..SearchOptions::default() };
         let got = cat.search(&q, &o, &mut s).unwrap();
         let totals: Vec<(u32, u32)> = got.iter().map(|c| (c.reference, c.total_votes)).collect();
         assert_eq!(totals, [(0, want0), (1, want1)], "fanout {fanout:?}");
     }
     // Many query times per hash: the weight is applied once per posting.
     let many = Query::from_pairs((0..1 << 19).map(|t| (7, t)), None);
-    let o = SearchOptions {
-        fanout: Some(3),
-        max_votes: usize::MAX,
-        ..SearchOptions::default()
-    };
+    let o = SearchOptions { fanout: Some(3), max_votes: usize::MAX, ..SearchOptions::default() };
     let got = cat.search(&many, &o, &mut s).unwrap();
     assert_eq!(got[0].total_votes, 3 << 19);
     assert_eq!(got[1].total_votes, 3 << 19);
@@ -346,16 +257,10 @@ fn plain_path_agrees_with_capped_paths_below_the_fanout() {
     let cat = Catalog::from_segment(Segment::from_postings(rows));
     let q = Query::from_pairs([(5, 0), (5, 1), (5, 2), (5, 3), (6, 0)], None);
     let mut s = Scratch::new();
-    for (fanout, want) in [
-        (Some(1), [5, 5, 5]),
-        (Some(2), [9, 5, 9]),
-        (Some(64), [9, 5, 9]),
-        (None, [9, 5, 9]),
-    ] {
-        let o = SearchOptions {
-            fanout,
-            ..SearchOptions::default()
-        };
+    for (fanout, want) in
+        [(Some(1), [5, 5, 5]), (Some(2), [9, 5, 9]), (Some(64), [9, 5, 9]), (None, [9, 5, 9])]
+    {
+        let o = SearchOptions { fanout, ..SearchOptions::default() };
         let got = cat.search(&q, &o, &mut s).unwrap();
         let totals: Vec<u32> = got.iter().map(|c| c.total_votes).collect();
         assert_eq!(totals, want, "fanout {fanout:?}");
@@ -368,31 +273,16 @@ fn totals_over_many_references() {
     let rows: Vec<Posting> = (0..n as u32).map(|r| Posting::new(1, r, r % 7)).collect();
     let cat = Catalog::from_segment(Segment::from_postings(rows));
     let q = Query::from_pairs([(1, 0), (1, 10)], Some(64));
-    let o = SearchOptions {
-        min_total_votes: 2,
-        ..SearchOptions::default()
-    };
+    let o = SearchOptions { min_total_votes: 2, ..SearchOptions::default() };
     let mut s = Scratch::new();
     let got = cat.search(&q, &o, &mut s).unwrap();
     assert_eq!(got.len(), n);
-    assert!(
-        got.iter()
-            .enumerate()
-            .all(|(i, c)| c.reference as usize == i && c.total_votes == 2)
-    );
+    assert!(got.iter().enumerate().all(|(i, c)| c.reference as usize == i && c.total_votes == 2));
 }
 
 /// Room for as many groups as a pass finds, when `allow` says yes.
 fn open_room<'a>(query: &'a Query, allow: &'a mut dyn FnMut(usize) -> bool) -> Room<'a> {
-    Room {
-        query,
-        allow,
-        runs: 0,
-        votes: 0,
-        most: usize::MAX,
-        dropped: 0,
-        refused: None,
-    }
+    Room { query, allow, runs: 0, votes: 0, most: usize::MAX, dropped: 0, refused: None }
 }
 
 /// The totals and the groups are the same through the scalar decoder
@@ -412,11 +302,7 @@ fn passes_agree_across_decoders() {
         for _ in 0..len {
             // Odd hashes repeat some references, a few past the fanouts
             // below.
-            let burst = if hash % 2 == 1 && below(4) == 0 {
-                1 + below(6)
-            } else {
-                1
-            };
+            let burst = if hash % 2 == 1 && below(4) == 0 { 1 + below(6) } else { 1 };
             rows.extend((0..burst).map(|t| Posting::new(hash, reference, t)));
             reference += 1 + below(5);
         }
@@ -433,11 +319,7 @@ fn passes_agree_across_decoders() {
     let mut runs = Vec::new();
     locate(core::iter::once(&seg), &query, &mut runs);
     assert_eq!(runs.len(), 48);
-    assert!(
-        [1, 2, 3, 4]
-            .iter()
-            .all(|w| runs.iter().any(|r| r.weight == *w))
-    );
+    assert!([1, 2, 3, 4].iter().all(|w| runs.iter().any(|r| r.weight == *w)));
 
     for fanout in [Some(64), Some(3), Some(1), None] {
         let (mut scalar, mut picked) = (OwnedTally::new(n_refs), OwnedTally::new(n_refs));
@@ -449,11 +331,7 @@ fn passes_agree_across_decoders() {
         };
         pass(scalar.tally()).run(Scalar);
         simd::run(pass(picked.tally()));
-        assert_eq!(
-            scalar.totals(),
-            picked.totals(),
-            "totals, fanout {fanout:?}"
-        );
+        assert_eq!(scalar.totals(), picked.totals(), "totals, fanout {fanout:?}");
 
         for step in [1, 2, 7, 50, 400, n_refs] {
             let survivors: Vec<u32> = (0..n_refs as u32).rev().step_by(step).rev().collect();
@@ -499,10 +377,7 @@ fn passes_agree_across_decoders() {
             };
             pass(&mut scalar, first).run(Scalar);
             simd::run(pass(&mut picked, second));
-            assert_eq!(
-                scalar, want,
-                "scalar groups, fanout {fanout:?}, step {step}"
-            );
+            assert_eq!(scalar, want, "scalar groups, fanout {fanout:?}, step {step}");
             assert_eq!(picked, want, "groups, fanout {fanout:?}, step {step}");
         }
     }
@@ -562,11 +437,7 @@ struct OwnedTally {
 
 impl OwnedTally {
     fn new(n: usize) -> Self {
-        Self {
-            low: vec![0; n],
-            high: vec![0; n],
-            carried: Vec::new(),
-        }
+        Self { low: vec![0; n], high: vec![0; n], carried: Vec::new() }
     }
 
     /// One holding `totals`, as a pass that added them leaves it.
@@ -580,18 +451,12 @@ impl OwnedTally {
     }
 
     fn tally(&mut self) -> Tally<'_> {
-        Tally {
-            low: &mut self.low,
-            high: &mut self.high,
-            carried: &mut self.carried,
-        }
+        Tally { low: &mut self.low, high: &mut self.high, carried: &mut self.carried }
     }
 
     fn totals(&mut self) -> Vec<u32> {
         let tally = self.tally();
-        (0..tally.low.len() as u32)
-            .map(|r| tally.total(r))
-            .collect()
+        (0..tally.low.len() as u32).map(|r| tally.total(r)).collect()
     }
 }
 
@@ -637,17 +502,10 @@ fn totals_past_a_byte_are_taken_whole() {
         totals[r] = t;
     }
     let want = |floor: u32| -> Vec<(u32, u32)> {
-        set.iter()
-            .filter(|&&(_, t)| t >= floor)
-            .map(|&(r, t)| (r as u32, t))
-            .collect()
+        set.iter().filter(|&&(_, t)| t >= floor).map(|&(r, t)| (r as u32, t)).collect()
     };
     for floor in [1, 20, 255, 256, 257, 300, 65_536, 1_000_001] {
-        assert_eq!(
-            scan_all(&cat, &totals, floor),
-            Ok(want(floor)),
-            "floor {floor}"
-        );
+        assert_eq!(scan_all(&cat, &totals, floor), Ok(want(floor)), "floor {floor}");
     }
     assert!(cat.remove(131));
     let mut gone = want(20);
@@ -656,10 +514,7 @@ fn totals_past_a_byte_are_taken_whole() {
     totals[66] = u32::MAX;
     totals[200] = u32::MAX - 1;
     totals[201] = u32::MAX;
-    assert_eq!(
-        scan_all(&cat, &totals, 20),
-        Err(SearchError::TotalsOverflow { reference: 66 })
-    );
+    assert_eq!(scan_all(&cat, &totals, 20), Err(SearchError::TotalsOverflow { reference: 66 }));
 }
 
 /// Adds that carry, one by one and in sums, saturating and not, leave
@@ -729,10 +584,7 @@ fn both_paths(
 /// the fixed ring, a fanout past the ring, and no fanout.
 fn agree_across_fanouts(cat: &Catalog, query: &Query) {
     for fanout in [Some(64), Some(32), Some(1), None] {
-        let o = SearchOptions {
-            fanout,
-            ..SearchOptions::default()
-        };
+        let o = SearchOptions { fanout, ..SearchOptions::default() };
         let (tracked, scanned) = both_paths(cat, query, &o);
         assert_eq!(tracked, scanned, "fanout {fanout:?}");
     }
@@ -746,11 +598,7 @@ fn check_error_paths(cat: &Catalog) {
     // postings of one hash against 65,000 query times need 4.55
     // billion votes, past what a 32-bit counter holds.
     let wide = Query::from_pairs((0..65_000u32).map(|t| (5, t)), None);
-    let o = SearchOptions {
-        fanout: None,
-        max_votes: usize::MAX,
-        ..SearchOptions::default()
-    };
+    let o = SearchOptions { fanout: None, max_votes: usize::MAX, ..SearchOptions::default() };
     let mut s = Scratch::new();
     for track in [true, false] {
         assert_eq!(
@@ -767,11 +615,7 @@ fn check_error_paths(cat: &Catalog) {
     );
     // A best-bin floor does not leave the totals pass out of a search
     // in which a total can overflow, so the error is the same.
-    let best = SearchOptions {
-        min_total_votes: 2,
-        min_best_votes: 2,
-        ..o
-    };
+    let best = SearchOptions { min_total_votes: 2, min_best_votes: 2, ..o };
     s.all_live = Some(true);
     assert_eq!(
         cat.search(&wide, &best, &mut s).unwrap_err(),
@@ -785,11 +629,7 @@ fn check_error_paths(cat: &Catalog) {
     let mut pairs: Vec<(u32, u32)> = (0..65_000u32).map(|t| (5, t)).collect();
     pairs.extend((0..65u32).map(|t| (6, t)));
     let q = Query::from_pairs(pairs, None);
-    let tight = SearchOptions {
-        fanout: Some(64),
-        max_votes: 1_000,
-        ..SearchOptions::default()
-    };
+    let tight = SearchOptions { fanout: Some(64), max_votes: 1_000, ..SearchOptions::default() };
     for track in [true, false] {
         assert!(
             matches!(
@@ -801,9 +641,7 @@ fn check_error_paths(cat: &Catalog) {
         assert_scratch_clean(cat, &s);
     }
     let small = Query::from_pairs([(5, 0), (6, 0)], Some(64));
-    let got = cat
-        .search(&small, &SearchOptions::default(), &mut s)
-        .unwrap();
+    let got = cat.search(&small, &SearchOptions::default(), &mut s).unwrap();
     let (tracked, scanned) = both_paths(cat, &small, &SearchOptions::default());
     assert_eq!(got, tracked);
     assert_eq!(got, scanned);
@@ -821,10 +659,7 @@ fn marked(cat: &Catalog, query: &Query, options: &SearchOptions) -> (Vec<u32>, V
     let mut runs = Vec::new();
     locate(cat.segments(), query, &mut runs);
     totals_pass(
-        Counters::<MarkBlocks> {
-            tally: owned.tally(),
-            marks: &mut touched,
-        },
+        Counters::<MarkBlocks> { tally: owned.tally(), marks: &mut touched },
         &segments,
         options.fanout,
         &runs,
@@ -888,10 +723,7 @@ fn both_survivor_scans_agree_across_many_blocks() {
     // ones, as in `many_block_catalog`; both are spread over every block.
     let query = Query::from_pairs([(1, 0), (2, 0)], Some(64));
     for floor in [1u32, 2, 3] {
-        let o = SearchOptions {
-            min_total_votes: floor,
-            ..SearchOptions::default()
-        };
+        let o = SearchOptions { min_total_votes: floor, ..SearchOptions::default() };
         // The marks reach every block the counters have, byte positions
         // and trailing bytes alike.
         let (totals, touched) = marked(&catalog, &query, &o);
@@ -911,10 +743,7 @@ fn both_survivor_scans_agree_across_many_blocks() {
         }
     }
 
-    agree_across_fanouts(
-        &catalog,
-        &Query::from_pairs([(1, 0), (2, 0), (7, 0), (7, 5)], None),
-    );
+    agree_across_fanouts(&catalog, &Query::from_pairs([(1, 0), (2, 0), (7, 0), (7, 5)], None));
 
     // Both errors, on a catalog of many blocks: reference 0 has 70,000
     // postings of hash 5 and every reference one of hash 6.
@@ -947,17 +776,12 @@ fn both_survivor_scans_agree() {
     // A removed reference whose counter still reaches the floor.
     let doomed = catalog.add((0..40u32).map(|t| (11, t)));
     assert!(catalog.remove(doomed));
-    assert!(
-        catalog.segment_count() > 2,
-        "several segments, {}",
-        catalog.segment_count()
-    );
+    assert!(catalog.segment_count() > 2, "several segments, {}", catalog.segment_count());
 
     let o = SearchOptions::default();
     for qrows in [1usize, 30, 800] {
-        let pairs: Vec<(u32, u32)> = (0..qrows)
-            .map(|_| (below(48) as u32, below(3_000) as u32))
-            .collect();
+        let pairs: Vec<(u32, u32)> =
+            (0..qrows).map(|_| (below(48) as u32, below(3_000) as u32)).collect();
         let query = Query::from_pairs(pairs, Some(64));
         let (tracked, scanned) = both_paths(&catalog, &query, &o);
         assert_eq!(tracked, scanned, "{qrows} rows");
@@ -1077,10 +901,7 @@ fn mark_blocks(
             totals[lo] = floor + 100;
         }
     }
-    marked
-        .iter()
-        .map(|&b| ((b * SCAN_BLOCK) as u32, totals[b * SCAN_BLOCK]))
-        .collect()
+    marked.iter().map(|&b| ((b * SCAN_BLOCK) as u32, totals[b * SCAN_BLOCK])).collect()
 }
 
 /// [`Catalog::take_touched`] alone: marks set at the first block, the
@@ -1116,23 +937,14 @@ fn take_touched_reads_exactly_the_marked_blocks() {
             SurvivorScan::new(&mut survivors, &mut survivor_totals, &mut hits),
         );
         totals.copy_from_slice(&owned.totals());
-        taken.map(|()| {
-            survivors
-                .into_iter()
-                .zip(survivor_totals)
-                .collect::<Vec<(u32, u32)>>()
-        })
+        taken.map(|()| survivors.into_iter().zip(survivor_totals).collect::<Vec<(u32, u32)>>())
     };
     // Every counter of a marked block is zero again.
     let assert_reset = |totals: &[u32]| {
         for &b in &marked {
             let lo = b * SCAN_BLOCK;
             let hi = (lo + SCAN_BLOCK).min(n);
-            assert_eq!(
-                totals[lo..hi],
-                alloc::vec![0u32; hi - lo],
-                "block {b} reset"
-            );
+            assert_eq!(totals[lo..hi], alloc::vec![0u32; hi - lo], "block {b} reset");
         }
     };
     let got = take(&cat, &mut totals, &mut touched).expect("no counter overflows");
@@ -1161,9 +973,7 @@ fn take_touched_reads_exactly_the_marked_blocks() {
     totals[16 * SCAN_BLOCK + 5] = u32::MAX;
     assert_eq!(
         take(&cat, &mut totals, &mut touched).unwrap_err(),
-        SearchError::TotalsOverflow {
-            reference: (16 * SCAN_BLOCK + 5) as u32
-        }
+        SearchError::TotalsOverflow { reference: (16 * SCAN_BLOCK + 5) as u32 }
     );
     assert_eq!(touched, alloc::vec![0u8; n_blocks]);
     assert_reset(&totals);
@@ -1201,9 +1011,7 @@ fn dense_catalog_coded(rng: &mut Rng, refs: usize, coding: crate::RefCoding) -> 
         let batch = (1 + rng.below(300) as usize).min(refs - next);
         let rows: Vec<Vec<(u32, u32)>> = (0..batch)
             .map(|_| {
-                (0..=rng.below(40))
-                    .map(|_| (rng.below(12) as u32, rng.below(150) as u32))
-                    .collect()
+                (0..=rng.below(40)).map(|_| (rng.below(12) as u32, rng.below(150) as u32)).collect()
             })
             .collect();
         catalog.add_many(rows);
@@ -1311,10 +1119,7 @@ fn asked_for(scratch: &Scratch) -> usize {
 fn a_search_asks_before_it_takes_memory_and_can_be_refused() {
     use crate::RefCoding;
     let (mut asked_most, mut refusals) = (0, 0);
-    for (seed, coding) in [
-        (0xC1_0001u64, RefCoding::Packed),
-        (0xC1_0002, RefCoding::Gaps),
-    ] {
+    for (seed, coding) in [(0xC1_0001u64, RefCoding::Packed), (0xC1_0002, RefCoding::Gaps)] {
         let mut rng = Rng(seed);
         let refs = 1_000 + rng.below(1_000) as usize;
         let catalog = dense_catalog_coded(&mut rng, refs, coding);
@@ -1336,9 +1141,7 @@ fn a_search_asks_before_it_takes_memory_and_can_be_refused() {
                 scratch
             };
             let context = alloc::format!("{coding:?} round {round}, {options:?}");
-            let want = catalog
-                .search(&query, &options, &mut fresh())
-                .expect("a search");
+            let want = catalog.search(&query, &options, &mut fresh()).expect("a search");
 
             let mut scratch = fresh();
             let mut asked = Vec::new();
@@ -1364,9 +1167,7 @@ fn a_search_asks_before_it_takes_memory_and_can_be_refused() {
                 });
                 assert_eq!(
                     got,
-                    Err(SearchError::Refused {
-                        bytes: asked[refused]
-                    }),
+                    Err(SearchError::Refused { bytes: asked[refused] }),
                     "{context}: question {refused}"
                 );
                 let let_ = if refused == 0 {
@@ -1382,10 +1183,7 @@ fn a_search_asks_before_it_takes_memory_and_can_be_refused() {
             }
         }
     }
-    assert!(
-        asked_most > 2 && refusals > 0,
-        "{asked_most} questions, {refusals} refusals"
-    );
+    assert!(asked_most > 2 && refusals > 0, "{asked_most} questions, {refusals} refusals");
 }
 
 /// `max_votes` bounds the groups of a search that left its totals pass
@@ -1405,9 +1203,7 @@ fn max_votes_bounds_the_groups_of_a_search_without_the_totals_pass() {
     };
     let mut scratch = Scratch::new();
     scratch.all_live = Some(true);
-    catalog
-        .search(&query, &options, &mut scratch)
-        .expect("a search");
+    catalog.search(&query, &options, &mut scratch).expect("a search");
     let all = scratch.groups.len();
     options.max_votes = 0;
     let Err(SearchError::TooManyVotes { votes, .. }) =
@@ -1454,10 +1250,7 @@ fn leaving_out_the_totals_pass_finds_the_same() {
         let mut rng = Rng(seed);
         let refs = 1_000 + rng.below(1_500) as usize;
         let catalog = dense_catalog_coded(&mut rng, refs, coding);
-        assert!(
-            catalog.live_count() < catalog.reference_count(),
-            "some removed"
-        );
+        assert!(catalog.live_count() < catalog.reference_count(), "some removed");
         let mut scratch = Scratch::new();
         let mut runs = Vec::new();
         for _ in 0..12 {
@@ -1498,10 +1291,7 @@ fn leaving_out_the_totals_pass_finds_the_same() {
                         o.max_votes = bound - 1;
                         assert_eq!(
                             handed_out(&catalog, &query, &o, &mut scratch),
-                            Err(SearchError::TooManyVotes {
-                                votes,
-                                max: bound - 1
-                            }),
+                            Err(SearchError::TooManyVotes { votes, max: bound - 1 }),
                             "seed {seed:#x} floor {floor} threads {threads}: under the bound"
                         );
                         assert_scratch_clean(&catalog, &scratch);
@@ -1535,39 +1325,22 @@ fn a_search_leaves_the_totals_pass_out_only_where_it_may() {
         catalog.add(rows);
     }
     let mut runs = Vec::new();
-    let loose = SearchOptions {
-        min_total_votes: 16,
-        min_best_votes: 16,
-        ..SearchOptions::default()
-    };
+    let loose =
+        SearchOptions { min_total_votes: 16, min_best_votes: 16, ..SearchOptions::default() };
     // 1,000 postings over 100 references: 10 per reference, too few.
-    locate(
-        catalog.segments(),
-        &Query::from_pairs([(7, 0)], None),
-        &mut runs,
-    );
+    locate(catalog.segments(), &Query::from_pairs([(7, 0)], None), &mut runs);
     assert!(!catalog.all_live(&loose, &runs));
     // 1,100: 11, still too few; with 9 removed, 1,100 over 91 live
     // references is 12 or more.
-    locate(
-        catalog.segments(),
-        &Query::from_pairs([(7, 0), (8, 0)], None),
-        &mut runs,
-    );
+    locate(catalog.segments(), &Query::from_pairs([(7, 0), (8, 0)], None), &mut runs);
     assert!(!catalog.all_live(&loose, &runs));
     for r in 0..9 {
         assert!(catalog.remove(r));
     }
     assert!(catalog.all_live(&loose, &runs), "1,100 postings, 91 live");
-    let strict = SearchOptions {
-        min_best_votes: 0,
-        ..loose
-    };
+    let strict = SearchOptions { min_best_votes: 0, ..loose };
     assert!(!catalog.all_live(&strict, &runs), "no best-bin floor");
-    let above = SearchOptions {
-        min_total_votes: 17,
-        ..loose
-    };
+    let above = SearchOptions { min_total_votes: 17, ..loose };
     assert!(!catalog.all_live(&above, &runs), "a total floor above it");
 }
 
@@ -1596,8 +1369,7 @@ fn flagged_among(
     locate(cat.segments(), query, &mut scratch.runs);
     let segments: Vec<Reads<'_>> = cat.segments().map(Segment::reads).collect();
     scratch.fit(cat.reference_count());
-    cat.count_phase(&segments, options, scratch)
-        .expect("the totals pass");
+    cat.count_phase(&segments, options, scratch).expect("the totals pass");
     let before = scratch.survivors.len();
     best_bin_filter(&segments, query, options, scratch, references);
     (before, scratch.survivors.clone())
@@ -1611,10 +1383,7 @@ fn flagged_among(
 #[test]
 fn a_pass_where_every_reference_survives_flags_what_the_bits_would() {
     use crate::RefCoding;
-    for (seed, coding) in [
-        (0xB1_0401u64, RefCoding::Packed),
-        (0xB1_0402, RefCoding::Gaps),
-    ] {
+    for (seed, coding) in [(0xB1_0401u64, RefCoding::Packed), (0xB1_0402, RefCoding::Gaps)] {
         let mut rng = Rng(seed);
         // As `dense_catalog_coded` makes them, but with none removed.
         let mut catalog = Catalog::new();
@@ -1682,10 +1451,7 @@ fn a_pass_where_every_reference_survives_flags_what_the_bits_would() {
 #[test]
 fn the_best_bin_pass_flags_every_survivor_with_a_bin_at_the_floor_on_any_threads() {
     use crate::RefCoding;
-    for (seed, coding) in [
-        (0xB1_0201u64, RefCoding::Packed),
-        (0xB1_0202, RefCoding::Gaps),
-    ] {
+    for (seed, coding) in [(0xB1_0201u64, RefCoding::Packed), (0xB1_0202, RefCoding::Gaps)] {
         let mut rng = Rng(seed);
         let refs = 1_200 + rng.below(500) as usize;
         let catalog = dense_catalog_coded(&mut rng, refs, coding);
@@ -1747,16 +1513,14 @@ fn threads_flag_exactly_the_survivors_one_thread_flags_where_no_counters_are_sha
     use crate::RefCoding;
     for coding in [RefCoding::Packed, RefCoding::Gaps] {
         let mut rng = Rng(0xB1_0300);
-        let query_rows: Vec<(u32, u32)> = (0..100u32)
-            .map(|i| (rng.below(4_000) as u32, i * 7))
-            .collect();
+        let query_rows: Vec<(u32, u32)> =
+            (0..100u32).map(|i| (rng.below(4_000) as u32, i * 7)).collect();
         let mut catalog = Catalog::new();
         catalog.set_ref_coding(coding);
         let mut copies = Vec::new();
         for r in 0..800u32 {
-            let mut rows: Vec<(u32, u32)> = (0..60)
-                .map(|_| (rng.below(4_000) as u32, rng.below(3_000) as u32))
-                .collect();
+            let mut rows: Vec<(u32, u32)> =
+                (0..60).map(|_| (rng.below(4_000) as u32, rng.below(3_000) as u32)).collect();
             if r % 13 == 5 {
                 let shift = 100 + rng.below(2_000) as u32;
                 let kept = 40 + rng.below(60) as usize;
@@ -1766,11 +1530,8 @@ fn threads_flag_exactly_the_survivors_one_thread_flags_where_no_counters_are_sha
             catalog.add(rows);
         }
         let query = Query::from_pairs(query_rows.iter().copied(), Some(64));
-        let mut o = SearchOptions {
-            min_total_votes: 2,
-            min_best_votes: 9,
-            ..SearchOptions::default()
-        };
+        let mut o =
+            SearchOptions { min_total_votes: 2, min_best_votes: 9, ..SearchOptions::default() };
         let mut scratch = Scratch::new();
         scratch.bin_pass = Some(true);
         scratch.bin_counters = Some(1 << 12);
@@ -1788,16 +1549,12 @@ fn threads_flag_exactly_the_survivors_one_thread_flags_where_no_counters_are_sha
         scratch.bin_pass = None;
         scratch.bin_counters = None;
         scratch.bin_threads = None;
-        let one = catalog
-            .search(&query, &o, &mut scratch)
-            .expect("one thread");
+        let one = catalog.search(&query, &o, &mut scratch).expect("one thread");
         let refs: Vec<u32> = one.iter().map(|c| c.reference).collect();
         assert_eq!(refs, copies, "{coding:?}");
         o.threads = 4;
         assert_eq!(
-            catalog
-                .search(&query, &o, &mut scratch)
-                .expect("four threads"),
+            catalog.search(&query, &o, &mut scratch).expect("four threads"),
             one,
             "{coding:?}"
         );
@@ -1824,17 +1581,10 @@ fn check_split(layout: &BinLayout, survivors: &[u32], threads: usize, context: &
         for b in group.blocks.clone() {
             let (was, now) = (layout.blocks[b], split.blocks[b]);
             assert_eq!(was.shift, now.shift, "{context}");
-            assert_eq!(
-                was.base as usize - group.counters.start,
-                now.base as usize,
-                "{context}"
-            );
+            assert_eq!(was.base as usize - group.counters.start, now.base as usize, "{context}");
             if layout.votes[b] > 0 {
                 let size = 1usize << (u64::BITS - now.shift);
-                assert!(
-                    now.base as usize + size <= group.counters.len(),
-                    "{context}"
-                );
+                assert!(now.base as usize + size <= group.counters.len(), "{context}");
             }
         }
         (block, counter, survivor) = (group.blocks.end, group.counters.end, group.survivors.end);
@@ -1861,9 +1611,8 @@ fn the_best_bin_layout_fits_its_counters_and_its_groups() {
         (1 << 24, 1_000, true),
         (u32::MAX, 500, true),
     ] {
-        let mut survivors: Vec<u32> = (0..count)
-            .map(|_| rng.below(u64::from(n_refs)) as u32)
-            .collect();
+        let mut survivors: Vec<u32> =
+            (0..count).map(|_| rng.below(u64::from(n_refs)) as u32).collect();
         survivors.sort_unstable();
         survivors.dedup();
         let totals: Vec<u32> = survivors
@@ -1889,18 +1638,12 @@ fn the_best_bin_layout_fits_its_counters_and_its_groups() {
             let mut next = 0;
             for (b, &votes) in layout.votes.iter().enumerate() {
                 let block = layout.blocks[b];
-                assert_eq!(
-                    block.base as usize, next,
-                    "block {b} follows the one before"
-                );
+                assert_eq!(block.base as usize, next, "block {b} follows the one before");
                 if votes == 0 {
                     continue;
                 }
                 let size = 1usize << (u64::BITS - block.shift);
-                assert!(
-                    size >= BIN_BLOCK_COUNTERS,
-                    "{n_refs} references, floor {floor}"
-                );
+                assert!(size >= BIN_BLOCK_COUNTERS, "{n_refs} references, floor {floor}");
                 if layout.counters < BIN_COUNTERS_MOST / 2 {
                     assert!(
                         size >= votes.saturating_mul(4) / floor as usize,
@@ -1949,10 +1692,7 @@ fn flagged_votes(
 fn a_search_near_max_votes_is_refused_alike_on_every_thread_count() {
     use crate::RefCoding;
     let (mut refused, mut let_through) = (0, 0);
-    for (seed, coding) in [
-        (0xB1_0401u64, RefCoding::Packed),
-        (0xB1_0402, RefCoding::Gaps),
-    ] {
+    for (seed, coding) in [(0xB1_0401u64, RefCoding::Packed), (0xB1_0402, RefCoding::Gaps)] {
         let mut rng = Rng(seed);
         let refs = 1_200 + rng.below(500) as usize;
         let catalog = dense_catalog_coded(&mut rng, refs, coding);
@@ -1995,10 +1735,7 @@ fn a_search_near_max_votes_is_refused_alike_on_every_thread_count() {
                             let got = catalog.search(&query, &o, &mut scratch);
                             assert_scratch_clean(&catalog, &scratch);
                             if max < bound {
-                                let err = SearchError::TooManyVotes {
-                                    votes: bound as u64,
-                                    max,
-                                };
+                                let err = SearchError::TooManyVotes { votes: bound as u64, max };
                                 assert_eq!(got, Err(err), "{context}: max {max}");
                                 refused += 1;
                             } else {
@@ -2052,9 +1789,8 @@ fn a_search_keeps_the_top_k_by_votes() {
     let mut scratch = Scratch::new();
     let (mut cut, mut ties, mut refused) = (0, 0, 0);
     for _ in 0..12 {
-        let pairs: Vec<(u32, u32)> = (0..=rng.below(60))
-            .map(|_| (rng.below(14) as u32, rng.below(150) as u32))
-            .collect();
+        let pairs: Vec<(u32, u32)> =
+            (0..=rng.below(60)).map(|_| (rng.below(14) as u32, rng.below(150) as u32)).collect();
         let query = Query::from_pairs(pairs, Some(64));
         let mut o = SearchOptions {
             min_total_votes: 1 + rng.below(4) as u32,
@@ -2068,10 +1804,7 @@ fn a_search_keeps_the_top_k_by_votes() {
         let all = catalog.search(&query, &o, &mut scratch).expect("search");
         let mut ranked = all.clone();
         ranked.sort_by_key(|c| (Reverse(c.votes), c.reference));
-        ties += ranked
-            .windows(2)
-            .filter(|w| w[0].votes == w[1].votes)
-            .count();
+        ties += ranked.windows(2).filter(|w| w[0].votes == w[1].votes).count();
         for k in [0, 1, 2, 5, all.len(), all.len() + 3] {
             o.top_k = Some(k);
             let got = catalog.search(&query, &o, &mut scratch).expect("top k");
@@ -2113,21 +1846,12 @@ fn a_panic_in_the_totals_pass_does_not_leak_into_the_next_search() {
         healthy.add([(1, 0), (2, 0)]);
     }
     let query = Query::from_pairs([(1, 0), (2, 0)], None);
-    let options = SearchOptions {
-        min_total_votes: 1,
-        ..SearchOptions::default()
-    };
-    let expected = healthy
-        .search(&query, &options, &mut Scratch::new())
-        .expect("healthy search");
+    let options = SearchOptions { min_total_votes: 1, ..SearchOptions::default() };
+    let expected = healthy.search(&query, &options, &mut Scratch::new()).expect("healthy search");
     let mut scratch = Scratch::new();
-    let outcome = catch_unwind(AssertUnwindSafe(|| {
-        damaged.search(&query, &options, &mut scratch)
-    }));
+    let outcome = catch_unwind(AssertUnwindSafe(|| damaged.search(&query, &options, &mut scratch)));
     assert!(outcome.is_err(), "the damaged catalog panics");
-    let got = healthy
-        .search(&query, &options, &mut scratch)
-        .expect("search after the panic");
+    let got = healthy.search(&query, &options, &mut scratch).expect("search after the panic");
     assert_eq!(got, expected);
 }
 
@@ -2145,16 +1869,12 @@ fn a_search_on_several_threads_carries_as_one_does() {
     catalog.add((0..400).step_by(2).map(|h| (h, h + 1)));
     catalog.add((0..400).step_by(10).map(|h| (h, 7)));
     let query = Query::from_pairs((0..400).flat_map(|h| [(h, h), (h, h + 1), (h, 2)]), None);
-    let one = catalog
-        .search(&query, &SearchOptions::default(), &mut Scratch::new())
-        .expect("one thread");
+    let one =
+        catalog.search(&query, &SearchOptions::default(), &mut Scratch::new()).expect("one thread");
     let totals: Vec<u32> = one.iter().map(|c| c.total_votes).collect();
     assert_eq!(totals, [1_200, 600, 120]);
     for threads in [2, 3, 4, 7] {
-        let o = SearchOptions {
-            threads,
-            ..SearchOptions::default()
-        };
+        let o = SearchOptions { threads, ..SearchOptions::default() };
         let mut scratch = Scratch::new();
         assert_eq!(
             catalog.search(&query, &o, &mut scratch).expect("threads"),
@@ -2182,12 +1902,7 @@ fn a_search_on_several_threads_finds_what_one_finds() {
     for r in 0..400u32 {
         // A clip of each reference, and hashes shared by many.
         let rows: Vec<(u32, u32)> = (0..60)
-            .map(|i| {
-                (
-                    if i % 5 == 0 { next(30) } else { next(3_000) },
-                    i * 3 + r % 7,
-                )
-            })
+            .map(|i| (if i % 5 == 0 { next(30) } else { next(3_000) }, i * 3 + r % 7))
             .collect();
         catalog.add(rows);
         if r % 37 == 0 {

@@ -197,9 +197,7 @@ impl DeferredMerge {
     /// The postings of the segments it joins.
     #[must_use]
     pub fn postings(&self) -> usize {
-        self.inputs
-            .iter()
-            .fold(0usize, |n, (segment, _)| n.saturating_add(segment.len()))
+        self.inputs.iter().fold(0usize, |n, (segment, _)| n.saturating_add(segment.len()))
     }
 
     /// The segments it joins.
@@ -212,10 +210,7 @@ impl DeferredMerge {
     #[must_use]
     pub fn run(self) -> MergedTail {
         let part = never(self.run_with(&mut InMemory));
-        MergedTail {
-            ticket: self.ticket,
-            part,
-        }
+        MergedTail { ticket: self.ticket, part }
     }
 
     pub(crate) fn run_with<M: MergeParts>(&self, merges: &mut M) -> Result<Option<Part>, M::Error> {
@@ -223,11 +218,7 @@ impl DeferredMerge {
         // whole of `self` is not where the segments are `Rc`.
         let (lo, live) = (self.lo, &self.live);
         let keep = |reference: u32| {
-            reference
-                .checked_sub(lo)
-                .and_then(|at| live.get(at as usize))
-                .copied()
-                .unwrap_or(true)
+            reference.checked_sub(lo).and_then(|at| live.get(at as usize)).copied().unwrap_or(true)
         };
         let sides: Vec<(&Segment, Option<&_>)> = self
             .inputs
@@ -262,10 +253,7 @@ impl fmt::Debug for MergedTail {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MergedTail")
             .field("segments", &self.ticket.lens.len())
-            .field(
-                "postings",
-                &self.part.as_ref().map_or(0, |part| part.segment.len()),
-            )
+            .field("postings", &self.part.as_ref().map_or(0, |part| part.segment.len()))
             .finish_non_exhaustive()
     }
 }
@@ -296,11 +284,7 @@ pub struct CompactionPolicy {
 
 impl Default for CompactionPolicy {
     fn default() -> Self {
-        Self {
-            delta_share: 0.05,
-            removed_share: 0.05,
-            deltas: 8,
-        }
+        Self { delta_share: 0.05, removed_share: 0.05, deltas: 8 }
     }
 }
 
@@ -421,9 +405,8 @@ impl Removals {
     pub(crate) fn stale(self, ids: (u32, u32), live: &[bool]) -> bool {
         // An id outside the id space counts as removed; the readers refuse
         // such a segment anyway.
-        let removed = live
-            .get(ids.0 as usize..=ids.1 as usize)
-            .is_none_or(|range| range.contains(&false));
+        let removed =
+            live.get(ids.0 as usize..=ids.1 as usize).is_none_or(|range| range.contains(&false));
         removed && (self.0 & Self::KNOWN == 0 || self.0 & Self::STALE != 0)
     }
 
@@ -435,11 +418,7 @@ impl Removals {
             .get(ids.0 as usize..=ids.1 as usize)
             .map_or(0, |range| range.iter().filter(|&&l| !l).count());
         let recorded = (self.0 & Self::COUNT) as usize;
-        if self.0 & Self::KNOWN != 0 && recorded > 0 {
-            recorded.min(in_range)
-        } else {
-            in_range
-        }
+        if self.0 & Self::KNOWN != 0 && recorded > 0 { recorded.min(in_range) } else { in_range }
     }
 }
 
@@ -528,18 +507,12 @@ impl Catalog {
         let max = segment.max_reference();
         let coding = segment.ref_coding();
         let n = max.map_or(0, |m| {
-            assert!(
-                m < u32::MAX,
-                "reference ids exhausted: the segment holds u32::MAX"
-            );
+            assert!(m < u32::MAX, "reference ids exhausted: the segment holds u32::MAX");
             // Below `u32::MAX`, so one more fits a `usize` on every target.
             m as usize + 1
         });
         Self {
-            parts: max
-                .map(|max| Part::new(segment, (0, max)))
-                .into_iter()
-                .collect(),
+            parts: max.map(|max| Part::new(segment, (0, max))).into_iter().collect(),
             live: alloc::vec![true; n],
             live_count: n,
             coding,
@@ -566,10 +539,7 @@ impl Catalog {
             .enumerate()
             .map(|(i, part)| {
                 let removals = if i == 0 { base } else { Removals::default() };
-                Part {
-                    stale: removals.stale(part.ids, &live),
-                    ..part
-                }
+                Part { stale: removals.stale(part.ids, &live), ..part }
             })
             .collect();
         Self::from_files(parts, live, coding, base)
@@ -586,10 +556,8 @@ impl Catalog {
         base: Removals,
     ) -> Self {
         let live_count = live.iter().filter(|&&l| l).count();
-        let base_removed = parts
-            .first()
-            .filter(|part| part.stale)
-            .map_or(0, |part| base.counted(part.ids, &live));
+        let base_removed =
+            parts.first().filter(|part| part.stale).map_or(0, |part| base.counted(part.ids, &live));
         Self {
             parts,
             live,
@@ -676,9 +644,7 @@ impl Catalog {
         // along the parts.
         self.flush_of(merges).inspect_err(|_| self.take_back(1))?;
         let part = Part::new(Segment::from_reference(id, &rows, self.coding), (id, id));
-        self.merge_in(part, merges)
-            .map(|()| id)
-            .inspect_err(|_| self.take_back(1))
+        self.merge_in(part, merges).map(|()| id).inspect_err(|_| self.take_back(1))
     }
 
     /// Push `part` and merge from the tail, with `merges` carrying the
@@ -691,14 +657,8 @@ impl Catalog {
         let added = self.parts.len() - 1;
         // The merge left the parts it joined where they were, so the one
         // this call added comes off and nothing else moves.
-        merge_tail_in(
-            &mut self.parts,
-            &self.live,
-            self.coding,
-            &mut self.deferral,
-            merges,
-        )
-        .inspect_err(|_| self.parts.truncate(added))
+        merge_tail_in(&mut self.parts, &self.live, self.coding, &mut self.deferral, merges)
+            .inspect_err(|_| self.parts.truncate(added))
     }
 
     /// Add several references, each from its `(hash, time)` rows, and
@@ -771,25 +731,18 @@ impl Catalog {
         }
         if self.buffer.takes(rows.len()) {
             if !self.buffer.fits(rows.len()) {
-                self.flush_of(merges)
-                    .inspect_err(|_| self.take_back(count))?;
+                self.flush_of(merges).inspect_err(|_| self.take_back(count))?;
             }
             for reference in rows.chunk_by(|a, b| a.reference == b.reference) {
                 let sorted = sorted_rows(reference.iter().map(|p| (p.hash, p.time)));
                 let rows_of = sorted.iter().map(|&row| ((row >> 32) as u32, row as u32));
-                self.buffer
-                    .push(reference[0].reference, sorted.len(), rows_of);
+                self.buffer.push(reference[0].reference, sorted.len(), rows_of);
             }
             return Ok(first..last + 1);
         }
-        self.flush_of(merges)
-            .inspect_err(|_| self.take_back(count))?;
-        let part = Part::new(
-            Segment::from_postings_coded(rows, self.coding),
-            (first, last),
-        );
-        self.merge_in(part, merges)
-            .inspect_err(|_| self.take_back(count))?;
+        self.flush_of(merges).inspect_err(|_| self.take_back(count))?;
+        let part = Part::new(Segment::from_postings_coded(rows, self.coding), (first, last));
+        self.merge_in(part, merges).inspect_err(|_| self.take_back(count))?;
         Ok(first..last + 1)
     }
 
@@ -869,11 +822,8 @@ impl Catalog {
         if self.buffer.is_empty() {
             return None;
         }
-        let rows: Vec<Posting> = self
-            .buffer
-            .postings()
-            .filter(|p| self.is_live(p.reference))
-            .collect();
+        let rows: Vec<Posting> =
+            self.buffer.postings().filter(|p| self.is_live(p.reference)).collect();
         (!rows.is_empty()).then(|| Segment::from_postings_coded(rows, self.coding))
     }
 
@@ -922,12 +872,7 @@ impl Catalog {
     }
 
     /// Give every id that is left to references that are removed.
-    #[cfg(all(
-        test,
-        feature = "mmap",
-        target_os = "linux",
-        target_pointer_width = "64"
-    ))]
+    #[cfg(all(test, feature = "mmap", target_os = "linux", target_pointer_width = "64"))]
     pub(crate) fn exhaust_ids(&mut self) {
         let mut live = alloc::vec![false; u32::MAX as usize];
         live[..self.live.len()].copy_from_slice(&self.live);
@@ -944,9 +889,7 @@ impl Catalog {
     /// The id the next reference gets, or `None` once every one below
     /// `u32::MAX` has been given.
     fn next_id(&self) -> Option<u32> {
-        u32::try_from(self.live.len())
-            .ok()
-            .filter(|&id| id < u32::MAX)
+        u32::try_from(self.live.len()).ok().filter(|&id| id < u32::MAX)
     }
 
     /// Tombstone a reference. Returns `false` if the id is unknown or
@@ -1193,19 +1136,16 @@ impl Catalog {
         }
         self.deferral.taken = true;
         let parts = &self.parts[range.clone()];
-        let (lo, hi) = parts.iter().fold((u32::MAX, 0), |(lo, hi), part| {
-            (lo.min(part.ids.0), hi.max(part.ids.1))
-        });
+        let (lo, hi) = parts
+            .iter()
+            .fold((u32::MAX, 0), |(lo, hi), part| (lo.min(part.ids.0), hi.max(part.ids.1)));
         let live = if parts.iter().any(|part| part.stale) {
             self.live[lo as usize..=hi as usize].to_vec()
         } else {
             Vec::new()
         };
         Some(DeferredMerge {
-            inputs: parts
-                .iter()
-                .map(|part| (Shared::clone(&part.segment), part.stale))
-                .collect(),
+            inputs: parts.iter().map(|part| (Shared::clone(&part.segment), part.stale)).collect(),
             live,
             lo,
             coding: self.coding,
@@ -1254,20 +1194,14 @@ impl Catalog {
             && deferral.epoch == ticket.epoch
             && deferral.pending.as_ref() == Some(&ticket.range)
             && self.parts.get(ticket.range.clone()).is_some_and(|parts| {
-                parts
-                    .iter()
-                    .map(|part| part.segment.len())
-                    .eq(ticket.lens.iter().copied())
+                parts.iter().map(|part| part.segment.len()).eq(ticket.lens.iter().copied())
             });
         if !current {
             return false;
         }
         // A reference removed while the merge ran may have postings in it.
         let removed_since = deferral.removals != ticket.removals;
-        let part = part.map(|part| Part {
-            stale: part.stale || removed_since,
-            ..part
-        });
+        let part = part.map(|part| Part { stale: part.stale || removed_since, ..part });
         let first = ticket.range.start;
         self.parts.splice(ticket.range.clone(), part);
         if first == 0 && self.parts.first().is_some_and(|base| !base.stale) {
@@ -1292,13 +1226,7 @@ impl Catalog {
 
     /// Merge from the tail, as a change does after it adds.
     pub(crate) fn settle_of<M: MergeParts>(&mut self, merges: &mut M) -> Result<(), M::Error> {
-        merge_tail_in(
-            &mut self.parts,
-            &self.live,
-            self.coding,
-            &mut self.deferral,
-            merges,
-        )
+        merge_tail_in(&mut self.parts, &self.live, self.coding, &mut self.deferral, merges)
     }
 }
 
@@ -1318,10 +1246,8 @@ impl fmt::Debug for Catalog {
 /// One reference's rows as `hash << 32 | time`, which sort as one 64-bit
 /// key, ascending and without duplicates.
 fn sorted_rows(rows: impl IntoIterator<Item = (u32, u32)>) -> Vec<u64> {
-    let mut rows: Vec<u64> = rows
-        .into_iter()
-        .map(|(hash, time)| u64::from(hash) << 32 | u64::from(time))
-        .collect();
+    let mut rows: Vec<u64> =
+        rows.into_iter().map(|(hash, time)| u64::from(hash) << 32 | u64::from(time)).collect();
     // A radix sort, linear in the rows: a digit that every row has the
     // same (the unused bits above the times and the hashes) costs no pass.
     // A comparison sort took a quarter more instructions per add.
@@ -1354,10 +1280,8 @@ fn merge_from<M: MergeParts>(
         _ => {}
     }
     let keep = |reference: u32| live[reference as usize];
-    let sides: Vec<(&Segment, Option<&_>)> = tail
-        .iter()
-        .map(|part| (&*part.segment, part.stale.then_some(&keep)))
-        .collect();
+    let sides: Vec<(&Segment, Option<&_>)> =
+        tail.iter().map(|part| (&*part.segment, part.stale.then_some(&keep))).collect();
     let only = merges.merge(&sides, coding)?;
     parts.truncate(first);
     parts.extend(only);
@@ -1495,12 +1419,11 @@ impl CatalogBuilder {
         let id = self.next;
         assert!(id < u32::MAX, "reference ids exhausted");
         self.next = id + 1;
-        self.rows
-            .extend(rows.into_iter().map(|(hash, time)| Posting {
-                hash,
-                reference: id,
-                time,
-            }));
+        self.rows.extend(rows.into_iter().map(|(hash, time)| Posting {
+            hash,
+            reference: id,
+            time,
+        }));
         id
     }
 

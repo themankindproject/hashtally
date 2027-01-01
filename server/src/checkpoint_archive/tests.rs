@@ -24,11 +24,7 @@ fn checkpoint_at(dir: &TempDir, name: &str, refs: Range<u32>, index: u64) -> Pat
         let rows: Vec<(u32, u32)> = (0..40).map(|i| (n * 13 + i * 7 % 997, i)).collect();
         store.upsert(key, 1, rows).expect("an upsert");
     }
-    store.set_metadata(checkpoint::encode(LogId {
-        term: 1,
-        node: 1,
-        index,
-    }));
+    store.set_metadata(checkpoint::encode(LogId { term: 1, node: 1, index }));
     store.save().expect("a save");
     path
 }
@@ -142,12 +138,7 @@ impl Host for FakeHost {
     }
 
     fn newest_index(&self) -> impl Future<Output = Result<Option<u64>, String>> + Send {
-        std::future::ready(Ok(self
-            .newest
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|(index, _)| *index)))
+        std::future::ready(Ok(self.newest.lock().unwrap().as_ref().map(|(index, _)| *index)))
     }
 
     fn newest(
@@ -191,10 +182,7 @@ async fn points(archive: &MemArchive) -> Vec<checkpoints::Point> {
 async fn until(what: &str, mut ready: impl FnMut() -> bool) {
     let began = Instant::now();
     while !ready() {
-        assert!(
-            began.elapsed() < Duration::from_secs(90),
-            "timed out waiting for {what}"
-        );
+        assert!(began.elapsed() < Duration::from_secs(90), "timed out waiting for {what}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -257,11 +245,7 @@ fn who_is_due_and_when() {
     // No checkpoint in the archive at all: counted from the node's start.
     let first = |role, uptime, waited| due(role, every, stagger, None, uptime, waited);
     assert!(first(Role::Alone, Duration::ZERO, Duration::ZERO));
-    assert!(first(
-        Role::Follower { rank: 0 },
-        Duration::ZERO,
-        Duration::ZERO
-    ));
+    assert!(first(Role::Follower { rank: 0 }, Duration::ZERO, Duration::ZERO));
     assert!(!first(Role::Follower { rank: 1 }, secs(89), min(10)));
     assert!(first(Role::Follower { rank: 1 }, secs(90), secs(90)));
     assert!(!first(Role::Follower { rank: 1 }, min(10), secs(10)));
@@ -280,16 +264,7 @@ fn who_is_due_and_when() {
     // The stagger is its own: ranks and the leader go by it, whatever the
     // interval.
     let slow = Duration::from_secs(1);
-    let by = |role, age| {
-        due(
-            role,
-            every,
-            slow,
-            Some(every + age),
-            Duration::ZERO,
-            min(60),
-        )
-    };
+    let by = |role, age| due(role, every, slow, Some(every + age), Duration::ZERO, min(60));
     assert!(!by(Role::Follower { rank: 2 }, secs(1)));
     assert!(by(Role::Follower { rank: 2 }, secs(2)));
     assert!(!by(Role::Leader, secs(4)));
@@ -306,21 +281,13 @@ async fn a_node_alone_uploads_a_newer_checkpoint_once_the_interval_has_passed() 
     let newest = host.newest.clone();
     let metrics = Arc::new(Metrics::default());
     let lines = Lines::default();
-    let archiver = start(
-        archive.clone(),
-        host,
-        EVERY,
-        &[],
-        Log::to(lines.clone()),
-        metrics.clone(),
-    )
-    .expect("it starts");
+    let archiver =
+        start(archive.clone(), host, EVERY, &[], Log::to(lines.clone()), metrics.clone())
+            .expect("it starts");
 
     // The first goes at once: the archive has none.
-    until("the first checkpoint", || {
-        sample(&metrics, "hashtally_archive_checkpoints_total") == 1
-    })
-    .await;
+    until("the first checkpoint", || sample(&metrics, "hashtally_archive_checkpoints_total") == 1)
+        .await;
     let written = points(&archive.inner).await[0].modified;
     // A newer one waits for the interval, counted from when the archive
     // was written (the machine's load moves what a test does in between,
@@ -333,10 +300,8 @@ async fn a_node_alone_uploads_a_newer_checkpoint_once_the_interval_has_passed() 
     if waited < EVERY {
         assert_eq!(found, 1, "{waited:?} of {EVERY:?} is not enough");
     }
-    until("the second checkpoint", || {
-        sample(&metrics, "hashtally_archive_checkpoints_total") == 2
-    })
-    .await;
+    until("the second checkpoint", || sample(&metrics, "hashtally_archive_checkpoints_total") == 2)
+        .await;
     let second = points(&archive.inner).await[1].modified;
     let gap = second.duration_since(written).unwrap();
     assert!(gap >= EVERY, "the second came {gap:?} after the first");
@@ -344,24 +309,10 @@ async fn a_node_alone_uploads_a_newer_checkpoint_once_the_interval_has_passed() 
     tokio::time::sleep(EVERY * 2).await;
     assert_eq!(points(&archive.inner).await.len(), 2);
     let text = rendered(&metrics);
-    assert_eq!(
-        sample_in(&text, "hashtally_archive_checkpoint_newest_lsn"),
-        20,
-        "{text}"
-    );
-    assert_eq!(
-        sample_in(&text, "hashtally_archive_checkpoint_last_lsn"),
-        20,
-        "{text}"
-    );
-    assert!(
-        lines.text().contains("\"event\":\"checkpoint_archived\""),
-        "{}",
-        lines.text()
-    );
-    tokio::task::spawn_blocking(move || archiver.stop())
-        .await
-        .unwrap();
+    assert_eq!(sample_in(&text, "hashtally_archive_checkpoint_newest_lsn"), 20, "{text}");
+    assert_eq!(sample_in(&text, "hashtally_archive_checkpoint_last_lsn"), 20, "{text}");
+    assert!(lines.text().contains("\"event\":\"checkpoint_archived\""), "{}", lines.text());
+    tokio::task::spawn_blocking(move || archiver.stop()).await.unwrap();
 }
 
 #[tokio::test]
@@ -385,41 +336,18 @@ async fn followers_take_turns_by_rank_and_a_follower_that_lags_uploads_nothing()
     h1.set_newest(10, &c10);
     let (n0, n1) = (h0.newest.clone(), h1.newest.clone());
     let (m0, m1) = (Arc::new(Metrics::default()), Arc::new(Metrics::default()));
-    let a0 = start_staggered(
-        archive.clone(),
-        h0,
-        every,
-        stagger,
-        &[],
-        Log::off(),
-        m0.clone(),
-    )
-    .unwrap();
+    let a0 =
+        start_staggered(archive.clone(), h0, every, stagger, &[], Log::off(), m0.clone()).unwrap();
 
     // Rank 0 uploads at once, the archive having nothing. Rank 1 starts
     // after it, with a checkpoint that is not newer than what is archived
     // (it lags): however long it waits, it uploads nothing.
-    until("rank 0's checkpoint", || {
-        sample(&m0, "hashtally_archive_checkpoints_total") == 1
-    })
-    .await;
-    let a1 = start_staggered(
-        archive.clone(),
-        h1,
-        every,
-        stagger,
-        &[],
-        Log::off(),
-        m1.clone(),
-    )
-    .unwrap();
+    until("rank 0's checkpoint", || sample(&m0, "hashtally_archive_checkpoints_total") == 1).await;
+    let a1 =
+        start_staggered(archive.clone(), h1, every, stagger, &[], Log::off(), m1.clone()).unwrap();
     tokio::time::sleep(every + every / 2).await;
     let found = points(&archive.inner).await;
-    assert_eq!(
-        found.iter().map(|p| p.index).collect::<Vec<_>>(),
-        [20],
-        "{found:?}"
-    );
+    assert_eq!(found.iter().map(|p| p.index).collect::<Vec<_>>(), [20], "{found:?}");
     assert_eq!(sample(&m1, "hashtally_archive_checkpoints_total"), 0);
     assert_eq!(
         sample(&m1, "hashtally_archive_checkpoint_newest_lsn"),
@@ -430,38 +358,23 @@ async fn followers_take_turns_by_rank_and_a_follower_that_lags_uploads_nothing()
     // Both have a newer checkpoint: still only rank 0 uploads it.
     *n0.lock().unwrap() = Some((30, c30.clone()));
     *n1.lock().unwrap() = Some((30, c30));
-    until("the next checkpoint", || {
-        sample(&m0, "hashtally_archive_checkpoints_total") == 2
-    })
-    .await;
+    until("the next checkpoint", || sample(&m0, "hashtally_archive_checkpoints_total") == 2).await;
     tokio::time::sleep(stagger / 2).await;
     assert_eq!(sample(&m1, "hashtally_archive_checkpoints_total"), 0);
 
     // Rank 0 goes away; rank 1 takes over when its own wait is over.
-    tokio::task::spawn_blocking(move || a0.stop())
-        .await
-        .unwrap();
+    tokio::task::spawn_blocking(move || a0.stop()).await.unwrap();
     *n1.lock().unwrap() = Some((40, checkpoint_at(&dir, "c40", 0..40, 40)));
-    until("rank 1's checkpoint", || {
-        sample(&m1, "hashtally_archive_checkpoints_total") == 1
-    })
-    .await;
+    until("rank 1's checkpoint", || sample(&m1, "hashtally_archive_checkpoints_total") == 1).await;
     let archived = points(&archive.inner).await;
-    let d = checkpoints::describe(&archive, &archived[2].key, &dir.sub("s"))
-        .await
-        .unwrap();
+    let d = checkpoints::describe(&archive, &archived[2].key, &dir.sub("s")).await.unwrap();
     assert_eq!((d.position.index, d.node), (40, Some(3)));
-    let gap = archived[2]
-        .modified
-        .duration_since(archived[1].modified)
-        .unwrap();
+    let gap = archived[2].modified.duration_since(archived[1].modified).unwrap();
     assert!(
         gap >= every + stagger,
         "rank 1 went {gap:?} after the last, not an interval and its rank's wait"
     );
-    tokio::task::spawn_blocking(move || a1.stop())
-        .await
-        .unwrap();
+    tokio::task::spawn_blocking(move || a1.stop()).await.unwrap();
 }
 
 #[tokio::test]
@@ -474,15 +387,7 @@ async fn a_leader_uploads_when_no_follower_did_and_a_role_change_moves_the_uploa
     let (role, newest) = (host.role.clone(), host.newest.clone());
     let metrics = Arc::new(Metrics::default());
     let begun = Instant::now();
-    let archiver = start(
-        archive.clone(),
-        host,
-        EVERY,
-        &[],
-        Log::off(),
-        metrics.clone(),
-    )
-    .unwrap();
+    let archiver = start(archive.clone(), host, EVERY, &[], Log::off(), metrics.clone()).unwrap();
     // The leader waits half the interval for a follower to go first (what
     // the machine's load lets a test see: nothing is archived while the
     // time since the start is short of that).
@@ -515,9 +420,7 @@ async fn a_leader_uploads_when_no_follower_did_and_a_role_change_moves_the_uploa
     *newest.lock().unwrap() = Some((30, checkpoint_at(&dir, "c30", 0..16, 30)));
     tokio::time::sleep(EVERY * 3).await;
     assert_eq!(points(&archive.inner).await.len(), 2);
-    tokio::task::spawn_blocking(move || archiver.stop())
-        .await
-        .unwrap();
+    tokio::task::spawn_blocking(move || archiver.stop()).await.unwrap();
 }
 
 #[tokio::test]
@@ -529,35 +432,16 @@ async fn a_clock_the_archive_refuses_is_said_so_and_clears_when_it_is_set_right(
     host.set_newest(10, &checkpoint_at(&dir, "c10", 0..10, 10));
     let metrics = Arc::new(Metrics::default());
     let lines = Lines::default();
-    let archiver = start(
-        archive.clone(),
-        host,
-        EVERY,
-        &[],
-        Log::to(lines.clone()),
-        metrics.clone(),
-    )
-    .unwrap();
-    until("the refusal is counted", || {
-        sample(&metrics, "hashtally_archive_clock_skewed") == 1
-    })
-    .await;
+    let archiver =
+        start(archive.clone(), host, EVERY, &[], Log::to(lines.clone()), metrics.clone()).unwrap();
+    until("the refusal is counted", || sample(&metrics, "hashtally_archive_clock_skewed") == 1)
+        .await;
     let text = rendered(&metrics);
-    assert_eq!(
-        sample_in(&text, "hashtally_archive_clock_skew_errors_total"),
-        1,
-        "{text}"
-    );
-    assert_eq!(
-        sample_in(&text, "hashtally_archive_checkpoint_errors_total"),
-        1,
-        "{text}"
-    );
+    assert_eq!(sample_in(&text, "hashtally_archive_clock_skew_errors_total"), 1, "{text}");
+    assert_eq!(sample_in(&text, "hashtally_archive_checkpoint_errors_total"), 1, "{text}");
     let log = lines.text();
-    let line = log
-        .lines()
-        .find(|l| l.contains("checkpoint_archive_failed"))
-        .expect("a line for it");
+    let line =
+        log.lines().find(|l| l.contains("checkpoint_archive_failed")).expect("a line for it");
     assert!(line.contains("\"level\":\"error\""), "{line}");
     assert!(line.contains("\"cause\":\"clock_skew\""), "{line}");
     assert!(line.contains("RequestTimeTooSkewed"), "{line}");
@@ -566,14 +450,9 @@ async fn a_clock_the_archive_refuses_is_said_so_and_clears_when_it_is_set_right(
 
     // The clock is set right: the next try goes through, and the gauge clears.
     archive.skew.store(false, Relaxed);
-    until("an upload", || {
-        sample(&metrics, "hashtally_archive_checkpoints_total") == 1
-    })
-    .await;
+    until("an upload", || sample(&metrics, "hashtally_archive_checkpoints_total") == 1).await;
     assert_eq!(sample(&metrics, "hashtally_archive_clock_skewed"), 0);
-    tokio::task::spawn_blocking(move || archiver.stop())
-        .await
-        .unwrap();
+    tokio::task::spawn_blocking(move || archiver.stop()).await.unwrap();
 }
 
 #[tokio::test]
@@ -587,24 +466,10 @@ async fn a_failed_upload_is_counted_logged_and_tried_again() {
     let metrics = Arc::new(Metrics::default());
     let lines = Lines::default();
     let newest = host.newest.clone();
-    let archiver = start(
-        archive.clone(),
-        host,
-        EVERY,
-        &[],
-        Log::to(lines.clone()),
-        metrics.clone(),
-    )
-    .unwrap();
-    until("a failure", || {
-        sample(&metrics, "hashtally_archive_checkpoint_errors_total") == 1
-    })
-    .await;
-    assert!(
-        lines.text().contains("uploading the checkpoint"),
-        "{}",
-        lines.text()
-    );
+    let archiver =
+        start(archive.clone(), host, EVERY, &[], Log::to(lines.clone()), metrics.clone()).unwrap();
+    until("a failure", || sample(&metrics, "hashtally_archive_checkpoint_errors_total") == 1).await;
+    assert!(lines.text().contains("uploading the checkpoint"), "{}", lines.text());
     assert_eq!(
         sample(&metrics, "hashtally_archive_clock_skewed"),
         0,
@@ -612,13 +477,8 @@ async fn a_failed_upload_is_counted_logged_and_tried_again() {
     );
     // Mended, it goes through on the next try.
     *newest.lock().unwrap() = Some((10, checkpoint_at(&dir, "good", 0..10, 10)));
-    until("the retry", || {
-        sample(&metrics, "hashtally_archive_checkpoints_total") == 1
-    })
-    .await;
-    tokio::task::spawn_blocking(move || archiver.stop())
-        .await
-        .unwrap();
+    until("the retry", || sample(&metrics, "hashtally_archive_checkpoints_total") == 1).await;
+    tokio::task::spawn_blocking(move || archiver.stop()).await.unwrap();
 }
 
 #[tokio::test]
@@ -629,29 +489,12 @@ async fn stopping_drops_an_upload_in_flight() {
     let host = FakeHost::new(&dir, 1, Role::Alone);
     host.set_newest(10, &checkpoint_at(&dir, "c10", 0..10, 10));
     let metrics = Arc::new(Metrics::default());
-    let archiver = start(
-        archive.clone(),
-        host,
-        EVERY,
-        &[],
-        Log::off(),
-        metrics.clone(),
-    )
-    .unwrap();
+    let archiver = start(archive.clone(), host, EVERY, &[], Log::off(), metrics.clone()).unwrap();
     until("the upload to begin", || archive.puts.load(Relaxed) > 0).await;
-    assert_eq!(
-        sample(&metrics, "hashtally_archive_checkpoint_uploading"),
-        1
-    );
+    assert_eq!(sample(&metrics, "hashtally_archive_checkpoint_uploading"), 1);
     let began = Instant::now();
-    tokio::task::spawn_blocking(move || archiver.stop())
-        .await
-        .unwrap();
-    assert!(
-        began.elapsed() < Duration::from_secs(30),
-        "{:?}",
-        began.elapsed()
-    );
+    tokio::task::spawn_blocking(move || archiver.stop()).await.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(30), "{:?}", began.elapsed());
 }
 
 #[tokio::test]
@@ -663,24 +506,14 @@ async fn a_store_with_no_group_is_pinned_while_it_is_uploaded_and_the_pin_goes_a
     assert_eq!(host.node(), None);
     // Nothing newer than what the store holds.
     assert!(host.newest(Some(40)).await.unwrap().is_none());
-    let held = host
-        .newest(Some(39))
-        .await
-        .unwrap()
-        .expect("a newer checkpoint");
+    let held = host.newest(Some(39)).await.unwrap().expect("a newer checkpoint");
     assert!(held.dir.starts_with(path.join(WORK)));
     assert!(held.taken.is_some());
     // The pin is a directory of its own: removing the store's files does
     // not touch it (the files are links).
-    let uploader = Uploader::new(
-        DirArchive::open(dir.sub("archive")).unwrap(),
-        None,
-        host.scratch(),
-    );
-    let outcome = uploader
-        .archive_dir(&held.dir, held.taken)
-        .await
-        .expect("an upload");
+    let uploader =
+        Uploader::new(DirArchive::open(dir.sub("archive")).unwrap(), None, host.scratch());
+    let outcome = uploader.archive_dir(&held.dir, held.taken).await.expect("an upload");
     assert!(outcome.committed);
     let pin = held.dir.clone();
     assert!(pin.exists());
@@ -731,9 +564,7 @@ async fn a_store_with_no_checkpoint_yet_is_no_failure_and_its_first_is_archived(
     })
     .await;
     assert_eq!(points(&archive).await.last().map(|p| p.index), Some(7));
-    tokio::task::spawn_blocking(move || archiver.stop())
-        .await
-        .unwrap();
+    tokio::task::spawn_blocking(move || archiver.stop()).await.unwrap();
 }
 
 /// Only a manifest that is not there yet is no checkpoint: one that cannot

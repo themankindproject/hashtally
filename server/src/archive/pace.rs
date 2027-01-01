@@ -27,10 +27,7 @@ impl Pace {
     /// A pace of `rate` bytes a second; `None` for a rate of zero, which is
     /// no limit.
     pub(crate) fn new(rate: u64) -> Option<Self> {
-        (rate > 0).then(|| Self {
-            rate,
-            free_at: Mutex::new(Instant::now()),
-        })
+        (rate > 0).then(|| Self { rate, free_at: Mutex::new(Instant::now()) })
     }
 
     /// Take `bytes` of the rate, and say how long to wait before sending

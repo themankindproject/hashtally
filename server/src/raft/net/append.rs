@@ -55,12 +55,7 @@ struct State {
 
 impl Window {
     pub(super) fn new(requests: usize, bytes: usize) -> Self {
-        Self {
-            requests,
-            bytes,
-            state: Mutex::new(State::default()),
-            wake: Notify::new(),
-        }
+        Self { requests, bytes, state: Mutex::new(State::default()), wake: Notify::new() }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -159,9 +154,7 @@ pub(super) async fn feed<S>(
         // need not be held while the frame waits for the writing task.
         drop(request);
         net.stats.appends_sent.fetch_add(1, Relaxed);
-        net.stats
-            .append_bytes_sent
-            .fetch_add(frame.len() as u64, Relaxed);
+        net.stats.append_bytes_sent.fetch_add(frame.len() as u64, Relaxed);
         window.push(frame.len());
         if out.send(frame).await.is_err() {
             break;

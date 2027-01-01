@@ -58,9 +58,7 @@ impl Behind {
         let first_missing = matched.map_or(0, |matched| matched.saturating_add(1));
         let notes = self.lock();
         let at = notes.partition_point(|&(_, last)| last < first_missing);
-        notes.get(at).map_or(0.0, |&(then, _)| {
-            now.saturating_duration_since(then).as_secs_f64()
-        })
+        notes.get(at).map_or(0.0, |&(then, _)| now.saturating_duration_since(then).as_secs_f64())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<(Instant, u64)>> {

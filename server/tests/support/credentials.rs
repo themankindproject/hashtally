@@ -63,12 +63,7 @@ pub fn credentials() -> &'static Credentials {
                 .collect::<String>()
         };
         let tokens = Role::ALL.iter().map(|_| [token(), token()]).collect();
-        Credentials {
-            ca: authority.pem(),
-            cert,
-            key,
-            tokens,
-        }
+        Credentials { ca: authority.pem(), cert, key, tokens }
     })
 }
 
@@ -131,14 +126,10 @@ impl Credentials {
     /// The flags that give a node the files `write` made in `dir`.
     pub fn flags(&self, dir: &Path) -> Vec<String> {
         let files = self.write(dir);
-        [
-            ("--tls-cert", files.cert),
-            ("--tls-key", files.key),
-            ("--tokens", files.tokens),
-        ]
-        .into_iter()
-        .flat_map(|(flag, path)| [flag.to_owned(), path.display().to_string()])
-        .collect()
+        [("--tls-cert", files.cert), ("--tls-key", files.key), ("--tokens", files.tokens)]
+            .into_iter()
+            .flat_map(|(flag, path)| [flag.to_owned(), path.display().to_string()])
+            .collect()
     }
 }
 
@@ -163,9 +154,7 @@ pub fn authorized<B>(mut request: axum::http::Request<B>) -> axum::http::Request
     if !request.headers().contains_key("authorization")
         && let Some(bearer) = bearer_for(request.method().as_str(), request.uri().path())
     {
-        request
-            .headers_mut()
-            .insert("authorization", bearer.parse().expect("a header value"));
+        request.headers_mut().insert("authorization", bearer.parse().expect("a header value"));
     }
     request
 }

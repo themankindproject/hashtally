@@ -128,10 +128,7 @@ impl Nodes {
     }
 
     pub fn get(&self) -> Vec<(u64, SocketAddr)> {
-        self.0
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
 
@@ -173,12 +170,7 @@ impl Shared {
     pub fn new(history: History, nodes: Nodes, vmax: u64, hot_keys: usize) -> Self {
         let next_key = AtomicU32::new(0);
         let hot = (0..hot_keys)
-            .map(|_| {
-                Mutex::new(Hot {
-                    key: next_key.fetch_add(1, SeqCst),
-                    version: 0,
-                })
-            })
+            .map(|_| Mutex::new(Hot { key: next_key.fetch_add(1, SeqCst), version: 0 }))
             .collect();
         Self {
             history,
@@ -237,11 +229,9 @@ impl Pool {
         let (id, addr) = node;
         let client = match self.0.entry(id) {
             Entry::Occupied(client) => client.into_mut(),
-            Entry::Vacant(slot) => slot.insert(Client::connect_within(
-                addr,
-                Duration::from_millis(1200),
-                timeout,
-            )?),
+            Entry::Vacant(slot) => {
+                slot.insert(Client::connect_within(addr, Duration::from_millis(1200), timeout)?)
+            }
         };
         let answer = client.send(method, path, headers, body);
         if answer.is_err() {
@@ -274,11 +264,7 @@ fn batch_body(ops: &[Op]) -> Vec<u8> {
         });
         body.extend_from_slice(&key_bytes(op.key));
         body.extend_from_slice(&op.version.to_le_bytes());
-        body.extend_from_slice(
-            &u32::try_from(rows.len() / 8)
-                .expect("rows fit")
-                .to_le_bytes(),
-        );
+        body.extend_from_slice(&u32::try_from(rows.len() / 8).expect("rows fit").to_le_bytes());
         body.extend_from_slice(&rows);
     }
     body
@@ -302,14 +288,7 @@ fn attempt(pool: &mut Pool, node: (u64, SocketAddr), ops: &[Op], timeout: Durati
             &[],
             &[],
         ),
-        _ => pool.send(
-            node,
-            timeout,
-            "POST",
-            "/v1/refs:batch",
-            &[],
-            &batch_body(ops),
-        ),
+        _ => pool.send(node, timeout, "POST", "/v1/refs:batch", &[], &batch_body(ops)),
     };
     let answer = match answer {
         Ok(answer) => answer,
@@ -324,12 +303,7 @@ fn attempt(pool: &mut Pool, node: (u64, SocketAddr), ops: &[Op], timeout: Durati
     };
     match answer.status {
         200 => match answers(&answer.body, ops.len()) {
-            Some(answers) => Attempt {
-                http: 200,
-                outcome: "ok",
-                answers,
-                note: String::new(),
-            },
+            Some(answers) => Attempt { http: 200, outcome: "ok", answers, note: String::new() },
             None => Attempt {
                 http: 200,
                 outcome: "error",
@@ -362,9 +336,7 @@ fn answers(body: &[u8], n: usize) -> Option<Vec<(String, u64)>> {
         return Some(vec![one(&body)?]);
     }
     let results = body["results"].as_array()?;
-    (results.len() == n)
-        .then(|| results.iter().map(one).collect::<Option<Vec<_>>>())
-        .flatten()
+    (results.len() == n).then(|| results.iter().map(one).collect::<Option<Vec<_>>>()).flatten()
 }
 
 /// Write `ops` until they are answered: the lines of the history, and whether
@@ -467,29 +439,15 @@ pub fn writer(
     let mut rng = Rng::stream(seed, 1000 + th);
     let mut pool = Pool::default();
     let mut slots: Vec<Slot> = (0..own_slots)
-        .map(|_| Slot {
-            key: shared.new_key(),
-            version: 0,
-            answered: 0,
-            last: None,
-        })
+        .map(|_| Slot { key: shared.new_key(), version: 0, answered: 0, last: None })
         .collect();
     while !shared.stopping() {
         let roll = rng.below(100);
         let ops: Vec<Op> = if roll < 18 {
             // A hot key, the version from the counter all writers share.
             let (key, version) = shared.hot_op(&mut rng);
-            let kind = if rng.chance(12) {
-                Kind::Remove
-            } else {
-                Kind::Upsert
-            };
-            vec![Op {
-                lid: shared.history.id(),
-                key,
-                kind,
-                version,
-            }]
+            let kind = if rng.chance(12) { Kind::Remove } else { Kind::Upsert };
+            vec![Op { lid: shared.history.id(), key, kind, version }]
         } else if roll < 38 {
             // A batch over some of the writer's own keys.
             let n = (rng.between(2, 4) as usize).min(slots.len());
@@ -500,10 +458,7 @@ pub fn writer(
                     picked.push(at);
                 }
             }
-            picked
-                .into_iter()
-                .map(|at| next_op(shared, &mut rng, &mut slots[at], false))
-                .collect()
+            picked.into_iter().map(|at| next_op(shared, &mut rng, &mut slots[at], false)).collect()
         } else {
             let at = rng.below(slots.len() as u64) as usize;
             vec![next_op(shared, &mut rng, &mut slots[at], true)]
@@ -536,50 +491,22 @@ fn next_op(shared: &Shared, rng: &mut Rng, slot: &mut Slot, stale: bool) -> Op {
     if stale && slot.answered >= 2 && rng.chance(8) {
         // An old version: it must be answered ignored.
         let version = rng.between(1, slot.answered - 1);
-        let kind = if rng.chance(30) {
-            Kind::Remove
-        } else {
-            Kind::Upsert
-        };
-        return Op {
-            lid,
-            key: slot.key,
-            kind,
-            version,
-        };
+        let kind = if rng.chance(30) { Kind::Remove } else { Kind::Upsert };
+        return Op { lid, key: slot.key, kind, version };
     }
     if stale
         && rng.chance(5)
         && let Some((kind, version)) = slot.last
     {
         // The write that was last answered, again.
-        return Op {
-            lid,
-            key: slot.key,
-            kind,
-            version,
-        };
+        return Op { lid, key: slot.key, kind, version };
     }
     if slot.version >= shared.vmax {
-        *slot = Slot {
-            key: shared.new_key(),
-            version: 0,
-            answered: 0,
-            last: None,
-        };
+        *slot = Slot { key: shared.new_key(), version: 0, answered: 0, last: None };
     }
     slot.version += 1;
-    let kind = if rng.chance(14) {
-        Kind::Remove
-    } else {
-        Kind::Upsert
-    };
-    Op {
-        lid,
-        key: slot.key,
-        kind,
-        version: slot.version,
-    }
+    let kind = if rng.chance(14) { Kind::Remove } else { Kind::Upsert };
+    Op { lid, key: slot.key, kind, version: slot.version }
 }
 
 /// The three kinds of read.
@@ -639,10 +566,7 @@ pub fn search(
         Duration::from_secs(4),
         "POST",
         "/v1/search",
-        &[
-            ("x-min-lsn", min.to_string()),
-            ("x-deadline-ms", "1000".into()),
-        ],
+        &[("x-min-lsn", min.to_string()), ("x-deadline-ms", "1000".into())],
         &body,
     );
     shared.counters.reads.fetch_add(1, SeqCst);
@@ -772,11 +696,7 @@ pub fn reader(shared: &Shared, th: u64, seed: u64, pace: (u64, u64)) {
                         keys.push(key);
                     }
                 }
-                let min = if mode == Mode::Strong {
-                    shared.high.load(SeqCst)
-                } else {
-                    session
-                };
+                let min = if mode == Mode::Strong { shared.high.load(SeqCst) } else { session };
                 if let Some(lsn) = search(shared, &mut pool, th, node, mode.word(), &keys, min, inv)
                 {
                     session = session.max(lsn);
@@ -820,18 +740,8 @@ mod tests {
     #[test]
     fn a_batch_body_is_tags_and_payloads_back_to_back() {
         let ops = [
-            Op {
-                lid: 1,
-                key: 3,
-                kind: Kind::Upsert,
-                version: 2,
-            },
-            Op {
-                lid: 2,
-                key: 4,
-                kind: Kind::Remove,
-                version: 9,
-            },
+            Op { lid: 1, key: 3, kind: Kind::Upsert, version: 2 },
+            Op { lid: 2, key: 4, kind: Kind::Remove, version: 9 },
         ];
         let body = batch_body(&ops);
         assert_eq!(body.len(), (1 + 28 + 3 * 8) + (1 + 28));
@@ -841,10 +751,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(body[25..29].try_into().unwrap()), 3);
         let second = 1 + 28 + 24;
         assert_eq!(body[second], 2);
-        assert_eq!(
-            u32::from_le_bytes(body[second + 25..second + 29].try_into().unwrap()),
-            0
-        );
+        assert_eq!(u32::from_le_bytes(body[second + 25..second + 29].try_into().unwrap()), 0);
     }
 
     #[test]

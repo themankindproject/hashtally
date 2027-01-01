@@ -211,21 +211,12 @@ pub enum Error {
 
 impl Error {
     fn io(op: &'static str, path: &Path, source: io::Error) -> Self {
-        Self::Io {
-            op,
-            path: path.to_owned(),
-            source,
-        }
+        Self::Io { op, path: path.to_owned(), source }
     }
 
     fn damaged(report: &verify::Report) -> Self {
         Self::Damaged {
-            faults: report
-                .faults
-                .iter()
-                .take(5)
-                .map(ToString::to_string)
-                .collect(),
+            faults: report.faults.iter().take(5).map(ToString::to_string).collect(),
             total: report.faults.len(),
         }
     }
@@ -249,11 +240,7 @@ impl fmt::Display for Error {
                 "the archive holds no archived checkpoint, so there is nothing to start a restore \
                  from (is this the archive, bucket and prefix the group wrote to?)",
             ),
-            Self::BeforeOldest {
-                target,
-                oldest,
-                earliest,
-            } => match earliest {
+            Self::BeforeOldest { target, oldest, earliest } => match earliest {
                 None => write!(
                     f,
                     "{target} is before the oldest checkpoint the archive keeps, at position \
@@ -267,11 +254,7 @@ impl fmt::Display for Error {
                     time::format(*earliest)
                 ),
             },
-            Self::PastEnd {
-                target,
-                end,
-                end_time,
-            } => match end_time {
+            Self::PastEnd { target, end, end_time } => match end_time {
                 None => write!(
                     f,
                     "{target} is past the end of the archive, which holds positions up to {end} \
@@ -286,11 +269,7 @@ impl fmt::Display for Error {
                     time::format(*end_time)
                 ),
             },
-            Self::Gap {
-                at,
-                checkpoint,
-                target,
-            } => write!(
+            Self::Gap { at, checkpoint, target } => write!(
                 f,
                 "the archived log has a gap: no chunk holds position {at}, which the restore needs \
                  (it starts from the checkpoint at position {checkpoint} and is to reach position \
@@ -542,22 +521,14 @@ pub async fn restore<A: Archive>(archive: &A, config: &Config) -> Result<Summary
     log_plan(log, &plan, timings.plan);
     if config.plan_only {
         timings.total = started.elapsed();
-        return Ok(Summary {
-            plan,
-            restored: None,
-            timings,
-        });
+        return Ok(Summary { plan, restored: None, timings });
     }
     let group = plan.description.group;
     let outputs = outputs(config, group)?;
 
     // Everything made from here is removed if the restore does not finish.
     let catalog = Made::new(&outputs.catalog)?;
-    let wal_dir = config
-        .node
-        .as_ref()
-        .map(|node| Made::new(&node.wal))
-        .transpose()?;
+    let wal_dir = config.node.as_ref().map(|node| Made::new(&node.wal)).transpose()?;
     let store_dir = match (&config.node, group) {
         (Some(node), true) => Some(Made::new(&node.store)?),
         _ => None,
@@ -676,11 +647,7 @@ pub async fn restore<A: Archive>(archive: &A, config: &Config) -> Result<Summary
         (Some(membership), true) => Some(remap(membership, &config.members)?),
         _ => None,
     };
-    let vote_term = if group {
-        Some(vote_term(config, replayed.max_term)?)
-    } else {
-        None
-    };
+    let vote_term = if group { Some(vote_term(config, replayed.max_term)?) } else { None };
     let position = replayed.position;
     let (entries, operations) = (replayed.entries, replayed.operations);
 
@@ -711,13 +678,7 @@ pub async fn restore<A: Archive>(archive: &A, config: &Config) -> Result<Summary
     }
     let seeding = Instant::now();
     if let Some(node) = &config.node {
-        let seeds = Seeds {
-            node,
-            group,
-            checkpoint: catalog.path(),
-            position,
-            vote_term,
-        };
+        let seeds = Seeds { node, group, checkpoint: catalog.path(), position, vote_term };
         seeds.make()?;
         log.info(
             "restore_seeded",
@@ -772,11 +733,7 @@ pub async fn restore<A: Archive>(archive: &A, config: &Config) -> Result<Summary
             ("total_ms", millis(timings.total).into()),
         ],
     );
-    Ok(Summary {
-        plan,
-        restored: Some(restored),
-        timings,
-    })
+    Ok(Summary { plan, restored: Some(restored), timings })
 }
 
 /// A line of the restore's log, with what the process holds appended: `rss_mib` is
@@ -801,11 +758,7 @@ fn held() -> [Field<'static>; 3] {
             .map(|kib| kib >> 10)
             .into()
     };
-    [
-        ("rss_mib", mib("VmRSS")),
-        ("anon_mib", mib("RssAnon")),
-        ("peak_rss_mib", mib("VmHWM")),
-    ]
+    [("rss_mib", mib("VmRSS")), ("anon_mib", mib("RssAnon")), ("peak_rss_mib", mib("VmHWM"))]
 }
 
 fn millis(d: Duration) -> u64 {
@@ -821,11 +774,7 @@ fn log_plan(log: &Log, plan: &Plan, took: Duration) {
         &[
             ("target", target.as_str().into()),
             ("position", plan.position.into()),
-            (
-                "held_at",
-                held.as_deref()
-                    .map_or(crate::log::Value::Null, crate::log::Value::from),
-            ),
+            ("held_at", held.as_deref().map_or(crate::log::Value::Null, crate::log::Value::from)),
             ("archive_end", plan.archive_end.into()),
             ("checkpoint", plan.point.index.into()),
             ("checkpoint_term", plan.point.term.into()),
@@ -876,14 +825,10 @@ fn outputs(config: &Config, group: bool) -> Result<Outputs, Error> {
                 "the archive is a group's: give --node-id N, the id this node runs as (a member \
                  of the membership the checkpoint records)",
             ),
-            (Some(dir), _) => Ok(Outputs {
-                catalog: dir.clone(),
-                staging: false,
-            }),
-            (None, Some(node)) => Ok(Outputs {
-                catalog: sibling(&node.store, ".restore"),
-                staging: true,
-            }),
+            (Some(dir), _) => Ok(Outputs { catalog: dir.clone(), staging: false }),
+            (None, Some(node)) => {
+                Ok(Outputs { catalog: sibling(&node.store, ".restore"), staging: true })
+            }
             (None, None) => usage("nothing to make"),
         };
     }
@@ -902,10 +847,7 @@ fn outputs(config: &Config, group: bool) -> Result<Outputs, Error> {
         Some(node) if node.node_id.is_some() || node.vote_term.is_some() => usage(
             "--node-id and --vote-term are for a group's archive; this one is a single node's",
         ),
-        Some(node) => Ok(Outputs {
-            catalog: node.store.clone(),
-            staging: false,
-        }),
+        Some(node) => Ok(Outputs { catalog: node.store.clone(), staging: false }),
         None => usage("the archive is a single node's: restore it into --store DIR --wal DIR"),
     }
 }
@@ -953,11 +895,7 @@ impl Made {
             }
         }
         fs::create_dir_all(path).map_err(|e| Error::io("create", path, e))?;
-        Ok(Self {
-            path: path.to_owned(),
-            created,
-            kept: Cell::new(false),
-        })
+        Ok(Self { path: path.to_owned(), created, kept: Cell::new(false) })
     }
 
     fn path(&self) -> &Path {
@@ -980,24 +918,15 @@ impl Drop for Made {
         } else if let Ok(entries) = fs::read_dir(&self.path) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                let _ = if path.is_dir() {
-                    fs::remove_dir_all(&path)
-                } else {
-                    fs::remove_file(&path)
-                };
+                let _ =
+                    if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
             }
         }
     }
 }
 
 fn to_raft(id: LogId) -> raft::LogId {
-    raft::LogId::new(
-        LeaderId {
-            term: id.term,
-            node_id: id.node,
-        },
-        id.index,
-    )
+    raft::LogId::new(LeaderId { term: id.term, node_id: id.node }, id.index)
 }
 
 /// `membership` with the address of each member `members` names replaced.
@@ -1010,19 +939,14 @@ fn remap(
         return Err(Error::Usage(format!(
             "--member {id}=..: node {id} is not a member of the group at the restored position \
              (its members are {})",
-            known
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
+            known.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
         )));
     }
     let nodes: BTreeMap<u64, BasicNode> = membership
         .nodes()
         .map(|(&id, node)| {
-            let node = members
-                .get(&id)
-                .map_or_else(|| node.clone(), |addr| BasicNode::new(addr.clone()));
+            let node =
+                members.get(&id).map_or_else(|| node.clone(), |addr| BasicNode::new(addr.clone()));
             (id, node)
         })
         .collect();
@@ -1190,10 +1114,7 @@ impl Taking {
         self.max_term = self.max_term.max(id.term);
         self.entries += 1;
         let at = |e: &dyn fmt::Display| {
-            Error::Replay(format!(
-                "applying the archived log at position {}: {e}",
-                id.index
-            ))
+            Error::Replay(format!("applying the archived log at position {}: {e}", id.index))
         };
         match entry.kind {
             BLANK | MEMBERSHIP | FINALIZE if !self.group => {
@@ -1217,9 +1138,7 @@ impl Taking {
                 self.level = self.level.max(finalized);
             }
             kind if is_operation_tag(kind) => {
-                applier
-                    .apply(id, kind, &entry.payload)
-                    .map_err(|e| at(&e))?;
+                applier.apply(id, kind, &entry.payload).map_err(|e| at(&e))?;
                 self.operations += 1;
             }
             kind => {
@@ -1269,13 +1188,9 @@ fn save(
         .checkpoint_with(|_| metadata)
         .map_err(|e| fail("freezing the catalog", &e))?
         .ok_or_else(|| fail("freezing the catalog", &"no position"))?;
-    let written = frozen
-        .write()
-        .map_err(|e| fail("writing the checkpoint", &e))?;
-    let (saved, leftovers) = replayed
-        .applier
-        .finish(written)
-        .map_err(|e| fail("finishing the checkpoint", &e))?;
+    let written = frozen.write().map_err(|e| fail("writing the checkpoint", &e))?;
+    let (saved, leftovers) =
+        replayed.applier.finish(written).map_err(|e| fail("finishing the checkpoint", &e))?;
     let _ = leftovers.clear();
     let (catalog, _) = replayed.applier.snapshot();
     let (references, live_references, postings) = (

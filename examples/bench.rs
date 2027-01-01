@@ -26,19 +26,14 @@ fn percentile(sorted: &[Duration], p: f64) -> Duration {
 }
 
 fn main() {
-    let args: Vec<usize> = std::env::args()
-        .skip(1)
-        .map(|a| a.parse().expect("integer"))
-        .collect();
+    let args: Vec<usize> = std::env::args().skip(1).map(|a| a.parse().expect("integer")).collect();
     let arg = |i: usize, default: usize| args.get(i).copied().unwrap_or(default);
     let refs = arg(0, 20_000);
     let per_ref = arg(1, 3_000);
     let hashes = arg(2, 3_600_000) as u64;
     let n_queries = arg(3, 200);
-    let threads = arg(
-        4,
-        std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get),
-    );
+    let threads =
+        arg(4, std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get));
 
     let t = Instant::now();
     let mut builder = Catalog::builder();
@@ -77,10 +72,7 @@ fn main() {
     for (q, o, r, t0) in &queries {
         let got = catalog.search(q, o, &mut scratch).unwrap();
         candidates += got.len();
-        if got
-            .iter()
-            .any(|c| c.reference == *r && c.delta == i64::from(*t0))
-        {
+        if got.iter().any(|c| c.reference == *r && c.delta == i64::from(*t0)) {
             found += 1;
         }
     }
@@ -130,12 +122,9 @@ fn make_queries(n_queries: usize, refs: usize, per_ref: usize, hashes: u64) -> V
             .map(|(h, t)| (h, t - t0))
             .collect();
         let noise = pairs.len() / 2;
-        pairs.extend((0..noise).map(|_| {
-            (
-                rng.below(hashes) as u32,
-                rng.below(u64::from(WINDOW)) as u32,
-            )
-        }));
+        pairs.extend(
+            (0..noise).map(|_| (rng.below(hashes) as u32, rng.below(u64::from(WINDOW)) as u32)),
+        );
         let query = Query::from_pairs(pairs, Some(64));
         let mut options = SearchOptions::default();
         options.min_total_votes = vote_floor(query.input_rows(), 16, 0.02);
@@ -164,9 +153,6 @@ fn throughput(catalog: &Catalog, queries: &[Planted], threads: usize, run_for: D
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap())
-            .sum::<usize>()
+        handles.into_iter().map(|h| h.join().unwrap()).sum::<usize>()
     })
 }

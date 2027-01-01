@@ -100,24 +100,15 @@ async fn run<A: Archive>(archive: &A, dir: &Path, mib: usize) -> Result<(), Stri
     );
     println!("peak memory   before {before}   after put {after_put}   after get {after_get}");
     println!("fetched {size} bytes, identical: {same}");
-    if same {
-        Ok(())
-    } else {
-        Err("the fetched file differs".to_owned())
-    }
+    if same { Ok(()) } else { Err("the fetched file differs".to_owned()) }
 }
 
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
-    let backend = args
-        .next()
-        .ok_or("usage: archive_throughput dir|s3 MIB [PART_MIB [PARALLEL]]")?;
-    let mib: usize = args
-        .next()
-        .ok_or("no size")?
-        .parse()
-        .map_err(|e| format!("size: {e}"))?;
+    let backend =
+        args.next().ok_or("usage: archive_throughput dir|s3 MIB [PART_MIB [PARALLEL]]")?;
+    let mib: usize = args.next().ok_or("no size")?.parse().map_err(|e| format!("size: {e}"))?;
     let scratch: PathBuf =
         std::env::temp_dir().join(format!("hashtally-archive-bench-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;

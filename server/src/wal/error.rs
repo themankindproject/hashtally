@@ -58,20 +58,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "log i/o: {e}"),
-            Self::Corrupt {
-                path,
-                offset,
-                reason,
-            } => write!(
-                f,
-                "{} is damaged at byte {offset}: {reason}",
-                path.display()
-            ),
+            Self::Corrupt { path, offset, reason } => {
+                write!(f, "{} is damaged at byte {offset}: {reason}", path.display())
+            }
             Self::Failed { kind, message } => {
-                write!(
-                    f,
-                    "log stopped after a failed write or sync ({kind}): {message}"
-                )
+                write!(f, "log stopped after a failed write or sync ({kind}): {message}")
             }
             Self::Gap { expected, got } => {
                 write!(f, "append starts at index {got}, the log takes {expected}")
@@ -108,18 +99,12 @@ pub(crate) struct Failure {
 
 impl From<&io::Error> for Failure {
     fn from(e: &io::Error) -> Self {
-        Self {
-            kind: e.kind(),
-            message: e.to_string(),
-        }
+        Self { kind: e.kind(), message: e.to_string() }
     }
 }
 
 impl From<Failure> for Error {
     fn from(f: Failure) -> Self {
-        Self::Failed {
-            kind: f.kind,
-            message: f.message,
-        }
+        Self::Failed { kind: f.kind, message: f.message }
     }
 }

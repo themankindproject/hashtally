@@ -1,9 +1,7 @@
 use super::*;
 
 fn rows(seed: u32, n: u32) -> Vec<(u32, u32)> {
-    (0..n)
-        .map(|i| (seed.wrapping_mul(31).wrapping_add(i * 7), i))
-        .collect()
+    (0..n).map(|i| (seed.wrapping_mul(31).wrapping_add(i * 7), i)).collect()
 }
 
 /// Deltas past their share of the largest segment, or removals past
@@ -43,11 +41,8 @@ fn compaction_due_follows_the_policy() {
     assert_eq!(cat.compaction_due(&policy), None);
 
     // With room for any size of delta but only one of them.
-    let policy = CompactionPolicy {
-        delta_share: f64::INFINITY,
-        deltas: 1,
-        ..CompactionPolicy::default()
-    };
+    let policy =
+        CompactionPolicy { delta_share: f64::INFINITY, deltas: 1, ..CompactionPolicy::default() };
     let mut i = 300;
     while cat.segment_count() <= 2 {
         assert_eq!(cat.compaction_due(&policy), None);
@@ -96,11 +91,8 @@ fn a_snapshot_keeps_the_removals_of_its_largest_segment() {
 /// called for that compaction would call for it after every one.
 #[test]
 fn a_policy_of_no_deltas_allows_one() {
-    let policy = CompactionPolicy {
-        delta_share: f64::INFINITY,
-        deltas: 0,
-        ..CompactionPolicy::default()
-    };
+    let policy =
+        CompactionPolicy { delta_share: f64::INFINITY, deltas: 0, ..CompactionPolicy::default() };
     let mut b = Catalog::builder();
     for i in 0..200 {
         b.add(rows(i, 100));
@@ -199,12 +191,7 @@ fn compaction_drops_dead_postings_and_keeps_live_ones() {
     assert_eq!(cat.segment_count(), 1);
     assert_eq!(cat.posting_count(), 17 * 50);
     assert!(cat.posting_count() < before);
-    assert!(
-        cat.segment(0)
-            .unwrap()
-            .postings()
-            .all(|p| cat.is_live(p.reference))
-    );
+    assert!(cat.segment(0).unwrap().postings().all(|p| cat.is_live(p.reference)));
     // Compacting again is a no-op: the segment is the same allocation.
     // A clone keeps the old segment alive, so a rewrite cannot land on
     // the same address through allocator reuse.
@@ -249,12 +236,7 @@ fn compact_deltas_leaves_the_snapshot_alone() {
     assert_eq!(cat.segment_count(), 2);
     assert!(core::ptr::eq(snapshot, cat.segment(0).unwrap()));
     assert_eq!(cat.segment(1).unwrap().len(), 19 * 50);
-    assert!(
-        cat.segment(1)
-            .unwrap()
-            .postings()
-            .all(|p| p.reference != 401)
-    );
+    assert!(cat.segment(1).unwrap().postings().all(|p| p.reference != 401));
     drop(keep);
 }
 
@@ -263,10 +245,7 @@ fn clone_shares_segments() {
     let mut cat = Catalog::new();
     cat.add(rows(1, 10));
     let copy = cat.clone();
-    assert!(core::ptr::eq(
-        cat.segment(0).unwrap(),
-        copy.segment(0).unwrap()
-    ));
+    assert!(core::ptr::eq(cat.segment(0).unwrap(), copy.segment(0).unwrap()));
     cat.add(rows(2, 10));
     assert_eq!(copy.segment_count(), 1);
     assert_eq!(copy.reference_count(), 1);
@@ -307,10 +286,7 @@ fn add_many_agrees_with_repeated_add() {
     assert_eq!(many.segment(0), one.segment(0));
 
     let more: Vec<Vec<(u32, u32)>> = (0..5u32).map(|i| rows(100 + i, 30)).collect();
-    assert_eq!(
-        many.add_many(more.iter().map(|r| r.iter().copied())),
-        30..35
-    );
+    assert_eq!(many.add_many(more.iter().map(|r| r.iter().copied())), 30..35);
     for (i, r) in more.iter().enumerate() {
         assert_eq!(one.add(r.iter().copied()), 30 + i as u32);
     }
@@ -394,10 +370,7 @@ fn compact_deltas_dedups_overlapping_segments() {
         Posting::new(9, 2, 6),
     ]);
     let mut cat = Catalog {
-        parts: [big, d1, d2]
-            .into_iter()
-            .map(|segment| Part::new(segment, (0, 2)))
-            .collect(),
+        parts: [big, d1, d2].into_iter().map(|segment| Part::new(segment, (0, 2))).collect(),
         live: alloc::vec![true; 3],
         live_count: 3,
         coding: RefCoding::Packed,
@@ -530,11 +503,8 @@ fn deferred_merges_give_the_catalog_inline_merges_give() {
     let mut installed = 0;
     for i in 0..600u32 {
         let added = rows(i, 20 + rng.below(80) as u32);
-        let before: Vec<Shared<Segment>> = deferred
-            .parts
-            .iter()
-            .map(|p| Shared::clone(&p.segment))
-            .collect();
+        let before: Vec<Shared<Segment>> =
+            deferred.parts.iter().map(|p| Shared::clone(&p.segment)).collect();
         assert_eq!(inline.add(added.clone()), deferred.add(added));
         for part in &deferred.parts {
             if !before.iter().any(|b| Shared::ptr_eq(b, &part.segment)) {
@@ -548,10 +518,8 @@ fn deferred_merges_give_the_catalog_inline_merges_give() {
         // Beyond a pending merge, what is added gathers into segments of
         // about the limit's size: a few per limit's worth, not one a
         // change.
-        let beyond: usize = deferred.parts[deferred.deferral.floor()..]
-            .iter()
-            .map(|p| p.segment.len())
-            .sum();
+        let beyond: usize =
+            deferred.parts[deferred.deferral.floor()..].iter().map(|p| p.segment.len()).sum();
         let tail = deferred.parts.len() - deferred.deferral.floor();
         assert!(
             tail <= 2 * beyond.div_ceil(limit) + 16,
@@ -560,8 +528,7 @@ fn deferred_merges_give_the_catalog_inline_merges_give() {
         if let Some(range) = running.as_ref().map(|m| m.ticket.range.clone()) {
             let held = deferred.parts[range.clone()].iter().zip(&before[range]);
             assert!(
-                held.into_iter()
-                    .all(|(part, was)| Shared::ptr_eq(&part.segment, was)),
+                held.into_iter().all(|(part, was)| Shared::ptr_eq(&part.segment, was)),
                 "change {i} merged into a pending merge"
             );
         }
@@ -578,11 +545,7 @@ fn deferred_merges_give_the_catalog_inline_merges_give() {
             Some(merge) => running = Some(merge),
         }
         if i % 50 == 0 {
-            assert_eq!(
-                live_postings(&inline),
-                live_postings(&deferred),
-                "after {i}"
-            );
+            assert_eq!(live_postings(&inline), live_postings(&deferred), "after {i}");
         }
     }
     if let Some(merge) = running.take() {
@@ -639,27 +602,11 @@ fn a_removal_while_a_merge_runs_is_dropped_by_a_later_merge() {
     let id = cat.parts[range.start].ids.0;
     assert!(cat.remove(id));
     let merged = merge.run();
-    assert!(
-        merged
-            .part
-            .as_ref()
-            .unwrap()
-            .segment
-            .postings()
-            .any(|p| p.reference == id)
-    );
+    assert!(merged.part.as_ref().unwrap().segment.postings().any(|p| p.reference == id));
     assert!(cat.install_merge(merged));
-    assert!(
-        cat.parts[range.start].stale,
-        "the result may hold a removed reference"
-    );
+    assert!(cat.parts[range.start].stale, "the result may hold a removed reference");
     cat.compact();
-    assert!(
-        cat.segment(0)
-            .unwrap()
-            .postings()
-            .all(|p| p.reference != id)
-    );
+    assert!(cat.segment(0).unwrap().postings().all(|p| p.reference != id));
 }
 
 /// A merge given up is out of date, and the next change may leave
@@ -716,16 +663,10 @@ fn a_buffered_catalog_finds_what_an_unbuffered_one_finds() {
     for step in 0..500 {
         match rng.below(20) {
             0..=11 => {
-                let n = if rng.below(15) == 0 {
-                    limit as u64 + rng.below(800)
-                } else {
-                    rng.below(300)
-                };
+                let n =
+                    if rng.below(15) == 0 { limit as u64 + rng.below(800) } else { rng.below(300) };
                 let r: Vec<(u32, u32)> = (0..n).map(|_| row(&mut rng)).collect();
-                assert_eq!(
-                    plain.add(r.iter().copied()),
-                    buffered.add(r.iter().copied())
-                );
+                assert_eq!(plain.add(r.iter().copied()), buffered.add(r.iter().copied()));
                 refs.push(r);
             }
             12..=13 => {
@@ -760,10 +701,7 @@ fn a_buffered_catalog_finds_what_an_unbuffered_one_finds() {
             searched_with_a_buffer += usize::from(buffered.buffered_postings() > 0);
         }
     }
-    assert!(
-        searched_with_a_buffer > 20,
-        "{searched_with_a_buffer} searches with a buffer"
-    );
+    assert!(searched_with_a_buffer > 20, "{searched_with_a_buffer} searches with a buffer");
     assert_eq!(held(&buffered), held(&plain));
     assert!(buffered.segment_count() <= plain.segment_count() + 1);
 }

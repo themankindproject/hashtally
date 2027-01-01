@@ -94,12 +94,7 @@ impl Ids {
         line: u64,
         log: Log,
     ) {
-        let _ = self.watched.set(Watched {
-            current,
-            extent,
-            line,
-            log,
-        });
+        let _ = self.watched.set(Watched { current, extent, line, log });
     }
 
     /// As [`Room::refusal`], for the ids.
@@ -110,10 +105,9 @@ impl Ids {
             return None;
         }
         if self.refused.fetch_add(1, Relaxed) == 0 {
-            watched.log.error(
-                "ids_exhausted",
-                &[("given", given.into()), ("line", watched.line.into())],
-            );
+            watched
+                .log
+                .error("ids_exhausted", &[("given", given.into()), ("line", watched.line.into())]);
         }
         Some(format!(
             "the catalog has given {given} reference ids, past the line of {}, and none is given \
@@ -161,9 +155,7 @@ mod tests {
         }
         catalog.remove(0);
         let refs = Arc::new(Refs::new());
-        Arc::new(ArcSwap::from_pointee(Loaded::published(
-            catalog, refs, None, 1, lsn,
-        )))
+        Arc::new(ArcSwap::from_pointee(Loaded::published(catalog, refs, None, 1, lsn)))
     }
 
     #[test]
@@ -182,14 +174,8 @@ mod tests {
 
         let mut text = String::new();
         ids.render(&mut text);
-        assert!(
-            text.contains("\nhashtally_catalog_reference_limit 10\n"),
-            "{text}"
-        );
-        assert!(
-            text.contains("\nhashtally_ids_writes_refused_total 1\n"),
-            "{text}"
-        );
+        assert!(text.contains("\nhashtally_catalog_reference_limit 10\n"), "{text}");
+        assert!(text.contains("\nhashtally_ids_writes_refused_total 1\n"), "{text}");
     }
 
     /// What the check adds to a write. Run it alone, in a release build:
@@ -198,49 +184,27 @@ mod tests {
     #[ignore = "a measurement"]
     fn what_asking_for_room_costs() {
         const CALLS: u32 = 5_000_000;
-        let room = Room {
-            disk: Disk::fixed(95, &["store"]),
-            ids: Arc::default(),
-        };
+        let room = Room { disk: Disk::fixed(95, &["store"]), ids: Arc::default() };
         let time = |what: &str| {
             for _ in 0..5 {
                 let from = std::time::Instant::now();
                 for _ in 0..CALLS {
                     assert!(std::hint::black_box(&room).refusal().is_none());
                 }
-                println!(
-                    "{what}: {:.1} ns",
-                    from.elapsed().as_secs_f64() * 1e9 / f64::from(CALLS)
-                );
+                println!("{what}: {:.1} ns", from.elapsed().as_secs_f64() * 1e9 / f64::from(CALLS));
             }
         };
         time("the disks");
-        room.ids.watch(
-            served(1_000, 50),
-            Arc::new(Extent::at(50)),
-            IDS_LINE,
-            Log::off(),
-        );
+        room.ids.watch(served(1_000, 50), Arc::new(Extent::at(50)), IDS_LINE, Log::off());
         time("the disks and the ids");
     }
 
     #[test]
     fn a_full_disk_is_said_before_the_ids() {
-        let room = Room {
-            disk: Disk::fixed(95, &["store"]),
-            ids: Arc::default(),
-        };
-        room.ids
-            .watch(served(3, 1), Arc::new(Extent::at(1)), 3, Log::off());
+        let room = Room { disk: Disk::fixed(95, &["store"]), ids: Arc::default() };
+        room.ids.watch(served(3, 1), Arc::new(Extent::at(1)), 3, Log::off());
         assert!(room.refusal().is_some_and(|why| why.contains("ids")));
-        room.disk.observe(
-            0,
-            crate::disk::Usage {
-                total: 100,
-                used: 97,
-                avail: 3,
-            },
-        );
+        room.disk.observe(0, crate::disk::Usage { total: 100, used: 97, avail: 3 });
         assert!(room.refusal().is_some_and(|why| why.contains("97 percent")));
         assert_eq!((room.disk.refused(), room.ids.refused()), (1, 1));
     }

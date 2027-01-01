@@ -74,16 +74,9 @@ fn version(r: u32) -> u64 {
 /// four columns, ordered by `audio_id, index_version`.
 fn export() -> Vec<u8> {
     let mut out = vec![4];
-    for text in [
-        "audio_id",
-        "hash",
-        "t_anchor",
-        "index_version",
-        "UUID",
-        "UInt32",
-        "UInt32",
-        "UInt64",
-    ] {
+    for text in
+        ["audio_id", "hash", "t_anchor", "index_version", "UUID", "UInt32", "UInt32", "UInt64"]
+    {
         out.push(text.len() as u8);
         out.extend_from_slice(text.as_bytes());
     }
@@ -137,11 +130,7 @@ fn path(path: &Path) -> &str {
 /// What the export must give: a reference for each of the UUIDs, at its
 /// last version, with the rows of that version only.
 fn assert_imported(dir: &Path, output: &Output) {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(output.stderr.is_empty(), "nothing on the standard error");
     let lines = lines(output);
     let end = lines.last().expect("a line");
@@ -172,24 +161,11 @@ fn an_export_on_a_file_becomes_a_catalog_that_verifies() {
     let file = scratch.join("export.bin");
     std::fs::write(&file, export()).unwrap();
     let dir = scratch.join("catalog");
-    let output = import(
-        &[
-            "--from",
-            path(&file),
-            "--dir",
-            path(&dir),
-            "--progress-s",
-            "0",
-        ],
-        b"",
-    );
+    let output = import(&["--from", path(&file), "--dir", path(&dir), "--progress-s", "0"], b"");
     assert_imported(&dir, &output);
     let events: Vec<Value> = lines(&output);
     assert_eq!(events[0]["event"], "import_started");
-    assert_eq!(
-        events[0]["total_bytes"],
-        std::fs::metadata(&file).unwrap().len()
-    );
+    assert_eq!(events[0]["total_bytes"], std::fs::metadata(&file).unwrap().len());
     assert_eq!(events.len(), 3, "started, read, finished");
 }
 
@@ -209,15 +185,9 @@ fn a_node_serves_the_catalog_under_the_uuids_of_the_export() {
     let output = import(&["--from", "-", "--dir", path(&dir)], &export());
     assert_imported(&dir, &output);
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
-        let mut config = Config::new(Source::Dir {
-            path: dir.clone(),
-            sync_from: None,
-        });
+        let mut config = Config::new(Source::Dir { path: dir.clone(), sync_from: None });
         config.search_threads = 2;
         config.poll = Duration::from_secs(60);
         config.log = Log::off();
@@ -287,15 +257,9 @@ fn an_import_that_cannot_finish_says_so_and_leaves_no_catalog() {
     let output = import(&["--from", "-", "--dir", path(&dir)], &bytes);
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("ordered by audio_id, index_version"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("ordered by audio_id, index_version"), "{stderr}");
     let end = lines(&output).pop().expect("a line");
-    assert_eq!(
-        (end["level"].as_str(), end["event"].as_str()),
-        (Some("error"), Some("failed"))
-    );
+    assert_eq!((end["level"].as_str(), end["event"].as_str()), (Some("error"), Some("failed")));
     assert!(!dir.join("MANIFEST").exists());
 
     // The same directory takes an export that is right; then it is taken.
@@ -306,15 +270,8 @@ fn an_import_that_cannot_finish_says_so_and_leaves_no_catalog() {
     assert!(verify::dir(&dir).is_clean(), "the catalog is as it was");
 
     // A file that is not there, and a command line that is not understood.
-    let output = import(
-        &[
-            "--from",
-            path(&scratch.join("none")),
-            "--dir",
-            path(&scratch.join("x")),
-        ],
-        b"",
-    );
+    let output =
+        import(&["--from", path(&scratch.join("none")), "--dir", path(&scratch.join("x"))], b"");
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot open"));
     let output = import(&["--dir", path(&scratch.join("y"))], b"");

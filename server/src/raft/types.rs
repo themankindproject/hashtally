@@ -85,10 +85,7 @@ impl Operation {
     /// The log refuses to append one whose tag is not an
     /// [operation tag](is_operation_tag) or [`FINALIZE`].
     pub fn new(tag: u8, payload: impl Into<Bytes>) -> Self {
-        Self {
-            tag,
-            payload: payload.into(),
-        }
+        Self { tag, payload: payload.into() }
     }
 
     /// The tag: the `kind` of its record.
@@ -112,12 +109,7 @@ impl Operation {
 /// openraft prints its entries in its traces.
 impl fmt::Debug for Operation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Operation(tag {}, {} bytes)",
-            self.tag,
-            self.payload.len()
-        )
+        write!(f, "Operation(tag {}, {} bytes)", self.tag, self.payload.len())
     }
 }
 

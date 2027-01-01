@@ -139,9 +139,7 @@ fn queries(groups: &[&Group]) -> Vec<Query> {
 fn search(catalog: &Catalog, query: &Query) -> Vec<Candidate> {
     let mut options = SearchOptions::default();
     options.min_total_votes = 3;
-    catalog
-        .search(query, &options, &mut Scratch::new())
-        .expect("a search")
+    catalog.search(query, &options, &mut Scratch::new()).expect("a search")
 }
 
 #[test]
@@ -154,14 +152,8 @@ fn a_uuid_is_read_as_clickhouse_writes_it() {
         0x9F, 0x46, 0xCB, 0xD9, 0x5B, 0xAD, 0x8F, 0x0F, 0x0E, 0x95, 0x28, 0x77, 0x86, 0x70, 0x65,
         0xA1,
     ];
-    assert_eq!(
-        Uuid(key_of(&wire)).to_string(),
-        "0f8fad5b-d9cb-469f-a165-70867728950e"
-    );
-    assert_eq!(
-        Uuid(key_of(&[0; 16])).to_string(),
-        Uuid([0; 16]).to_string()
-    );
+    assert_eq!(Uuid(key_of(&wire)).to_string(), "0f8fad5b-d9cb-469f-a165-70867728950e");
+    assert_eq!(Uuid(key_of(&[0; 16])).to_string(), Uuid([0; 16]).to_string());
     assert_eq!(key_of(&[0xFF; 16]), [0xFF; 16]);
     // Not the whole 16 bytes reversed, and not as they stand.
     assert_ne!(key_of(&DOCS_WIRE), DOCS_WIRE);
@@ -175,19 +167,14 @@ fn a_uuid_is_read_as_clickhouse_writes_it() {
 #[test]
 fn an_import_equals_the_same_rows_written_one_by_one() {
     let groups = references(0x1357_9BDF, 80);
-    assert!(
-        groups.len() > 120,
-        "{} groups: references with several versions",
-        groups.len()
-    );
+    assert!(groups.len() > 120, "{} groups: references with several versions", groups.len());
     let kept = highest(&groups);
     let bytes = export(&groups);
     let scratch = TempDir::new("equal");
 
     let mut want = CatalogStore::create(scratch.join("api")).unwrap();
     for group in &kept {
-        want.upsert(group.key, group.version, group.rows.iter().copied())
-            .unwrap();
+        want.upsert(group.key, group.version, group.rows.iter().copied()).unwrap();
     }
     want.compact().unwrap();
 
@@ -198,10 +185,7 @@ fn an_import_equals_the_same_rows_written_one_by_one() {
 
     assert_eq!(got.keys(), want.keys());
     let (got_catalog, want_catalog) = (got.catalog(), want.catalog());
-    assert_eq!(
-        got_catalog.reference_count(),
-        want_catalog.reference_count()
-    );
+    assert_eq!(got_catalog.reference_count(), want_catalog.reference_count());
     assert_eq!(got_catalog.live_count(), want_catalog.live_count());
     assert_eq!(got_catalog.live_count(), kept.len());
     assert_eq!(got_catalog.posting_count(), want_catalog.posting_count());
@@ -219,22 +203,10 @@ fn an_import_equals_the_same_rows_written_one_by_one() {
     }
 
     assert_eq!(summary.references, kept.len() as u64);
-    assert_eq!(
-        summary.rows_read,
-        groups.iter().map(|g| g.rows.len() as u64).sum::<u64>()
-    );
-    assert_eq!(
-        summary.rows_imported(),
-        kept.iter().map(|g| g.rows.len() as u64).sum::<u64>()
-    );
-    assert_eq!(
-        summary.versions_superseded,
-        (groups.len() - kept.len()) as u64
-    );
-    assert_eq!(
-        summary.max_version,
-        groups.iter().map(|g| g.version).max().unwrap()
-    );
+    assert_eq!(summary.rows_read, groups.iter().map(|g| g.rows.len() as u64).sum::<u64>());
+    assert_eq!(summary.rows_imported(), kept.iter().map(|g| g.rows.len() as u64).sum::<u64>());
+    assert_eq!(summary.versions_superseded, (groups.len() - kept.len()) as u64);
+    assert_eq!(summary.max_version, groups.iter().map(|g| g.version).max().unwrap());
     assert_eq!(Summary::from_metadata(got.metadata()), Some(summary));
 }
 
@@ -246,8 +218,7 @@ fn the_highest_version_of_each_key_is_what_upserts_leave() {
     let scratch = TempDir::new("versions");
     let mut api = CatalogStore::create(scratch.join("api")).unwrap();
     for group in &groups {
-        api.upsert(group.key, group.version, group.rows.iter().copied())
-            .unwrap();
+        api.upsert(group.key, group.version, group.rows.iter().copied()).unwrap();
     }
     import_bytes(&export(&groups), &config(&scratch.join("import"))).unwrap();
     let imported = CatalogStore::open(scratch.join("import")).unwrap();
@@ -273,10 +244,7 @@ fn the_highest_version_of_each_key_is_what_upserts_leave() {
         assert_eq!(by_key(&imported, &query), found);
     }
     for group in &kept {
-        assert_eq!(
-            imported.keys().version(&group.key),
-            api.keys().version(&group.key)
-        );
+        assert_eq!(imported.keys().version(&group.key), api.keys().version(&group.key));
     }
 }
 
@@ -313,14 +281,7 @@ fn a_header_that_is_not_the_exports_is_refused_and_nothing_is_made() {
     let scratch = TempDir::new("header");
     let row = {
         let mut out = Vec::new();
-        push_group(
-            &mut out,
-            &Group {
-                key: [1; 16],
-                version: 1,
-                rows: vec![(1, 2)],
-            },
-        );
+        push_group(&mut out, &Group { key: [1; 16], version: 1, rows: vec![(1, 2)] });
         out
     };
     let cases: Vec<(&str, Vec<u8>)> = vec![
@@ -378,66 +339,27 @@ fn an_export_that_breaks_the_order_is_refused() {
     let good = export(&[at(1, 5, 2), at(2, 1, 2), at(2, 9, 3)]);
 
     // A version that goes down, at its first row (row 5, counting from 1).
-    let e = import_bytes(
-        &export(&[at(1, 5, 2), at(2, 9, 2), at(2, 3, 1)]),
-        &config(&dir),
-    );
-    assert!(
-        matches!(
-            e,
-            Err(Error::Order {
-                row: 5,
-                version: 3,
-                previous: 9,
-                ..
-            })
-        ),
-        "{e:?}"
-    );
+    let e = import_bytes(&export(&[at(1, 5, 2), at(2, 9, 2), at(2, 3, 1)]), &config(&dir));
+    assert!(matches!(e, Err(Error::Order { row: 5, version: 3, previous: 9, .. })), "{e:?}");
     assert!(!dir.join(MANIFEST).exists());
 
     // An audio_id that comes again, whatever versions.
     for again in [2, 5, 9] {
-        let e = import_bytes(
-            &export(&[at(1, 5, 2), at(2, 9, 2), at(1, again, 1)]),
-            &config(&dir),
-        );
-        assert!(
-            matches!(e, Err(Error::Grouping { row: 5, .. })),
-            "version {again}: {e:?}"
-        );
+        let e = import_bytes(&export(&[at(1, 5, 2), at(2, 9, 2), at(1, again, 1)]), &config(&dir));
+        assert!(matches!(e, Err(Error::Grouping { row: 5, .. })), "version {again}: {e:?}");
         assert!(!dir.join(MANIFEST).exists());
     }
-    let text = import_bytes(
-        &export(&[at(1, 5, 1), at(2, 9, 1), at(1, 6, 1)]),
-        &config(&dir),
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(
-        text.contains("01010101-0101-0101-0101-010101010101"),
-        "{text}"
-    );
-    assert!(
-        text.contains("ordered by audio_id, index_version"),
-        "{text}"
-    );
+    let text = import_bytes(&export(&[at(1, 5, 1), at(2, 9, 1), at(1, 6, 1)]), &config(&dir))
+        .unwrap_err()
+        .to_string();
+    assert!(text.contains("01010101-0101-0101-0101-010101010101"), "{text}");
+    assert!(text.contains("ordered by audio_id, index_version"), "{text}");
 
     // A reference over the limit, at the row that goes over it.
     let mut limited = config(&dir);
     limited.max_rows = 3;
     let e = import_bytes(&export(&[at(1, 5, 3), at(2, 1, 4)]), &limited);
-    assert!(
-        matches!(
-            e,
-            Err(Error::TooManyRows {
-                row: 7,
-                limit: 3,
-                ..
-            })
-        ),
-        "{e:?}"
-    );
+    assert!(matches!(e, Err(Error::TooManyRows { row: 7, limit: 3, .. })), "{e:?}");
     // Rows of versions that are replaced count against the limit too:
     // they are held.
     assert!(import_bytes(&export(&[at(1, 5, 3), at(1, 6, 3)]), &limited).is_ok());
@@ -451,31 +373,21 @@ fn an_export_that_breaks_the_order_is_refused() {
     // And the directory is free for an export that is in order.
     let summary = import_bytes(&good, &config(&dir)).unwrap();
     assert_eq!((summary.references, summary.rows_read), (2, 7));
-    assert_eq!(
-        (summary.rows_superseded, summary.versions_superseded),
-        (2, 1)
-    );
+    assert_eq!((summary.rows_superseded, summary.versions_superseded), (2, 1));
 }
 
 /// An export cut inside a row names the row, wherever in the row; one
 /// cut between rows is a shorter export.
 #[test]
 fn an_export_that_ends_inside_a_row_is_refused() {
-    let group = Group {
-        key: [7; 16],
-        version: 3,
-        rows: (0..4).map(|i| (i, i)).collect(),
-    };
+    let group = Group { key: [7; 16], version: 3, rows: (0..4).map(|i| (i, i)).collect() };
     let bytes = export(&[group]);
     let scratch = TempDir::new("cut");
     let dir = scratch.join("store");
     let header = bytes.len() - 4 * ROW;
     for cut in 1..ROW {
         let e = import_bytes(&bytes[..bytes.len() - cut], &config(&dir));
-        assert!(
-            matches!(e, Err(Error::Truncated { row: 4 })),
-            "cut {cut}: {e:?}"
-        );
+        assert!(matches!(e, Err(Error::Truncated { row: 4 })), "cut {cut}: {e:?}");
         assert!(!dir.join(MANIFEST).exists(), "cut {cut}");
     }
     let summary = import_bytes(&bytes[..header + 3 * ROW], &config(&dir)).unwrap();
@@ -561,15 +473,8 @@ fn progress_and_the_end_are_logged_as_json_lines() {
     let events: Vec<&str> = lines.iter().map(|l| l["event"].as_str().unwrap()).collect();
     assert_eq!(events.first(), Some(&"import_started"));
     assert!(events.contains(&"import_progress"), "{events:?}");
-    assert_eq!(
-        events[events.len() - 2..],
-        ["import_read", "import_finished"],
-        "{events:?}"
-    );
-    let progress = lines
-        .iter()
-        .find(|l| l["event"] == "import_progress")
-        .unwrap();
+    assert_eq!(events[events.len() - 2..], ["import_read", "import_finished"], "{events:?}");
+    let progress = lines.iter().find(|l| l["event"] == "import_progress").unwrap();
     assert_eq!(progress["total_bytes"], bytes.len());
     assert!(progress["percent"].as_f64().unwrap() > 0.0);
     let end = lines.last().unwrap();
@@ -587,12 +492,7 @@ fn progress_and_the_end_are_logged_as_json_lines() {
     quiet.log = Log::to(again.clone());
     quiet.dir = scratch.join("again");
     import_from(&bytes[..], None, &quiet).unwrap();
-    assert!(
-        again
-            .lines()
-            .iter()
-            .all(|l| l["event"] != "import_progress")
-    );
+    assert!(again.lines().iter().all(|l| l["event"] != "import_progress"));
 
     // A refusal is logged as an error, with the reason.
     let failed = Capture::default();

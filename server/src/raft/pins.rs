@@ -65,10 +65,7 @@ impl Pinned {
     /// makes it the node's own snapshot.
     #[must_use]
     pub fn received(path: impl Into<PathBuf>) -> Arc<Self> {
-        Arc::new(Self {
-            path: path.into(),
-            remove: AtomicBool::new(true),
-        })
+        Arc::new(Self { path: path.into(), remove: AtomicBool::new(true) })
     }
 
     /// The directory: a catalog directory, ready to be read file by file.
@@ -78,10 +75,7 @@ impl Pinned {
     }
 
     fn owned(path: PathBuf) -> Arc<Self> {
-        Arc::new(Self {
-            path,
-            remove: AtomicBool::new(false),
-        })
+        Arc::new(Self { path, remove: AtomicBool::new(false) })
     }
 
     fn set_removed_with_last_handle(&self, remove: bool) {
@@ -151,11 +145,7 @@ impl Pins {
             remove(&path);
         }
         let current = best.map(|(_, meta, path)| (meta, Pinned::owned(path)));
-        Ok(Self {
-            dir,
-            next: AtomicU64::new(next),
-            current: Mutex::new(current),
-        })
+        Ok(Self { dir, next: AtomicU64::new(next), current: Mutex::new(current) })
     }
 
     /// The directory the pins are in.
@@ -189,10 +179,7 @@ impl Pins {
 
     /// The snapshot of the node: the newest pin.
     pub(crate) fn current(&self) -> Option<(SnapshotMeta, Arc<Pinned>)> {
-        self.current
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.current.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Make `pinned` the node's snapshot if it is newer than the one it
@@ -200,18 +187,13 @@ impl Pins {
     /// not kept.
     pub(crate) fn publish(&self, meta: &SnapshotMeta, pinned: &Arc<Pinned>) {
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
-        let newer = current
-            .as_ref()
-            .is_none_or(|(held, _)| index_of(meta) > index_of(held));
+        let newer = current.as_ref().is_none_or(|(held, _)| index_of(meta) > index_of(held));
         if newer {
             pinned.set_removed_with_last_handle(false);
             if let Some((_, old)) = current.replace((meta.clone(), pinned.clone())) {
                 old.set_removed_with_last_handle(true);
             }
-        } else if current
-            .as_ref()
-            .is_some_and(|(_, held)| !Arc::ptr_eq(held, pinned))
-        {
+        } else if current.as_ref().is_some_and(|(_, held)| !Arc::ptr_eq(held, pinned)) {
             pinned.set_removed_with_last_handle(true);
         }
     }
@@ -224,11 +206,7 @@ fn index_of(meta: &SnapshotMeta) -> Option<u64> {
 /// Remove a directory that is no pin, which a crash may have left half
 /// written.
 fn remove(path: &Path) {
-    let _ = if path.is_dir() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
-    };
+    let _ = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
 }
 
 /// The snapshot a pin's manifest names: what the checkpoint is as of.
@@ -268,10 +246,7 @@ pub(crate) fn meta_of(metadata: &[u8]) -> io::Result<SnapshotMeta> {
         Some(json) if !json.is_empty() => serde_json::from_slice(json).map_err(|e| invalid(&e))?,
         _ => StoredMembership::default(),
     };
-    Ok(SnapshotMeta {
-        last_log_id: Some(from_wal(recorded.position)),
-        last_membership,
-    })
+    Ok(SnapshotMeta { last_log_id: Some(from_wal(recorded.position)), last_membership })
 }
 
 /// A storage error as the `io::Error` openraft takes: the error is kept as
@@ -289,11 +264,7 @@ mod tests {
 
     #[test]
     fn a_checkpoint_says_the_level_it_was_made_at_and_a_node_reads_no_level_it_does_not_know() {
-        let position = LogId {
-            term: 3,
-            node: 1,
-            index: 77,
-        };
+        let position = LogId { term: 3, node: 1, index: 77 };
         // Not finalized, and finalized: the level is what the metadata says.
         let before = checkpoint::encode_group(position, b"{}", release::OLDEST);
         assert_eq!(level_of(&before).unwrap(), Some(release::OLDEST));

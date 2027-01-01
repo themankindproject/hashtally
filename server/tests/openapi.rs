@@ -56,14 +56,8 @@ const HEADERS_READ: [&str; 3] = ["x-deadline-ms", "x-min-lsn", "x-version"];
 /// Query parameters a search might plausibly take that the document need
 /// not list, besides the options of the library: each must be refused where
 /// the document does not list it.
-const NAMES_TRIED: [&str; 6] = [
-    "floor_base",
-    "floor_density",
-    "default_preset",
-    "top_k",
-    "limit",
-    "unknown",
-];
+const NAMES_TRIED: [&str; 6] =
+    ["floor_base", "floor_density", "default_preset", "top_k", "limit", "unknown"];
 
 /// Response headers that carry no contract: the framing of a body.
 const FRAMING: [&str; 2] = ["content-length", "date"];
@@ -103,9 +97,7 @@ const NOT_PROVOKED: [(&str, &str, u16); 23] = [
     ("post", "/v1/refs:batch", 504),
 ];
 
-const METHODS: [&str; 8] = [
-    "get", "put", "post", "delete", "options", "head", "patch", "trace",
-];
+const METHODS: [&str; 8] = ["get", "put", "post", "delete", "options", "head", "patch", "trace"];
 
 /// Schema keywords the checker understands. Any other is refused, so that
 /// the document cannot say something nobody holds the server to.
@@ -142,11 +134,8 @@ fn key_of(r: u32) -> Key {
 }
 
 fn parse_key(text: &str) -> Key {
-    let digits: Vec<u32> = text
-        .chars()
-        .filter(|&c| c != '-')
-        .map(|c| c.to_digit(16).expect("a hex digit"))
-        .collect();
+    let digits: Vec<u32> =
+        text.chars().filter(|&c| c != '-').map(|c| c.to_digit(16).expect("a hex digit")).collect();
     let mut key = [0; 16];
     for (byte, pair) in key.iter_mut().zip(digits.chunks(2)) {
         *byte = ((pair[0] << 4) | pair[1]) as u8;
@@ -155,10 +144,7 @@ fn parse_key(text: &str) -> Key {
 }
 
 fn config(path: &std::path::Path) -> Config {
-    let mut config = Config::new(Source::Dir {
-        path: path.to_owned(),
-        sync_from: None,
-    });
+    let mut config = Config::new(Source::Dir { path: path.to_owned(), sync_from: None });
     config.poll = Duration::from_secs(60);
     config.search_threads = 2;
     config.log = Log::off();
@@ -218,9 +204,7 @@ impl Rig {
             store.set_spill_postings(0);
             for r in 0..30 {
                 let version = VERSION + u64::from(r);
-                store
-                    .upsert(key_of(r), version, rows(r))
-                    .expect("an upsert");
+                store.upsert(key_of(r), version, rows(r)).expect("an upsert");
             }
             assert!(store.remove_key(key_of(5), REMOVED_AT).expect("a removal"));
             store.save().expect("a save");
@@ -242,10 +226,7 @@ impl Rig {
         keyless.allow_keyless = true;
         let keyless = Node::start(keyless).await.expect("a node");
         let mut writer = config(&written);
-        writer.source = Source::Store {
-            path: written,
-            wal: scratch.0.join("wal"),
-        };
+        writer.source = Source::Store { path: written, wal: scratch.0.join("wal") };
         writer.max_write_body = 4_000;
         writer.max_rows = 400;
         let writer = Node::start(writer).await.expect("a node");
@@ -275,10 +256,7 @@ impl Rig {
         group.election_max = Duration::from_millis(400);
         grouped.group = Some(group);
         let grouped = Node::start(grouped).await.expect("a node");
-        let rig = Self {
-            _scratch: scratch,
-            nodes: [normal, tight, keyless, writer, grouped],
-        };
+        let rig = Self { _scratch: scratch, nodes: [normal, tight, keyless, writer, grouped] };
         // It is the leader, and its membership settled, before a request is
         // sent: a leader elected a moment ago refuses changes.
         for _ in 0..600 {
@@ -311,17 +289,14 @@ impl Rig {
             Token::Missing => None,
             Token::Unknown => Some(format!("Bearer {UNKNOWN_TOKEN}")),
             Token::Malformed => Some("Basic dXNlcjpwYXNz".to_owned()),
-            Token::Role(role) => Some(format!(
-                "Bearer {}",
-                credentials::credentials().token(role, 1)
-            )),
+            Token::Role(role) => {
+                Some(format!("Bearer {}", credentials::credentials().token(role, 1)))
+            }
         };
         if let Some(authorization) = authorization {
             request = request.header("authorization", authorization);
         }
-        let request = request
-            .body(Body::from(call.body.clone()))
-            .expect("a request");
+        let request = request.body(Body::from(call.body.clone())).expect("a request");
         if call.draining {
             node.set_ready(false);
         }
@@ -330,18 +305,8 @@ impl Rig {
             node.set_ready(true);
         }
         let (status, headers) = (response.status().as_u16(), response.headers().clone());
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("the body")
-            .to_bytes()
-            .to_vec();
-        Seen {
-            status,
-            headers,
-            body,
-        }
+        let body = response.into_body().collect().await.expect("the body").to_bytes().to_vec();
+        Seen { status, headers, body }
     }
 }
 
@@ -474,10 +439,11 @@ fn put() -> Call {
 /// A removal of reference 0 from the writer at version 0: ignored, as
 /// `put`.
 fn remove_ref() -> Call {
-    Call::new("DELETE", "/v1/refs/{key}")
-        .on(Which::Writer)
-        .with(Place::Path, "key", LIVE_KEY)
-        .with(Place::Query, "version", "0")
+    Call::new("DELETE", "/v1/refs/{key}").on(Which::Writer).with(Place::Path, "key", LIVE_KEY).with(
+        Place::Query,
+        "version",
+        "0",
+    )
 }
 
 /// One operation of a batch, written as the document says: a tag, the key,
@@ -524,9 +490,11 @@ fn put_member() -> Call {
 
 /// Promote node 1, which votes: nothing changes, however often it is sent.
 fn promote_member() -> Call {
-    Call::new("POST", "/v1/admin/members/{id}/promote")
-        .on(Which::Group)
-        .with(Place::Path, "id", "1")
+    Call::new("POST", "/v1/admin/members/{id}/promote").on(Which::Group).with(
+        Place::Path,
+        "id",
+        "1",
+    )
 }
 
 /// Hand leadership to node 1, which leads.
@@ -546,18 +514,13 @@ fn finalize_group() -> Call {
 
 /// Remove node 7, which is a member or is not: either way it is not one after.
 fn remove_member() -> Call {
-    Call::new("DELETE", "/v1/admin/members/{id}")
-        .on(Which::Group)
-        .with(Place::Path, "id", MEMBER)
+    Call::new("DELETE", "/v1/admin/members/{id}").on(Which::Group).with(Place::Path, "id", MEMBER)
 }
 
 /// The membership routes, on the node of a group and on one that has none.
 /// Each scenario leaves the group as the next one expects it: node 1 the only
 /// voter, node 7 a learner at an address nothing listens at.
-#[allow(
-    clippy::too_many_lines,
-    reason = "a table of requests, one to a way a route answers"
-)]
+#[allow(clippy::too_many_lines, reason = "a table of requests, one to a way a route answers")]
 fn member_scenarios() -> Vec<Scenario> {
     let promote = |id: &str| promote_member().with(Place::Path, "id", id);
     let remove = |id: &str| remove_member().with(Place::Path, "id", id);
@@ -577,11 +540,7 @@ fn member_scenarios() -> Vec<Scenario> {
             ],
         ),
         scenario(members().draining(), 503, vec![]),
-        scenario(
-            Call::new("GET", "/v1/admin/members"),
-            409,
-            vec![("/reason", json!("no_group"))],
-        ),
+        scenario(Call::new("GET", "/v1/admin/members"), 409, vec![("/reason", json!("no_group"))]),
         // Added as a learner (the first time; after it, it is there).
         scenario(
             put_member(),
@@ -593,16 +552,8 @@ fn member_scenarios() -> Vec<Scenario> {
             ],
         ),
         scenario(put_member(), 200, vec![("/changed", json!(false))]),
-        scenario(
-            put_at("8", MEMBER_BODY),
-            409,
-            vec![("/reason", json!("address_taken"))],
-        ),
-        scenario(
-            put_member().on(Which::Normal),
-            409,
-            vec![("/reason", json!("no_group"))],
-        ),
+        scenario(put_at("8", MEMBER_BODY), 409, vec![("/reason", json!("address_taken"))]),
+        scenario(put_member().on(Which::Normal), 409, vec![("/reason", json!("no_group"))]),
         scenario(put_member().with(Place::Path, "id", "nope"), 400, vec![]),
         scenario(put_member().with(Place::Path, "id", "-1"), 400, vec![]),
         scenario(put_at(MEMBER, b"nope"), 400, vec![]),
@@ -612,11 +563,7 @@ fn member_scenarios() -> Vec<Scenario> {
         scenario(put_at(MEMBER, br#"{"addr":"a b:7"}"#), 400, vec![]),
         scenario(put_at(MEMBER, br#"{"addr":"host:0"}"#), 400, vec![]),
         scenario(put_at(MEMBER, br#"{"addr":"host:70000"}"#), 400, vec![]),
-        scenario(
-            put_at(MEMBER, br#"{"addr":"127.0.0.1:9","role":"voter"}"#),
-            400,
-            vec![],
-        ),
+        scenario(put_at(MEMBER, br#"{"addr":"127.0.0.1:9","role":"voter"}"#), 400, vec![]),
         scenario(put_member().body(vec![b' '; 4_097]), 413, vec![]),
         scenario(put_member().draining(), 503, vec![]),
         // Promoted: a voter already is left as it is; a learner that is not
@@ -625,10 +572,7 @@ fn member_scenarios() -> Vec<Scenario> {
         scenario(
             promote(MEMBER),
             409,
-            vec![
-                ("/reason", json!("not_caught_up")),
-                ("/max_lag", json!(1_000)),
-            ],
+            vec![("/reason", json!("not_caught_up")), ("/max_lag", json!(1_000))],
         ),
         scenario(
             promote(MEMBER).with(Place::Query, "max_lag", "5"),
@@ -639,39 +583,23 @@ fn member_scenarios() -> Vec<Scenario> {
         scenario(promote("nope"), 400, vec![]),
         scenario(promote("1").with(Place::Query, "max_lag", "x"), 400, vec![]),
         scenario(promote("1").with(Place::Query, "nope", "1"), 400, vec![]),
-        scenario(
-            promote("1").on(Which::Normal),
-            409,
-            vec![("/reason", json!("no_group"))],
-        ),
+        scenario(promote("1").on(Which::Normal), 409, vec![("/reason", json!("no_group"))]),
         scenario(promote_member().draining(), 503, vec![]),
         // Removed: a node that is none is removed already; the last voter
         // stays.
         scenario(remove("8"), 200, vec![("/changed", json!(false))]),
         scenario(remove("1"), 409, vec![("/reason", json!("last_voter"))]),
         scenario(remove("nope"), 400, vec![]),
-        scenario(
-            remove("1").on(Which::Normal),
-            409,
-            vec![("/reason", json!("no_group"))],
-        ),
+        scenario(remove("1").on(Which::Normal), 409, vec![("/reason", json!("no_group"))]),
         scenario(remove_member().draining(), 503, vec![]),
         // Leadership: node 1 leads, and is asked to; the learner cannot, and with
         // no other voter there is none to hand it to.
         scenario(
             transfer_leader().with(Place::Query, "to", "1"),
             200,
-            vec![
-                ("/changed", json!(false)),
-                ("/to", json!(1)),
-                ("/leader", json!(1)),
-            ],
+            vec![("/changed", json!(false)), ("/to", json!(1)), ("/leader", json!(1))],
         ),
-        scenario(
-            transfer_leader(),
-            409,
-            vec![("/reason", json!("no_successor"))],
-        ),
+        scenario(transfer_leader(), 409, vec![("/reason", json!("no_successor"))]),
         scenario(
             transfer_leader().with(Place::Query, "to", MEMBER),
             409,
@@ -682,35 +610,15 @@ fn member_scenarios() -> Vec<Scenario> {
             404,
             vec![("/reason", json!("not_a_member"))],
         ),
-        scenario(
-            transfer_leader().with(Place::Query, "to", "nope"),
-            400,
-            vec![],
-        ),
-        scenario(
-            transfer_leader().with(Place::Query, "to", "-1"),
-            400,
-            vec![],
-        ),
-        scenario(
-            transfer_leader().with(Place::Query, "nope", "1"),
-            400,
-            vec![],
-        ),
-        scenario(
-            transfer_leader().on(Which::Normal),
-            409,
-            vec![("/reason", json!("no_group"))],
-        ),
+        scenario(transfer_leader().with(Place::Query, "to", "nope"), 400, vec![]),
+        scenario(transfer_leader().with(Place::Query, "to", "-1"), 400, vec![]),
+        scenario(transfer_leader().with(Place::Query, "nope", "1"), 400, vec![]),
+        scenario(transfer_leader().on(Which::Normal), 409, vec![("/reason", json!("no_group"))]),
         scenario(transfer_leader().draining(), 503, vec![]),
         // A checkpoint is the node's own, and a node of no group has none to
         // make on request.
         scenario(checkpoint_now(), 200, vec![("/node", json!(1))]),
-        scenario(
-            checkpoint_now().on(Which::Normal),
-            409,
-            vec![("/reason", json!("no_group"))],
-        ),
+        scenario(checkpoint_now().on(Which::Normal), 409, vec![("/reason", json!("no_group"))]),
         scenario(checkpoint_now().draining(), 503, vec![]),
         // A finalize is the group's, the leader's, and waits for every member to
         // say it runs this release: node 7, a learner at an address nothing
@@ -746,11 +654,7 @@ fn member_scenarios() -> Vec<Scenario> {
             ],
         ),
         scenario(put_member(), 200, vec![]),
-        scenario(
-            finalize_group().on(Which::Normal),
-            409,
-            vec![("/reason", json!("no_group"))],
-        ),
+        scenario(finalize_group().on(Which::Normal), 409, vec![("/reason", json!("no_group"))]),
         scenario(finalize_group().draining(), 503, vec![]),
         // The group's own status says what it is.
         scenario(
@@ -759,10 +663,7 @@ fn member_scenarios() -> Vec<Scenario> {
             vec![
                 ("/group/state", json!("leader")),
                 ("/group/changing", json!(false)),
-                (
-                    "/release/release",
-                    json!(hashtally_server::release::RELEASE),
-                ),
+                ("/release/release", json!(hashtally_server::release::RELEASE)),
                 ("/release/finalized", json!(true)),
                 ("/release/level", json!(hashtally_server::release::RELEASE)),
             ],
@@ -771,10 +672,7 @@ fn member_scenarios() -> Vec<Scenario> {
             Call::new("GET", "/status"),
             200,
             vec![
-                (
-                    "/release/release",
-                    json!(hashtally_server::release::RELEASE),
-                ),
+                ("/release/release", json!(hashtally_server::release::RELEASE)),
                 ("/release/oldest", json!(hashtally_server::release::OLDEST)),
                 ("/release/finalized", json!(false)),
             ],
@@ -791,21 +689,13 @@ struct Scenario {
 }
 
 fn scenario(call: Call, status: u16, fields: Vec<(&'static str, Value)>) -> Scenario {
-    Scenario {
-        call,
-        status,
-        fields,
-    }
+    Scenario { call, status, fields }
 }
 
 /// Searches that name a log position (`x-min-lsn`).
 fn min_lsn_scenarios() -> Vec<Scenario> {
     vec![
-        scenario(
-            search().with(Place::Header, "x-min-lsn", "soon"),
-            400,
-            vec![],
-        ),
+        scenario(search().with(Place::Header, "x-min-lsn", "soon"), 400, vec![]),
         scenario(search().with(Place::Header, "x-min-lsn", "-1"), 400, vec![]),
         // A node without a log has no position to reach but 0.
         scenario(search().with(Place::Header, "x-min-lsn", "1"), 400, vec![]),
@@ -817,17 +707,16 @@ fn min_lsn_scenarios() -> Vec<Scenario> {
         // A node whose log is at its start has applied 0 and not a position
         // past it: the search waits for its deadline.
         scenario(
-            search()
-                .on(Which::Writer)
-                .with(Place::Header, "x-min-lsn", "0"),
+            search().on(Which::Writer).with(Place::Header, "x-min-lsn", "0"),
             200,
             vec![("/candidates/0/key", json!(LIVE_KEY))],
         ),
         scenario(
-            search()
-                .on(Which::Writer)
-                .with(Place::Header, "x-min-lsn", "1000000")
-                .with(Place::Header, "x-deadline-ms", "60"),
+            search().on(Which::Writer).with(Place::Header, "x-min-lsn", "1000000").with(
+                Place::Header,
+                "x-deadline-ms",
+                "60",
+            ),
             504,
             vec![],
         ),
@@ -841,49 +730,25 @@ fn scenarios() -> Vec<Scenario> {
     let get = |template| Call::new("GET", template);
     vec![
         scenario(search(), 200, vec![("/candidates/0/key", json!(LIVE_KEY))]),
-        scenario(
-            search().body(Vec::new()),
-            200,
-            vec![("/candidates", json!([]))],
-        ),
-        scenario(
-            search().on(Which::Keyless),
-            200,
-            vec![("/candidates/0/key", Value::Null)],
-        ),
+        scenario(search().body(Vec::new()), 200, vec![("/candidates", json!([]))]),
+        scenario(search().on(Which::Keyless), 200, vec![("/candidates/0/key", Value::Null)]),
         scenario(search().body(vec![0; 7]), 400, vec![]),
         scenario(search().with(Place::Query, "nope", "1"), 400, vec![]),
         scenario(search().with(Place::Query, "preset", "nope"), 400, vec![]),
-        scenario(
-            search().with(Place::Header, "x-deadline-ms", "soon"),
-            400,
-            vec![],
-        ),
-        scenario(
-            search().with(Place::Header, "x-deadline-ms", "0"),
-            504,
-            vec![],
-        ),
+        scenario(search().with(Place::Header, "x-deadline-ms", "soon"), 400, vec![]),
+        scenario(search().with(Place::Header, "x-deadline-ms", "0"), 504, vec![]),
         scenario(search().on(Which::Tight).body(vec![0; 4_001]), 413, vec![]),
         scenario(search().on(Which::Tight), 422, vec![]),
         scenario(search().draining(), 503, vec![]),
         scenario(
             lookup(LIVE_KEY),
             200,
-            vec![
-                ("/live", json!(true)),
-                ("/rows", json!(300)),
-                ("/version", json!(VERSION)),
-            ],
+            vec![("/live", json!(true)), ("/rows", json!(300)), ("/version", json!(VERSION))],
         ),
         scenario(
             lookup(&removed),
             200,
-            vec![
-                ("/live", json!(false)),
-                ("/rows", Value::Null),
-                ("/version", json!(REMOVED_AT)),
-            ],
+            vec![("/live", json!(false)), ("/rows", Value::Null), ("/version", json!(REMOVED_AT))],
         ),
         scenario(lookup("nope"), 400, vec![]),
         scenario(lookup(&unknown), 404, vec![]),
@@ -891,21 +756,9 @@ fn scenarios() -> Vec<Scenario> {
         scenario(get("/v1/admin/digests"), 200, vec![]),
         scenario(get("/v1/admin/digests").on(Which::Writer), 200, vec![]),
         scenario(get("/v1/admin/digests").on(Which::Keyless), 200, vec![]),
-        scenario(
-            get("/v1/admin/digests").with(Place::Query, "threads", "x"),
-            400,
-            vec![],
-        ),
-        scenario(
-            get("/v1/admin/digests").with(Place::Query, "threads", "0"),
-            400,
-            vec![],
-        ),
-        scenario(
-            get("/v1/admin/digests").with(Place::Query, "nope", "1"),
-            400,
-            vec![],
-        ),
+        scenario(get("/v1/admin/digests").with(Place::Query, "threads", "x"), 400, vec![]),
+        scenario(get("/v1/admin/digests").with(Place::Query, "threads", "0"), 400, vec![]),
+        scenario(get("/v1/admin/digests").with(Place::Query, "nope", "1"), 400, vec![]),
         scenario(get("/v1/admin/digests").draining(), 503, vec![]),
         scenario(get("/healthz"), 200, vec![]),
         scenario(get("/readyz"), 200, vec![]),
@@ -942,20 +795,13 @@ fn write_scenarios() -> Vec<Scenario> {
         scenario(
             batch(),
             200,
-            vec![
-                ("/results/0/status", json!("ignored")),
-                ("/results/1/status", json!("ignored")),
-            ],
+            vec![("/results/0/status", json!("ignored")), ("/results/1/status", json!("ignored"))],
         ),
         scenario(batch().on(Which::Normal), 409, vec![]),
         scenario(batch().body(Vec::new()), 400, vec![]),
         scenario(batch().body(vec![3; 29]), 400, vec![]),
         scenario(batch().body(operation(1, &key_of(0), 0, &[])), 400, vec![]),
-        scenario(
-            batch().body(operation(1, &key_of(0), 0, &[(1, 1); 401])),
-            413,
-            vec![],
-        ),
+        scenario(batch().body(operation(1, &key_of(0), 0, &[(1, 1); 401])), 413, vec![]),
         scenario(batch().draining(), 503, vec![]),
     ]
 }
@@ -991,9 +837,7 @@ fn resolve<'a>(doc: &'a Value, mut node: &'a Value) -> Result<&'a Value, String>
         let Some(pointer) = target.strip_prefix('#') else {
             return Err(format!("{target} is not a local reference"));
         };
-        node = doc
-            .pointer(pointer)
-            .ok_or_else(|| format!("{target} does not exist"))?;
+        node = doc.pointer(pointer).ok_or_else(|| format!("{target} does not exist"))?;
     }
     Err("references nest too deep".into())
 }
@@ -1041,16 +885,11 @@ fn params(doc: &Value, operation: &Value) -> Vec<Param> {
 }
 
 fn int(number: &Number) -> Option<i128> {
-    number
-        .as_i64()
-        .map(i128::from)
-        .or_else(|| number.as_u64().map(i128::from))
+    number.as_i64().map(i128::from).or_else(|| number.as_u64().map(i128::from))
 }
 
 fn text(value: &Value) -> String {
-    value
-        .as_str()
-        .map_or_else(|| value.to_string(), str::to_owned)
+    value.as_str().map_or_else(|| value.to_string(), str::to_owned)
 }
 
 /// A header's text as a value of the type its schema gives.
@@ -1124,11 +963,7 @@ struct Check<'a> {
 
 impl<'a> Check<'a> {
     fn new(doc: &'a Value) -> Self {
-        Self {
-            doc,
-            errors: Vec::new(),
-            answered: BTreeSet::new(),
-        }
+        Self { doc, errors: Vec::new(), answered: BTreeSet::new() }
     }
 
     fn fail(&mut self, message: impl Into<String>) {
@@ -1182,11 +1017,7 @@ impl<'a> Check<'a> {
                     }
                 }
                 "required" => {
-                    let names = rule
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str);
+                    let names = rule.as_array().into_iter().flatten().filter_map(Value::as_str);
                     if let Some(object) = value.as_object() {
                         for name in names {
                             if !object.contains_key(name) {
@@ -1237,9 +1068,7 @@ impl<'a> Check<'a> {
             (Some("double"), Value::Number(_))
             | (Some("uuid" | "int64" | "double" | "uint64"), _) => true,
             _ => {
-                self.fail(format!(
-                    "{at}: the checker does not know the format {format}"
-                ));
+                self.fail(format!("{at}: the checker does not know the format {format}"));
                 true
             }
         };
@@ -1254,10 +1083,7 @@ impl<'a> Check<'a> {
         };
         let order = match (int(value), int(rule)) {
             (Some(v), Some(r)) => v.cmp(&r),
-            _ => value
-                .as_f64()
-                .unwrap_or(0.0)
-                .total_cmp(&rule.as_f64().unwrap_or(0.0)),
+            _ => value.as_f64().unwrap_or(0.0).total_cmp(&rule.as_f64().unwrap_or(0.0)),
         };
         if (upper && order.is_gt()) || (!upper && order.is_lt()) {
             let which = if upper { "maximum" } else { "minimum" };
@@ -1282,9 +1108,7 @@ impl<'a> Check<'a> {
         let status = seen.status;
         let response = &operation["responses"][status.to_string()];
         if response.is_null() {
-            return self.fail(format!(
-                "{who} answered {status}, which the document does not list"
-            ));
+            return self.fail(format!("{who} answered {status}, which the document does not list"));
         }
         self.answered.insert((method, template, status));
         let response = match resolve(doc, response) {
@@ -1332,10 +1156,7 @@ impl<'a> Check<'a> {
     fn conform_body(&mut self, who: &str, response: &Value, seen: &Seen) {
         let status = seen.status;
         let content = response["content"].as_object();
-        let kind = seen
-            .headers
-            .get("content-type")
-            .and_then(|v| v.to_str().ok());
+        let kind = seen.headers.get("content-type").and_then(|v| v.to_str().ok());
         let media = kind.and_then(|k| content.and_then(|c| c.get(k)));
         match (kind, content, media) {
             (None, None, _) if seen.body.is_empty() => {}
@@ -1478,10 +1299,7 @@ impl Check<'_> {
     /// the checker reads, closed, and consistent with itself.
     fn lint(&mut self) {
         let doc = self.doc;
-        if !doc["openapi"]
-            .as_str()
-            .is_some_and(|v| v.starts_with("3.1."))
-        {
+        if !doc["openapi"].as_str().is_some_and(|v| v.starts_with("3.1.")) {
             self.fail("openapi: the document is OpenAPI 3.1");
         }
         if doc["info"]["version"] != env!("CARGO_PKG_VERSION") {
@@ -1525,15 +1343,11 @@ impl Check<'_> {
     /// A bearer scheme for each role, and no other.
     fn lint_security_schemes(&mut self) {
         let schemes = self.doc["components"]["securitySchemes"].as_object();
-        let names: BTreeSet<&str> = schemes
-            .into_iter()
-            .flat_map(|schemes| schemes.keys().map(String::as_str))
-            .collect();
+        let names: BTreeSet<&str> =
+            schemes.into_iter().flat_map(|schemes| schemes.keys().map(String::as_str)).collect();
         let roles: BTreeSet<&str> = Role::ALL.iter().map(|role| role.name()).collect();
         if names != roles {
-            self.fail(format!(
-                "securitySchemes are the four roles {roles:?}, not {names:?}"
-            ));
+            self.fail(format!("securitySchemes are the four roles {roles:?}, not {names:?}"));
         }
         for role in roles {
             let scheme = &self.doc["components"]["securitySchemes"][role];
@@ -1553,11 +1367,8 @@ impl Check<'_> {
         };
         let mut roles = Vec::new();
         for requirement in requirements {
-            let named: Vec<(&String, &Value)> = requirement
-                .as_object()
-                .into_iter()
-                .flat_map(|object| object.iter())
-                .collect();
+            let named: Vec<(&String, &Value)> =
+                requirement.as_object().into_iter().flat_map(|object| object.iter()).collect();
             match named.as_slice() {
                 [(name, scopes)]
                     if Role::from_name(name).is_some()
@@ -1596,19 +1407,13 @@ impl Check<'_> {
         }
         let object = keywords.contains_key("properties")
             || keywords.get("type").is_some_and(|kind| {
-                kind == "object"
-                    || kind
-                        .as_array()
-                        .is_some_and(|l| l.iter().any(|k| k == "object"))
+                kind == "object" || kind.as_array().is_some_and(|l| l.iter().any(|k| k == "object"))
             });
         if object && keywords.get("additionalProperties") != Some(&Value::Bool(false)) {
             self.fail(format!("{at}: an object says additionalProperties: false"));
         }
-        for (name, member) in keywords
-            .get("properties")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
+        for (name, member) in
+            keywords.get("properties").and_then(Value::as_object).into_iter().flatten()
         {
             self.lint_schema(member, &format!("{at}/properties/{name}"));
         }
@@ -1644,15 +1449,10 @@ impl Check<'_> {
                 self.fail(format!("{who}: the path parameter {} is required", p.name));
             }
         }
-        let in_path: BTreeSet<&str> = listed
-            .iter()
-            .filter(|p| p.place == Place::Path)
-            .map(|p| p.name.as_str())
-            .collect();
+        let in_path: BTreeSet<&str> =
+            listed.iter().filter(|p| p.place == Place::Path).map(|p| p.name.as_str()).collect();
         if in_path != placeholders(template).into_iter().collect() {
-            self.fail(format!(
-                "{who}: the path parameters are not the braces of the path"
-            ));
+            self.fail(format!("{who}: the path parameters are not the braces of the path"));
         }
         let responses = operation["responses"].as_object();
         if responses.is_none_or(serde_json::Map::is_empty) {
@@ -1669,9 +1469,7 @@ impl Check<'_> {
             let schema = &response["content"]["application/json"]["schema"]["$ref"];
             if template.starts_with("/v1/") && code >= 400 && schema != "#/components/schemas/Error"
             {
-                self.fail(format!(
-                    "{who} {status}: an error answers with the Error body"
-                ));
+                self.fail(format!("{who} {status}: an error answers with the Error body"));
             }
         }
     }
@@ -1680,13 +1478,10 @@ impl Check<'_> {
     /// route is in the document and every operation of it a route.
     async fn probe_routes(&mut self, rig: &Rig) {
         let doc = self.doc;
-        let served: BTreeSet<(String, String)> = routes()
-            .map(|(method, path)| (method.to_lowercase(), path.to_owned()))
-            .collect();
-        let listed: BTreeSet<(String, String)> = operations(doc)
-            .into_iter()
-            .map(|(method, template, _)| (method, template))
-            .collect();
+        let served: BTreeSet<(String, String)> =
+            routes().map(|(method, path)| (method.to_lowercase(), path.to_owned())).collect();
+        let listed: BTreeSet<(String, String)> =
+            operations(doc).into_iter().map(|(method, template, _)| (method, template)).collect();
         for (method, path) in served.difference(&listed) {
             self.fail(format!("{method} {path} is served but not in the document"));
         }
@@ -1707,20 +1502,15 @@ impl Check<'_> {
                     self.fail(format!("{who} is a route, and the router does not take it"));
                 } else if !takes && seen.status != 405 {
                     let status = seen.status;
-                    self.fail(format!(
-                        "{who} is not a route, and answers {status}, not 405"
-                    ));
+                    self.fail(format!("{who} is not a route, and answers {status}, not 405"));
                 } else if !takes {
                     self.error_body(&who, &seen);
                 }
             }
         }
-        for (method, uri) in [
-            ("GET", "/v1/nothing"),
-            ("POST", "/search"),
-            ("GET", "/"),
-            ("GET", "/v1/refs"),
-        ] {
+        for (method, uri) in
+            [("GET", "/v1/nothing"), ("POST", "/search"), ("GET", "/"), ("GET", "/v1/refs")]
+        {
             let seen = rig.send(&Call::new(method, uri)).await;
             let who = format!("{method} {uri}");
             if !is_no_such_path(&seen) {
@@ -1777,10 +1567,7 @@ impl Check<'_> {
 
     /// An answer that is an error body: JSON that fits `Error`.
     fn error_body(&mut self, who: &str, seen: &Seen) {
-        let kind = seen
-            .headers
-            .get("content-type")
-            .and_then(|v| v.to_str().ok());
+        let kind = seen.headers.get("content-type").and_then(|v| v.to_str().ok());
         if kind != Some("application/json") {
             self.fail(format!("{who}: an error is application/json, not {kind:?}"));
         }
@@ -1796,12 +1583,7 @@ impl Check<'_> {
     /// Every request of `scenarios()`: the answer it should get, in the
     /// shape the document gives.
     async fn run_scenarios(&mut self, rig: &Rig) {
-        for Scenario {
-            call,
-            status,
-            fields,
-        } in scenarios()
-        {
+        for Scenario { call, status, fields } in scenarios() {
             let seen = self.send(rig, &call).await;
             let who = format!("{} {}", call.method, call.uri());
             if seen.status != status {
@@ -1834,9 +1616,7 @@ impl Check<'_> {
                 }
                 tries.extend(boundary_values(&p.schema).into_iter().map(|v| (v, None)));
                 for (value, want) in tries {
-                    let seen = self
-                        .send(rig, &call.clone().with(p.place, name, &value))
-                        .await;
+                    let seen = self.send(rig, &call.clone().with(p.place, name, &value)).await;
                     let answer = seen.status;
                     if want.is_some_and(|w| w != answer) || seen.status == 400 {
                         self.fail(format!(
@@ -1845,9 +1625,7 @@ impl Check<'_> {
                     }
                 }
                 for value in invalid_values(&p.schema, p.place) {
-                    let seen = self
-                        .send(rig, &call.clone().with(p.place, name, &value))
-                        .await;
+                    let seen = self.send(rig, &call.clone().with(p.place, name, &value)).await;
                     if seen.status != 400 {
                         let answer = seen.status;
                         self.fail(format!("{who}: {name}={value} is out of its range and answers {answer}, not 400"));
@@ -1867,15 +1645,10 @@ impl Check<'_> {
                 let mut names = field_names(&format!("{:?}", SearchOptions::default()));
                 names.extend(NAMES_TRIED.map(str::to_owned));
                 for name in names {
-                    if listed
-                        .iter()
-                        .any(|p| p.place == Place::Query && p.name == name)
-                    {
+                    if listed.iter().any(|p| p.place == Place::Query && p.name == name) {
                         continue;
                     }
-                    let seen = self
-                        .send(rig, &call.clone().with(Place::Query, &name, "1"))
-                        .await;
+                    let seen = self.send(rig, &call.clone().with(Place::Query, &name, "1")).await;
                     if seen.status != 400 {
                         self.fail(format!(
                             "{who}: the parameter {name} is not in the document and is not refused"
@@ -1890,13 +1663,9 @@ impl Check<'_> {
                 {
                     continue;
                 }
-                let seen = self
-                    .send(rig, &call.clone().with(Place::Header, name, "!"))
-                    .await;
+                let seen = self.send(rig, &call.clone().with(Place::Header, name, "!")).await;
                 if seen.status != status {
-                    self.fail(format!(
-                        "{who}: the header {name} is read and not in the document"
-                    ));
+                    self.fail(format!("{who}: the header {name} is read and not in the document"));
                 }
             }
             if !operation["requestBody"].is_null() {
@@ -1917,9 +1686,7 @@ impl Check<'_> {
         }
         let media = &body["content"]["application/octet-stream"];
         if !media["schema"]["x-head-bytes"].is_null() {
-            return self
-                .probe_operations(rig, who, call, &media["schema"])
-                .await;
+            return self.probe_operations(rig, who, call, &media["schema"]).await;
         }
         let Some(row) = media["schema"]["x-row-bytes"].as_u64().filter(|&r| r > 0) else {
             return self.fail(format!(
@@ -1940,9 +1707,7 @@ impl Check<'_> {
                     seen.status
                 ));
             } else if len > 0 && seen.status == 400 {
-                self.fail(format!(
-                    "{who}: a body of {len} bytes, whole rows of {row}, is refused"
-                ));
+                self.fail(format!("{who}: a body of {len} bytes, whole rows of {row}, is refused"));
             }
         }
         for len in refused {
@@ -1973,19 +1738,12 @@ impl Check<'_> {
         let json = |members: &serde_json::Map<String, Value>| {
             serde_json::to_vec(members).expect("an object is JSON")
         };
-        let required: Vec<&str> = schema["required"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
+        let required: Vec<&str> =
+            schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let mut taken = vec![(json(example), "the example".to_owned())];
         let mut only = example.clone();
         only.retain(|name, _| required.contains(&name.as_str()));
-        taken.push((
-            json(&only),
-            "the example with only its required members".to_owned(),
-        ));
+        taken.push((json(&only), "the example with only its required members".to_owned()));
         for (bytes, what) in taken {
             let seen = self.send(rig, &call.clone().body(bytes)).await;
             if seen.status == 400 {
@@ -2002,10 +1760,7 @@ impl Check<'_> {
         if schema["additionalProperties"] == Value::Bool(false) {
             let mut more = example.clone();
             more.insert("unlisted".to_owned(), json!(1));
-            refused.push((
-                json(&more),
-                "a member the document does not list".to_owned(),
-            ));
+            refused.push((json(&more), "a member the document does not list".to_owned()));
         }
         for name in required {
             let mut less = example.clone();
@@ -2044,18 +1799,15 @@ impl Check<'_> {
         };
         let one = removal(remove);
         let two = [one.clone(), one.clone()].concat();
-        for (body, what) in [
-            (one.clone(), "a batch of one removal"),
-            (two, "a batch of two removals"),
-        ] {
+        for (body, what) in
+            [(one.clone(), "a batch of one removal"), (two, "a batch of two removals")]
+        {
             let seen = self.send(rig, &call.clone().body(body)).await;
             if seen.status != 200 {
                 self.fail(format!("{who}: {what} answers {}", seen.status));
             }
         }
-        let unknown = (0..=u8::MAX)
-            .find(|t| ![remove, upsert].contains(t))
-            .expect("a free tag");
+        let unknown = (0..=u8::MAX).find(|t| ![remove, upsert].contains(t)).expect("a free tag");
         let refused = [
             (one[..head - 1].to_vec(), "a removal cut short"),
             ([one.as_slice(), &[0]].concat(), "a removal and a byte"),
@@ -2074,11 +1826,7 @@ impl Check<'_> {
     /// request can bring about.
     fn coverage(&mut self) {
         for (method, template, operation) in operations(self.doc) {
-            for status in operation["responses"]
-                .as_object()
-                .into_iter()
-                .flat_map(|r| r.keys())
-            {
+            for status in operation["responses"].as_object().into_iter().flat_map(|r| r.keys()) {
                 let code = status.parse::<u16>().unwrap_or(0);
                 let asked = (method.clone(), template.clone(), code);
                 let excused = NOT_PROVOKED.contains(&(method.as_str(), template.as_str(), code));
@@ -2146,16 +1894,11 @@ fn drift(
     reported: &'static str,
     change: impl Fn(&mut Value) + 'static,
 ) -> Drift {
-    Drift {
-        what,
-        reported,
-        change: Box::new(change),
-    }
+    Drift { what, reported, change: Box::new(change) }
 }
 
 fn at<'a>(doc: &'a mut Value, pointer: &str) -> &'a mut Value {
-    doc.pointer_mut(pointer)
-        .unwrap_or_else(|| panic!("{pointer} is in the document"))
+    doc.pointer_mut(pointer).unwrap_or_else(|| panic!("{pointer} is in the document"))
 }
 
 fn remove(doc: &mut Value, pointer: &str, key: &str) {
@@ -2174,10 +1917,7 @@ fn parameter(doc: &mut Value, name: &str) -> Value {
 }
 
 /// Each way the document can drift from the server, and what reports it.
-#[allow(
-    clippy::too_many_lines,
-    reason = "a table of changes to the document, one to a case"
-)]
+#[allow(clippy::too_many_lines, reason = "a table of changes to the document, one to a case")]
 fn drifts() -> Vec<Drift> {
     const SEARCH: &str = "/paths/~1v1~1search/post";
     const REF: &str = "/paths/~1v1~1refs~1{key}/get";
@@ -2185,25 +1925,17 @@ fn drifts() -> Vec<Drift> {
     const BATCH: &str = "/paths/~1v1~1refs:batch/post";
     let none = json!({"operationId": "x", "responses": {"204": {"description": "x"}}});
     vec![
-        drift(
-            "a batch head the server does not read",
-            "a batch of one removal",
-            |d| {
-                *at(
-                    d,
-                    &format!(
-                        "{BATCH}/requestBody/content/application~1octet-stream/schema/x-head-bytes"
-                    ),
-                ) = json!(28);
-            },
-        ),
-        drift(
-            "a route the document lacks",
-            "get /status is served but not in the document",
-            |d| {
-                remove(d, "/paths", "/status");
-            },
-        ),
+        drift("a batch head the server does not read", "a batch of one removal", |d| {
+            *at(
+                d,
+                &format!(
+                    "{BATCH}/requestBody/content/application~1octet-stream/schema/x-head-bytes"
+                ),
+            ) = json!(28);
+        }),
+        drift("a route the document lacks", "get /status is served but not in the document", |d| {
+            remove(d, "/paths", "/status");
+        }),
         drift(
             "a path the server lacks",
             "post /v1/admin/compact is in the document but not served",
@@ -2212,14 +1944,10 @@ fn drifts() -> Vec<Drift> {
                 move |d| d["paths"]["/v1/admin/compact"] = json!({"post": none})
             },
         ),
-        drift(
-            "a method the server lacks",
-            "put /healthz is in the document but not served",
-            {
-                let none = none.clone();
-                move |d| d["paths"]["/healthz"]["put"] = none.clone()
-            },
-        ),
+        drift("a method the server lacks", "put /healthz is in the document but not served", {
+            let none = none.clone();
+            move |d| d["paths"]["/healthz"]["put"] = none.clone()
+        }),
         drift(
             "a path parameter renamed",
             "get /v1/refs/{key} is served but not in the document",
@@ -2229,24 +1957,16 @@ fn drifts() -> Vec<Drift> {
                 d["paths"]["/v1/refs/{id}"] = item;
             },
         ),
-        drift(
-            "a query parameter not listed",
-            "fanout is not in the document",
-            |d| {
-                parameter(d, "fanout");
-            },
-        ),
-        drift(
-            "a query parameter the server refuses",
-            "top_k=3 is in its range",
-            |d| {
-                let listed = at(d, &format!("{SEARCH}/parameters"));
-                listed.as_array_mut().unwrap().push(json!({
-                    "name": "top_k", "in": "query", "example": 3,
-                    "schema": {"type": "integer", "minimum": 0}
-                }));
-            },
-        ),
+        drift("a query parameter not listed", "fanout is not in the document", |d| {
+            parameter(d, "fanout");
+        }),
+        drift("a query parameter the server refuses", "top_k=3 is in its range", |d| {
+            let listed = at(d, &format!("{SEARCH}/parameters"));
+            listed.as_array_mut().unwrap().push(json!({
+                "name": "top_k", "in": "query", "example": 3,
+                "schema": {"type": "integer", "minimum": 0}
+            }));
+        }),
         drift(
             "a header not listed",
             "the header x-deadline-ms is read and not in the document",
@@ -2254,32 +1974,17 @@ fn drifts() -> Vec<Drift> {
                 parameter(d, "x-deadline-ms");
             },
         ),
-        drift(
-            "a bound that is too wide",
-            "min_total_votes=101 is out of its range",
-            |d| {
-                let mut found = parameter(d, "min_total_votes");
-                found["schema"] = json!({"type": "integer", "minimum": 0, "maximum": 100});
-                at(d, &format!("{SEARCH}/parameters"))
-                    .as_array_mut()
-                    .unwrap()
-                    .push(found);
-            },
-        ),
-        drift(
-            "a status not listed",
-            "answered 503, which the document does not list",
-            |d| {
-                remove(d, &format!("{SEARCH}/responses"), "503");
-            },
-        ),
-        drift(
-            "a status the server never gives",
-            "lists 418, and no request got it",
-            |d| {
-                d["paths"]["/healthz"]["get"]["responses"]["418"] = json!({"description": "x"});
-            },
-        ),
+        drift("a bound that is too wide", "min_total_votes=101 is out of its range", |d| {
+            let mut found = parameter(d, "min_total_votes");
+            found["schema"] = json!({"type": "integer", "minimum": 0, "maximum": 100});
+            at(d, &format!("{SEARCH}/parameters")).as_array_mut().unwrap().push(found);
+        }),
+        drift("a status not listed", "answered 503, which the document does not list", |d| {
+            remove(d, &format!("{SEARCH}/responses"), "503");
+        }),
+        drift("a status the server never gives", "lists 418, and no request got it", |d| {
+            d["paths"]["/healthz"]["get"]["responses"]["418"] = json!({"description": "x"});
+        }),
         drift(
             "a header not listed on a response",
             "the header retry-after is not in the document",
@@ -2287,54 +1992,32 @@ fn drifts() -> Vec<Drift> {
                 d["components"]["responses"]["Unavailable"]["headers"] = json!({});
             },
         ),
-        drift(
-            "a field not listed",
-            "the field noise_max is not in the document",
-            |d| {
-                remove(d, "/components/schemas/Candidate/properties", "noise_max");
-                let required = at(d, "/components/schemas/Candidate/required");
-                required
-                    .as_array_mut()
-                    .unwrap()
-                    .retain(|n| n != "noise_max");
-            },
-        ),
-        drift(
-            "a field the server does not send",
-            "the field score is missing",
-            |d| {
-                d["components"]["schemas"]["Status"]["properties"]["score"] =
-                    json!({"type": "integer"});
-                let required = at(d, "/components/schemas/Status/required");
-                required.as_array_mut().unwrap().push(json!("score"));
-            },
-        ),
+        drift("a field not listed", "the field noise_max is not in the document", |d| {
+            remove(d, "/components/schemas/Candidate/properties", "noise_max");
+            let required = at(d, "/components/schemas/Candidate/required");
+            required.as_array_mut().unwrap().retain(|n| n != "noise_max");
+        }),
+        drift("a field the server does not send", "the field score is missing", |d| {
+            d["components"]["schemas"]["Status"]["properties"]["score"] =
+                json!({"type": "integer"});
+            let required = at(d, "/components/schemas/Status/required");
+            required.as_array_mut().unwrap().push(json!("score"));
+        }),
         drift("a field of another type", "delta", |d| {
             d["components"]["schemas"]["Candidate"]["properties"]["delta"] =
                 json!({"type": "string"});
         }),
-        drift(
-            "a field that may be null and is not said to",
-            "body.rows",
-            |d| {
-                d["components"]["schemas"]["Reference"]["properties"]["rows"] =
-                    json!({"type": "integer"});
-            },
-        ),
-        drift(
-            "a key that may be null and is not said to",
-            "candidates[0].key",
-            |d| {
-                d["components"]["schemas"]["Candidate"]["properties"]["key"] =
-                    json!({"type": "string"});
-            },
-        ),
+        drift("a field that may be null and is not said to", "body.rows", |d| {
+            d["components"]["schemas"]["Reference"]["properties"]["rows"] =
+                json!({"type": "integer"});
+        }),
+        drift("a key that may be null and is not said to", "candidates[0].key", |d| {
+            d["components"]["schemas"]["Candidate"]["properties"]["key"] =
+                json!({"type": "string"});
+        }),
         drift("a media type that differs", "the content type", |d| {
             let responses = at(d, "/paths/~1metrics/get/responses/200/content");
-            let media = responses
-                .as_object_mut()
-                .unwrap()
-                .remove("text/plain; version=0.0.4");
+            let media = responses.as_object_mut().unwrap().remove("text/plain; version=0.0.4");
             responses["text/plain"] = media.unwrap();
         }),
         drift("a row size that differs", "a body of 4 bytes", |d| {
@@ -2351,50 +2034,25 @@ fn drifts() -> Vec<Drift> {
         drift("a version that is not the server's", "info.version", |d| {
             d["info"]["version"] = json!("0.0.0");
         }),
-        drift(
-            "an error that is not the Error body",
-            "an error answers with the Error body",
-            |d| {
-                let schema = at(
-                    d,
-                    &format!("{REF}/responses/400/content/application~1json/schema"),
-                );
-                *schema = json!({"$ref": "#/components/schemas/Status"});
-            },
-        ),
-        drift(
-            "an object that is open",
-            "an object says additionalProperties: false",
-            |d| {
-                remove(d, "/components/schemas/Status", "additionalProperties");
-            },
-        ),
-        drift(
-            "a keyword nobody holds the server to",
-            "the checker does not know pattern",
-            |d| {
-                d["components"]["schemas"]["Error"]["properties"]["error"]["pattern"] = json!("^a");
-            },
-        ),
-        drift("an example that is not the schema's", "live", |d| {
-            *at(
-                d,
-                &format!("{REF}/responses/200/content/application~1json/example/live"),
-            ) = json!("yes");
+        drift("an error that is not the Error body", "an error answers with the Error body", |d| {
+            let schema = at(d, &format!("{REF}/responses/400/content/application~1json/schema"));
+            *schema = json!({"$ref": "#/components/schemas/Status"});
         }),
-        drift(
-            "a parameter with no example",
-            "the parameter preset has no example",
-            |d| {
-                let listed = at(d, &format!("{SEARCH}/parameters"));
-                let preset = listed
-                    .as_array_mut()
-                    .unwrap()
-                    .iter_mut()
-                    .find(|p| p["name"] == "preset");
-                preset.unwrap().as_object_mut().unwrap().remove("example");
-            },
-        ),
+        drift("an object that is open", "an object says additionalProperties: false", |d| {
+            remove(d, "/components/schemas/Status", "additionalProperties");
+        }),
+        drift("a keyword nobody holds the server to", "the checker does not know pattern", |d| {
+            d["components"]["schemas"]["Error"]["properties"]["error"]["pattern"] = json!("^a");
+        }),
+        drift("an example that is not the schema's", "live", |d| {
+            *at(d, &format!("{REF}/responses/200/content/application~1json/example/live")) =
+                json!("yes");
+        }),
+        drift("a parameter with no example", "the parameter preset has no example", |d| {
+            let listed = at(d, &format!("{SEARCH}/parameters"));
+            let preset = listed.as_array_mut().unwrap().iter_mut().find(|p| p["name"] == "preset");
+            preset.unwrap().as_object_mut().unwrap().remove("example");
+        }),
         drift("a digest field of another type", "checksum", |d| {
             d["components"]["schemas"]["Digest"]["properties"]["checksum"] =
                 json!({"type": "integer"});
@@ -2403,64 +2061,34 @@ fn drifts() -> Vec<Drift> {
             d["components"]["schemas"]["Digest"]["properties"]["checksum"]["format"] =
                 json!("uuid");
         }),
-        drift(
-            "a digest field not listed",
-            "the field rows is not in the document",
-            |d| {
-                remove(d, "/components/schemas/Digest/properties", "rows");
-                let required = at(d, "/components/schemas/Digest/required");
-                required.as_array_mut().unwrap().retain(|n| n != "rows");
-            },
-        ),
+        drift("a digest field not listed", "the field rows is not in the document", |d| {
+            remove(d, "/components/schemas/Digest/properties", "rows");
+            let required = at(d, "/components/schemas/Digest/required");
+            required.as_array_mut().unwrap().retain(|n| n != "rows");
+        }),
         drift(
             "a header of the digests not listed",
             "the header x-catalog-version is not in the document",
             |d| {
-                remove(
-                    d,
-                    &format!("{DIGESTS}/responses/200/headers"),
-                    "x-catalog-version",
-                );
+                remove(d, &format!("{DIGESTS}/responses/200/headers"), "x-catalog-version");
             },
         ),
-        drift(
-            "a bound of the digests that is too wide",
-            "threads=100 is in its range",
-            |d| {
-                *at(d, &format!("{DIGESTS}/parameters/0/schema/maximum")) = json!(100);
-            },
-        ),
-        drift(
-            "a media type of the digests that differs",
-            "the content type",
-            |d| {
-                let content = at(d, &format!("{DIGESTS}/responses/200/content"));
-                let media = content
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("application/x-ndjson");
-                content["application/json"] = media.unwrap();
-            },
-        ),
-        drift(
-            "a reason the server gives that the document does not",
-            "is not one of",
-            |d| {
-                let reasons = at(d, "/components/schemas/Error/properties/reason/enum");
-                reasons
-                    .as_array_mut()
-                    .expect("a list")
-                    .retain(|reason| reason != "last_voter");
-            },
-        ),
-        drift(
-            "a status the membership route never answers",
-            "the document lists 404",
-            |d| {
-                let put = at(d, "/paths/~1v1~1admin~1members~1{id}/put/responses");
-                put["404"] = json!({"$ref": "#/components/responses/NotLeader"});
-            },
-        ),
+        drift("a bound of the digests that is too wide", "threads=100 is in its range", |d| {
+            *at(d, &format!("{DIGESTS}/parameters/0/schema/maximum")) = json!(100);
+        }),
+        drift("a media type of the digests that differs", "the content type", |d| {
+            let content = at(d, &format!("{DIGESTS}/responses/200/content"));
+            let media = content.as_object_mut().unwrap().remove("application/x-ndjson");
+            content["application/json"] = media.unwrap();
+        }),
+        drift("a reason the server gives that the document does not", "is not one of", |d| {
+            let reasons = at(d, "/components/schemas/Error/properties/reason/enum");
+            reasons.as_array_mut().expect("a list").retain(|reason| reason != "last_voter");
+        }),
+        drift("a status the membership route never answers", "the document lists 404", |d| {
+            let put = at(d, "/paths/~1v1~1admin~1members~1{id}/put/responses");
+            put["404"] = json!({"$ref": "#/components/responses/NotLeader"});
+        }),
         drift(
             "a member of the address body that is optional and is not",
             "the example with only its required members is refused",
@@ -2477,45 +2105,22 @@ fn drifts() -> Vec<Drift> {
                 schema["required"] = json!(["addr", "more"]);
             },
         ),
-        drift(
-            "an id that is not a whole number taken",
-            "is out of its range",
-            |d| {
-                let id = at(
-                    d,
-                    "/paths/~1v1~1admin~1members~1{id}/delete/parameters/0/schema",
-                );
-                *id = json!({"type": "integer", "maximum": 5});
-            },
-        ),
-        drift(
-            "a search that takes the write role's token",
-            "post /v1/search with",
-            |d| {
-                *at(d, &format!("{SEARCH}/security")) = json!([{"write": []}]);
-            },
-        ),
-        drift(
-            "a route that takes a token, said to take none",
-            "get /v1/admin/digests with",
-            |d| {
-                *at(d, &format!("{DIGESTS}/security")) = json!([]);
-            },
-        ),
-        drift(
-            "a route that takes none, said to take a token",
-            "get /status with",
-            |d| {
-                *at(d, "/paths/~1status/get/security") = json!([{"metrics": []}]);
-            },
-        ),
-        drift(
-            "metrics said to take the search token",
-            "get /metrics with",
-            |d| {
-                *at(d, "/paths/~1metrics/get/security") = json!([{"search": []}]);
-            },
-        ),
+        drift("an id that is not a whole number taken", "is out of its range", |d| {
+            let id = at(d, "/paths/~1v1~1admin~1members~1{id}/delete/parameters/0/schema");
+            *id = json!({"type": "integer", "maximum": 5});
+        }),
+        drift("a search that takes the write role's token", "post /v1/search with", |d| {
+            *at(d, &format!("{SEARCH}/security")) = json!([{"write": []}]);
+        }),
+        drift("a route that takes a token, said to take none", "get /v1/admin/digests with", |d| {
+            *at(d, &format!("{DIGESTS}/security")) = json!([]);
+        }),
+        drift("a route that takes none, said to take a token", "get /status with", |d| {
+            *at(d, "/paths/~1status/get/security") = json!([{"metrics": []}]);
+        }),
+        drift("metrics said to take the search token", "get /metrics with", |d| {
+            *at(d, "/paths/~1metrics/get/security") = json!([{"search": []}]);
+        }),
         drift(
             "an operation with no word on its token",
             "security names the role of the token",
@@ -2538,13 +2143,9 @@ fn drifts() -> Vec<Drift> {
                     json!({"$ref": "#/components/responses/Unauthorized"});
             },
         ),
-        drift(
-            "a role without its scheme",
-            "securitySchemes are the four roles",
-            |d| {
-                remove(d, "/components/securitySchemes", "metrics");
-            },
-        ),
+        drift("a role without its scheme", "securitySchemes are the four roles", |d| {
+            remove(d, "/components/securitySchemes", "metrics");
+        }),
         drift("a body that is not the one served", "is not \"OK\"", |d| {
             d["paths"]["/healthz"]["get"]["responses"]["200"]["content"]["text/plain; charset=utf-8"]
                 ["schema"]["const"] = json!("OK");
@@ -2563,18 +2164,11 @@ async fn a_drifted_document_is_caught() {
         (case.change)(&mut doc);
         let errors = check(&rig, &doc).await;
         if !errors.iter().any(|e| e.contains(case.reported)) {
-            missed.push(format!(
-                "{}: wanted {:?} in {errors:#?}",
-                case.what, case.reported
-            ));
+            missed.push(format!("{}: wanted {:?} in {errors:#?}", case.what, case.reported));
         }
     }
     rig.stop().await;
-    assert!(
-        missed.is_empty(),
-        "drift not reported:\n{}",
-        missed.join("\n")
-    );
+    assert!(missed.is_empty(), "drift not reported:\n{}", missed.join("\n"));
 }
 
 /// The `uint64` format of the document is the decimal digits of a `u64`:

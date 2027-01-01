@@ -38,9 +38,8 @@ impl Archive for Timed {
 
     async fn get(&self, key: &str, path: &Path) -> Result<u64, ArchiveError> {
         let objects = self.objects.lock().unwrap_or_else(PoisonError::into_inner);
-        let (bytes, _) = objects.get(key).ok_or_else(|| ArchiveError::NotFound {
-            key: key.to_owned(),
-        })?;
+        let (bytes, _) =
+            objects.get(key).ok_or_else(|| ArchiveError::NotFound { key: key.to_owned() })?;
         fs::write(path, bytes).unwrap();
         Ok(bytes.len() as u64)
     }
@@ -74,10 +73,7 @@ impl Archive for Timed {
     }
 
     async fn delete(&self, key: &str) -> Result<(), ArchiveError> {
-        self.objects
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(key);
+        self.objects.lock().unwrap_or_else(PoisonError::into_inner).remove(key);
         Ok(())
     }
 }
@@ -106,11 +102,7 @@ fn description(index: u64, term: u64) -> Vec<u8> {
 }
 
 fn checkpoint(archive: &Timed, index: u64, secs: u64) {
-    let key = checkpoints::point_key(checkpoints::Position {
-        term: 1,
-        node: 1,
-        index,
-    });
+    let key = checkpoints::point_key(checkpoints::Position { term: 1, node: 1, index });
     archive.put_at(&key, &description(index, 1), secs);
 }
 
@@ -192,10 +184,7 @@ async fn a_position_before_the_oldest_checkpoint_or_past_the_end_is_refused_by_n
     let e = planned(&archive, Target::Position(99)).await.unwrap_err();
     assert!(matches!(e, Error::BeforeOldest { .. }), "{e}");
     let text = e.to_string();
-    assert!(
-        text.contains("position 99") && text.contains("position 100"),
-        "{text}"
-    );
+    assert!(text.contains("position 99") && text.contains("position 100"), "{text}");
     let e = planned(&archive, Target::Position(401)).await.unwrap_err();
     assert!(matches!(e, Error::PastEnd { .. }), "{e}");
     let text = e.to_string();
@@ -203,9 +192,7 @@ async fn a_position_before_the_oldest_checkpoint_or_past_the_end_is_refused_by_n
         text.contains("position 401") && text.contains("400") && text.contains("--latest"),
         "{text}"
     );
-    let e = planned(&Timed::default(), Target::Latest)
-        .await
-        .unwrap_err();
+    let e = planned(&Timed::default(), Target::Latest).await.unwrap_err();
     assert!(matches!(e, Error::NoCheckpoint), "{e}");
 }
 
@@ -239,9 +226,7 @@ async fn a_time_is_the_furthest_position_the_archive_held_at_least_a_grain_befor
     // After the last, past what the archive can say.
     let last = 10 + 6 * 30;
     planned(&archive, Target::Time(at(last + 1))).await.unwrap();
-    let e = planned(&archive, Target::Time(at(last + 2)))
-        .await
-        .unwrap_err();
+    let e = planned(&archive, Target::Time(at(last + 2))).await.unwrap_err();
     assert!(matches!(e, Error::PastEnd { .. }), "{e}");
     assert!(e.to_string().contains("--latest"), "{e}");
 }
@@ -262,34 +247,14 @@ async fn a_late_upload_of_old_positions_cannot_move_the_map_back() {
 #[tokio::test]
 async fn a_hole_in_the_log_is_a_gap_that_says_how_far_the_archive_reaches() {
     let archive = window();
-    archive.objects.lock().unwrap().remove(
-        &Chunk {
-            first: 301,
-            last: 350,
-            tail: 350,
-        }
-        .key(),
-    );
+    archive.objects.lock().unwrap().remove(&Chunk { first: 301, last: 350, tail: 350 }.key());
     let e = planned(&archive, Target::Latest).await.unwrap_err();
-    let Error::Gap {
-        at,
-        checkpoint,
-        target,
-    } = e
-    else {
+    let Error::Gap { at, checkpoint, target } = e else {
         panic!("{e}");
     };
     assert_eq!((at, checkpoint, target), (301, 300, 400));
-    let text = Error::Gap {
-        at,
-        checkpoint,
-        target,
-    }
-    .to_string();
-    assert!(
-        text.contains("position 301") && text.contains("--at-position 300"),
-        "{text}"
-    );
+    let text = Error::Gap { at, checkpoint, target }.to_string();
+    assert!(text.contains("position 301") && text.contains("--at-position 300"), "{text}");
     // A restore that stays before the hole is fine.
     planned(&archive, Target::Position(300)).await.unwrap();
     planned(&archive, Target::Position(299)).await.unwrap();
@@ -324,11 +289,7 @@ async fn two_histories_in_one_archive_are_diverged() {
 
     let archive = window();
     archive.put_at(
-        &checkpoints::point_key(checkpoints::Position {
-            term: 2,
-            node: 1,
-            index: 200,
-        }),
+        &checkpoints::point_key(checkpoints::Position { term: 2, node: 1, index: 200 }),
         &description(200, 2),
         120,
     );
@@ -392,29 +353,19 @@ async fn retention_limits_what_a_restore_may_target_to_what_the_archive_keeps() 
     assert!(matches!(error, Error::Outside(_)), "{error}");
     assert!(error.to_string().contains("100 and 200"), "{error}");
     let error = ask(Target::Position(99)).await.expect_err("before");
-    assert!(
-        matches!(error, Error::BeforeOldest { oldest: 100, .. }),
-        "{error}"
-    );
+    assert!(matches!(error, Error::BeforeOldest { oldest: 100, .. }), "{error}");
 
     // A time is promised in the window only; before it, a position names
     // what is kept.
-    let error = ask(Target::Time(at(2 * DAY)))
-        .await
-        .expect_err("before the window");
+    let error = ask(Target::Time(at(2 * DAY))).await.expect_err("before the window");
     assert!(matches!(error, Error::Outside(_)), "{error}");
     assert!(error.to_string().contains("window opens"), "{error}");
     let plan = ask(Target::Time(at(16 * DAY))).await.unwrap();
     assert_eq!((plan.point.index, plan.position), (200, 250));
     // A policy that keeps a longer window keeps what a shorter one let go.
     let dir = TempDir::new("plan");
-    let policy = Policy {
-        window: Duration::from_secs(30 * DAY),
-        ..Policy::DEFAULT
-    };
-    let longer = super::plan(&archive, Target::Position(150), &dir.0, &policy, now)
-        .await
-        .unwrap();
+    let policy = Policy { window: Duration::from_secs(30 * DAY), ..Policy::DEFAULT };
+    let longer = super::plan(&archive, Target::Position(150), &dir.0, &policy, now).await.unwrap();
     assert_eq!(longer.point.index, 100);
 }
 
@@ -435,26 +386,12 @@ async fn a_restore_may_start_from_an_older_kept_checkpoint_and_reads_the_log_fro
     let now = at(250);
     for (target, base, chunks) in [
         // The checkpoint at 100 for position 233: the chunks 51 to 250.
-        (
-            Target::Position(233),
-            100,
-            vec![(51, 100), (101, 150), (151, 200), (201, 250)],
-        ),
+        (Target::Position(233), 100, vec![(51, 100), (101, 150), (151, 200), (201, 250)]),
         (Target::Position(233), 200, vec![(151, 200), (201, 250)]),
-        (
-            Target::Position(300),
-            100,
-            (51..=300).step_by(50).map(|f| (f, f + 49)).collect(),
-        ),
-        (
-            Target::Latest,
-            200,
-            vec![(151, 200), (201, 250), (251, 300), (301, 350), (351, 400)],
-        ),
+        (Target::Position(300), 100, (51..=300).step_by(50).map(|f| (f, f + 49)).collect()),
+        (Target::Latest, 200, vec![(151, 200), (201, 250), (251, 300), (301, 350), (351, 400)]),
     ] {
-        let plan = planned_from(&archive, target, Some(base), &Policy::DEFAULT, now)
-            .await
-            .unwrap();
+        let plan = planned_from(&archive, target, Some(base), &Policy::DEFAULT, now).await.unwrap();
         assert_eq!(plan.point.index, base, "{target:?}");
         assert_eq!(wanted(&plan), chunks, "{target:?} from {base}");
         let default = planned(&archive, target).await.unwrap();
@@ -462,33 +399,17 @@ async fn a_restore_may_start_from_an_older_kept_checkpoint_and_reads_the_log_fro
         assert!(plan.chunks.len() >= default.chunks.len());
     }
     // A base that is the checkpoint the default would choose changes nothing.
-    let same = planned_from(
-        &archive,
-        Target::Position(233),
-        Some(200),
-        &Policy::DEFAULT,
-        now,
-    )
-    .await
-    .unwrap();
+    let same = planned_from(&archive, Target::Position(233), Some(200), &Policy::DEFAULT, now)
+        .await
+        .unwrap();
     assert_eq!(
         same.point.index,
-        planned(&archive, Target::Position(233))
-            .await
-            .unwrap()
-            .point
-            .index
+        planned(&archive, Target::Position(233)).await.unwrap().point.index
     );
     // A time is resolved to a position first, and then read from the base.
-    let time = planned_from(
-        &archive,
-        Target::Time(at(120)),
-        Some(100),
-        &Policy::DEFAULT,
-        now,
-    )
-    .await
-    .unwrap();
+    let time = planned_from(&archive, Target::Time(at(120)), Some(100), &Policy::DEFAULT, now)
+        .await
+        .unwrap();
     assert_eq!(time.point.index, 100);
 }
 
@@ -496,15 +417,9 @@ async fn a_restore_may_start_from_an_older_kept_checkpoint_and_reads_the_log_fro
 async fn a_base_that_is_no_kept_checkpoint_or_is_after_the_target_is_refused_by_name() {
     let archive = window();
     let now = at(250);
-    let e = planned_from(
-        &archive,
-        Target::Position(233),
-        Some(150),
-        &Policy::DEFAULT,
-        now,
-    )
-    .await
-    .unwrap_err();
+    let e = planned_from(&archive, Target::Position(233), Some(150), &Policy::DEFAULT, now)
+        .await
+        .unwrap_err();
     assert!(matches!(e, Error::Usage(_)), "{e}");
     let text = e.to_string();
     assert!(
@@ -513,15 +428,9 @@ async fn a_base_that_is_no_kept_checkpoint_or_is_after_the_target_is_refused_by_
             && text.contains("100, 200, 300"),
         "{text}"
     );
-    let e = planned_from(
-        &archive,
-        Target::Position(233),
-        Some(300),
-        &Policy::DEFAULT,
-        now,
-    )
-    .await
-    .unwrap_err();
+    let e = planned_from(&archive, Target::Position(233), Some(300), &Policy::DEFAULT, now)
+        .await
+        .unwrap_err();
     assert!(matches!(e, Error::Usage(_)), "{e}");
     assert!(e.to_string().contains("after the target"), "{e}");
 }
@@ -536,19 +445,13 @@ async fn a_base_below_the_log_floor_serves_only_its_own_position() {
     }
     chunk(&archive, 151, 250, 250, 100_010);
     chunk(&archive, 251, 350, 350, 200_010);
-    let policy = Policy {
-        window: Duration::from_hours(1),
-        margin: Duration::ZERO,
-        ..Policy::DEFAULT
-    };
+    let policy =
+        Policy { window: Duration::from_hours(1), margin: Duration::ZERO, ..Policy::DEFAULT };
     let now = at(200_100);
-    let kept = planned_from(&archive, Target::Position(250), None, &policy, now)
-        .await
-        .unwrap();
+    let kept = planned_from(&archive, Target::Position(250), None, &policy, now).await.unwrap();
     assert_eq!(kept.point.index, 200);
-    let e = planned_from(&archive, Target::Position(250), Some(100), &policy, now)
-        .await
-        .unwrap_err();
+    let e =
+        planned_from(&archive, Target::Position(250), Some(100), &policy, now).await.unwrap_err();
     assert!(matches!(e, Error::Usage(_)), "{e}");
     assert!(
         e.to_string().contains("--from-checkpoint 100")
@@ -556,9 +459,7 @@ async fn a_base_below_the_log_floor_serves_only_its_own_position() {
         "{e}"
     );
     // Its own position needs no log, so it can be had from it.
-    let own = planned_from(&archive, Target::Position(100), Some(100), &policy, now)
-        .await
-        .unwrap();
+    let own = planned_from(&archive, Target::Position(100), Some(100), &policy, now).await.unwrap();
     assert_eq!((own.point.index, own.position), (100, 100));
     assert_eq!(own.chunks.len(), 0);
 }

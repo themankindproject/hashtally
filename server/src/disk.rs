@@ -73,10 +73,7 @@ fn probe(path: &std::path::Path) -> io::Result<Usage> {
     let block = stat.f_frsize;
     Ok(Usage {
         total: stat.f_blocks.saturating_mul(block),
-        used: stat
-            .f_blocks
-            .saturating_sub(stat.f_bfree)
-            .saturating_mul(block),
+        used: stat.f_blocks.saturating_sub(stat.f_bfree).saturating_mul(block),
         avail: stat.f_bavail.saturating_mul(block),
     })
 }
@@ -122,12 +119,7 @@ pub(crate) struct Disk {
 
 impl Drop for Disk {
     fn drop(&mut self) {
-        if let Some(task) = self
-            .task
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
+        if let Some(task) = self.task.get_mut().unwrap_or_else(PoisonError::into_inner).take() {
             task.abort();
         }
     }
@@ -155,11 +147,7 @@ impl Disk {
                 seen: AtomicBool::new(false),
             })
             .collect();
-        let watched = Watched {
-            line: u64::from(percent) * 10,
-            marks,
-            log,
-        };
+        let watched = Watched { line: u64::from(percent) * 10, marks, log };
         if self.watched.set(watched).is_err() {
             return;
         }
@@ -190,10 +178,7 @@ impl Disk {
                 Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
                 Err(e) => watched.log.warn(
                     "disk_unreadable",
-                    &[
-                        ("path", mark.label.into()),
-                        ("error", e.to_string().as_str().into()),
-                    ],
+                    &[("path", mark.label.into()), ("error", e.to_string().as_str().into())],
                 ),
             }
         }
@@ -264,11 +249,7 @@ impl Disk {
             })
             .collect();
         disk.watched
-            .set(Watched {
-                line: u64::from(line) * 10,
-                marks,
-                log: Log::off(),
-            })
+            .set(Watched { line: u64::from(line) * 10, marks, log: Log::off() })
             .expect("not watched yet");
         disk
     }
@@ -282,15 +263,7 @@ impl Disk {
     pub(crate) fn refuse(&self) -> String {
         self.refused.fetch_add(1, Relaxed);
         let (used, line) = self.watched.get().map_or((0, 0), |w| {
-            (
-                w.marks
-                    .iter()
-                    .map(|m| m.permille.load(Relaxed))
-                    .max()
-                    .unwrap_or(0)
-                    / 10,
-                w.line / 10,
-            )
+            (w.marks.iter().map(|m| m.permille.load(Relaxed)).max().unwrap_or(0) / 10, w.line / 10)
         });
         format!(
             "the disk is {used} percent full, at the line of {line} (--disk-full-pct): writes \
@@ -309,11 +282,7 @@ impl Disk {
         let Some(watched) = self.watched.get() else {
             return;
         };
-        let seen: Vec<&Mark> = watched
-            .marks
-            .iter()
-            .filter(|m| m.seen.load(Relaxed))
-            .collect();
+        let seen: Vec<&Mark> = watched.marks.iter().filter(|m| m.seen.load(Relaxed)).collect();
         if seen.is_empty() {
             return;
         }
@@ -357,11 +326,7 @@ mod tests {
     use super::*;
 
     fn usage(percent: u64) -> Usage {
-        Usage {
-            total: 1000,
-            used: percent * 10,
-            avail: 1000 - percent * 10,
-        }
+        Usage { total: 1000, used: percent * 10, avail: 1000 - percent * 10 }
     }
 
     fn disk(line: u8, paths: &[&'static str]) -> Arc<Disk> {
@@ -372,21 +337,9 @@ mod tests {
     fn a_disk_is_as_full_as_df_says_which_leaves_out_the_blocks_kept_for_root() {
         // 100 blocks, 40 used, 10 free to a user and 50 free in all: df says
         // 80 %, not 40 %.
-        let held = Usage {
-            total: 100,
-            used: 40,
-            avail: 10,
-        };
+        let held = Usage { total: 100, used: 40, avail: 10 };
         assert_eq!(held.permille(), 800);
-        assert_eq!(
-            Usage {
-                total: 0,
-                used: 0,
-                avail: 0
-            }
-            .permille(),
-            0
-        );
+        assert_eq!(Usage { total: 0, used: 0, avail: 0 }.permille(), 0);
         assert_eq!(usage(100).permille(), 1000);
     }
 
@@ -399,10 +352,7 @@ mod tests {
         disk.observe(0, usage(95));
         assert!(disk.refusing(), "at the line");
         disk.observe(0, usage(94));
-        assert!(
-            disk.refusing(),
-            "a disk that hovers at the line does not flap"
-        );
+        assert!(disk.refusing(), "a disk that hovers at the line does not flap");
         disk.observe(0, usage(93));
         assert!(disk.refusing(), "two points under is not yet under by two");
         disk.observe(0, usage(92));
@@ -433,10 +383,7 @@ mod tests {
         assert!(!disk.refusing());
         let mut text = String::new();
         disk.render(&mut text);
-        assert!(
-            text.contains("hashtally_disk_used_ratio{path=\"store\"} 0.99"),
-            "{text}"
-        );
+        assert!(text.contains("hashtally_disk_used_ratio{path=\"store\"} 0.99"), "{text}");
     }
 
     #[test]

@@ -32,11 +32,7 @@ pub async fn send_bare(router: &Router, request: Request<Body>) -> Answer {
     let response = router.clone().oneshot(request).await.expect("an answer");
     let (status, headers) = (response.status(), response.headers().clone());
     let body = response.into_body().collect().await.expect("the body");
-    Answer {
-        status,
-        headers,
-        body: body.to_bytes().to_vec(),
-    }
+    Answer { status, headers, body: body.to_bytes().to_vec() }
 }
 
 /// `request` with the token its route takes.

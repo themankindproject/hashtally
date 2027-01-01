@@ -182,12 +182,11 @@ impl CatalogStoreBuilder {
         if self.rows.capacity() < full && self.rows.len() >= self.chunk / 8 {
             self.rows.reserve_exact(full - self.rows.len());
         }
-        self.rows
-            .extend(rows.into_iter().map(|(hash, time)| Posting {
-                hash,
-                reference: id,
-                time,
-            }));
+        self.rows.extend(rows.into_iter().map(|(hash, time)| Posting {
+            hash,
+            reference: id,
+            time,
+        }));
         if self.rows.len() >= self.chunk {
             self.write_chunk()?;
         }
@@ -313,11 +312,7 @@ impl CatalogStoreBuilder {
                 // A segment that holds the rows of a replaced reference is
                 // stale, as one a store removed a reference from is.
                 let stale = live[ids.0 as usize..=ids.1 as usize].contains(&false);
-                parts.push(Part {
-                    stale,
-                    file,
-                    ..Part::new(segment, ids)
-                });
+                parts.push(Part { stale, file, ..Part::new(segment, ids) });
             }
         }
         let catalog = Catalog::from_files(

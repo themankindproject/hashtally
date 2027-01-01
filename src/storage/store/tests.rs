@@ -14,9 +14,7 @@ use crate::util::test_util::Rng;
 
 fn rows(rng: &mut Rng, hashes: u32) -> Vec<(u32, u32)> {
     let n = 20 + rng.below(120) as usize;
-    (0..n)
-        .map(|_| (rng.below(u64::from(hashes)) as u32, rng.below(500) as u32))
-        .collect()
+    (0..n).map(|_| (rng.below(u64::from(hashes)) as u32, rng.below(500) as u32)).collect()
 }
 
 /// The segments of a catalog as they stand: their postings in order
@@ -33,9 +31,7 @@ fn state(cat: &Catalog) -> State {
         shape(cat),
         cat.reference_count(),
         cat.live_count(),
-        (0..cat.reference_count() as u32)
-            .map(|id| cat.is_live(id))
-            .collect(),
+        (0..cat.reference_count() as u32).map(|id| cat.is_live(id)).collect(),
     )
 }
 
@@ -47,10 +43,7 @@ fn files(dir: &Path) -> Vec<(String, u64)> {
         .flatten()
         .filter(|e| e.file_name() != LOCK)
         .map(|e| {
-            (
-                e.file_name().to_string_lossy().into_owned(),
-                e.metadata().map_or(0, |m| m.len()),
-            )
+            (e.file_name().to_string_lossy().into_owned(), e.metadata().map_or(0, |m| m.len()))
         })
         .collect();
     out.sort();
@@ -86,9 +79,8 @@ fn a_random_sequence_matches_a_plain_catalog() {
                     let n = 1 + rng.below(3) as usize;
                     let batch: Vec<Vec<(u32, u32)>> =
                         (0..n).map(|_| rows(&mut rng, hashes)).collect();
-                    let range = store
-                        .add_many(batch.iter().map(|r| r.iter().copied()))
-                        .expect("a batch");
+                    let range =
+                        store.add_many(batch.iter().map(|r| r.iter().copied())).expect("a batch");
                     let other = plain.add_many(batch.iter().map(|r| r.iter().copied()));
                     assert_eq!(range, other, "spill {spill}: step {step}");
                     ids.extend(range);
@@ -109,11 +101,7 @@ fn a_random_sequence_matches_a_plain_catalog() {
                 _ => {
                     store.save().expect("a save");
                     saved = Some(state(&plain));
-                    assert_same(
-                        store.catalog(),
-                        &plain,
-                        &format!("spill {spill}: step {step}"),
-                    );
+                    assert_same(store.catalog(), &plain, &format!("spill {spill}: step {step}"));
                     let mapped = Catalog::map_dir(&dir).expect("a mapped directory");
                     assert_same(&mapped, &plain, &format!("spill {spill}: mapped"));
                     let trusted =
@@ -121,11 +109,7 @@ fn a_random_sequence_matches_a_plain_catalog() {
                     assert_same(&trusted, &plain, &format!("spill {spill}: trusted"));
                 }
             }
-            assert_same(
-                store.catalog(),
-                &plain,
-                &format!("spill {spill}: step {step}"),
-            );
+            assert_same(store.catalog(), &plain, &format!("spill {spill}: step {step}"));
         }
         // A store dropped without a save opens as the catalog of the
         // last save that returned.
@@ -160,10 +144,7 @@ fn a_best_bin_search_on_a_lazy_map_finds_what_the_bins_say() {
     let mut s = Scratch::new();
     let mut kept = 0;
     for floor in [2, 3, 5] {
-        let mut o = SearchOptions {
-            min_total_votes: 2,
-            ..SearchOptions::default()
-        };
+        let mut o = SearchOptions { min_total_votes: 2, ..SearchOptions::default() };
         let all = lazy.search(&query, &o, &mut s).expect("a search");
         o.min_best_votes = floor;
         let got = lazy.search(&query, &o, &mut s).expect("a search");
@@ -219,11 +200,7 @@ fn a_replaced_segment_file_goes_unless_the_manifest_names_it() {
     let mut replaced = false;
     for step in 0..40 {
         store.add(rows(&mut rng, 60)).expect("an addition");
-        assert_eq!(
-            on_disk(&dir),
-            held(&store, &saved),
-            "step {step} since the save"
-        );
+        assert_eq!(on_disk(&dir), held(&store, &saved), "step {step} since the save");
         let parts = files_of(store.catalog());
         replaced |= saved.iter().any(|file| !parts.contains(file));
     }
@@ -238,11 +215,7 @@ fn a_replaced_segment_file_goes_unless_the_manifest_names_it() {
 /// Two catalogs made by the same calls have the same segments, ids and
 /// liveness.
 fn assert_same(got: &Catalog, want: &Catalog, what: &str) {
-    assert_eq!(
-        got.segment_count(),
-        want.segment_count(),
-        "{what}: segments"
-    );
+    assert_eq!(got.segment_count(), want.segment_count(), "{what}: segments");
     for (i, (a, b)) in got.segments().zip(want.segments()).enumerate() {
         assert_eq!(a.len(), b.len(), "{what}: segment {i} postings");
         assert_eq!(a.hash_count(), b.hash_count(), "{what}: segment {i} keys");
@@ -284,34 +257,25 @@ fn every_spill_threshold_gives_the_same_catalog() {
         Some(64),
     );
     let options = SearchOptions::default();
-    let want = plain
-        .search(&query, &options, &mut Scratch::new())
-        .expect("a search");
+    let want = plain.search(&query, &options, &mut Scratch::new()).expect("a search");
     let mut results = Vec::new();
     for spill in [0usize, 1, 200, usize::MAX] {
         let dir = scratch.0.join(format!("spill-{spill}"));
         let mut store = CatalogStore::create(&dir).expect("a fresh directory");
         store.set_spill_postings(spill);
         for batch in &calls {
-            store
-                .add_many(batch.iter().map(|r| r.iter().copied()))
-                .expect("a batch");
+            store.add_many(batch.iter().map(|r| r.iter().copied())).expect("a batch");
         }
         for id in [0u32, 4, 7] {
             assert!(store.remove(id));
         }
         store.compact_deltas().expect("a compaction");
         assert_same(store.catalog(), &plain, &format!("spill {spill}"));
-        let got = store
-            .catalog()
-            .search(&query, &options, &mut Scratch::new())
-            .expect("a search");
+        let got = store.catalog().search(&query, &options, &mut Scratch::new()).expect("a search");
         assert_eq!(got, want, "spill {spill}: candidates");
         store.save().expect("a save");
         let mapped = Catalog::map_dir(&dir).expect("a mapped directory");
-        let got = mapped
-            .search(&query, &options, &mut Scratch::new())
-            .expect("a search");
+        let got = mapped.search(&query, &options, &mut Scratch::new()).expect("a search");
         assert_eq!(got, want, "spill {spill}: mapped candidates");
         results.push(got);
     }
@@ -370,23 +334,13 @@ fn a_save_stopped_at_any_step_leaves_a_catalog_that_opens() {
         // What the directory opens as is the old catalog before the
         // rename and the new one after it. It is read, not opened: a
         // store that opens a directory takes it over.
-        let MappedDir {
-            catalog: on_disk,
-            manifest,
-            ..
-        } = MappedDir::map(&dir).expect("the directory opens");
+        let MappedDir { catalog: on_disk, manifest, .. } =
+            MappedDir::map(&dir).expect("the directory opens");
         let got = state(&on_disk);
         // The metadata goes with the catalog it was saved with.
-        let saved_with = if old {
-            alloc::string::String::new()
-        } else {
-            alloc::format!("{stop:?}")
-        };
-        assert_eq!(
-            manifest.metadata(),
-            saved_with.as_bytes(),
-            "{stop:?}: the metadata"
-        );
+        let saved_with =
+            if old { alloc::string::String::new() } else { alloc::format!("{stop:?}") };
+        assert_eq!(manifest.metadata(), saved_with.as_bytes(), "{stop:?}: the metadata");
         assert_eq!(manifest.store_id(), Some(store.store_id()), "{stop:?}");
         if old {
             assert_eq!(got, want, "{stop:?}: the catalog on disk");
@@ -407,19 +361,10 @@ fn a_save_stopped_at_any_step_leaves_a_catalog_that_opens() {
         // opens the directory and saves again.
         drop(store);
         let mut store = CatalogStore::open(&dir).expect("the directory opens");
-        store
-            .add(rows(&mut rng, 40))
-            .expect("an addition after the crash");
+        store.add(rows(&mut rng, 40)).expect("an addition after the crash");
         store.save().expect("a save after the crash");
-        let segments = files(&dir)
-            .into_iter()
-            .filter(|(name, _)| name.starts_with("seg-"))
-            .count();
-        assert_eq!(
-            segments,
-            store.catalog().segment_count(),
-            "{stop:?}: the segment files"
-        );
+        let segments = files(&dir).into_iter().filter(|(name, _)| name.starts_with("seg-")).count();
+        assert_eq!(segments, store.catalog().segment_count(), "{stop:?}: the segment files");
         for (name, _) in files(&dir) {
             assert!(
                 name == MANIFEST || (name.starts_with("seg-") && name.contains(".afs")),
@@ -526,9 +471,7 @@ fn a_store_builds_the_same_catalog_on_one_thread_and_on_several() {
         store.settings.threads = threads;
         store.set_spill_postings(0);
         for batch in &calls {
-            store
-                .add_many(batch.iter().map(|r| r.iter().copied()))
-                .expect("a batch");
+            store.add_many(batch.iter().map(|r| r.iter().copied())).expect("a batch");
         }
         store.remove(3);
         store.compact().expect("a compaction");
@@ -636,10 +579,7 @@ fn a_held_directory_refuses_a_second_store() {
         ("builder", CatalogStore::builder(&dir).map(drop)),
     ];
     for (what, attempt) in attempts {
-        assert!(
-            matches!(attempt, Err(StorageError::Locked)),
-            "{what}: {attempt:?}"
-        );
+        assert!(matches!(attempt, Err(StorageError::Locked)), "{what}: {attempt:?}");
     }
     assert_eq!(files(&dir), unsaved, "the holder's files");
     first.save().expect("the holder saves");
@@ -696,9 +636,7 @@ fn a_segment_file_is_never_written_over() {
     let before = state(first.catalog());
     let id = first.add(rows(&mut rng, 30));
     let after_add = state(first.catalog());
-    let err = id
-        .and_then(|_| first.compact())
-        .expect_err("the name is taken");
+    let err = id.and_then(|_| first.compact()).expect_err("the name is taken");
     assert!(matches!(err, StorageError::Conflict), "{err:?}");
     // Whichever of the two calls merged is the one that failed, and
     // that one changed nothing.
@@ -760,9 +698,7 @@ fn a_file_a_manifest_named_never_changes() {
             match rng.below(6) {
                 0..=2 => {
                     let n = rng.below(25);
-                    store
-                        .upsert(key(n), version, rows(&mut rng, 30))
-                        .expect("an upsert");
+                    store.upsert(key(n), version, rows(&mut rng, 30)).expect("an upsert");
                 }
                 3 => {
                     let n = rng.below(25);
@@ -790,9 +726,7 @@ fn a_file_a_manifest_named_never_changes() {
             2 => {
                 let checkpoint = store.checkpoint().expect("a checkpoint");
                 version += 1;
-                store
-                    .upsert(key(30), version, rows(&mut rng, 30))
-                    .expect("an upsert");
+                store.upsert(key(30), version, rows(&mut rng, 30)).expect("an upsert");
                 store.compact_deltas().expect("a compaction");
                 let written = checkpoint.write().expect("a write");
                 if store.generation().is_some() {
@@ -874,10 +808,7 @@ fn a_merge_file_waits_for_a_save_to_be_synced() {
         store.add(rows(&mut rng, 60)).expect("an addition");
         let held = files_of(store.catalog());
         assert!(
-            store
-                .unsynced
-                .iter()
-                .all(|file| held.contains(file) && !store.named.contains(file)),
+            store.unsynced.iter().all(|file| held.contains(file) && !store.named.contains(file)),
             "step {step}: files of the catalog that no manifest names"
         );
         merged |= !store.unsynced.is_empty();
@@ -974,15 +905,8 @@ fn ranges_wider_than_the_references_open_again() {
         let dir = scratch.0.join(format!("spill-{spill}"));
         let mut store = CatalogStore::create(&dir).expect("a fresh directory");
         store.set_spill_postings(spill);
-        let batch = [
-            Vec::new(),
-            rows(&mut rng, 30),
-            rows(&mut rng, 30),
-            Vec::new(),
-        ];
-        let ids = store
-            .add_many(batch.iter().map(|r| r.iter().copied()))
-            .expect("a batch");
+        let batch = [Vec::new(), rows(&mut rng, 30), rows(&mut rng, 30), Vec::new()];
+        let ids = store.add_many(batch.iter().map(|r| r.iter().copied())).expect("a batch");
         assert_eq!(ids, 0..4);
         store.save().expect("a save of the batch");
         assert_same(
@@ -1001,10 +925,7 @@ fn ranges_wider_than_the_references_open_again() {
         store.save().expect("a save of the compaction");
         let want = state(store.catalog());
         assert_eq!(state(&Catalog::map_dir(&dir).expect("it maps")), want);
-        assert_eq!(
-            state(&Catalog::map_dir_trusted(&dir).expect("it maps trusted")),
-            want
-        );
+        assert_eq!(state(&Catalog::map_dir_trusted(&dir).expect("it maps trusted")), want);
         drop(store);
         let opened = CatalogStore::open(&dir).expect("it opens");
         assert_eq!(state(opened.catalog()), want, "spill {spill}");
@@ -1115,18 +1036,11 @@ fn a_reopened_catalog_weighs_removals_as_it_was_saved() {
     for id in 10..30 {
         assert!(store.remove(id));
     }
-    assert_eq!(
-        store.catalog().compaction_due(&policy),
-        Some(Compaction::Full)
-    );
+    assert_eq!(store.catalog().compaction_due(&policy), Some(Compaction::Full));
     store.compact().expect("a compaction");
     store.save().expect("a save");
     let mut store = reopen(store);
-    assert_eq!(
-        store.catalog().compaction_due(&policy),
-        None,
-        "nothing to drop"
-    );
+    assert_eq!(store.catalog().compaction_due(&policy), None, "nothing to drop");
     // Five removals are 5 % of the 100 ids; the sixth passes it.
     for id in 40..45 {
         assert!(store.remove(id));
@@ -1137,10 +1051,7 @@ fn a_reopened_catalog_weighs_removals_as_it_was_saved() {
     assert!(store.remove(45));
     store.save().expect("a save");
     store = reopen(store);
-    assert_eq!(
-        store.catalog().compaction_due(&policy),
-        Some(Compaction::Full)
-    );
+    assert_eq!(store.catalog().compaction_due(&policy), Some(Compaction::Full));
     store.compact().expect("a compaction");
     store.save().expect("a save");
     let store = reopen(store);
@@ -1157,10 +1068,7 @@ fn a_reopened_catalog_weighs_removals_as_it_was_saved() {
     unknown.write(&mut out).expect("the manifest is written");
     std::fs::write(dir.join(MANIFEST), out).expect("the manifest is replaced");
     let store = CatalogStore::open(&dir).expect("the directory opens");
-    assert_eq!(
-        store.catalog().compaction_due(&policy),
-        Some(Compaction::Full)
-    );
+    assert_eq!(store.catalog().compaction_due(&policy), Some(Compaction::Full));
 }
 
 /// A directory that does not exist has no catalog; a store created in
@@ -1221,12 +1129,7 @@ fn the_reference_coding_is_saved_and_a_compaction_converts() {
     drop(store);
     let mut store = CatalogStore::open(&dir).expect("the directory opens");
     assert_eq!(store.catalog().ref_coding(), RefCoding::Gaps);
-    assert!(
-        store
-            .catalog()
-            .segments()
-            .all(|s| s.ref_coding() == RefCoding::Gaps)
-    );
+    assert!(store.catalog().segments().all(|s| s.ref_coding() == RefCoding::Gaps));
     assert_same(store.catalog(), &plain, "gaps, reopened");
     let mapped = Catalog::map_dir(&dir).expect("the map");
     assert_eq!(mapped.ref_coding(), RefCoding::Gaps);
@@ -1243,12 +1146,7 @@ fn the_reference_coding_is_saved_and_a_compaction_converts() {
     drop(store);
     let store = CatalogStore::open(&dir).expect("the directory opens");
     assert_eq!(store.catalog().ref_coding(), RefCoding::Packed);
-    assert!(
-        store
-            .catalog()
-            .segments()
-            .all(|s| s.ref_coding() == RefCoding::Packed)
-    );
+    assert!(store.catalog().segments().all(|s| s.ref_coding() == RefCoding::Packed));
     assert_same(store.catalog(), &plain, "packed, reopened");
 }
 
@@ -1299,9 +1197,7 @@ fn the_metadata_and_the_store_id_go_with_the_catalog() {
     store.set_metadata(*b"offset 43");
     drop(store);
 
-    let MappedDir {
-        catalog, manifest, ..
-    } = MappedDir::map(&dir).expect("the directory");
+    let MappedDir { catalog, manifest, .. } = MappedDir::map(&dir).expect("the directory");
     assert_eq!(state(&catalog), want);
     assert_eq!(manifest.metadata(), b"offset 42");
     assert_eq!(manifest.store_id(), Some(id));
@@ -1314,10 +1210,7 @@ fn the_metadata_and_the_store_id_go_with_the_catalog() {
     assert_eq!(store.metadata(), b"offset 42");
     assert_eq!((store.store_id(), store.generation()), (id, Some(2)));
     store.save().expect("a save");
-    assert_eq!(
-        Manifest::read(&dir).expect("the manifest").metadata(),
-        b"offset 42"
-    );
+    assert_eq!(Manifest::read(&dir).expect("the manifest").metadata(), b"offset 42");
     drop(store);
 
     // Another store, even in the same place, draws another id.
@@ -1349,11 +1242,7 @@ fn a_store_keeps_the_sections_of_a_later_version() {
     // What a later version would write: the manifest, with a section.
     let later = |flags| {
         let mut m = Manifest::read(&dir).expect("the manifest");
-        m.unknown = vec![Section {
-            tag: 99,
-            flags,
-            bytes: b"later".to_vec(),
-        }];
+        m.unknown = vec![Section { tag: 99, flags, bytes: b"later".to_vec() }];
         let mut bytes = Vec::new();
         m.write(&mut bytes).expect("written");
         std::fs::write(dir.join(MANIFEST), bytes).expect("written");
@@ -1372,35 +1261,17 @@ fn a_store_keeps_the_sections_of_a_later_version() {
     assert_eq!(m.unknown, kept.unknown);
     assert_eq!(m.metadata(), b"offset 1");
     assert_eq!(m.generation(), kept.generation() + 2);
-    assert_eq!(
-        state(&MappedDir::map(&dir).expect("a mapping").catalog),
-        want
-    );
+    assert_eq!(state(&MappedDir::map(&dir).expect("a mapping").catalog), want);
     let copy = scratch.0.join("copy");
     crate::storage::replica::sync(&dir, &copy).expect("a copy");
-    assert_eq!(
-        Manifest::read(&copy).expect("the copy's manifest").unknown,
-        kept.unknown
-    );
+    assert_eq!(Manifest::read(&copy).expect("the copy's manifest").unknown, kept.unknown);
 
     later(0);
-    assert_eq!(
-        state(&MappedDir::map(&dir).expect("a mapping").catalog),
-        want
-    );
-    assert!(matches!(
-        CatalogStore::open(&dir),
-        Err(StorageError::UnsupportedFeature(99))
-    ));
+    assert_eq!(state(&MappedDir::map(&dir).expect("a mapping").catalog), want);
+    assert!(matches!(CatalogStore::open(&dir), Err(StorageError::UnsupportedFeature(99))));
     later(manifest::REQUIRED | manifest::KEEP);
-    assert!(matches!(
-        MappedDir::map(&dir),
-        Err(StorageError::UnsupportedFeature(99))
-    ));
-    assert!(matches!(
-        CatalogStore::open(&dir),
-        Err(StorageError::UnsupportedFeature(99))
-    ));
+    assert!(matches!(MappedDir::map(&dir), Err(StorageError::UnsupportedFeature(99))));
+    assert!(matches!(CatalogStore::open(&dir), Err(StorageError::UnsupportedFeature(99))));
     assert!(matches!(
         crate::storage::replica::sync(&dir, &copy),
         Err(StorageError::UnsupportedFeature(99))
@@ -1446,10 +1317,7 @@ fn a_failed_sync_refuses_every_later_save() {
         }
         if merged {
             store.compact_deltas().expect("a merge to a file");
-            assert!(
-                !store.unsynced.is_empty(),
-                "the merge left its file unsynced"
-            );
+            assert!(!store.unsynced.is_empty(), "the merge left its file unsynced");
         } else {
             store.set_spill_postings(usize::MAX);
         }
@@ -1460,10 +1328,7 @@ fn a_failed_sync_refuses_every_later_save() {
         };
         assert_eq!(cause.to_string(), "the store could not sync a file");
         let again = store.save().expect_err("and the next save refuses");
-        assert!(
-            again.to_string().contains("open the directory again"),
-            "{again}"
-        );
+        assert!(again.to_string().contains("open the directory again"), "{again}");
         let StorageError::SyncFailed(cause) = &again else {
             panic!("merged {merged}: {again:?}");
         };
@@ -1497,11 +1362,7 @@ fn a_save_reports_what_it_wrote() {
         match round {
             0 => drop(store.add(rows(&mut rng, 30)).expect("an addition")),
             1 => {}
-            2 => drop(
-                store
-                    .upsert(key(round), 1, rows(&mut rng, 30))
-                    .expect("an upsert"),
-            ),
+            2 => drop(store.upsert(key(round), 1, rows(&mut rng, 30)).expect("an upsert")),
             _ => {
                 store.set_spill_postings(0);
                 store.add(rows(&mut rng, 30)).expect("an addition");
@@ -1517,15 +1378,9 @@ fn a_save_reports_what_it_wrote() {
             .chain(m.key_files.iter().map(KeyFile::file_name))
             .collect();
         let new: Vec<&String> = now.iter().filter(|n| !named.contains(n)).collect();
-        let bytes = new
-            .iter()
-            .map(|n| std::fs::metadata(dir.join(n)).expect("a file").len())
-            .sum();
-        let want = Saved {
-            generation: m.generation(),
-            files_written: new.len(),
-            bytes_written: bytes,
-        };
+        let bytes = new.iter().map(|n| std::fs::metadata(dir.join(n)).expect("a file").len()).sum();
+        let want =
+            Saved { generation: m.generation(), files_written: new.len(), bytes_written: bytes };
         assert_eq!(saved, want, "round {round}");
         assert_eq!(store.generation(), Some(saved.generation));
         assert_eq!(saved.files_written == 0, round == 1, "round {round}");
@@ -1547,10 +1402,7 @@ type KeyModel = std::collections::HashMap<Key, (u64, Option<Vec<(u32, u32)>>)>;
 fn check_keys(store: &CatalogStore, model: &KeyModel) {
     let keys = store.keys();
     assert_eq!(keys.known(), model.len());
-    assert_eq!(
-        keys.len(),
-        model.values().filter(|(_, rows)| rows.is_some()).count()
-    );
+    assert_eq!(keys.len(), model.values().filter(|(_, rows)| rows.is_some()).count());
     for (k, (version, rows)) in model {
         assert_eq!(keys.version(k), Some(*version));
         let id = keys.id(k);
@@ -1640,17 +1492,11 @@ fn keyed_changes_match_a_model() {
     assert_eq!(state(&mapped.catalog), state(store.catalog()));
     // A search finds each live key's rows under its own id.
     let mut scratch = crate::Scratch::new();
-    let options = crate::SearchOptions {
-        min_total_votes: 30,
-        ..Default::default()
-    };
+    let options = crate::SearchOptions { min_total_votes: 30, ..Default::default() };
     for (k, (_, rows)) in &model {
         let Some(rows) = rows else { continue };
         let query = crate::Query::from_pairs(rows.iter().copied(), None);
-        let found = mapped
-            .catalog
-            .search(&query, &options, &mut scratch)
-            .expect("a search");
+        let found = mapped.catalog.search(&query, &options, &mut scratch).expect("a search");
         let best = found.iter().max_by_key(|c| c.votes).expect("a candidate");
         assert_eq!(mapped.keys.key(best.reference), Some(k));
     }
@@ -1665,9 +1511,7 @@ fn key_files_stay_few() {
     let dir = scratch.0.join("store");
     let mut store = CatalogStore::create(&dir).expect("a fresh directory");
     for n in 0..300u64 {
-        store
-            .upsert(key(n), 1, rows(&mut rng, 5))
-            .expect("an upsert");
+        store.upsert(key(n), 1, rows(&mut rng, 5)).expect("an upsert");
         if n % 7 == 3 {
             // An addition without a key breaks the run of records.
             store.add(rows(&mut rng, 5)).expect("an addition");
@@ -1675,25 +1519,16 @@ fn key_files_stay_few() {
         store.save().expect("a save");
     }
     let manifest = Manifest::read(&dir).expect("the manifest");
-    let on_disk = files(&dir)
-        .into_iter()
-        .filter(|(name, _)| name.starts_with("keys-"))
-        .count();
+    let on_disk = files(&dir).into_iter().filter(|(name, _)| name.starts_with("keys-")).count();
     assert_eq!(on_disk, manifest.key_files.len());
     // A run of records between key-less additions, and a few files for
     // each run of seven.
-    assert!(
-        manifest.key_files.len() <= 3 * (300 / 7 + 1),
-        "{}",
-        manifest.key_files.len()
-    );
+    assert!(manifest.key_files.len() <= 3 * (300 / 7 + 1), "{}", manifest.key_files.len());
     assert_eq!(MappedDir::map(&dir).expect("the directory").keys.len(), 300);
 
     let mut store = CatalogStore::create(scratch.0.join("only-keys")).expect("a directory");
     for n in 0..300u64 {
-        store
-            .upsert(key(n), 1, rows(&mut rng, 5))
-            .expect("an upsert");
+        store.upsert(key(n), 1, rows(&mut rng, 5)).expect("an upsert");
         store.save().expect("a save");
     }
     let files = store.key_files.len();
@@ -1715,33 +1550,21 @@ fn a_save_stopped_at_any_step_keeps_the_keys_of_its_catalog() {
         let dir = scratch.0.join(alloc::format!("{stop:?}"));
         let mut store = CatalogStore::create(&dir).expect("a fresh directory");
         for n in 0..6 {
-            store
-                .upsert(key(n), 1, rows(&mut rng, 30))
-                .expect("an upsert");
+            store.upsert(key(n), 1, rows(&mut rng, 30)).expect("an upsert");
         }
         store.save().expect("the first save");
         let want = store.keys().clone();
-        store
-            .upsert(key(2), 2, rows(&mut rng, 30))
-            .expect("an upsert");
-        store
-            .upsert(key(9), 1, rows(&mut rng, 30))
-            .expect("an upsert");
+        store.upsert(key(2), 2, rows(&mut rng, 30)).expect("an upsert");
+        store.upsert(key(9), 1, rows(&mut rng, 30)).expect("an upsert");
         store.remove_key(key(4), 2).expect("a removal");
         let changed = store.keys().clone();
         store.faults.stop = Some(stop);
         store.save().expect_err("the save stops");
         let on_disk = MappedDir::map(&dir).expect("the directory").keys;
-        assert_eq!(
-            on_disk,
-            if old { want } else { changed.clone() },
-            "{stop:?}"
-        );
+        assert_eq!(on_disk, if old { want } else { changed.clone() }, "{stop:?}");
         drop(store);
         let mut store = CatalogStore::open(&dir).expect("the directory opens");
-        store
-            .upsert(key(20), 1, rows(&mut rng, 30))
-            .expect("an upsert");
+        store.upsert(key(20), 1, rows(&mut rng, 30)).expect("an upsert");
         store.save().expect("a save after the crash");
         let mapped = MappedDir::map(&dir).expect("the directory");
         assert_eq!(&mapped.keys, store.keys(), "{stop:?}");
@@ -1758,9 +1581,7 @@ fn a_replica_copies_and_prunes_key_files() {
     let mut store = CatalogStore::create(&src).expect("a fresh directory");
     for round in 0..5u64 {
         for n in 0..4 {
-            store
-                .upsert(key(n), round + 1, rows(&mut rng, 20))
-                .expect("an upsert");
+            store.upsert(key(n), round + 1, rows(&mut rng, 20)).expect("an upsert");
         }
         store.save().expect("a save");
         crate::replica::sync(&src, &dst).expect("a sync");
@@ -1788,16 +1609,12 @@ fn a_damaged_key_file_is_an_error() {
     let dir = scratch.0.join("store");
     let mut store = CatalogStore::create(&dir).expect("a fresh directory");
     for n in 0..5 {
-        store
-            .upsert(key(n), 1, rows(&mut rng, 20))
-            .expect("an upsert");
+        store.upsert(key(n), 1, rows(&mut rng, 20)).expect("an upsert");
     }
     store.save().expect("a save");
     drop(store);
-    let (name, _) = files(&dir)
-        .into_iter()
-        .find(|(name, _)| name.starts_with("keys-"))
-        .expect("a key file");
+    let (name, _) =
+        files(&dir).into_iter().find(|(name, _)| name.starts_with("keys-")).expect("a key file");
     let path = dir.join(&name);
     let good = std::fs::read(&path).expect("the key file");
     for damage in ["flip", "cut", "missing"] {
@@ -1849,31 +1666,20 @@ fn a_store_out_of_ids_says_so_and_changes_nothing() {
         store.remove_key(key(1), 6).map(drop),
         store.remove_key(key(2), 1).map(drop),
     ] {
-        assert!(
-            matches!(refused, Err(StorageError::IdsExhausted)),
-            "{refused:?}"
-        );
+        assert!(matches!(refused, Err(StorageError::IdsExhausted)), "{refused:?}");
     }
     // What takes no id is no error.
-    assert_eq!(
-        store.upsert(key(1), 5, [(1, 1)]).expect("a replay"),
-        Upsert::Ignored
-    );
+    assert_eq!(store.upsert(key(1), 5, [(1, 1)]).expect("a replay"), Upsert::Ignored);
     let none: [[(u32, u32); 0]; 0] = [];
     assert_eq!(store.add_many(none).expect("nothing"), u32::MAX..u32::MAX);
-    assert_eq!(
-        (store.keys().clone(), store.catalog().segment_count()),
-        before
-    );
+    assert_eq!((store.keys().clone(), store.catalog().segment_count()), before);
 }
 
 /// Changes of every kind: a replaced key, a new one, a removal, a
 /// reference without a key, a removal of a reference by its id, and a
 /// compaction, which joins every part there is.
 fn change_everything(store: &mut CatalogStore, rng: &mut Rng) {
-    store
-        .upsert(key(2), 2, rows(rng, 40))
-        .expect("a replacement");
+    store.upsert(key(2), 2, rows(rng, 40)).expect("a replacement");
     store.upsert(key(50), 1, rows(rng, 40)).expect("a new key");
     assert!(store.remove_key(key(3), 2).expect("a removal"));
     store.add(rows(rng, 40)).expect("a reference without a key");
@@ -1891,25 +1697,13 @@ fn strays(dir: &Path, store: &CatalogStore) -> Vec<String> {
         .map(ManifestEntry::file_name)
         .chain(manifest.key_files.iter().map(KeyFile::file_name))
         .collect();
-    named.extend(
-        files_of(store.catalog())
-            .into_iter()
-            .map(manifest::segment_name),
-    );
+    named.extend(files_of(store.catalog()).into_iter().map(manifest::segment_name));
     named.push(MANIFEST.into());
-    files(dir)
-        .into_iter()
-        .map(|(name, _)| name)
-        .filter(|name| !named.contains(name))
-        .collect()
+    files(dir).into_iter().map(|(name, _)| name).filter(|name| !named.contains(name)).collect()
 }
 
 fn assert_no_strays(dir: &Path, store: &CatalogStore, what: &str) {
-    assert_eq!(
-        strays(dir, store),
-        Vec::<String>::new(),
-        "{what}: stray files"
-    );
+    assert_eq!(strays(dir, store), Vec::<String>::new(), "{what}: stray files");
 }
 
 /// A checkpoint's manifest is the catalog as it froze, with the
@@ -1942,11 +1736,7 @@ fn a_checkpoint_describes_the_catalog_as_it_froze() {
         assert_eq!(store.generation(), Some(1));
         assert_eq!(store.keys_saved, frozen_ids, "spill {spill}: keys saved");
         let on_disk = MappedDir::map(&dir).expect("the directory");
-        assert_eq!(
-            state(&on_disk.catalog),
-            frozen,
-            "spill {spill}: the catalog"
-        );
+        assert_eq!(state(&on_disk.catalog), frozen, "spill {spill}: the catalog");
         assert_eq!(on_disk.keys, frozen_keys, "spill {spill}: the keys");
         assert_eq!(on_disk.manifest.metadata(), b"frozen", "spill {spill}");
         assert_eq!(on_disk.manifest.generation(), 1);
@@ -1988,11 +1778,7 @@ fn a_part_is_written_once_whether_a_merge_replaced_it_or_not() {
     let written = checkpoint.write().expect("a write");
     let saved = store.finish(written).expect("a finish");
     assert_eq!(saved.files_written, parts);
-    assert_eq!(
-        files_of(store.catalog()).len(),
-        parts,
-        "every part is mapped"
-    );
+    assert_eq!(files_of(store.catalog()).len(), parts, "every part is mapped");
     let again = store.save().expect("a save of the same catalog");
     assert_eq!(again.files_written, 0, "nothing is written twice");
 
@@ -2007,30 +1793,19 @@ fn a_part_is_written_once_whether_a_merge_replaced_it_or_not() {
     let written = checkpoint.write().expect("a write");
     let saved = store.finish(written).expect("a finish");
     assert!(saved.files_written > 0);
-    assert!(
-        files_of(store.catalog()).is_empty(),
-        "the merge is on the heap"
-    );
+    assert!(files_of(store.catalog()).is_empty(), "the merge is on the heap");
     assert_eq!(
         state(&Catalog::map_dir(&dir).expect("the directory")),
         frozen,
         "the frozen catalog is on disk"
     );
-    let held = files(&dir)
-        .into_iter()
-        .filter(|(name, _)| manifest::segment_id(name).is_some())
-        .count();
+    let held =
+        files(&dir).into_iter().filter(|(name, _)| manifest::segment_id(name).is_some()).count();
     assert!(held > 1, "the files of the frozen parts stay: {held}");
     let last = store.save().expect("the next save");
     assert_eq!(last.files_written, 1, "the merge's part, once");
     assert_no_strays(&dir, &store, "after the next save");
-    assert_eq!(
-        files(&dir)
-            .iter()
-            .filter(|(name, _)| name.starts_with("seg-"))
-            .count(),
-        1
-    );
+    assert_eq!(files(&dir).iter().filter(|(name, _)| name.starts_with("seg-")).count(), 1);
 }
 
 /// A checkpoint stopped at each step of its write or its finish, while
@@ -2057,9 +1832,7 @@ fn a_checkpoint_stopped_at_any_step_leaves_the_last_finished_one() {
         let before = state(store.catalog());
         let before_keys = store.keys().clone();
         for k in 20..30 {
-            store
-                .upsert(key(k), 1, rows(&mut rng, 40))
-                .expect("an upsert");
+            store.upsert(key(k), 1, rows(&mut rng, 40)).expect("an upsert");
         }
         assert!(!store.unsynced.is_empty(), "{stop:?}: files to sync");
         store.set_metadata(format!("{stop:?}"));
@@ -2081,9 +1854,7 @@ fn a_checkpoint_stopped_at_any_step_leaves_the_last_finished_one() {
             });
             let mut k = 100;
             while !(k >= 110 && done.load(Ordering::Acquire)) {
-                store
-                    .upsert(key(k), 1, rows(&mut rng, 40))
-                    .expect("an upsert");
+                store.upsert(key(k), 1, rows(&mut rng, 40)).expect("an upsert");
                 if k % 5 == 0 {
                     store.compact_deltas().expect("a compaction");
                 }
@@ -2106,22 +1877,10 @@ fn a_checkpoint_stopped_at_any_step_leaves_the_last_finished_one() {
         assert!(matches!(err, StorageError::Io(_)), "{stop:?}: {err:?}");
 
         let on_disk = MappedDir::map(&dir).expect("the directory opens");
-        let (want, want_keys) = if new {
-            (&frozen, &frozen_keys)
-        } else {
-            (&before, &before_keys)
-        };
-        assert_eq!(
-            &state(&on_disk.catalog),
-            want,
-            "{stop:?}: the catalog on disk"
-        );
+        let (want, want_keys) = if new { (&frozen, &frozen_keys) } else { (&before, &before_keys) };
+        assert_eq!(&state(&on_disk.catalog), want, "{stop:?}: the catalog on disk");
         assert_eq!(&on_disk.keys, want_keys, "{stop:?}: the keys on disk");
-        let metadata = if new {
-            format!("{stop:?}")
-        } else {
-            String::new()
-        };
+        let metadata = if new { format!("{stop:?}") } else { String::new() };
         assert_eq!(on_disk.manifest.metadata(), metadata.as_bytes(), "{stop:?}");
         assert_eq!(on_disk.manifest.generation(), if new { 2 } else { 1 });
         assert_eq!(state(store.catalog()), later, "{stop:?}: the store");
@@ -2153,9 +1912,7 @@ fn a_failed_write_removes_what_it_wrote() {
     let mut store = keyed_store(&dir, &mut rng, usize::MAX, 6);
     store.save().expect("the first save");
     for k in 10..16 {
-        store
-            .upsert(key(k), 1, rows(&mut rng, 40))
-            .expect("an upsert");
+        store.upsert(key(k), 1, rows(&mut rng, 40)).expect("an upsert");
     }
     for fault in 0..4 {
         let want = state(store.catalog());
@@ -2168,10 +1925,7 @@ fn a_failed_write_removes_what_it_wrote() {
             _ => store.faults.stop = Some(Stop::AfterTempManifest),
         }
         let checkpoint = store.checkpoint().expect("a freeze");
-        assert!(
-            store.next_file > reserved,
-            "fault {fault}: ids are reserved"
-        );
+        assert!(store.next_file > reserved, "fault {fault}: ids are reserved");
         let err = checkpoint.write().expect_err("the write fails");
         assert!(matches!(err, StorageError::Io(_)), "fault {fault}: {err:?}");
         assert_eq!(files(&dir), before, "fault {fault}: the files");
@@ -2182,10 +1936,7 @@ fn a_failed_write_removes_what_it_wrote() {
     let saved = store.save().expect("a save without a fault");
     assert!(saved.files_written > 0);
     assert!(store.next_file > reserved);
-    assert_eq!(
-        state(&Catalog::map_dir(&dir).expect("the directory")),
-        state(store.catalog())
-    );
+    assert_eq!(state(&Catalog::map_dir(&dir).expect("the directory")), state(store.catalog()));
     assert_no_strays(&dir, &store, "after the save");
 }
 
@@ -2201,9 +1952,7 @@ fn a_dropped_checkpoint_leaves_the_directory_as_it_was() {
     store.save().expect("the first save");
     let saved = state(store.catalog());
     for k in 10..14 {
-        store
-            .upsert(key(k), 1, rows(&mut rng, 40))
-            .expect("an upsert");
+        store.upsert(key(k), 1, rows(&mut rng, 40)).expect("an upsert");
     }
     let heap = store.catalog().segment_count() - files_of(store.catalog()).len();
     assert!(heap > 0);
@@ -2215,19 +1964,11 @@ fn a_dropped_checkpoint_leaves_the_directory_as_it_was() {
 
     // Dropped after the write: the files are there, and no manifest
     // names them.
-    let written = store
-        .checkpoint()
-        .expect("a freeze after a drop")
-        .write()
-        .expect("a write");
+    let written = store.checkpoint().expect("a freeze after a drop").write().expect("a write");
     drop(written);
     let after_drop = files(&dir);
     assert!(after_drop.len() > before.len(), "the write made files");
-    assert!(
-        after_drop
-            .iter()
-            .any(|(name, _)| name == manifest::MANIFEST_TEMP)
-    );
+    assert!(after_drop.iter().any(|(name, _)| name == manifest::MANIFEST_TEMP));
     assert_eq!(Manifest::read(&dir).expect("the manifest").generation(), 1);
     assert_eq!(
         state(&Catalog::map_dir(&dir).expect("the directory")),
@@ -2253,10 +1994,7 @@ fn a_dropped_checkpoint_leaves_the_directory_as_it_was() {
         assert!(!dir.join(name).exists(), "{name} is gone");
     }
     assert_no_strays(&dir, &store, "after the next save");
-    assert_eq!(
-        state(&Catalog::map_dir(&dir).expect("the directory")),
-        state(store.catalog())
-    );
+    assert_eq!(state(&Catalog::map_dir(&dir).expect("the directory")), state(store.catalog()));
 }
 
 /// A store has one checkpoint in flight: a second one, and a save, are
@@ -2270,15 +2008,9 @@ fn a_second_checkpoint_is_refused_while_one_is_in_flight() {
     let mut store = small_store(&dir, &mut rng, 5, 30);
     let refused = |store: &mut CatalogStore, what: &str| {
         let err = store.checkpoint().expect_err(what);
-        assert!(
-            matches!(err, StorageError::CheckpointInFlight),
-            "{what}: {err:?}"
-        );
+        assert!(matches!(err, StorageError::CheckpointInFlight), "{what}: {err:?}");
         let err = store.save().expect_err(what);
-        assert!(
-            matches!(err, StorageError::CheckpointInFlight),
-            "{what}: {err:?}"
-        );
+        assert!(matches!(err, StorageError::CheckpointInFlight), "{what}: {err:?}");
     };
     let checkpoint = store.checkpoint().expect("a freeze");
     refused(&mut store, "frozen");
@@ -2289,11 +2021,7 @@ fn a_second_checkpoint_is_refused_while_one_is_in_flight() {
     let checkpoint = store.checkpoint().expect("a freeze after a finish");
     refused(&mut store, "frozen again");
     drop(checkpoint);
-    let written = store
-        .checkpoint()
-        .expect("a freeze after a drop")
-        .write()
-        .expect("a write");
+    let written = store.checkpoint().expect("a freeze after a drop").write().expect("a write");
     refused(&mut store, "written again");
     drop(written);
     store.save().expect("a save after a drop");
@@ -2301,11 +2029,7 @@ fn a_second_checkpoint_is_refused_while_one_is_in_flight() {
     // A written checkpoint of another store is refused, and the slot of
     // the store that wrote it is free again.
     let mut other = small_store(&scratch.0.join("other"), &mut rng, 3, 30);
-    let foreign = other
-        .checkpoint()
-        .expect("a freeze")
-        .write()
-        .expect("a write");
+    let foreign = other.checkpoint().expect("a freeze").write().expect("a write");
     let err = store.finish(foreign).expect_err("not this store's");
     assert!(
         matches!(&err, StorageError::Io(e) if e.kind() == io::ErrorKind::InvalidInput),
@@ -2327,15 +2051,9 @@ fn a_checkpoint_keeps_the_directory_locked() {
     store.add(rows(&mut rng, 30)).expect("an addition");
     let checkpoint = store.checkpoint().expect("a freeze");
     drop(store);
-    assert!(matches!(
-        CatalogStore::open(&dir),
-        Err(StorageError::Locked)
-    ));
+    assert!(matches!(CatalogStore::open(&dir), Err(StorageError::Locked)));
     let written = checkpoint.write().expect("a write");
-    assert!(matches!(
-        CatalogStore::open(&dir),
-        Err(StorageError::Locked)
-    ));
+    assert!(matches!(CatalogStore::open(&dir), Err(StorageError::Locked)));
     drop(written);
     let store = CatalogStore::open(&dir).expect("the directory opens");
     assert_eq!(store.generation(), Some(1));
@@ -2359,10 +2077,7 @@ fn a_sync_that_fails_in_a_write_stops_the_store() {
         }
         if merged {
             store.compact_deltas().expect("a merge to a file");
-            assert!(
-                !store.unsynced.is_empty(),
-                "the merge left its file unsynced"
-            );
+            assert!(!store.unsynced.is_empty(), "the merge left its file unsynced");
         } else {
             store.set_spill_postings(usize::MAX);
         }
@@ -2378,10 +2093,7 @@ fn a_sync_that_fails_in_a_write_stops_the_store() {
         assert_eq!(cause.to_string(), "the store could not sync a file");
         // The store learns of it at its next call, however the error
         // was handled.
-        for err in [
-            store.checkpoint().expect_err("refused"),
-            store.save().expect_err("refused"),
-        ] {
+        for err in [store.checkpoint().expect_err("refused"), store.save().expect_err("refused")] {
             let StorageError::SyncFailed(cause) = &err else {
                 panic!("merged {merged}: {err:?}");
             };
@@ -2433,9 +2145,7 @@ fn a_second_writer_makes_the_checkpoint_fail() {
         };
         assert!(matches!(err, StorageError::Conflict), "{err:?}");
         assert!(
-            files(&dir)
-                .iter()
-                .all(|(name, _)| name != manifest::MANIFEST_TEMP),
+            files(&dir).iter().all(|(name, _)| name != manifest::MANIFEST_TEMP),
             "at_write {at_write}: no temporary manifest"
         );
         if at_write {
@@ -2467,11 +2177,7 @@ fn a_finish_can_leave_its_clearing_to_another_thread() {
         // A compaction replaces every file the manifest names.
         store.add(rows(&mut rng, 40)).expect("an addition");
         store.compact().expect("a compaction");
-        let written = store
-            .checkpoint()
-            .expect("a freeze")
-            .write()
-            .expect("a write");
+        let written = store.checkpoint().expect("a freeze").write().expect("a write");
         let (saved, leftovers) = store.finish_deferred(written).expect("a finish");
         assert_eq!(saved.generation, 2 + round, "round {round}");
         let on_disk = Manifest::read(&dir).expect("the manifest");
@@ -2566,9 +2272,7 @@ fn a_merge_run_elsewhere_is_installed_and_saved() {
         }
         if let Some(merge) = store.take_merge() {
             assert!(merge.to_file());
-            let merged = std::thread::spawn(move || merge.run())
-                .join()
-                .expect("the merge");
+            let merged = std::thread::spawn(move || merge.run()).join().expect("the merge");
             assert!(store.install_merge(merged).expect("an install"));
             installed += 1;
         }

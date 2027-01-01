@@ -63,12 +63,7 @@ impl Record {
             pass: verdict.pass,
             seed: verdict.seed,
             total_ms: verdict.total_ms,
-            failures: verdict
-                .failures
-                .iter()
-                .take(FAILURES)
-                .map(|failure| cut(failure))
-                .collect(),
+            failures: verdict.failures.iter().take(FAILURES).map(|failure| cut(failure)).collect(),
             last_success: if verdict.pass {
                 Some(at)
             } else {
@@ -150,11 +145,8 @@ mod tests {
     fn a_failed_drill_keeps_the_time_of_the_last_one_that_held() {
         let first = Record::of(&verdict(true, &[]), 1_000, None);
         assert_eq!(first.last_success, Some(1_000));
-        let second = Record::of(
-            &verdict(false, &["latest.digests: keys differ"]),
-            2_000,
-            Some(&first),
-        );
+        let second =
+            Record::of(&verdict(false, &["latest.digests: keys differ"]), 2_000, Some(&first));
         assert_eq!((second.at, second.pass), (2_000, false));
         assert_eq!(second.last_success, Some(1_000));
         assert_eq!(second.failures, ["latest.digests: keys differ"]);

@@ -27,14 +27,10 @@ fuzz_target!(|input: Input| {
     for (i, &(key, version, remove)) in input.upserts.iter().take(32).enumerate() {
         let key = [key % 8; 16];
         if remove {
-            store
-                .remove_key(key, u64::from(version))
-                .expect("a removal");
+            store.remove_key(key, u64::from(version)).expect("a removal");
         } else {
             let rows = (0..4u32).map(|t| ((i as u32).wrapping_mul(0x9E37_79B1), t));
-            store
-                .upsert(key, u64::from(version), rows)
-                .expect("an upsert");
+            store.upsert(key, u64::from(version), rows).expect("an upsert");
         }
     }
     store.save().expect("a save");
@@ -60,18 +56,10 @@ fuzz_target!(|input: Input| {
     }
     let _ = Catalog::map_dir_trusted(&dir);
     if let Ok(manifest) = Manifest::read(&dir) {
-        let _ = (
-            manifest.store_id(),
-            manifest.metadata().len(),
-            format!("{manifest:?}"),
-        );
+        let _ = (manifest.store_id(), manifest.metadata().len(), format!("{manifest:?}"));
     }
     if let Ok(mapped) = MappedDir::map(&dir) {
-        let _ = (
-            mapped.keys.len(),
-            mapped.keys.known(),
-            format!("{:?}", mapped.keys),
-        );
+        let _ = (mapped.keys.len(), mapped.keys.known(), format!("{:?}", mapped.keys));
     }
     // The verifier names every fault without a panic, and a directory it
     // calls clean maps.

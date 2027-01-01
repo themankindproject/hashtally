@@ -103,10 +103,7 @@ pub(crate) fn recover(dir: &Path) -> Result<Recovered, Error> {
         }
     }
     if let Some(p) = purged {
-        while segments
-            .first()
-            .is_some_and(|s| s.next_index() <= p.index + 1)
-        {
+        while segments.first().is_some_and(|s| s.next_index() <= p.index + 1) {
             fs::remove_file(dir.join(file_name(segments.remove(0).first)))?;
         }
     }
@@ -123,21 +120,13 @@ pub(crate) fn recover(dir: &Path) -> Result<Recovered, Error> {
     }
     stats.segments = segments.len();
     stats.elapsed = started.elapsed();
-    Ok(Recovered {
-        segments,
-        purged,
-        last,
-        stats,
-    })
+    Ok(Recovered { segments, purged, last, stats })
 }
 
 /// No hole between segments, none between the purge point and the first.
 fn check_continuity(dir: &Path, segments: &[Segment], purged: Option<LogId>) -> Result<(), Error> {
-    let hole = |first: u64, reason| Error::Corrupt {
-        path: dir.join(file_name(first)),
-        offset: 0,
-        reason,
-    };
+    let hole =
+        |first: u64, reason| Error::Corrupt { path: dir.join(file_name(first)), offset: 0, reason };
     if let (Some(p), Some(first)) = (purged, segments.first())
         && first.first > p.index + 1
     {
@@ -167,11 +156,7 @@ fn recover_segment(
     let path = dir.join(file_name(first));
     let file = OpenOptions::new().read(true).append(tail).open(&path)?;
     let len = file.metadata()?.len();
-    let corrupt = |offset, reason| Error::Corrupt {
-        path: path.clone(),
-        offset,
-        reason,
-    };
+    let corrupt = |offset, reason| Error::Corrupt { path: path.clone(), offset, reason };
     let remove = |file: File, cut: u64, stats: &mut Recovery| -> Result<(), Error> {
         drop(file);
         fs::remove_file(&path)?;
@@ -198,12 +183,7 @@ fn recover_segment(
         Err(reason) => return Err(corrupt(0, reason)),
     }
 
-    let Scan {
-        offsets,
-        end,
-        last,
-        damage,
-    } = scan(&file, len, first)?;
+    let Scan { offsets, end, last, damage } = scan(&file, len, first)?;
     stats.records += offsets.len() as u64;
     stats.bytes += end;
     if let Some(reason) = damage {
@@ -221,19 +201,6 @@ fn recover_segment(
         }
         return Err(corrupt(HEADER_LEN, "segment holds no records"));
     }
-    let handle = tail.then(|| {
-        Arc::new(Handle {
-            file,
-            path: path.clone(),
-        })
-    });
-    Ok(Some((
-        Segment {
-            first,
-            offsets,
-            end,
-            handle,
-        },
-        last,
-    )))
+    let handle = tail.then(|| Arc::new(Handle { file, path: path.clone() }));
+    Ok(Some((Segment { first, offsets, end, handle }, last)))
 }

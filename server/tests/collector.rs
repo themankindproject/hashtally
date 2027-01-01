@@ -67,12 +67,7 @@ fn manifest_key(n: u64) -> String {
 }
 
 fn chunk_key(first: u64, last: u64) -> String {
-    Chunk {
-        first,
-        last,
-        tail: 0xabcd,
-    }
-    .key()
+    Chunk { first, last, tail: 0xabcd }.key()
 }
 
 async fn put<A: Archive, C: Clockwork>(
@@ -101,25 +96,13 @@ async fn ten_days<A: Archive, C: Clockwork>(archive: &A, work: &C, scratch: &Pat
         for m in 0..2u64 {
             now += 3 * HOUR;
             let (first, last) = (200 * k + 100 * m + 1, 200 * k + 100 * m + 100);
-            put(
-                archive,
-                work,
-                scratch,
-                &chunk_key(first, last),
-                &[2; 64],
-                now,
-            )
-            .await;
+            put(archive, work, scratch, &chunk_key(first, last), &[2; 64], now).await;
         }
         let id = 10 + k as u32;
         put(archive, work, scratch, &file_key(id), &[0; 100], now).await;
         let manifest = manifest_key(k);
         put(archive, work, scratch, &manifest, &[1; 10], now).await;
-        let position = Position {
-            term: 1,
-            node: 1,
-            index: 200 * (k + 1) - 5,
-        };
+        let position = Position { term: 1, node: 1, index: 200 * (k + 1) - 5 };
         let description = Description {
             format: 1,
             position,
@@ -134,11 +117,7 @@ async fn ten_days<A: Archive, C: Clockwork>(archive: &A, work: &C, scratch: &Pat
             live_references: 0,
             segments: 2,
             postings: 0,
-            manifest: ManifestRef {
-                key: manifest.clone(),
-                bytes: 10,
-                sha256: format!("{k:064x}"),
-            },
+            manifest: ManifestRef { key: manifest.clone(), bytes: 10, sha256: format!("{k:064x}") },
             files: [0, id]
                 .iter()
                 .map(|&id| FileRef {
@@ -170,13 +149,7 @@ fn policy() -> Policy {
 }
 
 async fn keys<A: Archive>(archive: &A, prefix: &str) -> BTreeSet<String> {
-    archive
-        .list(prefix, None)
-        .await
-        .expect("a listing")
-        .into_iter()
-        .map(|o| o.key)
-        .collect()
+    archive.list(prefix, None).await.expect("a listing").into_iter().map(|o| o.key).collect()
 }
 
 /// Everything the archive holds that the collector keeps nothing of its own in.
@@ -194,18 +167,13 @@ async fn expected<A: Archive>(archive: &A, scratch: &Path, now: u64) -> BTreeSet
     let points = checkpoints::list(archive, None).await.expect("a listing");
     let kept = plan(&points, at(now), &policy, |_| true);
     let then = now - policy.grace.as_secs();
-    let ghosts = plan(
-        points.iter().filter(|p| p.modified <= at(then)),
-        at(then),
-        &policy,
-        |_| true,
-    );
+    let ghosts =
+        plan(points.iter().filter(|p| p.modified <= at(then)), at(then), &policy, |_| true);
     let mut want = BTreeSet::new();
     for keep in kept.checkpoints().iter().chain(ghosts.checkpoints()) {
         want.insert(keep.key.clone());
-        let description = checkpoints::describe(archive, &keep.key, scratch)
-            .await
-            .expect("it reads");
+        let description =
+            checkpoints::describe(archive, &keep.key, scratch).await.expect("it reads");
         want.extend(description.keys().map(str::to_owned));
     }
     // What nothing names and is younger than the grace.
@@ -232,9 +200,7 @@ async fn expected<A: Archive>(archive: &A, scratch: &Path, now: u64) -> BTreeSet
 /// what is kept has no gap.
 async fn whole<A: Archive>(archive: &A, scratch: &Path, now: u64) {
     for key in keys(archive, POINTS).await {
-        let description = checkpoints::describe(archive, &key, scratch)
-            .await
-            .expect("it reads");
+        let description = checkpoints::describe(archive, &key, scratch).await.expect("it reads");
         for named in description.keys() {
             assert!(
                 archive.head(named).await.expect("a head").is_some(),
@@ -262,10 +228,7 @@ impl Clockwork for Aged {
     fn before(&self, _secs: u64) {}
 
     fn after(&self, key: &str, secs: u64) {
-        let file = File::options()
-            .write(true)
-            .open(self.0.join(key))
-            .expect("the object");
+        let file = File::options().write(true).open(self.0.join(key)).expect("the object");
         file.set_modified(at(secs)).expect("a modified time");
     }
 }
@@ -280,10 +243,7 @@ async fn a_directory_archive_is_collected_to_what_retention_names() {
     let want = expected(&archive, &dir.sub("scratch"), now).await;
 
     let mut collector = Collector::new(archive.clone(), policy(), dir.sub("work"));
-    let report = collector
-        .collect_at(at(now), &|| true)
-        .await
-        .expect("a pass");
+    let report = collector.collect_at(at(now), &|| true).await.expect("a pass");
     assert_eq!(report.skipped, None);
     assert_eq!(everything(&archive).await, want);
     assert!(want.len() < before, "{} kept of {before}", want.len());
@@ -291,18 +251,8 @@ async fn a_directory_archive_is_collected_to_what_retention_names() {
     whole(&archive, &dir.sub("scratch"), now).await;
 
     // Again: nothing to do.
-    let again = collector
-        .collect_at(at(now), &|| true)
-        .await
-        .expect("a pass");
-    assert_eq!(
-        (
-            again.checkpoints_deleted,
-            again.objects_deleted,
-            again.chunks_deleted
-        ),
-        (0, 0, 0)
-    );
+    let again = collector.collect_at(at(now), &|| true).await.expect("a pass");
+    assert_eq!((again.checkpoints_deleted, again.objects_deleted, again.chunks_deleted), (0, 0, 0));
 
     // The same pass at the archive's own clock: the file the pass wrote and
     // read back says what time it is, which is real time, years after the world.
@@ -311,15 +261,8 @@ async fn a_directory_archive_is_collected_to_what_retention_names() {
     assert!(wall.checkpoints_kept >= 1, "the newest is kept at any age");
     assert!(archive.head(CLOCK).await.expect("a head").is_some());
     let left = keys(&archive, POINTS).await;
-    assert!(left.contains(&point_key(Position {
-        term: 1,
-        node: 1,
-        index: 200 * 40 - 5
-    })));
-    assert!(
-        left.len() <= 2,
-        "the newest, and the checkpoint a grace ago kept: {left:?}"
-    );
+    assert!(left.contains(&point_key(Position { term: 1, node: 1, index: 200 * 40 - 5 })));
+    assert!(left.len() <= 2, "the newest, and the checkpoint a grace ago kept: {left:?}");
 }
 
 #[tokio::test]
@@ -346,15 +289,7 @@ async fn a_collector_that_stops_part_of_the_way_is_finished_by_the_next() {
     for stop_after in [0usize, 1, 2, 3] {
         let run = TempDir::new("stop-run");
         let copy = run.0.join("archive");
-        assert!(
-            Command::new("cp")
-                .arg("-a")
-                .arg(&root)
-                .arg(&copy)
-                .status()
-                .expect("cp")
-                .success()
-        );
+        assert!(Command::new("cp").arg("-a").arg(&root).arg(&copy).status().expect("cp").success());
         let archive = DirArchive::open(&copy).expect("an archive");
         let looks = AtomicUsize::new(0);
         let more = move || looks.fetch_add(1, Ordering::SeqCst) < stop_after;
@@ -362,52 +297,28 @@ async fn a_collector_that_stops_part_of_the_way_is_finished_by_the_next() {
             .collect_at(at(now), &more)
             .await
             .expect("a pass");
-        assert_eq!(
-            report.interrupted,
-            stop_after < 3,
-            "stopped at look {stop_after}"
-        );
+        assert_eq!(report.interrupted, stop_after < 3, "stopped at look {stop_after}");
         whole(&archive, &run.sub("scratch"), now).await;
         Collector::new(archive.clone(), policy(), run.sub("work"))
             .collect_at(at(now), &|| true)
             .await
             .expect("a pass");
-        assert_eq!(
-            everything(&archive).await,
-            want,
-            "stopped at look {stop_after}"
-        );
+        assert_eq!(everything(&archive).await, want, "stopped at look {stop_after}");
     }
 }
 
 #[test]
 fn two_collectors_at_once_on_one_directory_leave_what_one_leaves() {
-    let runtime = || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("a runtime")
-    };
+    let runtime =
+        || tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
     let base = TempDir::new("two-base");
     let root = base.sub("archive");
     let archive = DirArchive::open(&root).expect("an archive");
-    let now = runtime().block_on(ten_days(
-        &archive,
-        &Aged(root.clone()),
-        &base.sub("scratch"),
-    ));
+    let now = runtime().block_on(ten_days(&archive, &Aged(root.clone()), &base.sub("scratch")));
     let want = runtime().block_on(async {
         let clean = TempDir::new("two-clean");
         let copy = clean.0.join("archive");
-        assert!(
-            Command::new("cp")
-                .arg("-a")
-                .arg(&root)
-                .arg(&copy)
-                .status()
-                .expect("cp")
-                .success()
-        );
+        assert!(Command::new("cp").arg("-a").arg(&root).arg(&copy).status().expect("cp").success());
         let archive = DirArchive::open(&copy).expect("an archive");
         Collector::new(archive.clone(), policy(), clean.sub("work"))
             .collect_at(at(now), &|| true)
@@ -419,15 +330,7 @@ fn two_collectors_at_once_on_one_directory_leave_what_one_leaves() {
     for round in 0..6 {
         let run = TempDir::new("two-run");
         let copy = run.0.join("archive");
-        assert!(
-            Command::new("cp")
-                .arg("-a")
-                .arg(&root)
-                .arg(&copy)
-                .status()
-                .expect("cp")
-                .success()
-        );
+        assert!(Command::new("cp").arg("-a").arg(&root).arg(&copy).status().expect("cp").success());
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let threads: Vec<_> = (0..2)
             .map(|n| {
@@ -437,9 +340,7 @@ fn two_collectors_at_once_on_one_directory_leave_what_one_leaves() {
                     let archive = DirArchive::open(&copy).expect("an archive");
                     let mut collector = Collector::new(archive, policy(), work);
                     barrier.wait();
-                    runtime()
-                        .block_on(collector.collect_at(at(now), &|| true))
-                        .expect("a pass");
+                    runtime().block_on(collector.collect_at(at(now), &|| true)).expect("a pass");
                 })
             })
             .collect();
@@ -488,11 +389,7 @@ async fn an_s3_archive_is_collected_through_paged_listings_to_what_retention_nam
     // The pass at the archive's clock: the fake's, which is the world's.
     let mut collector = Collector::new(archive.clone(), policy(), dir.sub("work"));
     let report = collector.pass(&|| true).await.expect("a pass");
-    assert_eq!(
-        report.now,
-        at(now),
-        "the archive's clock, read back from its own object"
-    );
+    assert_eq!(report.now, at(now), "the archive's clock, read back from its own object");
     assert_eq!(report.skipped, None);
     assert_eq!(everything(&archive).await, want);
     whole(&archive, &dir.sub("scratch"), now).await;
@@ -509,14 +406,7 @@ async fn an_s3_archive_is_collected_through_paged_listings_to_what_retention_nam
 
     // The state is the directory's: a second pass has nothing to do.
     let again = collector.pass(&|| true).await.expect("a pass");
-    assert_eq!(
-        (
-            again.checkpoints_deleted,
-            again.objects_deleted,
-            again.chunks_deleted
-        ),
-        (0, 0, 0)
-    );
+    assert_eq!((again.checkpoints_deleted, again.objects_deleted, again.chunks_deleted), (0, 0, 0));
 }
 
 #[tokio::test]
@@ -536,16 +426,10 @@ async fn an_s3_collector_that_is_refused_deletes_part_of_the_way_leaves_a_whole_
             b.deletes_allowed = Some(allowed);
         });
         let mut collector = Collector::new(archive.clone(), policy(), dir.sub("work"));
-        let failed = collector
-            .pass(&|| true)
-            .await
-            .expect_err("a refused delete");
+        let failed = collector.pass(&|| true).await.expect_err("a refused delete");
         assert!(failed.to_string().contains("AccessDenied"), "{failed}");
         let left = everything(&archive).await.len();
-        assert!(
-            left <= total && total - left <= allowed,
-            "{allowed} allowed: {total} to {left}"
-        );
+        assert!(left <= total && total - left <= allowed, "{allowed} allowed: {total} to {left}");
         whole(&archive, &dir.sub("scratch"), now).await;
     }
     // Allowed again, it finishes what the others began.
@@ -582,29 +466,22 @@ async fn a_clock_s3_refuses_is_a_named_error_and_deletes_nothing() {
 async fn until_metric(router: &Router, name: &str, at_least: u64) {
     let started = Instant::now();
     while metric_of(router, name).await < at_least {
-        assert!(
-            started.elapsed() < Duration::from_secs(120),
-            "{name} did not reach {at_least}"
-        );
+        assert!(started.elapsed() < Duration::from_secs(120), "{name} did not reach {at_least}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
 fn digests(dir: &Path) -> Vec<ReferenceDigest> {
     let store = CatalogStore::open(dir).expect("a store opens");
-    ReferenceDigests::compute(store.catalog(), store.keys(), 1)
-        .iter()
-        .collect()
+    ReferenceDigests::compute(store.catalog(), store.keys(), 1).iter().collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_that_is_written_collects_its_archive_and_what_it_keeps_restores() {
     let dir = TempDir::new("node");
     let archive_dir = dir.sub("archive");
-    let mut config = Config::new(Source::Store {
-        path: dir.0.join("store"),
-        wal: dir.0.join("wal"),
-    });
+    let mut config =
+        Config::new(Source::Store { path: dir.0.join("store"), wal: dir.0.join("wal") });
     config.search_threads = 2;
     config.log = Log::off();
     config.checkpoint_entries = 4;
@@ -638,31 +515,12 @@ async fn a_node_that_is_written_collects_its_archive_and_what_it_keeps_restores(
         put_reference(&router, n).await;
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
-    until_metric(
-        &router,
-        "hashtally_archive_collector_deleted_checkpoints_total",
-        2,
-    )
-    .await;
-    until_metric(
-        &router,
-        "hashtally_archive_collector_deleted_chunks_total",
-        2,
-    )
-    .await;
-    assert_eq!(
-        metric_of(&router, "hashtally_archive_collector_active").await,
-        1
-    );
+    until_metric(&router, "hashtally_archive_collector_deleted_checkpoints_total", 2).await;
+    until_metric(&router, "hashtally_archive_collector_deleted_chunks_total", 2).await;
+    assert_eq!(metric_of(&router, "hashtally_archive_collector_active").await, 1);
     assert!(metric_of(&router, "hashtally_archive_collector_passes_total").await >= 2);
-    assert_eq!(
-        metric_of(&router, "hashtally_archive_collector_errors_total").await,
-        0
-    );
-    assert_eq!(
-        metric_of(&router, "hashtally_archive_collector_dangling_checkpoints").await,
-        0
-    );
+    assert_eq!(metric_of(&router, "hashtally_archive_collector_errors_total").await, 0);
+    assert_eq!(metric_of(&router, "hashtally_archive_collector_dangling_checkpoints").await, 0);
     assert!(metric_of(&router, "hashtally_archive_collector_log_floor_lsn").await > 0);
     node.stop().await;
     what_is_left_restores(&dir, &archive_dir, retention).await;
@@ -679,11 +537,7 @@ async fn what_is_left_restores(dir: &TempDir, archive_dir: &Path, retention: Pol
     let kept = plan(&points, now, &retention, |_| true);
     assert_ne!(kept.checkpoints(), []);
     for keep in kept.checkpoints() {
-        assert!(
-            points.iter().any(|p| p.key == keep.key),
-            "{} was deleted",
-            keep.key
-        );
+        assert!(points.iter().any(|p| p.key == keep.key), "{} was deleted", keep.key);
     }
     let all = digests(&dir.0.join("store"));
     assert_eq!(all.len(), 120);
@@ -694,16 +548,11 @@ async fn what_is_left_restores(dir: &TempDir, archive_dir: &Path, retention: Pol
     assert!(floor > 0 && floor <= end, "{floor} of {end}");
 
     // The oldest position the window promises: the anchor itself, from the archive.
-    let anchor = kept
-        .checkpoint_for(floor)
-        .expect("a checkpoint for the floor");
-    let description = checkpoints::describe(&archive, &anchor.key, &scratch)
-        .await
-        .expect("it reads");
+    let anchor = kept.checkpoint_for(floor).expect("a checkpoint for the floor");
+    let description =
+        checkpoints::describe(&archive, &anchor.key, &scratch).await.expect("it reads");
     let restored = dir.sub("restored");
-    checkpoints::fetch(&archive, &description, &restored, 3)
-        .await
-        .expect("a fetch");
+    checkpoints::fetch(&archive, &description, &restored, 3).await.expect("a fetch");
     let report = verify::dir(&restored);
     assert!(report.is_clean(), "{:?}", report.faults);
     let held = digests(&restored);

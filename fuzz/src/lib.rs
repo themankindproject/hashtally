@@ -42,10 +42,7 @@ impl Shape {
                     .collect()
             })
             .collect();
-        let per = refs
-            .len()
-            .div_ceil(usize::from(self.batches % 4) + 1)
-            .max(1);
+        let per = refs.len().div_ceil(usize::from(self.batches % 4) + 1).max(1);
         for batch in refs.chunks(per) {
             catalog.add_many(batch.to_vec());
         }
@@ -89,18 +86,10 @@ impl Edits {
 /// Search, change, compact and snapshot a catalog that loaded under the
 /// full checks: none of it may panic.
 pub fn exercise(catalog: &Catalog) {
-    let _ = (
-        catalog.live_count(),
-        catalog.posting_count(),
-        catalog.heap_bytes(),
-    );
+    let _ = (catalog.live_count(), catalog.posting_count(), catalog.heap_bytes());
     let mut rows = Vec::new();
     for segment in catalog.segments() {
-        let _ = (
-            segment.max_reference(),
-            segment.bits(),
-            segment.heap_bytes(),
-        );
+        let _ = (segment.max_reference(), segment.bits(), segment.heap_bytes());
         let _ = segment.postings().count();
         for &key in segment.hashes().iter().take(8) {
             if let Some(run) = segment.run(key) {

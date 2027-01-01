@@ -111,11 +111,7 @@ async fn serve(handler: impl Fn(&Seen) -> Answer + Send + Sync + 'static) -> Fak
             tokio::spawn(serve_connection(stream, log.clone(), handler.clone()));
         }
     });
-    Fake {
-        endpoint: format!("http://{addr}"),
-        authority: addr.to_string(),
-        seen,
-    }
+    Fake { endpoint: format!("http://{addr}"), authority: addr.to_string(), seen }
 }
 
 fn archive(fake: &Fake, edit: impl FnOnce(&mut S3Config)) -> S3Archive {
@@ -157,19 +153,13 @@ async fn every_request_is_signed_and_names_its_object() {
     let seen = fake.requests();
     assert_eq!(seen.len(), 1);
     let r = &seen[0];
-    assert_eq!(
-        (r.method.as_str(), r.path.as_str()),
-        ("PUT", "/wire-bucket/pre/log/0001.seg")
-    );
+    assert_eq!((r.method.as_str(), r.path.as_str()), ("PUT", "/wire-bucket/pre/log/0001.seg"));
     assert_eq!(r.body, b"hello, archive");
     assert_eq!(r.header("host"), fake.authority);
     assert_eq!(r.header("content-length"), "14");
     assert_eq!(r.header("x-amz-content-sha256"), "UNSIGNED-PAYLOAD");
     let date = r.header("x-amz-date");
-    assert!(
-        date.len() == 16 && date.ends_with('Z') && date.as_bytes()[8] == b'T',
-        "{date}"
-    );
+    assert!(date.len() == 16 && date.ends_with('Z') && date.as_bytes()[8] == b'T', "{date}");
     let auth = r.header("authorization");
     let scope = format!("AKIDEXAMPLE/{}/us-east-1/s3/aws4_request", &date[..8]);
     assert!(
@@ -177,10 +167,7 @@ async fn every_request_is_signed_and_names_its_object() {
         "{auth}"
     );
     let signature = auth.rsplit("Signature=").next().expect("signature");
-    assert!(
-        signature.len() == 64 && signature.bytes().all(|b| b.is_ascii_hexdigit()),
-        "{auth}"
-    );
+    assert!(signature.len() == 64 && signature.bytes().all(|b| b.is_ascii_hexdigit()), "{auth}");
 }
 
 #[tokio::test]
@@ -213,20 +200,12 @@ async fn a_503_is_sent_again() {
     .await;
     let a = archive(&fake, |_| {});
     let src = Source::new(&bytes(70_000));
-    a.put("k", &src.file)
-        .await
-        .expect("the third try is answered");
+    a.put("k", &src.file).await.expect("the third try is answered");
     let seen = fake.requests();
     assert_eq!(seen.len(), 3);
-    assert!(
-        seen.iter().all(|r| r.body == bytes(70_000)),
-        "every try sends the whole file"
-    );
+    assert!(seen.iter().all(|r| r.body == bytes(70_000)), "every try sends the whole file");
     // Each try is signed on its own.
-    assert!(
-        seen.iter()
-            .all(|r| r.header("authorization").contains("Signature="))
-    );
+    assert!(seen.iter().all(|r| r.header("authorization").contains("Signature=")));
 }
 
 #[tokio::test]
@@ -237,12 +216,7 @@ async fn it_gives_up_after_the_retries() {
     let src = Source::new(b"x");
     let err = a.put("k", &src.file).await.expect_err("fails");
     match &err {
-        Error::Remote {
-            status: Some(500),
-            code,
-            message,
-            ..
-        } => {
+        Error::Remote { status: Some(500), code, message, .. } => {
             assert_eq!(code, "InternalError");
             assert!(message.contains("internal error"), "{message}");
         }
@@ -269,18 +243,12 @@ async fn a_403_is_not_sent_again() {
 async fn a_dropped_connection_is_sent_again() {
     let n = AtomicUsize::new(0);
     let fake = serve(move |_| {
-        if n.fetch_add(1, Ordering::SeqCst) == 0 {
-            Answer::Hang
-        } else {
-            Answer::status(200)
-        }
+        if n.fetch_add(1, Ordering::SeqCst) == 0 { Answer::Hang } else { Answer::status(200) }
     })
     .await;
     let a = archive(&fake, |_| {});
     let src = Source::new(b"x");
-    a.put("k", &src.file)
-        .await
-        .expect("the second try is answered");
+    a.put("k", &src.file).await.expect("the second try is answered");
     assert_eq!(fake.requests().len(), 2);
 }
 
@@ -300,14 +268,8 @@ async fn a_conditional_put_sends_if_none_match_and_reads_a_412() {
     .await;
     let a = archive(&fake, |_| {});
     let src = Source::new(b"x");
-    assert_eq!(
-        a.put_if_absent("free", &src.file).await.expect("free"),
-        Stored::New
-    );
-    assert_eq!(
-        a.put_if_absent("taken", &src.file).await.expect("taken"),
-        Stored::Existing
-    );
+    assert_eq!(a.put_if_absent("free", &src.file).await.expect("free"), Stored::New);
+    assert_eq!(a.put_if_absent("taken", &src.file).await.expect("taken"), Stored::Existing);
     let seen = fake.requests();
     assert_eq!(seen.len(), 2, "a 412 is not sent again");
     assert!(seen.iter().all(|r| r.header("if-none-match") == "*"));
@@ -327,10 +289,7 @@ async fn a_download_cut_short_starts_over_and_leaves_no_part_file() {
     let whole = data.clone();
     let fake = serve(move |_| {
         if n.fetch_add(1, Ordering::SeqCst) == 0 {
-            Answer::Cut {
-                claimed: 100_000,
-                body: whole[..40_000].to_vec(),
-            }
+            Answer::Cut { claimed: 100_000, body: whole[..40_000].to_vec() }
         } else {
             Answer::Reply(200, Vec::new(), whole.clone())
         }
@@ -384,26 +343,12 @@ async fn head_and_delete_read_the_answers() {
     let a = archive(&fake, |_| {});
     let info = a.head("there").await.expect("head").expect("present");
     assert_eq!((info.key.as_str(), info.size), ("there", 5));
-    assert_eq!(
-        info.modified,
-        std::time::UNIX_EPOCH + Duration::from_secs(MODIFIED)
-    );
+    assert_eq!(info.modified, std::time::UNIX_EPOCH + Duration::from_secs(MODIFIED));
     assert_eq!(a.head("nothing").await.expect("head"), None);
     let err = a.head("forbidden").await.expect_err("403 is not absence");
-    assert!(
-        matches!(
-            err,
-            Error::Remote {
-                status: Some(403),
-                ..
-            }
-        ),
-        "{err}"
-    );
+    assert!(matches!(err, Error::Remote { status: Some(403), .. }), "{err}");
     a.delete("there").await.expect("delete");
-    a.delete("nothing")
-        .await
-        .expect("deleting what is not there");
+    a.delete("nothing").await.expect("deleting what is not there");
 }
 
 /// The multipart server: parts are kept, a complete reads them.
@@ -453,10 +398,8 @@ async fn a_large_file_goes_in_parts_in_order() {
     assert_eq!(seen[0].method, "POST");
     assert!(seen[0].query.contains_key("uploads"));
     assert_eq!(seen[0].path, "/wire-bucket/pre/big/segment");
-    let mut parts: Vec<&Seen> = seen
-        .iter()
-        .filter(|r| r.query.contains_key("partNumber"))
-        .collect();
+    let mut parts: Vec<&Seen> =
+        seen.iter().filter(|r| r.query.contains_key("partNumber")).collect();
     parts.sort_by_key(|r| r.query["partNumber"].parse::<usize>().expect("n"));
     let sizes: Vec<usize> = parts.iter().map(|r| r.body.len()).collect();
     assert_eq!(sizes, [5 * MIB, 5 * MIB, MIB]);
@@ -469,10 +412,7 @@ async fn a_large_file_goes_in_parts_in_order() {
         assert_eq!(part.header("content-length"), part.body.len().to_string());
     }
     let last = seen.last().expect("requests");
-    assert_eq!(
-        (last.method.as_str(), last.query["uploadId"].as_str()),
-        ("POST", "UPLOAD-7")
-    );
+    assert_eq!((last.method.as_str(), last.query["uploadId"].as_str()), ("POST", "UPLOAD-7"));
     assert_eq!(
         String::from_utf8_lossy(&last.body),
         "<CompleteMultipartUpload>\
@@ -489,20 +429,8 @@ async fn a_part_that_fails_aborts_the_upload() {
     let fake = serve(multipart(Some(2), completed)).await;
     let a = archive(&fake, |_| {});
     let src = Source::new(&bytes(11 * MIB));
-    let err = a
-        .put("big", &src.file)
-        .await
-        .expect_err("a part is refused");
-    assert!(
-        matches!(
-            &err,
-            Error::Remote {
-                status: Some(403),
-                ..
-            }
-        ),
-        "{err}"
-    );
+    let err = a.put("big", &src.file).await.expect_err("a part is refused");
+    assert!(matches!(&err, Error::Remote { status: Some(403), .. }), "{err}");
     let seen = fake.requests();
     assert!(
         seen.iter().all(|r| !(r.method == "POST"
@@ -511,10 +439,7 @@ async fn a_part_that_fails_aborts_the_upload() {
         "never completed"
     );
     let abort = seen.last().expect("requests");
-    assert_eq!(
-        (abort.method.as_str(), abort.query["uploadId"].as_str()),
-        ("DELETE", "UPLOAD-7")
-    );
+    assert_eq!((abort.method.as_str(), abort.query["uploadId"].as_str()), ("DELETE", "UPLOAD-7"));
 }
 
 #[tokio::test]
@@ -525,39 +450,21 @@ async fn an_error_in_a_200_to_the_complete_is_an_error() {
     .await;
     let a = archive(&fake, |c| c.retries = 1);
     let src = Source::new(&bytes(6 * MIB));
-    let err = a
-        .put("big", &src.file)
-        .await
-        .expect_err("the complete failed");
-    assert!(
-        matches!(&err, Error::Remote { code, .. } if code == "InternalError"),
-        "{err}"
-    );
+    let err = a.put("big", &src.file).await.expect_err("the complete failed");
+    assert!(matches!(&err, Error::Remote { code, .. } if code == "InternalError"), "{err}");
     let seen = fake.requests();
-    let completes = seen
-        .iter()
-        .filter(|r| r.method == "POST" && r.query.contains_key("uploadId"))
-        .count();
+    let completes =
+        seen.iter().filter(|r| r.method == "POST" && r.query.contains_key("uploadId")).count();
     assert_eq!(completes, 2, "InternalError is sent again once");
-    assert_eq!(
-        seen.last().expect("requests").method,
-        "DELETE",
-        "then aborted"
-    );
+    assert_eq!(seen.last().expect("requests").method, "DELETE", "then aborted");
 }
 
 #[tokio::test]
 async fn a_conditional_multipart_put_that_loses_aborts() {
-    let fake = serve(multipart(None, || {
-        Answer::error(412, "PreconditionFailed", "no")
-    }))
-    .await;
+    let fake = serve(multipart(None, || Answer::error(412, "PreconditionFailed", "no"))).await;
     let a = archive(&fake, |_| {});
     let src = Source::new(&bytes(6 * MIB));
-    assert_eq!(
-        a.put_if_absent("big", &src.file).await.expect("lost"),
-        Stored::Existing
-    );
+    assert_eq!(a.put_if_absent("big", &src.file).await.expect("lost"), Stored::Existing);
     let seen = fake.requests();
     let complete = seen
         .iter()
@@ -597,10 +504,7 @@ async fn a_listing_follows_its_continuation_tokens() {
     let listed = a.list("log/", Some("log/0001")).await.expect("list");
     let seen: Vec<(&str, u64)> = listed.iter().map(|o| (o.key.as_str(), o.size)).collect();
     assert_eq!(seen, [("log/0002", 20), ("log/0003", 30), ("log/0004", 40)]);
-    assert_eq!(
-        listed[0].modified,
-        std::time::UNIX_EPOCH + Duration::from_secs(MODIFIED)
-    );
+    assert_eq!(listed[0].modified, std::time::UNIX_EPOCH + Duration::from_secs(MODIFIED));
     assert_eq!(fake.requests().len(), 2);
 }
 
@@ -609,10 +513,7 @@ async fn nothing_is_sent_for_an_invalid_key() {
     let fake = serve(|_| Answer::status(200)).await;
     let a = archive(&fake, |_| {});
     let src = Source::new(b"x");
-    assert!(matches!(
-        a.put("../escape", &src.file).await,
-        Err(Error::InvalidKey { .. })
-    ));
+    assert!(matches!(a.put("../escape", &src.file).await, Err(Error::InvalidKey { .. })));
     assert!(matches!(a.head("a b").await, Err(Error::InvalidKey { .. })));
     assert!(fake.requests().is_empty());
 }
@@ -639,10 +540,7 @@ mod log_archive {
     const PREFIX: &str = "prod/hashtally";
     const KEYS: [(&str, &str); 2] = [
         ("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE"),
-        (
-            "AWS_SECRET_ACCESS_KEY",
-            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
-        ),
+        ("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"),
     ];
 
     type Objects = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
@@ -665,10 +563,7 @@ mod log_archive {
                 "a request is signed: {r:?}"
             );
             let mut objects = objects.lock().expect("lock");
-            let key = r
-                .path
-                .strip_prefix(&format!("/{BUCKET}/"))
-                .map(str::to_owned);
+            let key = r.path.strip_prefix(&format!("/{BUCKET}/")).map(str::to_owned);
             match (r.method.as_str(), key) {
                 ("PUT", Some(key)) => {
                     if r.header("if-none-match") == "*" && objects.contains_key(&key) {
@@ -691,9 +586,8 @@ mod log_archive {
                     let after = r.query.get("start-after").cloned().unwrap_or_default();
                     let mut xml =
                         String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
-                    for (key, body) in objects
-                        .iter()
-                        .filter(|(k, _)| k.starts_with(&prefix) && **k > after)
+                    for (key, body) in
+                        objects.iter().filter(|(k, _)| k.starts_with(&prefix) && **k > after)
                     {
                         let _ = write!(
                             xml,
@@ -765,12 +659,7 @@ mod log_archive {
         /// `PUT` reference `r`; its position in the log.
         fn put(&self, r: u32) -> u64 {
             let rows: Vec<u8> = (0..100u32)
-                .flat_map(|i| {
-                    (i * 7 + r)
-                        .to_le_bytes()
-                        .into_iter()
-                        .chain((100 + i).to_le_bytes())
-                })
+                .flat_map(|i| (i * 7 + r).to_le_bytes().into_iter().chain((100 + i).to_le_bytes()))
                 .collect();
             let answer = self
                 .client()
@@ -781,12 +670,7 @@ mod log_archive {
                     &rows,
                 )
                 .expect("an answer");
-            assert_eq!(
-                answer.status,
-                200,
-                "{}",
-                String::from_utf8_lossy(&answer.body)
-            );
+            assert_eq!(answer.status, 200, "{}", String::from_utf8_lossy(&answer.body));
             let body: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
             body["lsn"].as_u64().expect("a position")
         }
@@ -843,39 +727,23 @@ mod log_archive {
         let fake = serve(bucket(objects.clone(), Arc::default())).await;
         let scratch = TempDir::new("restart");
         let mut server = spawn(&scratch, &fake);
-        until!(
-            server,
-            "it leads",
-            server.metric("hashtally_archive_log_active") == 1.0
-        );
+        until!(server, "it leads", server.metric("hashtally_archive_log_active") == 1.0);
         for r in 0..6 {
             assert_eq!(server.put(r), u64::from(r) + 1);
             thread::sleep(Duration::from_millis(30));
         }
-        until!(
-            server,
-            "the archive holds 6",
-            server.metric("hashtally_archive_log_lsn") == 6.0
-        );
+        until!(server, "the archive holds 6", server.metric("hashtally_archive_log_lsn") == 6.0);
         server.terminate();
         assert_eq!(read(&fake, 1, 6).await, [1, 2, 3, 4, 5, 6]);
         let first_run: Vec<String> = objects.lock().unwrap().keys().cloned().collect();
         assert!(
-            first_run
-                .iter()
-                .all(|k| k.starts_with(&format!("{PREFIX}/log/"))),
+            first_run.iter().all(|k| k.starts_with(&format!("{PREFIX}/log/"))),
             "chunks are under the log prefix: {first_run:?}"
         );
         for r in fake.requests().iter().filter(|r| r.method == "PUT") {
-            assert_eq!(
-                r.header("if-none-match"),
-                "*",
-                "a chunk is never overwritten: {}",
-                r.path
-            );
+            assert_eq!(r.header("if-none-match"), "*", "a chunk is never overwritten: {}", r.path);
             assert!(
-                r.header("authorization")
-                    .contains("SignedHeaders=host;if-none-match;"),
+                r.header("authorization").contains("SignedHeaders=host;if-none-match;"),
                 "the condition is signed: {}",
                 r.header("authorization")
             );
@@ -884,27 +752,15 @@ mod log_archive {
         // Another run: the end is read from a listing that starts after the log it
         // has, and nothing is put twice.
         let mut server = spawn(&scratch, &fake);
-        until!(
-            server,
-            "it reads the end",
-            server.metric("hashtally_archive_log_lsn") == 6.0
-        );
+        until!(server, "it reads the end", server.metric("hashtally_archive_log_lsn") == 6.0);
         for r in 6..9 {
             server.put(r);
         }
-        until!(
-            server,
-            "the archive holds 9",
-            server.metric("hashtally_archive_log_lsn") == 9.0
-        );
+        until!(server, "the archive holds 9", server.metric("hashtally_archive_log_lsn") == 9.0);
         server.terminate();
         assert_eq!(read(&fake, 1, 9).await, (1..=9).collect::<Vec<u64>>());
-        let puts: Vec<String> = fake
-            .requests()
-            .iter()
-            .filter(|r| r.method == "PUT")
-            .map(|r| r.path.clone())
-            .collect();
+        let puts: Vec<String> =
+            fake.requests().iter().filter(|r| r.method == "PUT").map(|r| r.path.clone()).collect();
         let mut unique = puts.clone();
         unique.sort();
         unique.dedup();
@@ -916,11 +772,7 @@ mod log_archive {
                     .is_some_and(|a| a.starts_with(&format!("{PREFIX}/log/")))),
             "the end is read from a listing of the log prefix, after what the log holds"
         );
-        assert!(
-            !server.log().contains("archive_log_failed"),
-            "{}",
-            server.log()
-        );
+        assert!(!server.log().contains("archive_log_failed"), "{}", server.log());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -932,11 +784,7 @@ mod log_archive {
         let scratch = TempDir::new("skew");
         let mut server = spawn(&scratch, &fake);
         server.put(0);
-        until!(
-            server,
-            "the gauge",
-            server.metric("hashtally_archive_log_clock_skewed") == 1.0
-        );
+        until!(server, "the gauge", server.metric("hashtally_archive_log_clock_skewed") == 1.0);
         let text = server.log();
         assert!(text.contains(r#""cause":"clock_skew""#), "{text}");
         assert!(text.contains("RequestTimeTooSkewed"), "{text}");
@@ -946,11 +794,7 @@ mod log_archive {
 
         // The clock is right again: what waited is shipped, and the gauge clears.
         skewed.store(false, Ordering::SeqCst);
-        until!(
-            server,
-            "the archive holds it",
-            server.metric("hashtally_archive_log_lsn") == 1.0
-        );
+        until!(server, "the archive holds it", server.metric("hashtally_archive_log_lsn") == 1.0);
         until!(
             server,
             "the gauge clears",

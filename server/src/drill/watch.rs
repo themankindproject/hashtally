@@ -40,8 +40,7 @@ pub(crate) struct Stats {
 impl Stats {
     fn saw(&self, record: Option<&Record>) {
         self.run.store(record.map_or(0, |r| r.at), Relaxed);
-        self.success
-            .store(record.and_then(|r| r.last_success).unwrap_or(0), Relaxed);
+        self.success.store(record.and_then(|r| r.last_success).unwrap_or(0), Relaxed);
         self.failed.store(record.is_some_and(|r| !r.pass), Relaxed);
         self.checked.store(unix_now(), Relaxed);
     }
@@ -83,18 +82,13 @@ impl Stats {
                 self.errors.load(Relaxed),
             ),
         ] {
-            let _ = writeln!(
-                out,
-                "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
-            );
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}");
         }
     }
 }
 
 fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// Start reading the record, if the node has an archive. The task ends when the
@@ -111,10 +105,7 @@ pub(crate) fn start_for(
     let (Some(archive), Source::Store { wal, .. }) = (&config.archive, &config.source) else {
         return Ok(None);
     };
-    let opened = archive
-        .backend
-        .open(0)
-        .map_err(|e| format!("the archive: {e}"))?;
+    let opened = archive.backend.open(0).map_err(|e| format!("the archive: {e}"))?;
     let stage = wal.join("archive-stage");
     std::fs::create_dir_all(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
     metrics.drill.enabled.store(true, Relaxed);
@@ -168,10 +159,7 @@ fn report(log: &Log, record: &Record) {
         ("seed", record.seed.into()),
         ("total_ms", record.total_ms.into()),
         ("failures", record.failures.len().into()),
-        (
-            "first_failure",
-            record.failures.first().map_or("", String::as_str).into(),
-        ),
+        ("first_failure", record.failures.first().map_or("", String::as_str).into()),
     ];
     if record.pass {
         log.info("drill_passed", &fields);
@@ -254,18 +242,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let text = rendered(&metrics);
-        assert!(
-            !text.contains("record_checked_timestamp_seconds 0\n"),
-            "{text}"
-        );
-        assert!(
-            text.contains("hashtally_drill_last_run_timestamp_seconds 0\n"),
-            "{text}"
-        );
-        assert!(
-            text.contains("hashtally_drill_record_errors_total 0\n"),
-            "{text}"
-        );
+        assert!(!text.contains("record_checked_timestamp_seconds 0\n"), "{text}");
+        assert!(text.contains("hashtally_drill_last_run_timestamp_seconds 0\n"), "{text}");
+        assert!(text.contains("hashtally_drill_record_errors_total 0\n"), "{text}");
 
         let scratch = dir.join("write.json");
         let passed = Record {
@@ -278,14 +257,8 @@ mod tests {
             failures: Vec::new(),
             last_success: Some(1_700_000_000),
         };
-        record::write(&writer, &scratch, &passed)
-            .await
-            .expect("put");
-        until(
-            &metrics,
-            "hashtally_drill_last_success_timestamp_seconds 1700000000\n",
-        )
-        .await;
+        record::write(&writer, &scratch, &passed).await.expect("put");
+        until(&metrics, "hashtally_drill_last_success_timestamp_seconds 1700000000\n").await;
         assert!(rendered(&metrics).contains("hashtally_drill_last_failed 0\n"));
 
         let failed = Record {
@@ -294,15 +267,10 @@ mod tests {
             failures: vec!["latest.digests: keys differ".into()],
             ..passed.clone()
         };
-        record::write(&writer, &scratch, &failed)
-            .await
-            .expect("put");
+        record::write(&writer, &scratch, &failed).await.expect("put");
         until(&metrics, "hashtally_drill_last_failed 1\n").await;
         let text = rendered(&metrics);
-        assert!(
-            text.contains("hashtally_drill_last_run_timestamp_seconds 1700600000\n"),
-            "{text}"
-        );
+        assert!(text.contains("hashtally_drill_last_run_timestamp_seconds 1700600000\n"), "{text}");
         assert!(
             text.contains("hashtally_drill_last_success_timestamp_seconds 1700000000\n"),
             "{text}"

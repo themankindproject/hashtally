@@ -167,11 +167,7 @@ pub(crate) struct Held {
 
 impl Held {
     pub(crate) fn new(dir: PathBuf, taken: Option<SystemTime>, keep: impl Any + Send) -> Self {
-        Self {
-            dir,
-            taken,
-            _keep: Box::new(keep),
-        }
+        Self { dir, taken, _keep: Box::new(keep) }
     }
 }
 
@@ -223,11 +219,7 @@ pub(crate) struct StoreHost {
 impl StoreHost {
     /// The host of the store in `store`.
     pub(crate) fn new(store: &Path) -> io::Result<Self> {
-        Ok(Self {
-            store: store.to_owned(),
-            work: work_dir(store)?,
-            next: AtomicU64::new(0),
-        })
+        Ok(Self { store: store.to_owned(), work: work_dir(store)?, next: AtomicU64::new(0) })
     }
 }
 
@@ -261,9 +253,7 @@ impl Host for StoreHost {
     }
 
     async fn newest(&self, newer_than: Option<u64>) -> Result<Option<Held>, String> {
-        let pin = self
-            .work
-            .join(format!("pin-{}", self.next.fetch_add(1, Relaxed)));
+        let pin = self.work.join(format!("pin-{}", self.next.fetch_add(1, Relaxed)));
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || pin_store(&store, &pin, newer_than))
             .await
@@ -298,9 +288,7 @@ fn pin_store(store: &Path, pin: &Path, newer_than: Option<u64>) -> Result<Option
     if newer_than.is_some_and(|newer| index <= newer) {
         return Ok(None);
     }
-    let taken = fs::metadata(store.join(Manifest::FILE_NAME))
-        .and_then(|meta| meta.modified())
-        .ok();
+    let taken = fs::metadata(store.join(Manifest::FILE_NAME)).and_then(|meta| meta.modified()).ok();
     let guard = Unpin(pin.to_owned());
     replica::link(store, pin).map_err(|e| format!("pinning {}: {e}", store.display()))?;
     Ok(Some(Held::new(pin.to_owned(), taken, guard)))
@@ -338,13 +326,8 @@ pub(crate) struct Stats {
 
 impl Stats {
     fn newest(&self, newest: &Newest) {
-        self.newest_time.store(
-            newest
-                .modified
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
-            Relaxed,
-        );
+        self.newest_time
+            .store(newest.modified.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()), Relaxed);
         self.newest_lsn.store(newest.index, Relaxed);
     }
 
@@ -428,10 +411,7 @@ impl Stats {
                 self.newest_lsn.load(Relaxed),
             ),
         ] {
-            let _ = writeln!(
-                out,
-                "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
-            );
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}");
         }
     }
 }
@@ -493,19 +473,11 @@ impl<A: Archive, H: Host> Run<A, H> {
             return;
         };
         let role = self.host.role();
-        let age = self.newest.as_ref().map(|n| {
-            SystemTime::now()
-                .duration_since(n.modified)
-                .unwrap_or(Duration::ZERO)
-        });
-        if !due(
-            role,
-            self.every,
-            self.stagger,
-            age,
-            self.started.elapsed(),
-            pending,
-        ) {
+        let age = self
+            .newest
+            .as_ref()
+            .map(|n| SystemTime::now().duration_since(n.modified).unwrap_or(Duration::ZERO));
+        if !due(role, self.every, self.stagger, age, self.started.elapsed(), pending) {
             return;
         }
         match self.host.newest(newer_than).await {
@@ -519,11 +491,8 @@ impl<A: Archive, H: Host> Run<A, H> {
         let after = self.newest.as_ref().map(|n| n.key.clone());
         let points = checkpoints::list(self.uploader.archive(), after.as_deref()).await?;
         if let Some(last) = points.last() {
-            let newest = Newest {
-                key: last.key.clone(),
-                index: last.index,
-                modified: last.modified,
-            };
+            let newest =
+                Newest { key: last.key.clone(), index: last.index, modified: last.modified };
             self.stats().newest(&newest);
             self.newest = Some(newest);
         }
@@ -552,17 +521,13 @@ impl<A: Archive, H: Host> Run<A, H> {
         if outcome.committed {
             stats.archived.fetch_add(1, Relaxed);
             stats.last_success.store(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs()),
+                SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
                 Relaxed,
             );
             stats.last_lsn.store(outcome.position.index, Relaxed);
             stats.last_millis.store(millis, Relaxed);
         }
-        stats
-            .uploaded_bytes
-            .fetch_add(outcome.uploaded_bytes, Relaxed);
+        stats.uploaded_bytes.fetch_add(outcome.uploaded_bytes, Relaxed);
         stats.kept_bytes.fetch_add(outcome.kept_bytes, Relaxed);
         if outcome.committed {
             let newest = Newest {
@@ -623,11 +588,7 @@ impl<A: Archive, H: Host> Run<A, H> {
         } else {
             self.log.error(
                 "checkpoint_archive_failed",
-                &[
-                    ("while", what.into()),
-                    ("error", error.into()),
-                    ("retry_ms", retry_ms.into()),
-                ],
+                &[("while", what.into()), ("error", error.into()), ("retry_ms", retry_ms.into())],
             );
         }
     }
@@ -708,9 +669,7 @@ pub(crate) fn start_staggered<A: Archive + 'static, H: Host>(
     log: Log,
     metrics: Arc<Metrics>,
 ) -> io::Result<Archiver> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let (stop, stopped) = watch::channel(false);
     metrics.checkpoint_archive.enabled.store(true, Relaxed);
     let state = Run {
@@ -727,22 +686,17 @@ pub(crate) fn start_staggered<A: Archive + 'static, H: Host>(
         retry_at: None,
     };
     let cpus = cpus.to_vec();
-    let thread = thread::Builder::new()
-        .name("checkpoint-archive".into())
-        .spawn(move || {
-            // Not in this crate's own tests: what they check is timing (a rank's
-            // wait is a fraction of a second there), and at the lowest priority
-            // it would be the load of the machine's.
-            #[cfg(not(test))]
-            crate::priority::enter(crate::priority::MERGE, &cpus);
-            #[cfg(test)]
-            drop(cpus);
-            runtime.block_on(run(state, stopped));
-        })?;
-    Ok(Archiver {
-        stop,
-        thread: Some(thread),
-    })
+    let thread = thread::Builder::new().name("checkpoint-archive".into()).spawn(move || {
+        // Not in this crate's own tests: what they check is timing (a rank's
+        // wait is a fraction of a second there), and at the lowest priority
+        // it would be the load of the machine's.
+        #[cfg(not(test))]
+        crate::priority::enter(crate::priority::MERGE, &cpus);
+        #[cfg(test)]
+        drop(cpus);
+        runtime.block_on(run(state, stopped));
+    })?;
+    Ok(Archiver { stop, thread: Some(thread) })
 }
 
 /// Start archiving for the node `config` describes, if it is told to: the
@@ -807,9 +761,7 @@ pub(crate) fn start_for_group(
     if config.archive.is_none() {
         return Ok(None);
     }
-    let host = group
-        .archive_host()
-        .map_err(|e| format!("the archive's work directory: {e}"))?;
+    let host = group.archive_host().map_err(|e| format!("the archive's work directory: {e}"))?;
     start_for(config, host, metrics)
 }
 

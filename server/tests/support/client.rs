@@ -32,10 +32,7 @@ impl Response {
     /// The value of the header `name` (in lower case), if the answer has it.
     #[allow(dead_code, reason = "the tests that use this client use it or do not")]
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
+        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
 }
 
@@ -62,9 +59,7 @@ pub fn tls_config(ca_pem: &str) -> Arc<ClientConfig> {
 /// The configuration that trusts the test process's authority.
 fn trusting() -> Arc<ClientConfig> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| tls_config(super::credentials::credentials().ca_pem()))
-        .clone()
+    CONFIG.get_or_init(|| tls_config(super::credentials::credentials().ca_pem())).clone()
 }
 
 /// One connection to a node. A request that fails leaves it unusable.
@@ -117,11 +112,7 @@ impl Client {
         tcp.set_write_timeout(Some(timeout))?;
         let name = ServerName::try_from(super::credentials::CLIENT_NAME).expect("a DNS name");
         let connection = ClientConnection::new(config, name).map_err(io::Error::other)?;
-        Ok(Self {
-            stream: StreamOwned::new(connection, tcp),
-            buffered: Vec::new(),
-            tokens: true,
-        })
+        Ok(Self { stream: StreamOwned::new(connection, tcp), buffered: Vec::new(), tokens: true })
     }
 
     /// This client without the token of a route's role: what it sends is what
@@ -136,10 +127,7 @@ impl Client {
     /// The version of TLS the handshake settled on, once there has been one.
     #[allow(dead_code, reason = "the tests that use this client use it or do not")]
     pub fn protocol(&self) -> Option<String> {
-        self.stream
-            .conn
-            .protocol_version()
-            .map(|version| format!("{version:?}"))
+        self.stream.conn.protocol_version().map(|version| format!("{version:?}"))
     }
 
     pub fn send(
@@ -153,9 +141,7 @@ impl Client {
         for (name, value) in headers {
             let _ = write!(head, "{name}: {value}\r\n");
         }
-        let has_token = headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+        let has_token = headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
         if self.tokens
             && !has_token
             && let Some(bearer) = super::credentials::bearer_for(method, path)
@@ -209,16 +195,8 @@ impl Client {
             }
             headers.push((name, value.to_owned()));
         }
-        let body = if chunked {
-            self.read_chunks()?
-        } else {
-            self.take(length.unwrap_or(0))?
-        };
-        Ok(Response {
-            status,
-            body,
-            headers,
-        })
+        let body = if chunked { self.read_chunks()? } else { self.take(length.unwrap_or(0))? };
+        Ok(Response { status, body, headers })
     }
 
     /// The body of a chunked answer: sizes in hex, each chunk and the end
