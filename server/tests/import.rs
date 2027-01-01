@@ -2,11 +2,9 @@
 //! standard input, becomes a catalog directory that verifies and that a node
 //! serves under the UUIDs the export holds.
 
-use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -18,10 +16,11 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
 
-#[path = "group/certs.rs"]
-mod certs;
-#[path = "group/credentials.rs"]
-mod credentials;
+mod support;
+
+use support::credentials;
+use support::dir::TempDir;
+use support::refs;
 
 /// The UUID ClickHouse's documentation gives, and the 16 bytes it writes for
 /// it: the first of the references of the export.
@@ -30,35 +29,7 @@ const DOCS_WIRE: [u8; 16] = [
     0xE7, 0x11, 0xB3, 0x5C, 0x04, 0xC4, 0xF0, 0x61, 0xA0, 0xDB, 0xD3, 0x6A, 0x00, 0xA6, 0x7B, 0x90,
 ];
 
-/// References in the export.
 const REFS: u32 = 40;
-
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-server-import-{name}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a fresh directory");
-        Self(dir)
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// The 16 bytes ClickHouse writes for reference `r`'s UUID.
 fn wire(r: u32) -> [u8; 16] {
@@ -77,18 +48,7 @@ fn text(wire: [u8; 16]) -> String {
     let mut bytes = wire;
     bytes[..8].reverse();
     bytes[8..].reverse();
-    let mut hex = String::new();
-    for byte in bytes {
-        write!(hex, "{byte:02x}").expect("a string takes text");
-    }
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
+    refs::uuid(&bytes)
 }
 
 /// The rows of reference `r` at `salt`: 300 distinct rows.
@@ -162,7 +122,6 @@ fn import(args: &[&str], stdin: &[u8]) -> Output {
     output
 }
 
-/// The JSON lines of a program's standard output.
 fn lines(output: &Output) -> Vec<Value> {
     String::from_utf8(output.stdout.clone())
         .expect("UTF-8")

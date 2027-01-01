@@ -37,24 +37,18 @@
 //! # Starting a group
 //!
 //! A restore of a group's archive makes **one checkpoint**, which every node of
-//! the new group starts from, and prints the term of the vote to seed. Two ways:
-//!
-//! - restore once (`--checkpoint DIR`), copy the directory to each node's
-//!   volume by any means, and run `hashtally-server seed --checkpoint DIR --store
-//!   .. --wal .. --node-id N --vote-term T` on each (the existing command);
-//! - or run `restore --store .. --wal .. --node-id N` on each node, which
-//!   downloads from the archive itself and seeds in one step: three downloads
-//!   in parallel on three hosts, no copy between them. Give each the same
-//!   `--at-position` (found by `--plan`), so that every node is seeded at one
-//!   position; the vote term is the same on all of them by construction (one
-//!   above the highest term of the checkpoint and the log up to the position).
-//!
-//! The new nodes may have other addresses than the old ones: the membership a
-//! checkpoint records holds each member's peer address, so `--member ID=ADDR`
-//! (once for each node that moved) replaces the address of member ID in the
-//! membership the restored node starts with. A node not named keeps its old
-//! address. Then start each node with its usual options, no `--bootstrap` and
-//! no `--peer`: the membership is the checkpoint's.
+//! the new group starts from, and prints the term of the vote to seed. Either
+//! restore once (`--checkpoint DIR`), copy the directory to each node by any
+//! means and run `hashtally-server seed --checkpoint DIR ... --vote-term T` on
+//! each; or run `restore --store .. --wal .. --node-id N` on each node, which
+//! downloads from the archive and seeds in one step. Give each the same
+//! `--at-position` (found by `--plan`), so that every node is seeded at one
+//! position; the vote term is then the same on all of them by construction (one
+//! above the highest term of the checkpoint and the log up to the position).
+//! `--member ID=ADDR` replaces the address of a member that moved in the
+//! membership the restored node starts with. Start each node with no
+//! `--bootstrap` and no `--peer`: the membership is the checkpoint's (README,
+//! "Starting a group").
 //!
 //! **Give the restored group an archive of its own** (another bucket prefix or
 //! directory). Its first leader would continue the old archive from its end,
@@ -62,14 +56,14 @@
 //! than the end of the archive is behind it, and the history the group makes
 //! next is not the one the archive holds.
 //!
-//! A single node's archive restores to a single node: `--store` and `--wal` (the
-//! restored catalog is the store; the log starts after the position).
+//! A single node's archive restores to a single node: `--store` and `--wal`.
 //!
 //! # What a restore refuses
 //!
-//! Each has its own message, and none leaves anything behind:
+//! Each has its own message (server/README.md, "Restore", lists them), and none
+//! leaves anything behind:
 //!
-//! - **no archived checkpoint** (nothing to start from);
+//! - **no archived checkpoint**;
 //! - **a target before the oldest checkpoint** the archive keeps: its window
 //!   (14 days of PITR, with its dailies and monthlies before that) begins there;
 //! - **a target outside what the archive keeps**: below the position its log is
@@ -80,14 +74,10 @@
 //! - **a target past the archive's end**: a position above both the end of the log
 //!   and the newest checkpoint, or a time after the newest object the archive
 //!   holds, which can say nothing of what came after (ask for `--latest`);
-//! - **a gap in the log**: no chunk holds a position the restore needs; the
-//!   message says how far the archive does reach from that checkpoint;
-//! - **a diverged history**: two checkpoints at one position, two chunks that
-//!   end at one position with different last records, or a log whose record at
-//!   the checkpoint's position is not the one the checkpoint names;
-//! - **a damaged object**: a chunk that is not what its key says, a checkpoint
-//!   file of another length than its description, a catalog the verifier
-//!   faults.
+//! - **a gap in the log**, **a diverged history** (two checkpoints at one
+//!   position, two chunks that end at one position with different last
+//!   records, or a log whose record at the checkpoint's position is not the
+//!   one the checkpoint names) and **a damaged object**.
 //!
 //! # Times
 //!
@@ -99,12 +89,11 @@
 //!
 //! Time: the checkpoint's bytes downloaded and then verified, the log's bytes
 //! downloaded as fast as the apply path takes them (about 1.2 ms an upsert of
-//! 4,150 rows), a save of the new segments, and a second verification. The
-//! README's "Restore" section has the measured breakdown and the extrapolation
-//! to the design size. Memory: the apply path's (the store is mapped, not read
-//! into memory), one chunk or two (16 MiB each) and the table of the references
-//! the log added; the references of the checkpoint are not counted, which a node
-//! does when it starts.
+//! 4,150 rows), a save of the new segments, and a second verification (the
+//! README's "Restore" section has the breakdown). Memory: the apply path's (the
+//! store is mapped, not read into memory), one chunk or two (16 MiB each) and
+//! the table of the references the log added; the references of the checkpoint
+//! are not counted, which a node does when it starts.
 
 mod cli;
 mod plan;
@@ -823,7 +812,6 @@ fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// A line that says what was chosen.
 fn log_plan(log: &Log, plan: &Plan, took: Duration) {
     let target = plan.target.to_string();
     let held = plan.held_at.map(time::format);
@@ -1002,7 +990,6 @@ impl Drop for Made {
     }
 }
 
-/// A log id of the archive's records as openraft has it.
 fn to_raft(id: LogId) -> raft::LogId {
     raft::LogId::new(
         LeaderId {
@@ -1063,9 +1050,7 @@ fn vote_term(config: &Config, highest: u64) -> Result<u64, Error> {
 /// Verifies the checkpoint, opens it, and applies the records it is handed.
 struct Replay {
     dir: PathBuf,
-    /// The log id the checkpoint is as of.
     checkpoint: LogId,
-    /// The position the replay ends at.
     target: u64,
     group: bool,
     /// For a group: the membership the checkpoint records.
@@ -1078,7 +1063,6 @@ struct Replay {
 /// A store brought to the target position.
 struct Replayed {
     applier: Applier,
-    /// The membership as of the position.
     membership: Option<StoredMembership>,
     /// The level the group had written at by the position: the checkpoint's,
     /// or a finalize entry's since.
@@ -1325,7 +1309,6 @@ fn save(
 struct Seeds<'a> {
     node: &'a NodeDirs,
     group: bool,
-    /// The directory of the restored checkpoint.
     checkpoint: &'a Path,
     position: LogId,
     vote_term: Option<u64>,

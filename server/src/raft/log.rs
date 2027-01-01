@@ -297,7 +297,6 @@ impl Appends {
         Open(self.clone())
     }
 
-    /// Wait until no append is waiting for its sync.
     async fn idle(&self) {
         loop {
             let mut idle = pin!(self.idle.notified());
@@ -324,7 +323,6 @@ impl Drop for Open {
     }
 }
 
-/// Run blocking file work on the blocking pool.
 async fn blocking<T, F>(work: F) -> io::Result<T>
 where
     F: FnOnce() -> io::Result<T> + Send + 'static,
@@ -368,7 +366,6 @@ pub(super) fn from_wal(id: wal::LogId) -> LogId {
     )
 }
 
-/// An entry as openraft has it, from the record that held it.
 fn decode(record: wal::Entry) -> io::Result<Entry> {
     let wal::Entry { id, kind, payload } = record;
     let corrupt = |what: &str| invalid_data(format!("the record at index {} is {what}", id.index));

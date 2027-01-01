@@ -14,156 +14,29 @@
 #![cfg(unix)]
 
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hashtally::{CatalogStore, Key};
 use hashtally_server::Role;
 use serde_json::Value;
 
-#[path = "group/certs.rs"]
-mod certs;
-#[path = "crash/client.rs"]
-mod client;
-#[path = "group/credentials.rs"]
-mod credentials;
+mod support;
 
-use client::Client;
-use credentials::{ClientFiles, credentials};
-
-const BINARY: &str = env!("CARGO_BIN_EXE_hashtally-server");
-
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-server-tls-{name}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a fresh directory");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn key() -> Key {
-    [0x5A; 16]
-}
-
-fn rows() -> Vec<(u32, u32)> {
-    (0..200u32)
-        .map(|i| (i.wrapping_mul(2_654_435_761) % 50_000, 100 + i * 30))
-        .collect()
-}
-
-fn body() -> Vec<u8> {
-    rows()
-        .iter()
-        .flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
-        .collect()
-}
-
-/// A catalog directory with one reference, which a node serves.
-fn catalog(dir: &Path) {
-    let mut store = CatalogStore::create(dir).expect("a store");
-    store.upsert(key(), 1, rows()).expect("an upsert");
-    store.save().expect("a save");
-}
-
-/// A server process, and the lines it logs. Dropping it kills it.
-struct Server {
-    child: Child,
-    lines: Arc<Mutex<Vec<String>>>,
-    reader: Option<JoinHandle<()>>,
-    addr: SocketAddr,
-}
+use support::certs;
+use support::client::{self, Client};
+use support::credentials::{self, credentials};
+use support::dir::TempDir;
+use support::process::{BINARY, Server};
+use support::refs::{body, seed, spread};
 
 impl Server {
-    /// Start a node over a catalog of `scratch`, with the files `files` and
-    /// the flags `extra`.
-    fn start(scratch: &TempDir, files: &ClientFiles, extra: &[&str]) -> Self {
-        let dir = scratch.0.join("catalog");
-        if !dir.exists() {
-            catalog(&dir);
-        }
-        let mut child = Command::new(BINARY)
-            .args(["--dir", dir.to_str().unwrap(), "--listen", "127.0.0.1:0"])
-            .args(["--search-threads", "2", "--poll-ms", "60000"])
-            .arg("--tls-cert")
-            .arg(&files.cert)
-            .arg("--tls-key")
-            .arg(&files.key)
-            .arg("--tokens")
-            .arg(&files.tokens)
-            .args(extra)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("the server");
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let (send, listening) = std::sync::mpsc::channel();
-        let stdout = child.stdout.take().unwrap();
-        let sink = lines.clone();
-        let reader = std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Ok(event) = serde_json::from_str::<Value>(&line)
-                    && event["event"] == "listening"
-                    && let Some(addr) = event["addr"].as_str().and_then(|a| a.parse().ok())
-                {
-                    let _ = send.send(addr);
-                }
-                sink.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(line);
-            }
-        });
-        let addr = listening
-            .recv_timeout(Duration::from_secs(60))
-            .unwrap_or_else(|_| {
-                let _ = child.kill();
-                panic!(
-                    "the node did not listen:\n{}",
-                    lines.lock().unwrap().join("\n")
-                );
-            });
-        Self {
-            child,
-            lines,
-            reader: Some(reader),
-            addr,
-        }
-    }
-
-    fn signal(&self, name: &str) {
-        let sent = Command::new("kill")
-            .args([name, &self.child.id().to_string()])
-            .status()
-            .expect("kill");
-        assert!(sent.success());
-    }
-
     /// The lines of the log that are events `event`.
     fn events(&self, event: &str) -> Vec<Value> {
-        self.lines
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.lines()
             .iter()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .filter(|line| line["event"] == event)
@@ -190,19 +63,9 @@ impl Server {
 
 fn body_for(method: &str, path: &str) -> Vec<u8> {
     if method == "POST" && path == "/v1/search" {
-        body()
+        body(&spread(200))
     } else {
         Vec::new()
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
     }
 }
 
@@ -248,14 +111,14 @@ fn tls12_only(ca_pem: &str) -> Arc<rustls::ClientConfig> {
 fn the_client_port_speaks_tls_13_and_nothing_else() {
     let scratch = TempDir::new("only");
     let files = credentials().write(&scratch.0.join("client"));
-    let server = Server::start(&scratch, &files, &[]);
+    let server = Server::start(&scratch.0, &files, &[]);
 
     // TLS 1.3, with the token of the route's role: what a caller does.
     let mut client = server.client();
     assert_eq!(client.get("/status").expect("an answer").status, 200);
     assert_eq!(client.protocol().as_deref(), Some("TLSv1_3"));
     let found = client
-        .send("POST", "/v1/search", &[], &body())
+        .send("POST", "/v1/search", &[], &body(&spread(200)))
         .expect("an answer");
     assert_eq!(found.status, 200);
     let found: Value = serde_json::from_slice(&found.body).unwrap();
@@ -338,7 +201,7 @@ fn the_client_port_speaks_tls_13_and_nothing_else() {
         "a failed handshake is logged"
     );
     // Never the caller's address.
-    for line in server.lines.lock().unwrap().iter() {
+    for line in server.lines() {
         if !line.contains("\"event\":\"listening\"") {
             assert!(!line.contains("127.0.0.1"), "{line}");
         }
@@ -353,7 +216,7 @@ fn nothing_turns_tls_off() {
     let scratch = TempDir::new("off");
     let files = credentials().write(&scratch.0.join("client"));
     let dir = scratch.0.join("catalog");
-    catalog(&dir);
+    seed(&dir);
     let toml = scratch.0.join("plain.toml");
     std::fs::write(&toml, "tls = false\n").unwrap();
     let run = |extra: &[&str], env: &[(&str, &str)]| {
@@ -453,7 +316,7 @@ fn new_tokens_are_taken_on_a_signal_and_by_the_poll_with_no_restart() {
         text
     };
     // Only the signal looks at the file.
-    let server = Server::start(&scratch, &files, &["--credentials-poll-ms", "0"]);
+    let server = Server::start(&scratch.0, &files, &["--credentials-poll-ms", "0"]);
     let pid = server.child.id();
     let first = credentials().token(Role::Search, 0);
     let second = credentials().token(Role::Search, 1);
@@ -517,7 +380,7 @@ fn new_tokens_are_taken_on_a_signal_and_by_the_poll_with_no_restart() {
     // The poll: no signal at all.
     let scratch = TempDir::new("poll");
     let files = credentials().write(&scratch.0.join("client"));
-    let server = Server::start(&scratch, &files, &["--credentials-poll-ms", "50"]);
+    let server = Server::start(&scratch.0, &files, &["--credentials-poll-ms", "50"]);
     assert_eq!(search(&server, NEW), 401);
     replace(&files.tokens, &text(&[(Role::Search, NEW)], &[second]));
     until("the poll to find the new token", || {
@@ -549,7 +412,7 @@ fn new_tokens_are_taken_on_a_signal_and_by_the_poll_with_no_restart() {
 fn a_new_certificate_is_served_from_the_next_connection_with_no_restart() {
     let scratch = TempDir::new("certificate");
     let files = credentials().write(&scratch.0.join("client"));
-    let server = Server::start(&scratch, &files, &["--credentials-poll-ms", "0"]);
+    let server = Server::start(&scratch.0, &files, &["--credentials-poll-ms", "0"]);
     let timeout = Duration::from_secs(10);
     let trusting = |ca: &str| {
         Client::open(server.addr, timeout, timeout, client::tls_config(ca)).expect("a connection")

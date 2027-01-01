@@ -18,6 +18,12 @@ use hashtally::{
     Candidate, Catalog, Posting, Query, RefCoding, Scratch, SearchError, SearchOptions, Segment,
 };
 
+#[allow(dead_code, reason = "this test uses a part of it")]
+#[path = "../src/util/test_util.rs"]
+mod test_util;
+
+use test_util::Rng;
+
 /// A bin as the model keeps it: `(Δ, votes, first query time, last query
 /// time)`.
 type ModelBin = (i64, u32, u32, u32);
@@ -56,21 +62,6 @@ fn options(
     o.min_noise_bins = min_noise_bins;
     o.max_votes = max_votes;
     o
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
 }
 
 /// Grouped query as the engine sees it: `(hash, kept times in input order)`.
@@ -309,13 +300,11 @@ fn dedup(rows: &[Posting]) -> Vec<Posting> {
     v
 }
 
-/// `o` with a floor on the best bin.
 fn with_best(mut o: SearchOptions, min_best_votes: u32) -> SearchOptions {
     o.min_best_votes = min_best_votes;
     o
 }
 
-/// `o` with the scoring extras.
 fn with_extras(
     mut o: SearchOptions,
     near_bins: Option<u32>,
@@ -366,7 +355,6 @@ fn matches_the_model_on_random_catalogs() {
         let hashes = 1 + rng.below(200) as u32;
         let n_rows = 200 + rng.below(3_000) as usize;
         let rows = random_rows(&mut rng, refs, hashes, n_rows, spread);
-        // Every construction path must agree with the model.
         // Every construction path, references packed and coded as gaps,
         // must agree with the model.
         let from_segment = Catalog::from_segment(Segment::from_postings(rows.clone()));
@@ -485,7 +473,6 @@ fn reference_rows(rng: &mut Rng, hashes: u32) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// Record a reference's rows in the model under `id`.
 fn record(live: &mut Live, id: u32, rows: &[(u32, u32)]) {
     let mut mine: Vec<Posting> = rows.iter().map(|&(h, t)| Posting::new(h, id, t)).collect();
     mine.sort_unstable();
@@ -500,7 +487,6 @@ fn add_reference(cat: &mut Catalog, live: &mut Live, rng: &mut Rng, hashes: u32)
     id
 }
 
-/// One `add_many` of a random batch, recorded in the model.
 fn add_batch(cat: &mut Catalog, live: &mut Live, rng: &mut Rng, hashes: u32) -> Vec<u32> {
     let n = 1 + rng.below(6) as usize;
     let batch: Vec<Vec<(u32, u32)>> = (0..n).map(|_| reference_rows(rng, hashes)).collect();

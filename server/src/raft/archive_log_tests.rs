@@ -17,12 +17,12 @@ use openraft::type_config::async_runtime::WatchReceiver;
 
 use super::cluster::*;
 use super::machine_tests::{applied_everywhere, random_ops, seed, write};
-use super::tests::TempDir;
 use crate::archive::DirArchive;
 use crate::archive::log::{self, Chunk};
 use crate::archiver::tests::{Flaky, settings};
 use crate::archiver::{self, Archived, Parts};
 use crate::log::Log;
+use crate::test_dir::TempDir;
 use crate::wal;
 
 /// At most one of these groups runs at a time: three nodes of a group in
@@ -231,7 +231,7 @@ async fn leader_changes_and_partitions_while_the_log_is_archived_leave_no_gap_an
  {
     let _alone = ONE_AT_A_TIME.lock().await;
     let mut rng = Rng(seed());
-    let dir = TempDir::new("archive-changes");
+    let dir = TempDir::absent("archive-changes");
     // No snapshots: the log is all there, as the archive must say.
     let (net, nodes) = group(dir.path(), &[1, 2, 3], &calm_config()).await;
     // Chunks of about 3 KB, and a clock that ships what is left in 60 ms.
@@ -325,7 +325,7 @@ async fn leader_changes_and_partitions_while_the_log_is_archived_leave_no_gap_an
 async fn deposed_leader(name: &str, hold_successors: bool) {
     let _alone = ONE_AT_A_TIME.lock().await;
     let mut rng = Rng(seed());
-    let dir = TempDir::new(name);
+    let dir = TempDir::absent(name);
     let (net, nodes) = group(dir.path(), &[1, 2, 3], &calm_config()).await;
     let shippers: Vec<Shipper> = nodes
         .iter()
@@ -495,7 +495,7 @@ async fn a_deposed_leaders_late_upload_leaves_the_archive_whole_whether_it_is_th
 async fn the_blank_entry_of_an_election_is_archived_though_no_write_follows_it() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let mut rng = Rng(seed());
-    let dir = TempDir::new("archive-blank");
+    let dir = TempDir::absent("archive-blank");
     let (net, nodes) = group(dir.path(), &[1, 2, 3], &calm_config()).await;
     let shippers: Vec<Shipper> = nodes
         .iter()
@@ -543,7 +543,7 @@ async fn the_blank_entry_of_an_election_is_archived_though_no_write_follows_it()
 async fn a_group_of_one_archives_its_log_from_the_first_entry() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let mut rng = Rng(seed());
-    let dir = TempDir::new("archive-one");
+    let dir = TempDir::absent("archive-one");
     let (net, nodes) = group(dir.path(), &[1], &calm_config()).await;
     let shipper = ship(&nodes[0], dir.path(), Duration::from_millis(60), 4000);
     let mut versions = HashMap::new();

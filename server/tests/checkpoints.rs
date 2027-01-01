@@ -12,7 +12,6 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hashtally::{CatalogStore, ReferenceDigest, ReferenceDigests, verify};
@@ -21,36 +20,9 @@ use hashtally_server::archive::checkpoints::{
 };
 use hashtally_server::archive::{self, Archive, DirArchive, ObjectInfo, Stored};
 
-/// A scratch directory removed at the end.
-struct Dir(PathBuf);
+mod support;
 
-impl Dir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let base =
-            std::env::var_os("HASHTALLY_TEST_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
-        let dir = base.join(format!(
-            "hashtally-checkpoints-{name}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("a directory");
-        Self(dir)
-    }
-
-    fn sub(&self, name: &str) -> PathBuf {
-        let path = self.0.join(name);
-        fs::create_dir_all(&path).expect("a directory");
-        path
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use support::dir::TempDir;
 
 /// What a checkpoint's manifest records: the log position, as a node writes
 /// it (see `checkpoint.rs`): `HTCP`, the format, two bytes of zeros, then the
@@ -105,8 +77,7 @@ fn digests(dir: &Path) -> Vec<ReferenceDigest> {
         .collect()
 }
 
-/// What a store holds, as `digests` reads a directory: the digest of every live
-/// reference.
+/// What a store holds, as `digests` reads a directory.
 fn held(store: &CatalogStore) -> Vec<ReferenceDigest> {
     ReferenceDigests::compute(store.catalog(), store.keys(), 1)
         .iter()
@@ -121,7 +92,6 @@ fn pin(store: &Path, into: &Path) -> PathBuf {
 
 // ----------------------------------------------------------------- the probe
 
-/// What a call of the probe's does.
 #[derive(Clone, Copy, Debug)]
 enum Fault {
     /// A 503 the backend gave up on.
@@ -138,7 +108,6 @@ enum Fault {
 struct State {
     /// Every object put as new: its key and its length.
     puts: Vec<(String, u64)>,
-    /// Calls so far.
     heads: usize,
     put_calls: usize,
     lists: usize,
@@ -286,12 +255,10 @@ impl Archive for Probe {
     }
 }
 
-/// An uploader to `probe` for `node`, with a scratch directory of its own.
 fn uploader(probe: &Probe, node: u64, scratch: &Path) -> Uploader<Probe> {
     Uploader::new(probe.clone(), Some(node), scratch)
 }
 
-/// Every object key in the archive.
 async fn objects(probe: &Probe) -> BTreeSet<String> {
     probe
         .inner
@@ -303,14 +270,13 @@ async fn objects(probe: &Probe) -> BTreeSet<String> {
         .collect()
 }
 
-/// The objects under a prefix.
 async fn under(probe: &Probe, prefix: &str) -> Vec<ObjectInfo> {
     probe.inner.list(prefix, None).await.expect("a listing")
 }
 
 /// Restore: fetch the checkpoint `point` names into a new directory, and check
 /// what a restore checks. The directory.
-async fn restore(probe: &Probe, key: &str, dir: &Dir, name: &str) -> (Description, PathBuf) {
+async fn restore(probe: &Probe, key: &str, dir: &TempDir, name: &str) -> (Description, PathBuf) {
     let scratch = dir.sub("scratch");
     let description = describe(probe, key, &scratch).await.expect("a description");
     let dest = dir.sub(name);
@@ -336,7 +302,7 @@ fn is_remote(e: &Error, status: u16) -> bool {
 #[tokio::test]
 async fn an_archived_checkpoint_restores_into_an_empty_directory() {
     for group in [false, true] {
-        let dir = Dir::new("restores");
+        let dir = TempDir::new("restores");
         let source = dir.sub("source");
         let live = store(&source, 0..40, 500, group);
         let pinned = pin(&source, &dir.0.join("pin"));
@@ -367,7 +333,7 @@ async fn an_archived_checkpoint_restores_into_an_empty_directory() {
 
 #[tokio::test]
 async fn the_description_names_what_a_restore_needs_to_check() {
-    let dir = Dir::new("description");
+    let dir = TempDir::new("description");
     let source = dir.sub("source");
     let _live = store(&source, 0..12, 77, true);
     let probe = Probe::new(&dir.sub("archive"));
@@ -424,7 +390,7 @@ async fn the_description_names_what_a_restore_needs_to_check() {
 
 #[tokio::test]
 async fn checkpoints_list_in_log_order_and_after_a_key() {
-    let dir = Dir::new("order");
+    let dir = TempDir::new("order");
     let probe = Probe::new(&dir.sub("archive"));
     let up = uploader(&probe, 1, &dir.sub("work"));
     // Indices that sort differently as numbers and as text without the padding.
@@ -447,7 +413,7 @@ async fn checkpoints_list_in_log_order_and_after_a_key() {
 
 #[tokio::test]
 async fn uploads_after_the_first_send_only_what_the_archive_lacks() {
-    let dir = Dir::new("incremental");
+    let dir = TempDir::new("incremental");
     let source = dir.sub("source");
     let mut live = store(&source, 0..120, 1000, false);
     let probe = Probe::new(&dir.sub("archive"));
@@ -517,7 +483,7 @@ async fn uploads_after_the_first_send_only_what_the_archive_lacks() {
 
 #[tokio::test]
 async fn a_crash_mid_upload_then_a_resume_sends_the_rest() {
-    let dir = Dir::new("crash");
+    let dir = TempDir::new("crash");
     let source = dir.sub("source");
     let live = store(&source, 0..150, 900, true);
     let pinned = pin(&source, &dir.0.join("pin"));
@@ -578,7 +544,7 @@ async fn a_crash_mid_upload_then_a_resume_sends_the_rest() {
 
 #[tokio::test]
 async fn a_backend_error_fails_the_upload_without_a_checkpoint_and_the_next_one_finishes() {
-    let dir = Dir::new("errors");
+    let dir = TempDir::new("errors");
     let source = dir.sub("source");
     let live = store(&source, 0..90, 300, false);
     let pinned = pin(&source, &dir.0.join("pin"));
@@ -637,7 +603,7 @@ async fn a_backend_error_fails_the_upload_without_a_checkpoint_and_the_next_one_
 
 #[tokio::test]
 async fn an_object_of_the_wrong_size_under_a_files_name_is_an_error_and_stays() {
-    let dir = Dir::new("wrong-size");
+    let dir = TempDir::new("wrong-size");
     let source = dir.sub("source");
     let _live = store(&source, 0..30, 40, false);
     let pinned = pin(&source, &dir.0.join("pin"));
@@ -670,7 +636,7 @@ async fn an_object_of_the_wrong_size_under_a_files_name_is_an_error_and_stays() 
     reason = "node a and node b, their pins and uploaders"
 )]
 async fn two_uploaders_of_one_position_leave_one_checkpoint_and_overwrite_nothing() {
-    let dir = Dir::new("two");
+    let dir = TempDir::new("two");
     // Two nodes' catalogs of the same history at the same position: the same
     // references, saved at a different pace, so in different files.
     let a = dir.sub("a");
@@ -748,7 +714,7 @@ async fn two_uploaders_of_one_position_leave_one_checkpoint_and_overwrite_nothin
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_uploaders_of_one_directory_at_once_send_each_object_once() {
-    let dir = Dir::new("same");
+    let dir = TempDir::new("same");
     let source = dir.sub("source");
     let live = store(&source, 0..80, 120, false);
     let pinned = pin(&source, &dir.0.join("pin"));
@@ -776,7 +742,7 @@ async fn two_uploaders_of_one_directory_at_once_send_each_object_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_uploaders_at_two_positions_make_two_checkpoints_that_share_their_files() {
-    let dir = Dir::new("positions");
+    let dir = TempDir::new("positions");
     let source = dir.sub("source");
     let mut live = store(&source, 0..60, 100, false);
     let p1 = pin(&source, &dir.0.join("p1"));
@@ -808,7 +774,7 @@ async fn two_uploaders_at_two_positions_make_two_checkpoints_that_share_their_fi
 
 #[tokio::test]
 async fn a_fetch_refuses_what_is_not_the_checkpoint_and_leaves_no_catalog() {
-    let dir = Dir::new("tampered");
+    let dir = TempDir::new("tampered");
     let source = dir.sub("source");
     let _live = store(&source, 0..40, 55, true);
     let pinned = pin(&source, &dir.0.join("pin"));
@@ -890,7 +856,7 @@ async fn a_fetch_refuses_what_is_not_the_checkpoint_and_leaves_no_catalog() {
 
 #[tokio::test]
 async fn a_directory_that_is_not_a_checkpoint_is_not_archived() {
-    let dir = Dir::new("not-a-checkpoint");
+    let dir = TempDir::new("not-a-checkpoint");
     let probe = Probe::new(&dir.sub("archive"));
     let up = uploader(&probe, 1, &dir.sub("w"));
     // No manifest.

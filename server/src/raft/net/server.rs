@@ -234,7 +234,6 @@ async fn take_forward(shared: &Arc<Shared>, out: &mpsc::Sender<Out>, body: Bytes
     true
 }
 
-/// Serve one peer's connection until it ends.
 async fn connection(
     shared: &Arc<Shared>,
     tcp: TcpStream,

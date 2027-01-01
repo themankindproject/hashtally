@@ -225,7 +225,6 @@ pub(super) fn model_at(written: &[Written], position: u64) -> Vec<Digest> {
     digests
 }
 
-/// What the catalog in `dir` holds, as `model_at` gives it.
 fn held(dir: &Path) -> Vec<Digest> {
     let store = CatalogStore::open(dir).expect("the catalog opens");
     let mut digests: Vec<Digest> = ReferenceDigests::compute(store.catalog(), store.keys(), 1)

@@ -1222,8 +1222,6 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
 mod tests {
     use super::*;
 
-    /// A search refused for the memory others hold is one to send again; one
-    /// that needs more than a search may have is not.
     #[test]
     fn a_search_without_memory_is_a_503_or_a_422_by_whether_to_try_again() {
         let answer = |answer| {

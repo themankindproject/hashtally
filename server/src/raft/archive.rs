@@ -20,7 +20,6 @@ pub(crate) struct GroupHost {
     raft: Raft,
     machine: StateMachine,
     node: u64,
-    /// Tells a leader that is there from one that has gone.
     contact: Contact,
     work: PathBuf,
 }

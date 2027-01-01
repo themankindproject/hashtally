@@ -1,48 +1,38 @@
 //! Crash loops: a node that is killed again and again, and one that loses
 //! power, must lose no write it answered and must hold what a model of its
-//! writes says (specification, "Phases and gates": standing tests).
+//! writes says (specification, "Phases and gates": standing tests). The
+//! README's "Crash loops" gives the round, the settings and the cost.
 //!
-//! The real server binary runs as a child process over a store and a log
-//! that are kept from round to round. Writers send it upserts at growing,
-//! equal and old versions, removals and batches, from a seeded stream, each
-//! on keys of its own, and write down what was answered. A round ends with
-//! SIGKILL at a moment chosen at random: after a time, or (through a shim,
-//! see below) at the n-th sync, rename or unlink of a file, which lands
-//! kills in the middle of checkpoints and log purges where a timer almost
-//! never would. The next start is checked before it takes any write
-//! (see [`lineage`] for exactly what a node may hold): every lookup, the
-//! digest of every live reference, and the log positions. The flags make
-//! the node checkpoint every few operations and roll its log every few
-//! records, so that most kills fall on a node that is doing one or the
-//! other.
+//! The real server binary runs as a child process over a store and a log kept
+//! from round to round. Writers send it upserts at growing, equal and old
+//! versions, removals and batches from a seeded stream, each on keys of its
+//! own, and write down what was answered. A round ends with SIGKILL at a random
+//! moment: after a time, or (through a shim, see below) at the n-th sync,
+//! rename or unlink of a file, which lands kills in the middle of checkpoints
+//! and log purges where a timer almost never would. The next start is checked
+//! before it takes any write (see [`lineage`] for exactly what a node may
+//! hold).
 //!
 //! **Power cuts.** SIGKILL keeps the page cache, so it cannot lose a byte a
-//! node has written and not synced; only a log that answers before its sync
-//! could fail the rounds that SIGKILL alone gives, and it would not. A power
-//! cut round runs the node under an `LD_PRELOAD` shim (see [`power`]) that
-//! journals each fsync, truncation and removal as it returns, and after the
-//! kill every file of the store and the log is put back as a disk that kept
-//! only what was synced would hold it: cut at its synced length, or left a
-//! random part of its unsynced tail longer (a torn record), or left as long
-//! with the tail zeroed (a file the crash extended and never wrote).
-//! A shim and no code of the server's: the log and the library's store are
-//! tested as they are built, and the only changes to the server are the
-//! `mutant-ack-before-sync` feature below and the `--wal-segment-bytes` flag,
-//! which lets the log roll and purge within a short round. What the two
-//! already had for tests could not do this: the log's `sync_hook` (in unit
-//! tests only) and the store's `Faults` make a sync slow or fail, neither
-//! drops a byte, neither is in the binary that is run here, and neither
-//! reaches the other's files. The shim sees what the server calls; what it
-//! cannot model is listed in [`power`].
+//! node has written and not synced. A power cut round runs the node under an
+//! `LD_PRELOAD` shim (see [`power`]) that journals each fsync, truncation and
+//! removal as it returns, and after the kill every file of the store and the
+//! log is put back as a disk that kept only what was synced would hold it: cut
+//! at its synced length, or left a random part of its unsynced tail longer (a
+//! torn record), or left as long with the tail zeroed (a file the crash
+//! extended and never wrote). The shim changes no code of the server's, so the
+//! log and the library's store are tested as they are built; the only changes
+//! to the server are the `mutant-ack-before-sync` feature below and the
+//! `--wal-segment-bytes` flag, which lets the log roll and purge within a short
+//! round. What the shim cannot model is listed in [`power`].
 //!
 //! **The mutation check.** `cargo build --features mutant-ack-before-sync`
 //! makes the log answer an append before its sync. The power cut rounds must
 //! fail on it, and the kill rounds, which cannot lose unsynced bytes, must
 //! not.
 //!
-//! The rounds that run with `cargo test` are a few of each; the full runs
-//! are ignored tests, started by the nightly job (see the README's "Crash
-//! loops"):
+//! A few rounds of each run with `cargo test`; the full runs are ignored tests,
+//! started by the nightly job:
 //!
 //! ```text
 //! cargo test --release --test crash -- --ignored --nocapture kill_loop power_cut_loop
@@ -53,16 +43,13 @@
 
 #![cfg(target_os = "linux")]
 
-#[path = "../group/certs.rs"]
-mod certs;
-mod client;
-#[path = "../group/credentials.rs"]
-mod credentials;
+#[path = "../support/mod.rs"]
+mod support;
+
 mod lineage;
 mod model;
 mod node;
 mod power;
-mod rng;
 mod workload;
 
 use std::path::PathBuf;
@@ -71,7 +58,6 @@ use std::process::Command;
 use lineage::{Failure, Mode, Settings, Summary, run};
 use power::{Cut, Shim};
 
-/// Writers a round runs.
 const WORKERS: usize = 4;
 
 /// The keys each writer owns: few, so that each is written again and again.
@@ -86,7 +72,6 @@ fn server() -> PathBuf {
     )
 }
 
-/// A number from the environment.
 fn number(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |v| {
         v.parse()
@@ -157,7 +142,6 @@ fn pass(label: &str, settings: &Settings) -> Summary {
     }
 }
 
-/// What a run covered, in a line.
 fn report(label: &str, s: &Summary) {
     println!(
         "{label}: {} rounds over {} stores in {:.0} s. Operations: {} answered, {} sent and cut off, {} of those kept by the node. \

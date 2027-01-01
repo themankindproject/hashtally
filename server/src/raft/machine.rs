@@ -6,7 +6,6 @@
 //! openraft commits are applied in log order to a
 //! [`CatalogStore`](hashtally::CatalogStore), the catalog is published to
 //! searches, and the request that wrote an entry is answered from the apply.
-//! Nothing of the single-node write path changes: this is the other mode.
 //!
 //! # Applying
 //!
@@ -75,11 +74,10 @@
 //! flight at a time: a request that comes while one is joins it and gets its
 //! pin. The write path never waits for more than the freeze and the finish.
 //!
-//! The log up to a snapshot can then go: openraft purges it after the snapshot
-//! is built (`max_in_snapshot_log_to_keep`, `purge_batch_size`). When the node,
-//! not openraft, decides how long the log is kept (the archive, the hour the
-//! specification keeps it past a checkpoint), the node sets the policy so that
-//! openraft purges nothing and purges itself.
+//! The log up to a snapshot is then purged by openraft
+//! (`max_in_snapshot_log_to_keep`, `purge_batch_size`); a node that decides
+//! itself how long it is kept (the archive, an hour past a checkpoint) sets the
+//! policy to purge nothing and purges itself.
 //!
 //! ## Out of band, and a small install
 //!
@@ -99,11 +97,6 @@
 //!
 //! Searches go on on the old catalog until the swap and finish on it after.
 //! The install waits for a checkpoint in flight to finish first.
-//!
-//! A node can also start from a checkpoint without any of it:
-//! [`StateMachine::seed`] makes the directory of a node from a copied
-//! checkpoint, and [`LogStore::seed`](super::LogStore::seed) the log that goes
-//! with it.
 //!
 //! # Where things are
 //!
@@ -188,7 +181,6 @@ struct Inner {
     dir: PathBuf,
     pins: Pins,
     applied: Mutex<AppliedState>,
-    /// The number of the store directory in use.
     generation: AtomicU64,
     metrics: Arc<Metrics>,
     /// The node's, which a failure clears.
@@ -1121,7 +1113,6 @@ impl Machine {
         }
     }
 
-    /// Hand a pin to the checkpoint thread.
     fn pin(&mut self, job: PinJob) {
         self.pinning += 1;
         if let Err(mpsc::SendError(CheckpointJob::Pin(job))) =
@@ -1172,7 +1163,6 @@ impl Machine {
         self.abort(&failure);
     }
 
-    /// Answer what waits with an error.
     fn abort(&mut self, why: &str) {
         for job in self.jobs.drain(..) {
             let _ = job.done.send(Err(io::Error::other(why.to_string())));
@@ -1605,7 +1595,6 @@ fn prepare(
     })
 }
 
-/// The directory of the store of generation `n`.
 fn live_dir(dir: &Path, n: u64) -> PathBuf {
     dir.join(format!("live-{n}"))
 }

@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use hashtally::ReferenceDigest;
 use serde_json::{Value, json};
 
-use crate::rng::Rng;
+use crate::support::rng::Rng;
 
 /// The first four bytes of every key the harness writes, so that a key the
 /// node holds that it never wrote cannot be mistaken for one.
@@ -23,10 +23,8 @@ const KEY_PREFIX: [u8; 4] = *b"htcr";
 /// share them and the catalog's lists hold many.
 const HASH_SPACE: u64 = 2_000;
 
-/// A key: 16 bytes.
 pub type Key = [u8; 16];
 
-/// The key of reference number `index`.
 pub fn key_of(index: usize) -> Key {
     let mut key = [0u8; 16];
     key[..4].copy_from_slice(&KEY_PREFIX);
@@ -46,7 +44,6 @@ pub fn uuid(key: &Key) -> String {
     text
 }
 
-/// A write of one reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     /// Add or replace the reference of `key`: the rows are those of
@@ -63,14 +60,12 @@ pub enum Op {
 }
 
 impl Op {
-    /// The reference the write is of.
     pub fn key(self) -> usize {
         match self {
             Self::Upsert { key, .. } | Self::Remove { key, .. } => key,
         }
     }
 
-    /// The version it is made at.
     pub fn version(self) -> u64 {
         match self {
             Self::Upsert { version, .. } | Self::Remove { version, .. } => version,
@@ -104,7 +99,6 @@ pub enum Status {
 }
 
 impl Status {
-    /// The status a node's answer names, if it is one.
     pub fn parse(word: &str) -> Option<Self> {
         match word {
             "added" => Some(Self::Added),
@@ -121,7 +115,6 @@ impl Status {
 pub struct Known {
     /// The version of the last change that took.
     pub version: u64,
-    /// Whether the key has a live reference.
     pub live: bool,
     /// The variant of the upsert that made the reference; 0 for a removal.
     pub variant: u32,
@@ -134,7 +127,6 @@ pub struct Known {
 /// what any key holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
-    /// The index of the first key.
     pub base: usize,
     /// What the node holds of each key, or nothing for a key it has never
     /// been written.
@@ -142,7 +134,6 @@ pub struct Model {
 }
 
 impl Model {
-    /// A model of keys `base` to `base + count`, all unknown.
     pub fn new(base: usize, count: usize) -> Self {
         Self {
             base,
@@ -150,7 +141,6 @@ impl Model {
         }
     }
 
-    /// What is known of key number `index`.
     pub fn get(&self, index: usize) -> Option<Known> {
         self.keys[index - self.base]
     }

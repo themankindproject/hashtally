@@ -12,28 +12,10 @@ use std::time::{Duration, Instant};
 
 use hashtally::CatalogStore;
 
-#[path = "group/certs.rs"]
-mod certs;
-#[path = "group/credentials.rs"]
-mod credentials;
+mod support;
 
-/// A scratch directory that is removed when the test ends.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(what: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("hashtally-{what}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("a scratch directory");
-        Self(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use support::credentials;
+use support::dir::TempDir;
 
 /// A node that is killed if the test ends before it does.
 struct Node(Child);
@@ -112,7 +94,7 @@ fn signal_then_release(node: &Node, name: &str, fifo: &Path, certificate: &[u8])
 
 #[test]
 fn sighup_during_the_start_does_not_end_the_node() {
-    let scratch = Scratch::new("hup");
+    let scratch = TempDir::new("hup");
     let (mut node, fifo, certificate) = starting(&scratch.0);
     signal_then_release(&node, "-HUP", &fifo, &certificate);
     let lines = BufReader::new(node.0.stdout.take().expect("stdout")).lines();
@@ -126,7 +108,7 @@ fn sighup_during_the_start_does_not_end_the_node() {
 
 #[test]
 fn sigterm_during_the_start_ends_the_node_cleanly() {
-    let scratch = Scratch::new("term");
+    let scratch = TempDir::new("term");
     let (mut node, fifo, certificate) = starting(&scratch.0);
     signal_then_release(&node, "-TERM", &fifo, &certificate);
     until("the exit", || node.0.try_wait().expect("a wait").is_some());

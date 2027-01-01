@@ -18,7 +18,6 @@ pub struct Query {
 }
 
 impl Default for Query {
-    /// The empty query: no hashes, no rows.
     fn default() -> Self {
         Self {
             hashes: Vec::new(),
@@ -98,7 +97,6 @@ impl Query {
         &self.times[self.offsets[i]..self.offsets[i + 1]]
     }
 
-    /// The largest kept time, 0 when none was kept.
     pub(crate) fn latest(&self) -> u32 {
         self.latest
     }

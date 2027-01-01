@@ -8,11 +8,10 @@
 //! at a time and only through the leader. This module is the HTTP of it: the
 //! parameters, the status each refusal gets, and the body each answer has.
 //!
-//! They are **admin** routes (the token roles come with their own change:
-//! until then, as `/v1/admin/digests`, they are open to whoever reaches the
-//! client port). Every change is idempotent: the answer says `changed: false`
-//! when the membership was as asked already, so a request that timed out is sent
-//! again as it was.
+//! They are **admin** routes: each takes an admin token (see [`crate::auth`]).
+//! Every change is idempotent: the answer says `changed: false` when the
+//! membership was as asked already, so a request that timed out is sent again as
+//! it was.
 //!
 //! A node that is not the leader answers **421** and names the leader it knows
 //! of, rather than forwarding: the leader's client address is not something

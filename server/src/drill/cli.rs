@@ -181,7 +181,6 @@ impl Config {
     }
 }
 
-/// A count that is at least one.
 fn at_least_one<T: std::str::FromStr + PartialEq + Default>(
     flag: &str,
     value: &str,

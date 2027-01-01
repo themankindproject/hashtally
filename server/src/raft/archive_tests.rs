@@ -12,12 +12,12 @@ use super::archive::GroupHost;
 use super::cluster::*;
 use super::contact::Contact;
 use super::machine_tests::{applied_everywhere, write};
-use super::tests::TempDir;
 use crate::archive::checkpoints::{self, Description, Point};
 use crate::archive::mem::MemArchive;
 use crate::checkpoint_archive::{self, Archiver};
 use crate::log::Log;
 use crate::metrics::Metrics;
+use crate::test_dir::TempDir;
 
 /// The interval between archived checkpoints.
 const EVERY: Duration = Duration::from_millis(1500);
@@ -116,7 +116,7 @@ async fn restored(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_group_archives_one_checkpoint_at_a_time_from_the_first_follower_in_line() {
-    let dir = TempDir::new("archive-group");
+    let dir = TempDir::absent("archive-group");
     std::fs::create_dir_all(dir.path()).expect("a directory");
     let (net, nodes) = group(dir.path(), &[1, 2, 3], &raft_config(10, 5)).await;
     let archive = MemArchive::default();
@@ -229,7 +229,7 @@ async fn a_group_archives_one_checkpoint_at_a_time_from_the_first_follower_in_li
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_group_of_one_archives_its_own_checkpoint_every_interval() {
-    let dir = TempDir::new("archive-group-one");
+    let dir = TempDir::absent("archive-group-one");
     std::fs::create_dir_all(dir.path()).expect("a directory");
     let (net, nodes) = group(dir.path(), &[1], &raft_config(10, 5)).await;
     let archive = MemArchive::default();

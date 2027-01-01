@@ -66,7 +66,6 @@ impl Decoder for Scalar {
 
 /// Work over packed arrays that is the same whichever decoder reads them.
 pub(crate) trait Pass {
-    /// What the pass returns.
     type Out;
 
     /// Do the work. Implementations are `#[inline(always)]`, and so is
@@ -219,7 +218,6 @@ mod avx2 {
         ))
     }
 
-    /// The little-endian word at `at`.
     #[inline(always)]
     fn word(window: &[u8; WINDOW], at: usize) -> i64 {
         i64::from_le_bytes(window[at..at + 8].try_into().expect("8 bytes"))

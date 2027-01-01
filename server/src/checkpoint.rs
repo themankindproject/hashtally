@@ -9,10 +9,8 @@
 //! position and replays only the log after it ([`recover`](crate::recover)),
 //! and the log up to it can go.
 //!
-//! The apply thread freezes the store and finishes the checkpoint, the two
-//! short steps; a thread of its own writes the files between them while
-//! writes go on, then clears what the finished checkpoint left and drops the
-//! log it covers (see [`write`](crate::write)).
+//! See [`write`](crate::write) for the threads that freeze, write and finish a
+//! checkpoint.
 //!
 //! # When
 //!
@@ -24,14 +22,11 @@
 //! costs about 100 to 200 ns a buffered posting (100 to 200 ms for a buffer
 //! of a million), while the freeze itself is a tenth of a millisecond. So a
 //! checkpoint that is due waits for a moment when the flush holds up no write
-//! ([`Lull`]): right after a write's own flush (the buffer then holds only
-//! what came with the reference that filled it, however large that is), while
-//! the buffer holds at most [`CHEAP_FLUSH`] postings, or once no write has
-//! come for [`QUIET`]. Under a steady stream of writes the buffer fills and
-//! empties every few hundred upserts of 4,150 rows; when writes stop, the
-//! quiet comes. Writes that are small and steady bring neither for hours, so
-//! after [`OVERDUE`] the checkpoint begins anyway: a log that is never
-//! dropped is worse than one flush.
+//! ([`Lull`]): right after a write's own flush, while the buffer holds at
+//! most [`CHEAP_FLUSH`] postings, or once no write has come for [`QUIET`].
+//! Writes that are small and steady bring neither for hours, so after
+//! [`OVERDUE`] the checkpoint begins anyway: a log that is never dropped is
+//! worse than one flush.
 
 use std::time::{Duration, Instant};
 
@@ -51,9 +46,8 @@ const GROUP_FORMAT: u16 = 2;
 
 /// The format of a replicated node's checkpoint once its group is finalized
 /// (release 2's): the position, then the group's level, a `u16`, then the
-/// membership. A node of release 1 refuses it by its number, which is the point:
-/// a checkpoint of this format is the first thing a group writes that a release
-/// before it cannot read (see [`crate::release`]).
+/// membership. A node of release 1 refuses it by its number (see
+/// [`crate::release`]).
 const LEVELLED_FORMAT: u16 = 3;
 
 /// The level of a checkpoint of format 1 or 2: release 1's formats, whatever

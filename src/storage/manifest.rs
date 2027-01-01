@@ -58,12 +58,6 @@
 //!
 //! A section is written only when it has something to hold.
 //!
-//! The store id is drawn at random when a store is created (or when a
-//! store first saves a directory of format 1), so two directories created
-//! apart never share one, and a copy of a directory keeps it. The metadata
-//! is the store's owner's: saved with the catalog, atomically, and not
-//! read by this crate.
-//!
 //! An entry is the segment's file id (`u32`), its removals (`u32`), its
 //! length in bytes (`u64`), its key count (`u64`), its posting count
 //! (`u64`) and its reference range (`min u32`, `max u32`, both zero
@@ -108,7 +102,6 @@ use crate::storage::snapshot::{
 };
 use crate::{RefCoding, StorageError};
 
-/// The first bytes of a manifest.
 const MAGIC: &[u8; 4] = b"AFCM";
 
 /// Bytes before the liveness bitmap.
@@ -125,15 +118,11 @@ const SECTION_HEAD: usize = 16;
 pub(super) const REQUIRED: u32 = 1;
 /// A store that does not know the section's tag keeps it as it is.
 pub(super) const KEEP: u32 = 2;
-/// The section of the owner's metadata.
 const METADATA: u32 = 1;
-/// The section of the key files.
 const KEY_FILES: u32 = 2;
 /// Version of the manifest format this crate writes; it reads 1 as well.
 pub(super) const VERSION: u32 = 2;
-/// Name of the file that names the catalog.
 pub(super) const MANIFEST: &str = "MANIFEST";
-/// Name of a manifest being written.
 pub(super) const MANIFEST_TEMP: &str = "MANIFEST.tmp";
 /// The file a store holds locked for as long as it writes the directory.
 /// It stays when the store goes; only the lock on it is released.
@@ -178,7 +167,6 @@ pub struct Manifest {
     pub(super) version: u32,
     /// Drawn at random when the store was created; zero in format 1.
     pub(super) store_id: u128,
-    /// The bytes the store's owner saved with the catalog.
     pub(super) metadata: Vec<u8>,
     pub(super) generation: u64,
     pub(super) reference_count: u64,
@@ -522,7 +510,6 @@ impl ManifestEntry {
     }
 }
 
-/// The file name of segment `file`.
 pub(super) fn segment_name(file: u32) -> String {
     format!("seg-{file:08x}.afs")
 }
@@ -532,7 +519,6 @@ pub(super) fn temp_name(file: u32) -> String {
     format!("seg-{file:08x}.tmp")
 }
 
-/// The id of the segment file called `name`, if that is a segment's name.
 pub(super) fn segment_id(name: &str) -> Option<u32> {
     file_id(name, "seg-", ".afs")
 }
@@ -543,12 +529,10 @@ pub(super) fn named_id(name: &str) -> Option<u32> {
     segment_id(name).or_else(|| file_id(name, "keys-", ".afk"))
 }
 
-/// The id of the segment whose temporary file is called `name`.
 pub(super) fn temp_id(name: &str) -> Option<u32> {
     file_id(name, "seg-", ".tmp")
 }
 
-/// Whether `name` is the name of a file being written.
 pub(super) fn is_temp(name: &str) -> bool {
     name == MANIFEST_TEMP || temp_id(name).is_some()
 }
@@ -616,7 +600,6 @@ struct Checked<'a> {
     len: usize,
 }
 
-/// Read a manifest from `bytes`, the whole file's contents.
 pub(super) fn read(bytes: &[u8]) -> Result<Manifest, StorageError> {
     Ok(manifest_of(check(bytes)?))
 }
@@ -983,7 +966,6 @@ mod tests {
         }
     }
 
-    /// The public accessors read what the file holds.
     #[test]
     fn reads_through_the_public_accessors() {
         let mut bytes = Vec::new();

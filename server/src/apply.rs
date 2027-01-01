@@ -21,10 +21,8 @@
 //! # Cost
 //!
 //! The store's own work (a one-reference segment and the merges that follow:
-//! about 1.2 ms for 4,150 rows at the size of a laptop test), then the row
-//! count, which reads the rows once more when they arrive in order, and sorts
-//! them when they do not; and a published catalog, which clones the segment
-//! list and the liveness table (a byte an id).
+//! about 1.2 ms for 4,150 rows at the size of a laptop test), the row count
+//! (see `distinct_rows`) and the published catalog (see `Applier::publish`).
 
 use std::fmt;
 use std::sync::Arc;

@@ -33,7 +33,6 @@ pub(super) struct Flight {
     told: Mutex<Told>,
 }
 
-/// What writes told their store.
 #[derive(Debug, Default)]
 struct Told {
     /// The error of a sync that failed, which the store reports from then
@@ -45,7 +44,6 @@ struct Told {
 }
 
 impl Flight {
-    /// Whether a checkpoint is in flight.
     pub(super) fn busy(&self) -> bool {
         self.busy.load(Ordering::Acquire)
     }
@@ -68,7 +66,6 @@ impl Flight {
         })
     }
 
-    /// Tell the store that the sync of segment file `file` went through.
     fn note_synced(&self, file: u32) {
         self.told.lock().expect("lock poisoned").synced.push(file);
     }
@@ -134,7 +131,6 @@ struct Frozen {
     new_keys: Vec<NewKeyFile>,
     /// The files of the catalog that merges wrote and no save has synced.
     unsynced: Vec<u32>,
-    /// The files the manifest on disk names.
     named: Vec<u32>,
     /// The directories made for the store, for its first save.
     made: usize,
@@ -200,9 +196,7 @@ struct Done {
     generation: u64,
     /// The ids below this one have their key records saved.
     keys_saved: u32,
-    /// The key files the manifest names.
     key_files: Vec<KeyFile>,
-    /// The files the manifest names.
     named: Vec<u32>,
     /// The parts written to files: the store's catalog may still hold the
     /// part that was written, and then holds the file's mapping from
@@ -375,11 +369,9 @@ impl CatalogStore {
     /// stands names (one that cannot be removed, because Windows refuses
     /// while a mapping holds it, is tried again by the next save). It reads
     /// the generation of the manifest on disk before it renames, and writes
-    /// no segment. What it costs besides a rename and a directory sync is
-    /// in proportion to what the checkpoint made unneeded: unlinking the
-    /// files the new manifest replaces, and freeing the heap segments it
-    /// wrote to files; [`CatalogStore::finish_deferred`] leaves those to
-    /// another thread.
+    /// no segment. Besides a rename and a directory sync it costs in
+    /// proportion to what the checkpoint made unneeded, which
+    /// [`CatalogStore::finish_deferred`] leaves to another thread.
     ///
     /// A heap segment the checkpoint wrote becomes a mapping of its file
     /// in the store's catalog if the catalog still holds it; one that a
@@ -654,7 +646,6 @@ impl Frozen {
         Ok((parts, moved))
     }
 
-    /// Write the key files this checkpoint adds.
     fn write_keys(&mut self, created: &mut Vec<PathBuf>) -> Result<(), StorageError> {
         for NewKeyFile { key_file, records } in core::mem::take(&mut self.new_keys) {
             let name = self.dir.join(key_file.file_name());
@@ -738,7 +729,6 @@ pub(super) fn write_segment(
     })
 }
 
-/// The manifest entries of `parts`, whose removals are `removals`.
 fn entries(
     dir: &Path,
     parts: &[Part],

@@ -12,15 +12,12 @@
 //! changes the checksum, and with it the digest, except with probability
 //! 2<sup>-64</sup>; a different version or key shows in its own field.
 //!
-//! The row checksum is XXH64 with seed 0 of the row's eight bytes, which is
-//! what a system that holds the same rows as `(hash UInt32, t_anchor UInt32)`
-//! reproduces with one query: `ClickHouse`'s `xxHash64` of the row as a
-//! `UInt64`, summed with `sum`. The usage guide writes it out.
+//! The row checksum is [`ReferenceDigest::row_checksum`].
 //!
-//! [`ReferenceDigests::compute`] makes them all in one pass over the catalog's
-//! postings, which is what a restore drill (a restored store against a
-//! follower) and a reconciliation against another store of the same
-//! references compare.
+//! They are what a restore drill (a restored store against a follower) and
+//! a reconciliation against another store of the same references compare;
+//! [`ReferenceDigests::compute`] makes them all in one pass over the
+//! catalog's postings.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -264,7 +261,6 @@ impl fmt::Debug for ReferenceDigests<'_> {
     }
 }
 
-/// The key of an id that has a record.
 fn key_of(keys: &Keys, id: u32) -> &Key {
     &keys
         .record(id)

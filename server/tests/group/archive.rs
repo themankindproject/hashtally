@@ -35,7 +35,6 @@ fn runtime() -> tokio::runtime::Runtime {
         .expect("a runtime")
 }
 
-/// The chunks the archive holds.
 fn chunks(dir: &Path) -> Vec<Chunk> {
     runtime().block_on(async {
         let archive = DirArchive::open(dir).expect("the archive opens");
@@ -43,7 +42,6 @@ fn chunks(dir: &Path) -> Vec<Chunk> {
     })
 }
 
-/// The last position the archive holds.
 fn archive_end(dir: &Path) -> Option<u64> {
     log::end(&chunks(dir)).map(|c| c.last)
 }

@@ -4,55 +4,21 @@
 #![cfg(feature = "mmap")]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hashtally::{
     Catalog, CatalogStore, Key, MappedDir, RefCoding, ReferenceDigest, ReferenceDigests, Upsert,
 };
 
-struct Rng(u64);
+#[allow(dead_code, reason = "this test uses a part of it")]
+#[path = "../src/util/test_util.rs"]
+mod test_util;
 
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
+use test_util::{Rng, TempDir};
 
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-
-    /// Shuffle in place (Fisher-Yates).
-    fn shuffle<T>(&mut self, items: &mut [T]) {
-        for i in (1..items.len()).rev() {
-            items.swap(i, self.below(i as u64 + 1) as usize);
-        }
-    }
-}
-
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-digests-{name}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a fresh directory");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+/// Shuffle in place (Fisher-Yates).
+fn shuffle<T>(rng: &mut Rng, items: &mut [T]) {
+    for i in (1..items.len()).rev() {
+        items.swap(i, rng.below(i as u64 + 1) as usize);
     }
 }
 
@@ -155,7 +121,7 @@ fn two_stores_with_the_same_content_give_the_same_digests() {
     // one removed and added back; references as gaps; compactions in
     // between; saved and reopened.
     let mut order: Vec<Key> = content.keys().copied().collect();
-    rng.shuffle(&mut order);
+    shuffle(&mut rng, &mut order);
     let dir = scratch.0.join("b");
     let mut b = CatalogStore::create(&dir).expect("a store");
     b.set_ref_coding(RefCoding::Gaps);
@@ -166,7 +132,7 @@ fn two_stores_with_the_same_content_give_the_same_digests() {
             .expect("an older version");
         let mut rows: Vec<(u32, u32)> = final_rows.iter().copied().collect();
         rows.extend(final_rows.iter().copied().take(5));
-        rng.shuffle(&mut rows);
+        shuffle(&mut rng, &mut rows);
         let replaced = b.upsert(key, *version, rows).expect("the final version");
         assert!(matches!(replaced, Upsert::Replaced { .. }));
         if n % 9 == 8 {

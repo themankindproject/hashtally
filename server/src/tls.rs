@@ -1,14 +1,13 @@
 //! TLS on the client port: there is no other way to reach it.
 //!
 //! The port speaks TLS 1.3 and nothing else (HTTP/1.1 inside), on rustls with
-//! ring, AES-128-GCM first and `ChaCha20` after it, the suites of the peer port
-//! ([`crate::raft`]'s transport). A connection that does not begin with a TLS
-//! handshake, plain HTTP included, is closed at its first bytes; one that offers
-//! only TLS 1.2 is refused in the handshake. Callers are not asked for a
-//! certificate: they authenticate with a token (see [`crate::auth`]). The server
-//! answers every name with its one certificate, which the deployment issues
-//! for the names callers use (the group's name and the node's own) under the
-//! group's authority, the one callers trust.
+//! ring and the suites of the peer port (see `provider`). A connection that
+//! does not begin with a TLS handshake, plain HTTP included, is closed at its
+//! first bytes; one that offers only TLS 1.2 is refused in the handshake.
+//! Callers are not asked for a certificate: they authenticate with a token (see
+//! [`crate::auth`]). The server answers every name with its one certificate,
+//! which the deployment issues for the names callers use (the group's name and
+//! the node's own) under the group's authority, the one callers trust.
 //!
 //! There is no switch to turn this off, in a flag, the file, the environment
 //! or a feature of the build: a node that is not given its certificate and key
@@ -17,17 +16,14 @@
 //! of an authority made for them (`examples/dev_credentials.rs`).
 //!
 //! **Certificate and key** are PEM files read at start and looked at again with
-//! the tokens (see [`crate::auth`]): a node that is given new files, by the
-//! renewal of the certificate or its key, serves the new certificate to the
-//! next connection, with no restart; files that do not make a certificate with
-//! its key are refused and the old ones stay.
+//! the tokens (see [`crate::auth`]): a renewed certificate is served to the
+//! next connection with no restart, and files that do not make a certificate
+//! with its key are refused and the old ones stay.
 //!
 //! **Handshakes** run on tasks of their own, so that a caller that is slow at
-//! it holds up nobody else's, each for 5 s at most and 512 at a time; past that
-//! a connection is closed unanswered and counted. So is a connection that
-//! would be more than `--max-connections` in all: a connection holds one of
-//! those permits from its accept to its close, and what it may do while it has
-//! it is [`crate::serve`]'s.
+//! it holds up nobody else's (see `HANDSHAKE` and `MAX_HANDSHAKES`); a
+//! connection holds one of the `--max-connections` permits from its accept to
+//! its close, and what it may do while it has it is [`crate::serve`]'s.
 
 use std::fmt;
 use std::io;

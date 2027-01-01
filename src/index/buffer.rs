@@ -210,7 +210,6 @@ impl Buffer {
         self.limit = limit.filter(|&l| l > 0).map(|l| l.min(MAX_BUFFER));
     }
 
-    /// Postings buffered.
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -308,7 +307,6 @@ impl Buffer {
             .flat_map(move |table| (0..self.len).map(|at| table.posting(at)))
     }
 
-    /// Heap bytes of the table.
     pub(crate) fn heap_bytes(&self) -> usize {
         self.table.as_deref().map_or(0, |table| {
             table.rows.len() * size_of::<[Word; 4]>() + table.heads.len() * size_of::<Word>()

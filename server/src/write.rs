@@ -27,10 +27,7 @@
 //!
 //! Appending the next batch while the last is being synced and applied keeps
 //! both busy, and since one thread appends and one applies, a batch is
-//! applied in the order it was appended without anything to reorder. When
-//! openraft replaces the log (phase 2), the first step becomes "replicate and
-//! commit" and the second does not change: it applies what it is given in
-//! log order.
+//! applied in the order it was appended without anything to reorder.
 //!
 //! No batch is lost to a client that goes away: the threads own it from the
 //! moment it is queued, and the request only waits for the answer.

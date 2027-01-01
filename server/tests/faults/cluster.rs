@@ -32,11 +32,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::certs;
-use crate::client::Client;
-use crate::credentials;
 use crate::power::{Cut, Durable, Reverted, Shim};
-use crate::rng::Rng;
+use crate::support::certs;
+use crate::support::client::Client;
+use crate::support::credentials;
+use crate::support::rng::Rng;
 
 /// The peer port and the client port inside the containers.
 pub const PEER_PORT: u16 = 7000;
@@ -93,7 +93,6 @@ impl Netem {
         *self == Self::default()
     }
 
-    /// The arguments of `tc qdisc ... netem`.
     pub fn args(&self) -> String {
         use std::fmt::Write as _;
         let mut s = String::from("limit 10000");
@@ -146,7 +145,6 @@ impl Release {
     }
 }
 
-/// What the cluster is made of.
 #[derive(Debug)]
 pub struct Plan {
     /// The server binary. With `previous` it is the release the run upgrades
@@ -156,11 +154,9 @@ pub struct Plan {
     /// nodes first run it, and the driver changes a node from one to the
     /// other (`Cluster::install`).
     pub previous: Option<PathBuf>,
-    /// The run's directory.
     pub dir: PathBuf,
     /// A name for what this run makes, unique on the machine.
     pub run: String,
-    /// More flags for every node.
     pub flags: Vec<String>,
     /// Memory limit of a container, as docker spells it.
     pub memory: String,
@@ -170,10 +166,8 @@ pub struct Plan {
     /// More mounts of every node, as docker's `-v` takes them.
     pub mounts: Vec<String>,
     /// The size of every node's volume, as tmpfs takes it (`40m`): a disk that
-    /// can be filled. `None` for the host's. A tmpfs volume is unmounted, and
-    /// what it holds is gone, when the last container that mounts it stops, so
-    /// each is held by a container of its own (see [`Cluster::hold`]) for the
-    /// run: a node that is killed and started again finds its data.
+    /// can be filled. `None` for the host's. Each is held for the run (see
+    /// [`Cluster::hold`]).
     pub volume_size: Option<String>,
 }
 
@@ -205,12 +199,10 @@ struct NodeState {
     joining: bool,
 }
 
-/// The cluster's containers and what is done to them.
 #[derive(Debug)]
 pub struct Cluster {
     pub plan: Plan,
     image: String,
-    /// The image of the release before, when the plan has one.
     previous_image: Option<String>,
     network: String,
     base: [u8; 3],
@@ -497,7 +489,6 @@ impl Cluster {
         self.prepare_net(id)
     }
 
-    /// The image of a build.
     pub fn image_of(&self, release: Release) -> &str {
         match (release, &self.previous_image) {
             (Release::Previous, Some(previous)) => previous,
@@ -593,7 +584,6 @@ impl Cluster {
         );
     }
 
-    /// The build a node runs.
     pub fn release_of(&self, id: u64) -> Release {
         self.state(|n| n[&id].release)
     }
@@ -740,7 +730,6 @@ impl Cluster {
         Ok(())
     }
 
-    /// Run a shell command in the node's container.
     pub fn exec(&self, id: u64, script: &str) -> Result<String, String> {
         self.exec_for(id, script, Duration::from_secs(60))
     }
@@ -821,7 +810,6 @@ impl Cluster {
             .map(|_| ())
     }
 
-    /// Cut both directions between two nodes.
     pub fn cut_both(&self, a: u64, b: u64) -> Result<(), String> {
         let (x, y) = (self.cut(a, b), self.cut(b, a));
         x.and(y)
@@ -863,7 +851,6 @@ impl Cluster {
             .ok_or_else(|| format!("the cut was {ago:?} ago, before the clock began"))
     }
 
-    /// Lift every cut.
     pub fn heal(&self) -> Result<(), String> {
         self.cuts
             .lock()
@@ -887,7 +874,6 @@ impl Cluster {
         result
     }
 
-    /// Stop every netem.
     pub fn clear_netem(&self) -> Result<(), String> {
         let ids: Vec<u64> = self
             .netem
@@ -1148,13 +1134,11 @@ impl Cluster {
         docker_for(&refs, Duration::from_secs(120))
     }
 
-    /// Copy a directory out of a node's container.
     pub fn copy_out(&self, id: u64, path: &str, to: &Path) -> Result<(), String> {
         let name = self.state(|n| n[&id].name.clone());
         docker(&["cp", &format!("{name}:{path}"), &to.display().to_string()]).map(|_| ())
     }
 
-    /// What the node logged.
     pub fn logs(&self, id: u64) -> String {
         let Some(name) = self.state(|n| n.get(&id).map(|s| s.name.clone())) else {
             return String::new();
@@ -1162,7 +1146,6 @@ impl Cluster {
         docker_for(&["logs", &name], Duration::from_secs(60)).unwrap_or_default()
     }
 
-    /// Whether the disks of the nodes lie about what is durable.
     pub fn disk_lies(&self) -> bool {
         self.plan
             .power
@@ -1171,7 +1154,7 @@ impl Cluster {
     }
 
     /// `GET path` on a node, or `None` if it does not answer in time.
-    pub fn get(&self, id: u64, path: &str) -> Option<crate::client::Response> {
+    pub fn get(&self, id: u64, path: &str) -> Option<crate::support::client::Response> {
         let mut client = Client::connect_within(
             self.client_addr(id),
             Duration::from_millis(1500),
@@ -1189,14 +1172,13 @@ impl Cluster {
         path: &str,
         body: &[u8],
         limit: Duration,
-    ) -> Option<crate::client::Response> {
+    ) -> Option<crate::support::client::Response> {
         let mut client =
             Client::connect_within(self.client_addr(id), Duration::from_millis(1500), limit)
                 .ok()?;
         client.send(method, path, &[], body).ok()
     }
 
-    /// A node's `/status`.
     pub fn status(&self, id: u64) -> Option<Value> {
         let answer = self.get(id, "/status")?;
         if answer.status != 200 {
@@ -1205,7 +1187,6 @@ impl Cluster {
         serde_json::from_slice(&answer.body).ok()
     }
 
-    /// Wait until `condition` holds, or `limit` passes.
     pub fn wait<T>(&self, limit: Duration, condition: impl FnMut(&Self) -> Option<T>) -> Option<T> {
         self.poll(limit, Duration::from_millis(100), condition)
     }

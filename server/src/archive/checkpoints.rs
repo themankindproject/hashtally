@@ -35,17 +35,14 @@
 //! The nodes of a group hold the same catalog in different files: each merges
 //! and flushes on its own, so file number 42 of one node is not file number 42
 //! of another, and a node that is replaced starts counting again from the
-//! files it was seeded with. A name that held the node and the file number
-//! would still be taken twice by two different files in the cases that
-//! matter (a node seeded from a peer, a group restored from this archive), and
-//! an upload that finds the name taken could not tell whether the object is
-//! its file. So the key says what the file is: its name, its length and its
-//! closing checksums, the identity the library's own copy ([`hashtally::replica::sync`])
-//! uses. An object that is there is the file, and an upload that stops half way
-//! and starts again sends what the archive does not have. Nodes that hold a
-//! file in common (they were seeded from one checkpoint, and none has merged it
-//! away) share its object. Naming costs the last 32 bytes of each file, not a
-//! pass over it.
+//! files it was seeded with. A name made of the node and the file number could
+//! be taken twice by different files, and an upload that finds the name taken
+//! could not tell whether the object is its file. So the key says what the file
+//! is: its name, its length and its closing checksums, the identity the
+//! library's own copy ([`hashtally::replica::sync`]) uses. An object that is
+//! there is the file, an upload that stops half way and starts again sends what
+//! the archive does not have, and nodes that hold a file in common share its
+//! object. Naming costs the last 32 bytes of each file, not a pass over it.
 //!
 //! # An upload, in order
 //!
@@ -79,7 +76,7 @@
 //!   on a server that does not enforce `If-None-Match`, writes the bytes that
 //!   are there;
 //! - files they do not share have different keys, and manifests are named by
-//!   their hash, so two nodes' manifests are two objects;
+//!   their hash;
 //! - the description of one position is first writer wins: the second create
 //!   is refused, its upload reports [`Outcome::committed`] as false, and what
 //!   it sent is unnamed, for the collector. Two uploaders at two positions both
@@ -769,9 +766,8 @@ impl<A: Archive> Uploader<A> {
     ///
     /// An object is only ever created: the name says what the file is, so an
     /// object that is there is the file, whoever put it, and two nodes that
-    /// upload the same file at once leave one object. One of another size
-    /// than the file is not a thing that happens to a name made of the file's
-    /// length: it is an error, and nothing is written over it.
+    /// upload the same file at once leave one object. One of another size than
+    /// the length in its name is an error, and nothing is written over it.
     async fn ensure(&self, file: &Local) -> Result<bool, Error> {
         match self.archive.head(&file.key).await? {
             Some(ObjectInfo { size, .. }) if size == file.bytes => Ok(false),

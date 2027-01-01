@@ -472,7 +472,6 @@ const GOLDEN: [(RefCoding, Fingerprint, Fingerprint); 2] = [
     ),
 ];
 
-/// FNV-1a over `bytes`.
 fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3)
@@ -530,7 +529,6 @@ fn fixed_snapshots(coding: RefCoding) -> (Fingerprint, Fingerprint) {
     (catalog, (bytes.len(), fnv1a(&bytes)))
 }
 
-/// Memory-mapped snapshots (`mmap` feature).
 #[cfg(feature = "mmap")]
 mod mapped {
     use super::*;

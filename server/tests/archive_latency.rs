@@ -13,7 +13,6 @@
 //! `LATENCY_QPS` (searches a second, 100), `LATENCY_WINDOW_MS` (8000).
 #![cfg(unix)]
 
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -22,36 +21,22 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hashtally_server::{ArchiveBackend, ArchiveConfig, Config, Log, Node, Source};
-use http_body_util::BodyExt;
-use tower::ServiceExt;
 
-#[path = "group/certs.rs"]
-mod certs;
-#[path = "group/credentials.rs"]
-mod credentials;
+mod support;
+
+use support::calls;
+use support::credentials;
+use support::refs::{self, body};
+
+fn uuid(r: u32) -> String {
+    refs::uuid(&refs::key_of(0xA5, r))
+}
 
 fn knob(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
-}
-
-fn uuid(r: u32) -> String {
-    let mut key = [0xA5u8; 16];
-    key[12..].copy_from_slice(&r.to_be_bytes());
-    let hex = key.iter().fold(String::new(), |mut hex, b| {
-        let _ = write!(hex, "{b:02x}");
-        hex
-    });
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
 }
 
 /// The rows of reference `r`: `rows` hashes over a million, times from 100.
@@ -67,13 +52,6 @@ fn rows_of(r: u32, rows: u32) -> Vec<(u32, u32)> {
         .collect()
 }
 
-fn body(pairs: &[(u32, u32)]) -> Vec<u8> {
-    pairs
-        .iter()
-        .flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
-        .collect()
-}
-
 fn config(dir: &Path) -> Config {
     let mut config = Config::new(Source::Store {
         path: dir.join("store"),
@@ -86,34 +64,9 @@ fn config(dir: &Path) -> Config {
     config
 }
 
-async fn status(router: &Router, request: Request<Body>) -> (StatusCode, Vec<u8>) {
-    let response = router
-        .clone()
-        .oneshot(credentials::authorized(request))
-        .await
-        .expect("an answer");
-    let status = response.status();
-    let bytes = response
-        .into_body()
-        .collect()
-        .await
-        .expect("a body")
-        .to_bytes();
-    (status, bytes.to_vec())
-}
-
 async fn metric(router: &Router, name: &str) -> u64 {
-    let (_, bytes) = status(
-        router,
-        Request::get("/metrics").body(Body::empty()).unwrap(),
-    )
-    .await;
-    String::from_utf8(bytes)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
-        .unwrap_or(0)
+    let answer = calls::get(router, "/metrics").await;
+    calls::sample(std::str::from_utf8(&answer.body).unwrap(), name).unwrap_or(0)
 }
 
 /// Make the store: `refs` references through the node, stopped at the end so
@@ -134,8 +87,8 @@ async fn make(dir: &Path, refs: u32, rows: u32) {
                     .header("x-version", "1")
                     .body(Body::from(body(&rows_of(r, rows))))
                     .unwrap();
-                let (code, answer) = status(&router, request).await;
-                assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&answer));
+                let calls::Answer { status, body, .. } = calls::send(&router, request).await;
+                assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
                 r += 24;
             }
         });
@@ -230,7 +183,7 @@ async fn round(dir: &Path, archive: Option<(&Path, u64)>, refs: u32, rows: u32) 
                     ))
                     .unwrap();
                 let sent = Instant::now();
-                let (code, _) = status(&router, request).await;
+                let code = calls::send(&router, request).await.status;
                 let took = sent.elapsed();
                 assert_eq!(code, StatusCode::OK);
                 out.push((sent - began, took.as_micros() as u64));

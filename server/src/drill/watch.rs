@@ -33,9 +33,7 @@ pub(crate) struct Stats {
     run: AtomicU64,
     /// When the last drill that passed began; 0 for none.
     success: AtomicU64,
-    /// Whether the last drill failed.
     failed: AtomicBool,
-    /// Reads that failed.
     errors: AtomicU64,
 }
 

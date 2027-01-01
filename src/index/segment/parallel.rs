@@ -16,10 +16,9 @@
 //!    whole segment, and merges them into a [`Writer`] of its own.
 //! 3. As soon as every piece before it is merged, a piece is copied into
 //!    the joined arrays and freed, by whichever thread finds it next in
-//!    line; meanwhile other threads merge and copy other pieces. A piece
-//!    rarely ends on a whole byte: the bytes two pieces share are put
-//!    together as the pieces are placed, and every other byte has a single
-//!    writer.
+//!    line; meanwhile other threads merge and copy other pieces. The
+//!    bytes two pieces share are put together as the pieces are placed
+//!    (see `Bits`).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -101,7 +100,6 @@ fn pack_in_pieces(rows: Vec<Posting>, threads: usize, pieces: usize, coding: Ref
     let bounds = hash_cuts(&rows, pieces);
     let n = bounds.len() - 1;
     let piece = |i: usize| &rows[bounds[i]..bounds[i + 1]];
-    // The largest reference and time and the distinct hashes of a piece.
     let counted = slots::<(u32, u32, usize)>(n);
     run_tasks(threads, n, |i| {
         *lock(&counted[i]) = Some(measure(piece(i)));
@@ -158,7 +156,6 @@ fn drain(joined: &Mutex<Joined<'_>>, merged: &[Mutex<Option<Parts>>]) {
     }
 }
 
-/// The join once every one of the `n` pieces is placed.
 fn finish_join(joined: Mutex<Joined<'_>>, n: usize) -> Done {
     let joined = joined.into_inner().unwrap_or_else(PoisonError::into_inner);
     assert_eq!(joined.next, n, "every piece is joined");
@@ -207,7 +204,6 @@ impl Segment {
             .map_or((self.len(), self.refs.bit_len()), |run| (run.lo, run.at))
     }
 
-    /// Keys below hash `bound`.
     fn keys_below(&self, bound: u64) -> usize {
         self.keys.partition_point(|&k| u64::from(k) < bound)
     }
@@ -286,7 +282,6 @@ type Deal = Vec<Walk>;
 pub(super) struct Plan<'a, F> {
     sides: &'a [(&'a Segment, Option<&'a F>)],
     time_bits: u32,
-    /// How the merge lays its references out.
     layout: Layout,
     pub(super) pieces: usize,
     cuts: Vec<Cuts>,
@@ -430,7 +425,6 @@ impl Output {
         Self {
             keys: vec![0; keys],
             starts: vec![0; keys + 1],
-            // Packed references start where their runs do.
             ref_starts: match layout {
                 Layout::Packed(_) => Vec::new(),
                 Layout::Gaps => vec![0; keys + 1],
@@ -443,7 +437,6 @@ impl Output {
         }
     }
 
-    /// The arrays to place the pieces in.
     fn joined(&mut self) -> Joined<'_> {
         let keys = self.keys.len();
         Joined {
@@ -542,13 +535,11 @@ struct Joined<'a> {
     mults: &'a mut [u8],
     refs: Bits<'a>,
     times: Bits<'a>,
-    /// The next piece to place.
     next: usize,
     /// Postings, bits of references and keys placed so far.
     postings: u64,
     ref_bits: u64,
     key_count: usize,
-    /// The range of the references the pieces placed so far coded.
     ids: Option<(u32, u32)>,
 }
 
@@ -563,7 +554,6 @@ impl<'a> Joined<'a> {
         let place = Place {
             keys: self.keys.split_off_mut(..n).expect(ROOM),
             starts: self.starts.split_off_mut(..n).expect(ROOM),
-            // Empty for packed references, as each piece's are.
             ref_starts: if self.ref_starts.is_empty() {
                 &mut []
             } else {
@@ -606,7 +596,6 @@ impl<'a> Joined<'a> {
 struct Bits<'a> {
     /// The bytes after the last one given out or shared.
     rest: &'a mut [u8],
-    /// Bits placed so far.
     at: u64,
     /// The placed bits of byte `at / 8`, the low `at % 8` of it.
     pending: u8,
@@ -672,9 +661,7 @@ struct Place<'a> {
     mults: &'a mut [u8],
     refs: &'a mut [u8],
     times: &'a mut [u8],
-    /// The piece's first posting in the joined arrays.
     offset: u64,
-    /// The piece's first bit of references in the joined stream.
     ref_offset: u64,
     /// The bit of the piece's references and times that `refs` and
     /// `times` start at.
@@ -991,7 +978,6 @@ mod tests {
     fn packing_in_pieces_agrees_with_one_thread() {
         let mut rng = Rng(0x7AC4_5EED_0000_0001);
         let mut sets: Vec<Vec<Posting>> = Vec::new();
-        // Random rows with duplicates among them.
         let mut random: Vec<Posting> = (0..30_000)
             .map(|_| {
                 Posting::new(
@@ -1009,9 +995,7 @@ mod tests {
                 .map(|i| Posting::new(if i % 10 == 0 { i } else { 77 }, i % 300, i))
                 .collect(),
         );
-        // Already sorted, a posting per hash.
         sets.push((0..10_000u32).map(|i| Posting::new(i, i, i)).collect());
-        // The widest values, and the narrowest.
         sets.push(
             (0..5_000u32)
                 .map(|i| Posting::new(i % 97, u32::MAX - i % 3, u32::MAX - i))

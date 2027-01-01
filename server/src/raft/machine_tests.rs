@@ -19,11 +19,11 @@ use openraft::type_config::async_runtime::WatchReceiver as _;
 
 use super::cluster::*;
 use super::log::to_wal;
-use super::tests::TempDir;
 use super::*;
 use crate::apply::Applier;
 use crate::config::Config;
 use crate::recover;
+use crate::test_dir::TempDir;
 use crate::wal;
 
 /// A seed from the clock, printed so that a failure can be run again with
@@ -172,7 +172,7 @@ fn replay(dir: &std::path::Path, entries: &[Entry]) -> (HashMap<u64, Applied>, A
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_nodes_fed_random_operations_end_equal() {
     let mut rng = Rng(seed());
-    let dir = TempDir::new("three-nodes");
+    let dir = TempDir::absent("three-nodes");
     // A snapshot every 60 entries, and no purge: the whole log is there to
     // replay at the end.
     let (net, nodes) = group(dir.path(), &[1, 2, 3], &raft_config(60, u64::MAX / 2)).await;
@@ -351,7 +351,7 @@ async fn snapshot_of(machine: &mut StateMachine) -> Snapshot {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn entries_are_applied_in_order_and_the_position_and_membership_follow() {
-    let dir = TempDir::new("apply");
+    let dir = TempDir::absent("apply");
     let (mut machine, _) = open(dir.path());
     assert_eq!(
         machine.applied_state().await.unwrap(),
@@ -425,7 +425,7 @@ async fn an_entry_that_cannot_be_applied_stops_the_state_machine_for_good() {
             ],
         ),
     ] {
-        let dir = TempDir::new("stops");
+        let dir = TempDir::absent("stops");
         let (mut machine, ready) = open(dir.path());
         let error = apply(&mut machine, entries).await.unwrap_err();
         eprintln!("{name}: {error}");
@@ -452,7 +452,7 @@ async fn an_entry_that_cannot_be_applied_stops_the_state_machine_for_good() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_snapshot_is_a_pinned_checkpoint_that_stays_as_it_was() {
     let mut rng = Rng(seed());
-    let dir = TempDir::new("pin");
+    let dir = TempDir::absent("pin");
     let (mut machine, _) = open(dir.path());
     let mut versions = HashMap::new();
     let mut first = vec![membership_entry(0, &[1, 2, 3])];
@@ -508,7 +508,7 @@ async fn a_snapshot_is_a_pinned_checkpoint_that_stays_as_it_was() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_checkpoint_is_copied_out_of_band_and_installed_and_the_node_goes_on_from_there() {
     let mut rng = Rng(seed());
-    let (dir_a, dir_b) = (TempDir::new("install-a"), TempDir::new("install-b"));
+    let (dir_a, dir_b) = (TempDir::absent("install-a"), TempDir::absent("install-b"));
     let (mut a, _) = open(dir_a.path());
     let (mut b, _) = open(dir_b.path());
     let mut versions = HashMap::new();
@@ -561,7 +561,7 @@ async fn a_checkpoint_is_copied_out_of_band_and_installed_and_the_node_goes_on_f
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_snapshot_that_is_not_what_it_says_or_is_damaged_is_refused() {
     let mut rng = Rng(seed());
-    let (dir_a, dir_b) = (TempDir::new("refuse-a"), TempDir::new("refuse-b"));
+    let (dir_a, dir_b) = (TempDir::absent("refuse-a"), TempDir::absent("refuse-b"));
     let (mut a, _) = open(dir_a.path());
     let (mut b, _) = open(dir_b.path());
     let mut versions = HashMap::new();
@@ -619,7 +619,7 @@ async fn a_snapshot_that_is_not_what_it_says_or_is_damaged_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_starts_from_a_seeded_checkpoint() {
     let mut rng = Rng(seed());
-    let (dir_a, dir_b) = (TempDir::new("seed-a"), TempDir::new("seed-b"));
+    let (dir_a, dir_b) = (TempDir::absent("seed-a"), TempDir::absent("seed-b"));
     let (mut a, _) = open(dir_a.path());
     let mut versions = HashMap::new();
     let mut first = vec![membership_entry(0, &[1, 2, 3])];
@@ -662,7 +662,7 @@ async fn a_node_starts_from_a_seeded_checkpoint() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_leaves_a_last_checkpoint_and_a_crash_does_not() {
     let mut rng = Rng(seed());
-    let dir = TempDir::new("restart");
+    let dir = TempDir::absent("restart");
     let mut versions = HashMap::new();
     let (mut machine, _) = open(dir.path());
     let mut first = vec![membership_entry(0, &[1])];
@@ -713,7 +713,7 @@ async fn a_stop_leaves_a_last_checkpoint_and_a_crash_does_not() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn merges_run_off_the_apply_thread_and_leave_what_one_node_applying_the_log_holds() {
     let mut rng = Rng(seed());
-    let dir = TempDir::new("merges");
+    let dir = TempDir::absent("merges");
     let (mut machine, _) = open(dir.path());
     let mut versions = HashMap::new();
     let mut entries = vec![membership_entry(0, &[1])];
@@ -738,7 +738,7 @@ async fn merges_run_off_the_apply_thread_and_leave_what_one_node_applying_the_lo
 /// pause between the entries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_checkpoint_asked_for_begins_between_large_references_that_never_pause() {
-    let dir = TempDir::new("large-references");
+    let dir = TempDir::absent("large-references");
     let mut config = server_config(&dir.path().join("store"), &dir.path().join("log"));
     config.buffer_postings = 30_000;
     let (mut machine, _) = open_with(&config, dir.path());
@@ -802,7 +802,7 @@ pub(super) async fn assert_equal(nodes: &[Node], clips: &[Vec<(u32, u32)>]) -> H
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_that_fell_behind_is_sent_a_checkpoint_and_installs_it() {
     let mut rng = Rng(seed());
-    let dir = TempDir::new("behind");
+    let dir = TempDir::absent("behind");
     // A snapshot every 25 entries, the log kept 5 entries behind it.
     let (net, nodes) = group(dir.path(), &[1, 2, 3], &raft_config(25, 5)).await;
     let nodes = Arc::new(nodes);
@@ -878,7 +878,7 @@ async fn a_node_that_fell_behind_is_sent_a_checkpoint_and_installs_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarted_node_takes_up_from_its_last_checkpoint_and_the_log() {
     let mut rng = Rng(seed());
-    let dir = TempDir::new("restart-group");
+    let dir = TempDir::absent("restart-group");
     let config = raft_config(40, u64::MAX / 2);
     let (net, nodes) = group(dir.path(), &[1, 2, 3], &config).await;
     let mut nodes = nodes;
@@ -964,7 +964,7 @@ async fn write_all_ids(nodes: Arc<Vec<Node>>, ops: Vec<Operation>) -> HashMap<u6
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_learner_seeded_from_a_checkpoint_joins_with_no_snapshot_sent() {
     let mut rng = Rng(seed());
-    let dir = TempDir::new("learner");
+    let dir = TempDir::absent("learner");
     // The leader keeps its log, so that the seeded node can take up from the
     // checkpoint.
     let (net, nodes) = group(dir.path(), &[1, 2, 3], &raft_config(40, u64::MAX / 2)).await;
@@ -1078,7 +1078,7 @@ fn storage<E: std::error::Error + 'static>(e: E) -> StorageError<TypeConfig> {
 impl StoreBuilder<TypeConfig, LogStore, StateMachine, TempDir> for Builder {
     async fn build(&self) -> Result<(TempDir, LogStore, StateMachine), StorageError<TypeConfig>> {
         self.built.fetch_add(1, Relaxed);
-        let dir = TempDir::new("suite");
+        let dir = TempDir::absent("suite");
         let logs = LogStore::open(dir.path().join("log"), self.options.clone()).map_err(storage)?;
         let (machine, _) = open(dir.path());
         machine.allow_gaps().await;

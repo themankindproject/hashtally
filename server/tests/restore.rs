@@ -20,7 +20,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::Router;
@@ -36,25 +35,16 @@ use hashtally_server::{ArchiveBackend, ArchiveConfig, Config, Log, Node, Role, S
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
-#[path = "group/certs.rs"]
-mod certs;
-#[allow(dead_code, reason = "the harness's client, of which this uses a part")]
-#[path = "crash/client.rs"]
-mod client;
-#[path = "group/credentials.rs"]
-mod credentials;
 #[allow(dead_code, reason = "the harness's model, of which this uses a part")]
 #[path = "crash/model.rs"]
 mod model;
-#[allow(
-    dead_code,
-    reason = "the harness's generator, of which this uses a part"
-)]
-#[path = "crash/rng.rs"]
-mod rng;
+mod support;
 
 use model::{Model, Op, Status, distinct, key_of, row_bytes, rows_of, uuid};
-use rng::Rng;
+use support::client;
+use support::credentials;
+use support::dir::TempDir;
+use support::rng::Rng;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_hashtally-server");
 
@@ -75,38 +65,11 @@ const CHECKPOINT: Duration = Duration::from_millis(250);
 /// The least a round of writes of the fixture takes.
 const ROUND: Duration = Duration::from_millis(450);
 
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-restore-{name}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a fresh directory");
-        Self(dir)
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// A node over `dir`'s `store` and `wal`, archiving into `archive`.
 fn node_config(dir: &TempDir, archive: &Path) -> Config {
     let mut config = Config::new(Source::Store {
-        path: dir.path("store"),
-        wal: dir.path("wal"),
+        path: dir.join("store"),
+        wal: dir.join("wal"),
     });
     config.search_threads = 2;
     config.log = Log::off();
@@ -126,11 +89,9 @@ fn node_config(dir: &TempDir, archive: &Path) -> Config {
     config
 }
 
-/// One write, as the model knows it.
 #[derive(Clone, Copy, Debug)]
 struct Written {
     op: Op,
-    /// The log position the node answered.
     lsn: u64,
     /// Just before the request was sent, and when its answer came.
     sent: SystemTime,
@@ -321,7 +282,7 @@ struct Fixture {
 
 async fn fixture(name: &str, rounds: usize, per_writer: usize, seed: u64) -> Fixture {
     let dir = TempDir::new(name);
-    let archive = dir.path("archive");
+    let archive = dir.join("archive");
     let node = Node::start(node_config(&dir, &archive))
         .await
         .expect("a node");
@@ -382,7 +343,6 @@ fn model_at(written: &[Written], position: u64) -> Vec<([u8; 16], u64, u64, u64)
         .collect()
 }
 
-/// What the catalog in `dir` holds, as `model_at` gives it.
 fn held(dir: &Path) -> Vec<([u8; 16], u64, u64, u64)> {
     let store = CatalogStore::open(dir).expect("the catalog opens");
     let mut digests: Vec<_> = ReferenceDigests::compute(store.catalog(), store.keys(), 1)
@@ -398,8 +358,6 @@ fn is_clean(dir: &Path) {
     assert!(report.is_clean(), "{}: {:?}", dir.display(), report.faults);
 }
 
-/// Restore `target` from the archive at `archive` into a node's directories
-/// `out/store` and `out/wal`.
 async fn restore_into(
     archive: &Path,
     target: Target,
@@ -474,7 +432,7 @@ async fn fifty_restores_to_random_positions_and_fifty_to_random_times_equal_the_
     let (oldest, newest) = (points[0].index, points.last().unwrap().index);
     assert!(oldest > 1 && oldest < last, "{points:?}");
     let before = listing(&fixture.archive).await;
-    let out = fixture.dir.path("out");
+    let out = fixture.dir.join("out");
     let mut rng = Rng::new(99);
 
     // The latest point: all that was written.
@@ -721,7 +679,7 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
     let archive = DirArchive::open(&fixture.archive).expect("the archive opens");
     let points = checkpoints::list(&archive, None).await.expect("a listing");
     assert!(points.len() >= 3, "{points:?}");
-    let out = fixture.dir.path("out");
+    let out = fixture.dir.join("out");
     std::fs::create_dir_all(&out).unwrap();
     let refused =
         |result: Result<restore::Summary, Error>| result.expect_err("a refusal").to_string();
@@ -826,7 +784,7 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
     nothing_left(&out);
 
     // An archive with nothing in it, and an output that is not empty.
-    let empty = fixture.dir.path("empty");
+    let empty = fixture.dir.join("empty");
     std::fs::create_dir_all(&empty).unwrap();
     let error = restore_into(&empty, Target::Latest, &out)
         .await
@@ -848,7 +806,7 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
 
     // A gap: a chunk between two checkpoints is gone, and a restore that needs
     // it says where the log stops.
-    let gap = fixture.dir.path("gap");
+    let gap = fixture.dir.join("gap");
     copy_archive(&fixture.archive, &gap);
     let (hole, target) = points
         .windows(2)
@@ -902,7 +860,7 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
 
     // A diverged history: a second chunk ends where one does, with another last
     // record (the checksum in the key).
-    let diverged = fixture.dir.path("diverged");
+    let diverged = fixture.dir.join("diverged");
     copy_archive(&fixture.archive, &diverged);
     let victim = listed
         .iter()
@@ -929,7 +887,7 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
     nothing_left(&out);
 
     // Two checkpoints at one position with different terms are two histories.
-    let two = fixture.dir.path("two");
+    let two = fixture.dir.join("two");
     copy_archive(&fixture.archive, &two);
     let point = &points[1];
     let other = checkpoints::point_key(checkpoints::Position {
@@ -946,7 +904,7 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
 
     // A damaged chunk, and a damaged file of the checkpoint: one byte changed
     // is found, and nothing is restored from it.
-    let damaged = fixture.dir.path("damaged");
+    let damaged = fixture.dir.join("damaged");
     copy_archive(&fixture.archive, &damaged);
     // The first chunk past the oldest checkpoint that is read, however many records
     // the archive's chunks came to hold.
@@ -970,10 +928,10 @@ async fn a_restore_refuses_each_thing_it_cannot_do_by_name_and_leaves_nothing() 
     );
     nothing_left(&out);
 
-    let corrupt = fixture.dir.path("corrupt");
+    let corrupt = fixture.dir.join("corrupt");
     copy_archive(&fixture.archive, &corrupt);
-    std::fs::create_dir_all(fixture.dir.path("scratch")).unwrap();
-    let described = checkpoints::describe(&archive, &points[0].key, &fixture.dir.path("scratch"))
+    std::fs::create_dir_all(fixture.dir.join("scratch")).unwrap();
+    let described = checkpoints::describe(&archive, &points[0].key, &fixture.dir.join("scratch"))
         .await
         .unwrap();
     let file = described
@@ -1029,7 +987,7 @@ async fn a_node_that_is_lost_is_restored_by_the_command_and_continues_its_archiv
     let last = written.last().unwrap().lsn;
     let archive = fixture.archive.display().to_string();
     let dir = &fixture.dir;
-    let (store, wal) = (dir.path("store"), dir.path("wal"));
+    let (store, wal) = (dir.join("store"), dir.join("wal"));
 
     // The node is lost: its disk is gone, the archive is what is left.
     std::fs::remove_dir_all(&store).unwrap();
@@ -1117,20 +1075,20 @@ async fn a_node_that_is_lost_is_restored_by_the_command_and_continues_its_archiv
     // And the archive restores to all of it: the history is one.
     std::fs::remove_dir_all(&store).unwrap();
     std::fs::remove_dir_all(&wal).unwrap();
-    restore_into(&fixture.archive, Target::Latest, &dir.path("again"))
+    restore_into(&fixture.archive, Target::Latest, &dir.join("again"))
         .await
         .expect("a restore");
-    assert_eq!(held(&dir.path("again").join("store")), model_at(&all, end));
+    assert_eq!(held(&dir.join("again").join("store")), model_at(&all, end));
     let middle = last + 20;
     restore_into(
         &fixture.archive,
         Target::Position(middle),
-        &dir.path("middle"),
+        &dir.join("middle"),
     )
     .await
     .expect("a restore");
     assert_eq!(
-        held(&dir.path("middle").join("store")),
+        held(&dir.join("middle").join("store")),
         model_at(&all, middle)
     );
 }
@@ -1154,12 +1112,12 @@ impl Live {
 
     fn start_with(fixture: &Fixture, name: &str, extra: &[&str]) -> Self {
         let (store, wal) = (
-            fixture.dir.path(&format!("{name}-store")),
-            fixture.dir.path(&format!("{name}-wal")),
+            fixture.dir.join(&format!("{name}-store")),
+            fixture.dir.join(&format!("{name}-wal")),
         );
-        copy_archive(&fixture.dir.path("store"), &store);
-        copy_archive(&fixture.dir.path("wal"), &wal);
-        let creds = fixture.dir.path(&format!("{name}-creds"));
+        copy_archive(&fixture.dir.join("store"), &store);
+        copy_archive(&fixture.dir.join("wal"), &wal);
+        let creds = fixture.dir.join(&format!("{name}-creds"));
         let mut child = Command::new(BINARY)
             .args([
                 "--store",
@@ -1236,14 +1194,14 @@ impl Drop for Live {
 }
 
 fn token_file(dir: &TempDir, name: &str, role: Role) -> PathBuf {
-    let path = dir.path(name);
+    let path = dir.join(name);
     std::fs::write(&path, credentials::credentials().token(role, 0)).unwrap();
     path
 }
 
 /// A drill of `archive` against `live`, restoring inside the fixture's scratch.
 fn drill_config(fixture: &Fixture, archive: &Path, live: &Live) -> drill::Config {
-    let scratch = fixture.dir.path("scratch");
+    let scratch = fixture.dir.join("scratch");
     std::fs::create_dir_all(&scratch).unwrap();
     let mut config = drill::Config::new(
         ArchiveBackend::Dir(archive.to_owned()),
@@ -1288,7 +1246,7 @@ fn model_sha256(digests: &[([u8; 16], u64, u64, u64)]) -> String {
 /// point is a checkpoint and a tail of the log (a real archive always has one: the
 /// log is shipped every ten seconds and a checkpoint every fifteen minutes).
 async fn tailed(fixture: &Fixture, name: &str) -> PathBuf {
-    let copy = fixture.dir.path(name);
+    let copy = fixture.dir.join(name);
     copy_archive(&fixture.archive, &copy);
     let archive = DirArchive::open(&copy).unwrap();
     let points = checkpoints::list(&archive, None).await.unwrap();
@@ -1387,11 +1345,11 @@ async fn the_drill_holds_the_latest_point_to_a_live_node_and_a_random_point_to_i
 
     // The archive is as it was, and what the drill made is gone.
     assert_eq!(listing(&archived).await, before);
-    nothing_left(&fixture.dir.path("scratch"));
+    nothing_left(&fixture.dir.join("scratch"));
 
     // The command: one line of JSON on standard output, progress on standard
     // error, exit code 0; the position can be named.
-    let scratch = fixture.dir.path("scratch");
+    let scratch = fixture.dir.join("scratch");
     let (admin, search) = (
         token_file(&fixture.dir, "admin", Role::Admin),
         token_file(&fixture.dir, "search", Role::Search),
@@ -1466,7 +1424,7 @@ async fn the_drill_searches_with_the_live_nodes_presets_when_it_is_given_its_fil
     // A node with presets of its own: a floor of two votes and what a candidate
     // reports, none of which a node without the file has. Its file also says
     // what the drill must leave out: a source, a group and an archive.
-    let file = fixture.dir.path("node.toml");
+    let file = fixture.dir.join("node.toml");
     std::fs::write(
         &file,
         "default_preset = \"strict\"\nmin_floor = 2\n\n[presets.strict]\nmin_total_votes = 2\nsecond_peak = true\nnear_bins = 3\n\n\
@@ -1499,10 +1457,9 @@ async fn the_drill_searches_with_the_live_nodes_presets_when_it_is_given_its_fil
         drilled(&verdict)
     );
     assert_eq!(latest.checks.digests.status, drill::Status::Pass);
-    nothing_left(&fixture.dir.path("scratch"));
+    nothing_left(&fixture.dir.join("scratch"));
 }
 
-/// The last chunk of the log of the archive at `archive`.
 async fn last_chunk(archive: &Path) -> PathBuf {
     let listed = DirArchive::open(archive)
         .unwrap()
@@ -1530,7 +1487,7 @@ async fn the_drill_fails_on_a_damaged_chunk_a_missing_checkpoint_a_digest_that_d
  {
     let fixture = fixture("drill-fails", 5, 6, 11).await;
     let live = Live::start(&fixture, "live");
-    let scratch = fixture.dir.path("scratch");
+    let scratch = fixture.dir.join("scratch");
 
     // A damaged chunk: one flipped byte in the last chunk of the log, which the
     // latest point reads. The restore names it, and the drill fails, by exit code
@@ -1583,7 +1540,7 @@ async fn the_drill_fails_on_a_damaged_chunk_a_missing_checkpoint_a_digest_that_d
 
     // A missing checkpoint, twice over: every description gone (nothing to start
     // from), and one object that the newest checkpoint names gone.
-    let bare = fixture.dir.path("bare");
+    let bare = fixture.dir.join("bare");
     copy_archive(&fixture.archive, &bare);
     std::fs::remove_dir_all(bare.join("checkpoints").join("points")).unwrap();
     let verdict = drill::run(&drill_config(&fixture, &bare, &live)).await;
@@ -1723,13 +1680,13 @@ fn memory_of(status: &str) -> Option<Memory> {
 /// `RESTORE_HASHES` values (4 M: a real catalog's postings share its hashes). `RESTORE_KEEP`
 /// names a directory the archive is copied to, to restore from by hand.
 ///
-/// The node that makes the archive lives in this process and is the larger part of its memory:
-/// it peaks at 0.86 GiB for 5,000 references, 1.5 GiB for 18,000 and 1.9 GiB for 31,000 (the
-/// restore is a process of its own, measured by its `/proc` file), so the sizes the README
-/// reports fit a 4 GiB limit; `RESTORE_HASHES=4294967296` (every hash distinct) takes 1.7 times
-/// the memory for the same postings. The archive is a directory on the
-/// same disk, its files warm in the page cache: the download is a local copy, so
-/// what it says is the cost of the restore's own work, not of a network.
+/// The node that makes the archive lives in this process and is the larger part
+/// of its memory (the restore is a process of its own, measured by its `/proc`
+/// file); the README gives its peaks, which fit a 4 GiB limit.
+/// `RESTORE_HASHES=4294967296` (every hash distinct) takes 1.7 times the memory
+/// for the same postings. The archive is a directory on the same disk, its
+/// files warm in the page cache: the download is a local copy, so what it says
+/// is the cost of the restore's own work, not of a network.
 #[test]
 #[ignore = "a measurement"]
 fn restore_cost() {
@@ -1757,7 +1714,7 @@ fn restore_cost() {
         .build()
         .unwrap();
     let dir = TempDir::new("cost");
-    let archive = dir.path("archive");
+    let archive = dir.join("archive");
 
     // The archive, made by a node that takes the writes in batches of 50.
     let rows = |n: usize| -> Vec<u8> {
@@ -1880,8 +1837,8 @@ fn restore_cost() {
     // The node's store and log are not needed again, unless a drill is to be run
     // against a node that starts from them.
     if !drilling {
-        let _ = std::fs::remove_dir_all(dir.path("store"));
-        let _ = std::fs::remove_dir_all(dir.path("wal"));
+        let _ = std::fs::remove_dir_all(dir.join("store"));
+        let _ = std::fs::remove_dir_all(dir.join("wal"));
     }
 
     let args = |out: &Path| -> Vec<String> {
@@ -1900,7 +1857,7 @@ fn restore_cost() {
         ]
     };
     let plan_args = {
-        let mut a = args(&dir.path("plan"));
+        let mut a = args(&dir.join("plan"));
         a.push("--plan".into());
         a
     };
@@ -1919,7 +1876,7 @@ fn restore_cost() {
 
     let mut totals = Vec::new();
     for run in 0..runs {
-        let out = dir.path(&format!("run{run}"));
+        let out = dir.join(&format!("run{run}"));
         let started = Instant::now();
         let mut child = Command::new(BINARY)
             .arg("restore")

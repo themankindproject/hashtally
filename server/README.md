@@ -721,9 +721,9 @@ dev_credentials -- DIR` makes an authority, a certificate for `localhost` and th
 loopback addresses, and a tokens file with two for each role (`ca.pem`, `node.pem`,
 `node-key.pem`, `tokens`), and `examples/run-client.sh` uses them. What it makes is
 for a laptop. The library's tests and the harnesses make their own for each run
-(`tests/group/certs.rs`, `credentials.rs`): an authority, a certificate for the same
+(`tests/support/certs.rs`, `credentials.rs`): an authority, a certificate for the same
 names and two random tokens for each role, written into each node's directory, and
-the shared test client (`tests/crash/client.rs`) speaks TLS 1.3, trusts that
+the shared test client (`tests/support/client.rs`) speaks TLS 1.3, trusts that
 authority, and sends the token of the role of each route (a second table of roles,
 written out apart from the server's, in `credentials.rs`). A router made in process
 with `Node::router` (what most tests drive) checks tokens too, and a test that
@@ -3838,7 +3838,7 @@ cargo test --release --test crash -- --ignored --nocapture kill_loop power_cut_l
   1 to 5 in practice.
 - **Credentials.** The node serves TLS and takes tokens, so each node of a round is
   started with a certificate and tokens that were made once for the test process
-  (`tests/group/certs.rs`, `credentials.rs`), and the client (`tests/crash/client.rs`) speaks
+  (`tests/support/certs.rs`, `credentials.rs`), and the client (`tests/support/client.rs`) speaks
   TLS 1.3 to it and sends the token of each route's role. The harness adds no cost a
   node does not have in service.
 - **Settings**, as environment variables: `CRASH_KILL_ROUNDS` (1000),

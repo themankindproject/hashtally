@@ -55,7 +55,6 @@ use support::Rng;
 
 const MAX_TIME: u64 = 32_000;
 
-/// The rows of synthetic reference `reference`, times below `MAX_TIME`.
 fn rows_of(reference: u32, per_ref: usize, hashes: u64) -> Vec<(u32, u32)> {
     support::rows_in(reference, per_ref, hashes, MAX_TIME)
 }

@@ -2,9 +2,8 @@
 //! error, read back as JSON; and no token value in any of them.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,16 +13,20 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hashtally::{CatalogStore, Key};
 use hashtally_server::{Config, Log, Node, Role, Source};
-use http_body_util::BodyExt;
 use serde_json::Value;
-use tower::ServiceExt;
 
-#[path = "group/certs.rs"]
-mod certs;
-#[path = "crash/client.rs"]
-mod client;
-#[path = "group/credentials.rs"]
-mod credentials;
+mod support;
+
+use support::calls;
+use support::client;
+use support::credentials;
+use support::dir::TempDir;
+use support::refs::{self, body, clip, rows};
+
+/// The key of reference `r`.
+fn key_of(r: u32) -> Key {
+    refs::key_of(0x5A, r)
+}
 
 /// A token a caller might send that the node does not have, and a part of it
 /// that is as telling.
@@ -36,60 +39,6 @@ fn valid_tokens() -> Vec<String> {
         .iter()
         .flat_map(|&role| (0..credentials::TOKENS_PER_ROLE).map(move |n| (role, n)))
         .map(|(role, n)| credentials::credentials().token(role, n).to_owned())
-        .collect()
-}
-
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-server-log-{name}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a fresh directory");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn rows(r: u32) -> Vec<(u32, u32)> {
-    let mut state = u64::from(r).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    (0..300)
-        .map(|i| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            ((state % 20_000) as u32, 100 + i * 30)
-        })
-        .collect()
-}
-
-fn clip(r: u32) -> Vec<(u32, u32)> {
-    let mut out: Vec<(u32, u32)> = rows(r).into_iter().map(|(h, t)| (h, t - 40)).collect();
-    out.extend((0..100u32).map(|i| (20_000 + i, i)));
-    out
-}
-
-fn key_of(r: u32) -> Key {
-    let mut key = [0x5A; 16];
-    key[12..].copy_from_slice(&r.to_be_bytes());
-    key
-}
-
-fn body(pairs: &[(u32, u32)]) -> Vec<u8> {
-    pairs
-        .iter()
-        .flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
         .collect()
 }
 
@@ -191,16 +140,8 @@ fn dir_source(path: &Path) -> Source {
 }
 
 async fn call(router: &Router, request: Request<Body>) -> (StatusCode, Vec<u8>) {
-    let request = credentials::authorized(request);
-    let response = router.clone().oneshot(request).await.expect("an answer");
-    let status = response.status();
-    let bytes = response
-        .into_body()
-        .collect()
-        .await
-        .expect("the body")
-        .to_bytes();
-    (status, bytes.to_vec())
+    let answer = calls::send(router, request).await;
+    (answer.status, answer.body)
 }
 
 async fn post(router: &Router, uri: &str, pairs: &[(u32, u32)]) -> StatusCode {
@@ -591,7 +532,6 @@ struct Process {
     child: std::process::Child,
     lines: mpsc::Receiver<String>,
     reader: std::thread::JoinHandle<()>,
-    /// Every line read so far.
     seen: Vec<String>,
 }
 

@@ -7,9 +7,7 @@
 //!
 //! A node's threads do not write the lines themselves ([`Log::queued`]): the
 //! standard output is a pipe to the log driver, and one that is behind or stuck
-//! fills it, after which a write waits for as long as that lasts. The lines go
-//! to a queue in memory that a thread of its own writes, and a line the queue has
-//! no room for is lost and counted, in `/metrics` and in the log.
+//! fills it, after which a write waits for as long as that lasts.
 //!
 //! A line holds only what the server itself knows: numbers, fixed words,
 //! names from its own configuration, and the errors of its own operations
@@ -728,8 +726,6 @@ mod tests {
         );
     }
 
-    /// The lines still queued when the last handle goes are written, and the
-    /// thread ends.
     #[test]
     fn a_queued_log_writes_its_last_lines_and_ends_with_its_last_handle() {
         let shared = Shared::default();

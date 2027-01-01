@@ -30,13 +30,10 @@
 //! a caller without a token is refused by the role check (see [`crate::auth`])
 //! before it is given any of a body's memory.
 //!
-//! None of it may cost what a search costs. The clocks on the head and on the
-//! body of a connection's requests share one timer of the runtime's (see
-//! `clock`), the room for bodies is one atomic, and the layers make no future
-//! of their own: a node that answers tens of thousands of small searches a
-//! second took a tenth fewer of them with a timer of the runtime's for each
-//! clock, and with a semaphore for the room (whose permit is given back under a
-//! lock that every connection meets).
+//! None of it may cost what a search costs: the clocks on a connection's
+//! requests share one timer of the runtime's (see `clock`), the room for
+//! bodies is one atomic (see `Inflight`), and the layers make no future of
+//! their own.
 
 use std::convert::Infallible;
 use std::error::Error as StdError;

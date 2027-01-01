@@ -30,11 +30,6 @@
 //! them is not committed; a crash it saves is made a test in `server/tests` or
 //! in the module it is found in, with the fix. The dictionaries in `dict/` are
 //! for the targets whose bytes are text (`-dict=dict/search.dict`).
-//!
-//! The text targets split their input on separators so that a dictionary and
-//! the corpus keep working: `search` is `query\nx-deadline-ms\nx-min-lsn\nbody`,
-//! `write` is `key\nx-version\nbody`, `tokens` is `role byte, file NUL header NUL
-//! header...`, `checkpoint` is `description NUL manifest`.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;

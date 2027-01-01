@@ -26,14 +26,12 @@ use crate::cluster::{Cluster, Netem, NodeView};
 use crate::power::Cut;
 use crate::schedule::Scenario;
 
-/// How a leader is lost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum How {
     /// SIGKILL, which keeps what the page cache holds.
     Kill,
     /// Cut off from both others.
     Isolate,
-    /// Its power cut.
     PowerCut,
     /// The power of the whole group cut.
     Blackout,
@@ -52,7 +50,7 @@ impl How {
     }
 
     /// One drawn by weight.
-    fn draw(rng: &mut crate::rng::Rng) -> Self {
+    fn draw(rng: &mut crate::support::rng::Rng) -> Self {
         match rng.below(100) {
             0..40 => Self::Kill,
             40..80 => Self::Isolate,

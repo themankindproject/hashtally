@@ -109,7 +109,6 @@ fn read_tail(path: &Path, len: u64) -> io::Result<Vec<u8>> {
     Ok(tail)
 }
 
-/// The manifest and the files of the pinned directory `dir`.
 fn list(dir: &Path) -> io::Result<(Vec<u8>, Vec<Entry>)> {
     let manifest = fs::read(dir.join(Manifest::FILE_NAME))?;
     let mut files = Vec::new();
@@ -225,7 +224,6 @@ impl Pacer {
     }
 }
 
-/// Read the piece of `file` at `offset` as a frame, on the blocking pool.
 fn read_piece(
     file: Arc<File>,
     index: u32,

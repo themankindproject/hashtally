@@ -46,16 +46,17 @@ use crate::raft::contact::Contact;
 use crate::raft::machine_tests::{
     applied_everywhere, assert_equal, clips, random_ops, seed, write, write_all,
 };
-use crate::raft::tests::TempDir;
 use crate::raft::{
     Answer, Applied, Done, Entry, LogId, LogStore, Membership, Operation, Raft, Refusal,
     StateMachine, TypeConfig, Vote, Writes,
 };
 use crate::release::{self, Level};
 use crate::room::Room;
+use crate::test_dir::TempDir;
 use crate::wal;
 
-#[path = "../../../tests/group/certs.rs"]
+#[allow(dead_code, reason = "the integration tests use the rest of it")]
+#[path = "../../../tests/support/certs.rs"]
 mod certs;
 
 // The wire.
@@ -456,7 +457,7 @@ impl Harness {
             spare.insert(id, listener);
         }
         Self {
-            dir: TempDir::new(name),
+            dir: TempDir::absent(name),
             authority: certs::Authority::new("hashtally test authority"),
             config,
             options,
@@ -1338,7 +1339,7 @@ async fn the_last_frame_arrives_whole_over_a_connection_that_was_full() {
         assert!(writing.await.expect("the writer"), "it ends with its queue");
     }
 
-    let dir = TempDir::new("fullpipe");
+    let dir = TempDir::absent("fullpipe");
     let name = "hashtally-peer";
     let files = certs::Authority::new("authority").write(dir.path(), "a", &[name]);
     let tls = Tls::load(&files.ca, &files.cert, &files.key, name).expect("TLS");
@@ -1608,7 +1609,7 @@ async fn a_hello_of_a_protocol_two_away_or_a_frame_out_of_turn_is_refused() {
 
 #[test]
 fn certificates_and_keys_that_cannot_be_used_are_refused_with_the_name_of_the_file() {
-    let dir = TempDir::new("tlsfiles");
+    let dir = TempDir::absent("tlsfiles");
     let authority = certs::Authority::new("authority");
     let a = authority.write(dir.path(), "a", &["hashtally-peer"]);
     let b = authority.write(dir.path(), "b", &["hashtally-peer"]);

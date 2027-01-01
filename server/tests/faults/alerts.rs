@@ -3,24 +3,21 @@
 //! Three nodes in containers with an archive they share (a directory on a small
 //! volume), a Prometheus in a container on the same network that scrapes them
 //! over TLS with the metrics token and loads the shipped rules, and a driver on
-//! the host that writes all the while and does to the group what goes wrong:
-//! kills nodes, cuts a node off, makes a disk and the archive full, corrupts the
-//! record of the last drill, takes a file from the archive, drains a node,
-//! starves one of CPU, breaks the tokens file, rotates in a certificate that
-//! ends soon. For each alert it asks Prometheus whether it fired (`ALERTS` over
-//! the run), and before the first fault it asks that none did: a calm group
-//! that is written to is quiet.
+//! the host that writes all the while and does to the group what goes wrong
+//! (`STAGED` lists the faults by alert). For each alert it asks Prometheus
+//! whether it fired (`ALERTS` over the run), and before the first fault it asks
+//! that none did: a calm group that is written to is quiet.
 //!
 //! **What is shortened.** The shipped windows are minutes, hours and days, and
-//! the run is minutes. The rules Prometheus loads are the shipped file with the
-//! numbers of its durations and thresholds replaced by smaller ones (`SHORTER`):
-//! each replacement is of text that must be in the rule exactly once (or as many
-//! times as it says), so that a rule that changes cannot be left out of date
-//! unseen; the expressions are otherwise the shipped ones, and the file is
-//! checked with `promtool` before it is loaded. Prometheus scrapes and evaluates
-//! every second. The alerts that have no staging here are listed (`PROMTOOL_ONLY`)
-//! with why; the unit tests in `alerts.test.yml` and `alerts.days.test.yml` are what
-//! they rest on. The run fails if a rule is in neither list.
+//! the run is minutes: the rules Prometheus loads are the shipped file with the
+//! numbers of its durations and thresholds replaced by smaller ones (`SHORTER`;
+//! each replacement is of text that must be in the rule exactly once, or as
+//! many times as it says, so that a rule that changes cannot be left out of
+//! date unseen), the file is checked with `promtool` before it is loaded, and
+//! Prometheus scrapes and evaluates every second. The alerts that have no
+//! staging here are listed (`PROMTOOL_ONLY`) with why, and `alerts.test.yml`
+//! and `alerts.days.test.yml` are what they rest on. The run fails if a rule is
+//! in neither list.
 //!
 //! ```text
 //! cargo build --release --locked --bin hashtally-server
@@ -42,17 +39,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hashtally_server::Role;
 use serde_json::Value;
 
-use crate::certs::Authority;
-use crate::client::Client;
 use crate::cluster::{Cluster, Plan, docker, docker_for};
-use crate::credentials::{self, credentials};
+use crate::support::certs::Authority;
+use crate::support::client::Client;
+use crate::support::credentials::{self, credentials};
 
 /// The image CI runs promtool from, by its digest: Prometheus 3.16.0.
 const PROMETHEUS: &str = "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06";
 
-/// The rules' numbers, each replaced by a smaller one for the run: the rule, and
-/// the text that stands for it as the shipped file has it, what it is replaced
-/// with, and how many times it is there.
 /// A replacement: the text, what it becomes, and how often it is in the rule.
 type Edit = (&'static str, &'static str, usize);
 
@@ -189,7 +183,6 @@ fn since(start: Instant) -> String {
     format!("[{:>6.1} s]", start.elapsed().as_secs_f64())
 }
 
-/// A name of a reference by its number: the UUID of it.
 fn uuid(n: u64) -> String {
     format!(
         "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
@@ -316,7 +309,6 @@ struct Prometheus {
 }
 
 impl Prometheus {
-    /// Start one that scrapes `targets` as the job `job` and loads `rules`.
     fn start(
         cluster: &Cluster,
         dir: &Path,
@@ -410,7 +402,6 @@ impl Prometheus {
             .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    /// The result of an instant query: its series.
     fn query(&self, expression: &str) -> Vec<Value> {
         let output = Command::new("curl")
             .args([
@@ -433,7 +424,6 @@ impl Prometheus {
             .unwrap_or_default()
     }
 
-    /// A number from a query, if it has one series.
     fn number(&self, expression: &str) -> Option<f64> {
         self.query(expression).first()?["value"][1]
             .as_str()?
@@ -502,7 +492,6 @@ impl Prometheus {
         .collect()
     }
 
-    /// The alerts firing now.
     fn firing_now(&self) -> BTreeSet<String> {
         self.query("ALERTS{alertstate=\"firing\"}")
             .iter()
@@ -510,7 +499,6 @@ impl Prometheus {
             .collect()
     }
 
-    /// Wait until each alert of `alerts` has fired (since `since` seconds ago).
     fn await_fired(
         &self,
         start: Instant,
@@ -661,7 +649,6 @@ fn staged_alerts() {
     reason = "one run: the setup, the faults, the teardown"
 )]
 fn run() -> Result<(), String> {
-    // The rules: those shipped, and the ones the run loads.
     let shipped = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("observability/alerts.rules.yml"),
     )

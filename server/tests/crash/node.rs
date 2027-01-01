@@ -28,16 +28,13 @@ pub struct Opened {
     pub replayed: u64,
 }
 
-/// How to start a node.
 #[derive(Debug)]
 pub struct Launch {
-    /// The server binary.
     pub binary: PathBuf,
     /// `--store`.
     pub store: PathBuf,
     /// `--wal`.
     pub wal: PathBuf,
-    /// More flags.
     pub flags: Vec<String>,
     /// More environment, for a shim that is preloaded.
     pub env: Vec<(String, String)>,
@@ -55,7 +52,6 @@ enum Seen {
 /// that a test that fails does not leave servers behind.
 #[derive(Debug)]
 pub struct Node {
-    /// The process.
     child: Child,
     /// What the reader threads make of the node's log, as it comes.
     events: Receiver<Seen>,
@@ -167,7 +163,6 @@ impl Node {
         }
     }
 
-    /// Whether the process has ended, and how.
     pub fn ended(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().ok().flatten()
     }
@@ -186,13 +181,11 @@ impl Node {
         }
     }
 
-    /// The last `n` lines it logged, as text.
     pub fn tail(&self, n: usize) -> String {
         let lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
         lines[lines.len().saturating_sub(n)..].join("\n")
     }
 
-    /// How many events named `name` it has logged.
     pub fn count(&self, name: &str) -> usize {
         let needle = format!("\"event\":\"{name}\"");
         self.lines
@@ -231,7 +224,6 @@ pub struct Pressure {
 }
 
 impl Pressure {
-    /// The command line flags.
     pub fn flags(&self) -> Vec<String> {
         let mut flags = Vec::new();
         for (name, value) in [

@@ -5,7 +5,7 @@
 #![cfg(feature = "mmap")]
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
@@ -13,36 +13,11 @@ use hashtally::{
     Catalog, CatalogStore, Key, Keys, MappedDir, Query, Scratch, SearchOptions, replica,
 };
 
-struct Rng(u64);
+#[allow(dead_code, reason = "this test uses a part of it")]
+#[path = "../src/util/test_util.rs"]
+mod test_util;
 
-impl Rng {
-    fn below(&mut self, n: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 % n
-    }
-}
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "hashtally-concurrent-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use test_util::{Rng, TempDir};
 
 const HASHES: u64 = 300;
 
@@ -65,7 +40,6 @@ type State = (
     Vec<(Option<u32>, Option<u64>)>,
 );
 
-/// The keys the writer uses.
 const KEYS: u64 = 60;
 
 fn key(n: u64) -> Key {

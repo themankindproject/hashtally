@@ -101,11 +101,6 @@ impl Operation {
         &self.payload
     }
 
-    /// The payload, shared.
-    pub fn into_payload(self) -> Bytes {
-        self.payload
-    }
-
     /// The payload as the shared bytes it is held in: a handle to write or
     /// slice without a copy.
     pub fn shared_payload(&self) -> &Bytes {
@@ -201,11 +196,10 @@ openraft::declare_raft_types!(
     /// an [`Applied`]; it is not on disk, so it may change with the state
     /// machine.
     ///
-    /// The leader id is openraft's advanced one (a term and a node id: several
-    /// candidates may lead in one term, and the total order on the pair keeps
-    /// it safe); the WAL's records carry both. Every other type is openraft's
-    /// default too, named here so that the on-disk format does not move with a
-    /// default.
+    /// The leader id is openraft's advanced one (a term and a node id: see the
+    /// [module](super)); the WAL's records carry both. Every other type is
+    /// openraft's default too, named here so that the on-disk format does not
+    /// move with a default.
     pub TypeConfig:
         D = Operation,
         R = Applied,

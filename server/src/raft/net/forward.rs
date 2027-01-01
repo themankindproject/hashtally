@@ -102,7 +102,6 @@ impl State {
         self.heard.store(micros, Relaxed);
     }
 
-    /// How long since a frame was last read.
     fn silence(&self) -> Duration {
         self.epoch
             .elapsed()
@@ -247,10 +246,8 @@ async fn read_answers(mut conn: Conn, state: Arc<State>) {
 
 /// Where the members of the group are, as the node's membership says.
 pub(crate) trait Members {
-    /// Whether the membership puts `node` at `addr`.
     fn is_at(&self, node: u64, addr: &str) -> bool;
 
-    /// The address the membership gives `node`.
     fn address(&self, node: u64) -> Option<String>;
 }
 
@@ -268,7 +265,6 @@ impl<F: Fn(u64) -> Option<String>> Members for F {
 #[derive(Debug)]
 struct Link {
     leader: u64,
-    /// The address it was dialed at.
     addr: String,
     mux: Mux,
 }

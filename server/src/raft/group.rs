@@ -99,7 +99,6 @@ pub(crate) struct Group {
     /// How long the leader's peers have been behind it.
     behind: Arc<Behind>,
     peer_addr: SocketAddr,
-    /// Tells a leader that is there from one that has gone.
     contact: Contact,
     node: u64,
 }
@@ -112,7 +111,6 @@ impl std::fmt::Debug for Group {
     }
 }
 
-/// openraft's configuration from the node's.
 fn raft_config(config: &Config, group: &GroupConfig) -> Result<Arc<openraft::Config>, String> {
     let millis = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
     let snapshot_policy = if config.checkpoint_entries > 0 {

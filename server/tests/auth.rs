@@ -14,48 +14,23 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{HeaderMap, Request, StatusCode, header};
-use hashtally::{CatalogStore, Key};
+use axum::http::{Request, StatusCode, header};
+use hashtally::CatalogStore;
 use hashtally_server::{Config, Log, Node, Role, Source, TokenSource, routes};
-use http_body_util::BodyExt;
 use serde_json::Value;
-use tower::ServiceExt;
 
-#[path = "group/certs.rs"]
-mod certs;
-#[path = "group/credentials.rs"]
-mod credentials;
+mod support;
 
-use credentials::credentials;
-
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-server-auth-{name}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a fresh directory");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use support::calls::send_bare;
+use support::credentials::{self, credentials};
+use support::dir::TempDir;
+use support::refs::{KEY, KEY_UUID, body, seed, spread};
 
 /// Every route of the server and the role of the token it takes. A route that
 /// takes none is open to whoever reaches the port, a statement worth a line.
@@ -79,34 +54,11 @@ const ROUTES: [(&str, &str, Option<Role>); 17] = [
     ("GET", "/metrics", Some(Role::Metrics)),
 ];
 
-/// The UUID of the one reference the catalog has.
-const KEY: &str = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
-
-fn key() -> Key {
-    [0x5A; 16]
-}
-
-fn rows() -> Vec<(u32, u32)> {
-    (0..200u32)
-        .map(|i| (i.wrapping_mul(2_654_435_761) % 50_000, 100 + i * 30))
-        .collect()
-}
-
-fn body(pairs: &[(u32, u32)]) -> Vec<u8> {
-    pairs
-        .iter()
-        .flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
-        .collect()
-}
-
 /// A node that writes its store, which has the one reference, with the tokens
 /// `tokens`.
 async fn start(scratch: &TempDir, tokens: TokenSource) -> Node {
     let (store, wal) = (scratch.0.join("store"), scratch.0.join("wal"));
-    let mut seeded = CatalogStore::create(&store).expect("a store");
-    seeded.upsert(key(), 1, rows()).expect("an upsert");
-    seeded.save().expect("a save");
-    drop(seeded);
+    seed(&store);
     let mut config = Config::new(Source::Store { path: store, wal });
     config.search_threads = 2;
     config.log = Log::off();
@@ -132,45 +84,10 @@ fn tokens_text(more: &[(Role, &str)], less: &[&str]) -> String {
     text
 }
 
-struct Answer {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: Vec<u8>,
-}
-
-impl Answer {
-    fn error(&self) -> String {
-        let body: Value = serde_json::from_slice(&self.body).unwrap_or_else(|_| {
-            panic!(
-                "an error is JSON: {:?}",
-                String::from_utf8_lossy(&self.body)
-            )
-        });
-        body["error"].as_str().expect("an error message").to_owned()
-    }
-}
-
-async fn send(router: &Router, request: Request<Body>) -> Answer {
-    let response = router.clone().oneshot(request).await.expect("an answer");
-    let (status, headers) = (response.status(), response.headers().clone());
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .expect("the body")
-        .to_bytes()
-        .to_vec();
-    Answer {
-        status,
-        headers,
-        body,
-    }
-}
-
 /// A request to `method path` (a path as the table spells it) that carries
 /// `authorization`, if there is one.
 fn request(method: &str, path: &str, authorization: Option<&str>) -> Request<Body> {
-    let path = path.replace("{key}", KEY).replace("{id}", "7");
+    let path = path.replace("{key}", KEY_UUID).replace("{id}", "7");
     let mut request = Request::builder().method(method).uri(path.as_str());
     if let Some(value) = authorization {
         request = request.header(header::AUTHORIZATION, value);
@@ -179,7 +96,7 @@ fn request(method: &str, path: &str, authorization: Option<&str>) -> Request<Bod
         ("POST", "/v1/search") | ("PUT", _)
             if path.starts_with("/v1/refs/") || path == "/v1/search" =>
         {
-            body(&rows())
+            body(&spread(200))
         }
         ("PUT", "/v1/admin/members/7") => br#"{"addr":"127.0.0.1:9"}"#.to_vec(),
         _ => Vec::new(),
@@ -236,7 +153,7 @@ async fn every_route_takes_the_role_it_is_given_and_no_other() {
     let mut taken = 0;
     for (method, path, needs) in ROUTES {
         for (who, has, authorization) in &callers {
-            let answer = send(&router, request(method, path, authorization.as_deref())).await;
+            let answer = send_bare(&router, request(method, path, authorization.as_deref())).await;
             let what = format!("{method} {path} with {who}");
             if let Some(status) = wanted(needs, *has) {
                 assert_eq!(answer.status, status, "{what}");
@@ -311,7 +228,8 @@ async fn an_unknown_path_under_admin_is_for_the_admin_and_nobody_else() {
                 refused.push((role.name(), Some(token(role)), StatusCode::FORBIDDEN));
             }
             for (who, authorization, status) in refused {
-                let answer = send(&router, request(method, path, authorization.as_deref())).await;
+                let answer =
+                    send_bare(&router, request(method, path, authorization.as_deref())).await;
                 let what = format!("{method} {path} with {who}");
                 assert_eq!(answer.status, status, "{what}");
                 let message = answer.error();
@@ -322,7 +240,7 @@ async fn an_unknown_path_under_admin_is_for_the_admin_and_nobody_else() {
             }
             // The admin's token is let through to the 404 or the 405 that any
             // path of the server would get.
-            let answer = send(&router, request(method, path, Some(&token(Role::Admin)))).await;
+            let answer = send_bare(&router, request(method, path, Some(&token(Role::Admin)))).await;
             assert!(
                 [StatusCode::NOT_FOUND, StatusCode::METHOD_NOT_ALLOWED].contains(&answer.status),
                 "{method} {path} with the admin token: {}",
@@ -332,7 +250,7 @@ async fn an_unknown_path_under_admin_is_for_the_admin_and_nobody_else() {
     }
     // A method a real admin route does not take is refused the same way.
     for method in ["POST", "DELETE"] {
-        let answer = send(&router, request(method, "/v1/admin/digests", None)).await;
+        let answer = send_bare(&router, request(method, "/v1/admin/digests", None)).await;
         assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{method}");
     }
     // Not under it: no token is asked for a path that is not a route, and the
@@ -344,7 +262,7 @@ async fn an_unknown_path_under_admin_is_for_the_admin_and_nobody_else() {
         "/admin",
         "/V1/admin/x",
     ] {
-        let answer = send(&router, request("GET", path, None)).await;
+        let answer = send_bare(&router, request("GET", path, None)).await;
         assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
         assert_eq!(answer.error(), "no such path");
     }
@@ -358,22 +276,22 @@ async fn a_right_token_does_what_the_route_does() {
     let router = node.router();
     let token = |role| bearer(credentials().token(role, 1));
     // The search finds the reference, with the second search token.
-    let answer = send(
+    let answer = send_bare(
         &router,
         request("POST", "/v1/search", Some(&token(Role::Search))),
     )
     .await;
     assert_eq!(answer.status, StatusCode::OK);
     let found: Value = serde_json::from_slice(&answer.body).unwrap();
-    assert_eq!(found["candidates"][0]["key"], KEY);
+    assert_eq!(found["candidates"][0]["key"], KEY_UUID);
     // The write adds another, and the lookup, with the search token, sees it.
     let other = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a00000001";
     let put = Request::put(format!("/v1/refs/{other}"))
         .header("x-version", "5")
         .header(header::AUTHORIZATION, token(Role::Write))
-        .body(Body::from(body(&rows())))
+        .body(Body::from(body(&spread(200))))
         .unwrap();
-    let answer = send(&router, put).await;
+    let answer = send_bare(&router, put).await;
     assert_eq!(
         answer.status,
         StatusCode::OK,
@@ -384,20 +302,20 @@ async fn a_right_token_does_what_the_route_does() {
         .header(header::AUTHORIZATION, token(Role::Search))
         .body(Body::empty())
         .unwrap();
-    let found: Value = serde_json::from_slice(&send(&router, lookup).await.body).unwrap();
+    let found: Value = serde_json::from_slice(&send_bare(&router, lookup).await.body).unwrap();
     assert_eq!(
         (&found["live"], &found["version"]),
         (&Value::Bool(true), &Value::from(5))
     );
     // The admin token reads the digests, the metrics token the metrics.
-    let digests = send(
+    let digests = send_bare(
         &router,
         request("GET", "/v1/admin/digests", Some(&token(Role::Admin))),
     )
     .await;
     assert_eq!(digests.status, StatusCode::OK);
     assert_eq!(String::from_utf8_lossy(&digests.body).lines().count(), 2);
-    let metrics = send(
+    let metrics = send_bare(
         &router,
         request("GET", "/metrics", Some(&token(Role::Metrics))),
     )
@@ -414,7 +332,9 @@ async fn only_a_bearer_header_with_one_token_is_a_token() {
     let search = credentials().token(Role::Search, 0);
     let other = credentials().token(Role::Search, 1);
     let post = |request: axum::http::request::Builder| {
-        request.body(Body::from(body(&rows()))).expect("a request")
+        request
+            .body(Body::from(body(&spread(200))))
+            .expect("a request")
     };
     // Taken: the scheme in any case.
     for scheme in ["Bearer", "bearer", "BEARER", "bEaReR"] {
@@ -422,7 +342,7 @@ async fn only_a_bearer_header_with_one_token_is_a_token() {
             Request::post("/v1/search").header(header::AUTHORIZATION, format!("{scheme} {search}")),
         );
         assert_eq!(
-            send(&router, request).await.status,
+            send_bare(&router, request).await.status,
             StatusCode::OK,
             "{scheme}"
         );
@@ -445,7 +365,7 @@ async fn only_a_bearer_header_with_one_token_is_a_token() {
     ];
     for form in forms {
         let request = post(Request::post("/v1/search").header(header::AUTHORIZATION, form.clone()));
-        let answer = send(&router, request).await;
+        let answer = send_bare(&router, request).await;
         assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{form:?}");
     }
     // Two headers are not one token, though both are good.
@@ -455,16 +375,16 @@ async fn only_a_bearer_header_with_one_token_is_a_token() {
             .header(header::AUTHORIZATION, bearer(other)),
     );
     assert_eq!(
-        send(&router, request).await.status,
+        send_bare(&router, request).await.status,
         StatusCode::UNAUTHORIZED
     );
     // A header that is not text.
     let request = Request::post("/v1/search")
         .header(header::AUTHORIZATION, &b"Bearer \xff\xfe"[..])
-        .body(Body::from(body(&rows())))
+        .body(Body::from(body(&spread(200))))
         .unwrap();
     assert_eq!(
-        send(&router, request).await.status,
+        send_bare(&router, request).await.status,
         StatusCode::UNAUTHORIZED
     );
     // The token is taken from the header and nowhere else: not the query, not
@@ -483,7 +403,7 @@ async fn only_a_bearer_header_with_one_token_is_a_token() {
         };
         let request = post(Request::post(uri.as_str()).header(header_name, value));
         assert_eq!(
-            send(&router, request).await.status,
+            send_bare(&router, request).await.status,
             StatusCode::UNAUTHORIZED,
             "{uri} {header_name}"
         );
@@ -494,7 +414,7 @@ async fn only_a_bearer_header_with_one_token_is_a_token() {
         .body(Body::from(with_token_in_body))
         .unwrap();
     assert_eq!(
-        send(&router, request).await.status,
+        send_bare(&router, request).await.status,
         StatusCode::UNAUTHORIZED
     );
     node.stop().await;
@@ -507,7 +427,7 @@ async fn the_open_routes_ignore_what_a_token_says() {
     let router = node.router();
     for path in ["/healthz", "/readyz", "/status"] {
         for authorization in [None, Some("Bearer nonsense"), Some("Basic x"), Some("")] {
-            let answer = send(&router, request("GET", path, authorization)).await;
+            let answer = send_bare(&router, request("GET", path, authorization)).await;
             assert_eq!(answer.status, StatusCode::OK, "{path} {authorization:?}");
         }
     }
@@ -526,22 +446,22 @@ async fn a_refusal_comes_before_anything_else_about_the_request() {
     // one.
     let big = || Body::from(vec![0u8; 17 << 20]);
     let put = |authorization: Option<&str>| {
-        let mut request = Request::put(format!("/v1/refs/{KEY}")).header("x-version", "9");
+        let mut request = Request::put(format!("/v1/refs/{KEY_UUID}")).header("x-version", "9");
         if let Some(value) = authorization {
             request = request.header(header::AUTHORIZATION, value);
         }
         request.body(big()).unwrap()
     };
     assert_eq!(
-        send(&router, put(None)).await.status,
+        send_bare(&router, put(None)).await.status,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        send(&router, put(Some(&search))).await.status,
+        send_bare(&router, put(Some(&search))).await.status,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        send(&router, put(Some(&write))).await.status,
+        send_bare(&router, put(Some(&write))).await.status,
         StatusCode::PAYLOAD_TOO_LARGE
     );
     // A key that is not one is a 400 for a caller with the token, and a 401
@@ -555,15 +475,15 @@ async fn a_refusal_comes_before_anything_else_about_the_request() {
         request.body(Body::empty()).unwrap()
     };
     assert_eq!(
-        send(&router, lookup(None)).await.status,
+        send_bare(&router, lookup(None)).await.status,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        send(&router, lookup(Some(&write))).await.status,
+        send_bare(&router, lookup(Some(&write))).await.status,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        send(&router, lookup(Some(&search))).await.status,
+        send_bare(&router, lookup(Some(&search))).await.status,
         StatusCode::BAD_REQUEST
     );
     // A method a path does not take, and a path that is none, are what they
@@ -575,7 +495,7 @@ async fn a_refusal_comes_before_anything_else_about_the_request() {
         ("GET", "/v1/nothing", StatusCode::NOT_FOUND),
         ("GET", "/", StatusCode::NOT_FOUND),
     ] {
-        let answer = send(&router, request(method, path, None)).await;
+        let answer = send_bare(&router, request(method, path, None)).await;
         assert_eq!(answer.status, status, "{method} {path}");
     }
     node.stop().await;
@@ -591,12 +511,12 @@ async fn a_node_that_is_not_ready_still_asks_for_a_token() {
     node.set_ready(false);
     let search = bearer(credentials().token(Role::Search, 0));
     assert_eq!(
-        send(&router, request("POST", "/v1/search", None))
+        send_bare(&router, request("POST", "/v1/search", None))
             .await
             .status,
         StatusCode::UNAUTHORIZED
     );
-    let answer = send(&router, request("POST", "/v1/search", Some(&search))).await;
+    let answer = send_bare(&router, request("POST", "/v1/search", Some(&search))).await;
     assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
     node.set_ready(true);
     node.stop().await;
@@ -605,7 +525,7 @@ async fn a_node_that_is_not_ready_still_asks_for_a_token() {
 /// The count of `name` (with its labels as written) in the node's metrics.
 async fn counted(router: &Router, name: &str) -> u64 {
     let token = bearer(credentials().token(Role::Metrics, 0));
-    let answer = send(router, request("GET", "/metrics", Some(&token))).await;
+    let answer = send_bare(router, request("GET", "/metrics", Some(&token))).await;
     assert_eq!(answer.status, StatusCode::OK);
     String::from_utf8(answer.body)
         .unwrap()
@@ -631,7 +551,7 @@ async fn refusals_and_the_use_of_each_token_are_counted() {
         Some("Bearer unknown"),
         Some(s0.as_str()),
     ] {
-        send(&router, refuse(authorization)).await;
+        send_bare(&router, refuse(authorization)).await;
     }
     for (path, token) in [
         ("/v1/search", &s1),
@@ -640,13 +560,13 @@ async fn refusals_and_the_use_of_each_token_are_counted() {
     ] {
         let method = if path == "/v1/search" { "POST" } else { "GET" };
         assert_eq!(
-            send(&router, request(method, path, Some(token)))
+            send_bare(&router, request(method, path, Some(token)))
                 .await
                 .status,
             StatusCode::OK
         );
     }
-    send(&router, request("PUT", "/v1/refs/{key}", Some(&s0))).await;
+    send_bare(&router, request("PUT", "/v1/refs/{key}", Some(&s0))).await;
     let denied = |reason: &str| format!("hashtally_auth_denied_total{{reason=\"{reason}\"}}");
     assert_eq!(counted(&router, &denied("missing")).await, 2);
     assert_eq!(counted(&router, &denied("malformed")).await, 1);
@@ -696,7 +616,7 @@ async fn a_rotation_takes_no_restart_and_cuts_no_caller_off() {
         let router = router.clone();
         let authorization = bearer(token);
         async move {
-            send(&router, request("POST", "/v1/search", Some(&authorization)))
+            send_bare(&router, request("POST", "/v1/search", Some(&authorization)))
                 .await
                 .status
         }
@@ -738,7 +658,7 @@ async fn a_rotation_takes_no_restart_and_cuts_no_caller_off() {
     );
     // The other roles' tokens went through it untouched.
     let write = bearer(credentials().token(Role::Write, 0));
-    let answer = send(&router, request("PUT", "/v1/refs/{key}", Some(&write))).await;
+    let answer = send_bare(&router, request("PUT", "/v1/refs/{key}", Some(&write))).await;
     assert_ne!(answer.status, StatusCode::UNAUTHORIZED);
 
     // A file that is not whole changes nothing: not a token, and not the
@@ -815,7 +735,7 @@ async fn a_reload_in_the_middle_of_traffic_refuses_no_one_who_stays_valid() {
         clients.push(tokio::spawn(async move {
             let mut asked = 0u64;
             while !stop.load(Ordering::Relaxed) {
-                let kept = send(
+                let kept = send_bare(
                     &router,
                     request("GET", "/v1/refs/{key}", Some(&bearer(stays))),
                 )
@@ -825,7 +745,7 @@ async fn a_reload_in_the_middle_of_traffic_refuses_no_one_who_stays_valid() {
                     StatusCode::OK,
                     "a token that stays valid is taken"
                 );
-                let never = send(
+                let never = send_bare(
                     &router,
                     request(
                         "GET",
@@ -863,7 +783,7 @@ async fn a_node_that_only_reads_asks_for_tokens_too() {
     let scratch = TempDir::new("reader");
     let dir = scratch.0.join("catalog");
     let mut store = CatalogStore::create(&dir).expect("a store");
-    store.upsert(key(), 1, rows()).expect("an upsert");
+    store.upsert(KEY, 1, spread(200)).expect("an upsert");
     store.save().expect("a save");
     drop(store);
     let mut config = Config::new(Source::Dir {
@@ -877,24 +797,24 @@ async fn a_node_that_only_reads_asks_for_tokens_too() {
     let node = Node::start(config).await.expect("a node");
     let router = node.router();
     let put = |authorization: Option<String>| {
-        let mut request = Request::put(format!("/v1/refs/{KEY}")).header("x-version", "9");
+        let mut request = Request::put(format!("/v1/refs/{KEY_UUID}")).header("x-version", "9");
         if let Some(value) = authorization {
             request = request.header(header::AUTHORIZATION, value);
         }
-        request.body(Body::from(body(&rows()))).unwrap()
+        request.body(Body::from(body(&spread(200)))).unwrap()
     };
     assert_eq!(
-        send(&router, put(None)).await.status,
+        send_bare(&router, put(None)).await.status,
         StatusCode::UNAUTHORIZED
     );
     let search = bearer(credentials().token(Role::Search, 0));
     assert_eq!(
-        send(&router, put(Some(search))).await.status,
+        send_bare(&router, put(Some(search))).await.status,
         StatusCode::FORBIDDEN
     );
     let write = bearer(credentials().token(Role::Write, 1));
     assert_eq!(
-        send(&router, put(Some(write))).await.status,
+        send_bare(&router, put(Some(write))).await.status,
         StatusCode::CONFLICT
     );
     node.stop().await;

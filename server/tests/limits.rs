@@ -6,96 +6,31 @@
 
 #![cfg(unix)]
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes, HttpBody as _};
-use axum::http::{HeaderMap, Request, StatusCode, header};
-use hashtally::CatalogStore;
+use axum::http::{Request, StatusCode, header};
 use hashtally_server::ops::BatchBuilder;
 use hashtally_server::{Config, Log, Node, Source};
-use http_body_util::BodyExt;
-use serde_json::Value;
-use tower::ServiceExt;
 
-#[path = "group/certs.rs"]
-mod certs;
-#[path = "group/credentials.rs"]
-mod credentials;
+mod support;
 
-use credentials::{authorized, credentials};
-
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-server-limits-{name}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a fresh directory");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-const KEY: &str = "5a5a5a5a-5a5a-5a5a-5a5a-5a5a5a5a5a5a";
-
-fn rows(n: u32) -> Vec<(u32, u32)> {
-    (0..n)
-        .map(|i| (i.wrapping_mul(2_654_435_761) % 50_000, 100 + i * 30))
-        .collect()
-}
-
-fn body(pairs: &[(u32, u32)]) -> Vec<u8> {
-    pairs
-        .iter()
-        .flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
-        .collect()
-}
+use support::calls::{self, Answer};
+use support::credentials::credentials;
+use support::dir::TempDir;
+use support::refs::{KEY_UUID, body, seed, spread};
 
 /// A node that writes its store, with the limits `tune` sets.
 async fn start(scratch: &TempDir, tune: impl FnOnce(&mut Config)) -> Node {
     let (store, wal) = (scratch.0.join("store"), scratch.0.join("wal"));
-    let mut seeded = CatalogStore::create(&store).expect("a store");
-    seeded.upsert([0x5A; 16], 1, rows(200)).expect("an upsert");
-    seeded.save().expect("a save");
-    drop(seeded);
+    seed(&store);
     let mut config = Config::new(Source::Store { path: store, wal });
     config.search_threads = 2;
     config.log = Log::off();
     config.tokens = Some(credentials().token_source());
     tune(&mut config);
     Node::start(config).await.expect("a node")
-}
-
-struct Answer {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: Vec<u8>,
-}
-
-impl Answer {
-    fn error(&self) -> String {
-        let parsed: Value = serde_json::from_slice(&self.body).unwrap_or_else(|_| {
-            panic!(
-                "an error is JSON: {:?}",
-                String::from_utf8_lossy(&self.body)
-            )
-        });
-        parsed["error"].as_str().expect("a message").to_owned()
-    }
 }
 
 async fn send(router: &Router, mut request: Request<Body>) -> Answer {
@@ -108,24 +43,7 @@ async fn send(router: &Router, mut request: Request<Body>) -> Answer {
             .headers_mut()
             .insert(header::CONTENT_LENGTH, length.into());
     }
-    let response = router
-        .clone()
-        .oneshot(authorized(request))
-        .await
-        .expect("an answer");
-    let (status, headers) = (response.status(), response.headers().clone());
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .expect("the body")
-        .to_bytes()
-        .to_vec();
-    Answer {
-        status,
-        headers,
-        body,
-    }
+    calls::send(router, request).await
 }
 
 fn search(bytes: Vec<u8>) -> Request<Body> {
@@ -133,7 +51,7 @@ fn search(bytes: Vec<u8>) -> Request<Body> {
 }
 
 fn put(version: u64, bytes: Vec<u8>) -> Request<Body> {
-    Request::put(format!("/v1/refs/{KEY}"))
+    Request::put(format!("/v1/refs/{KEY_UUID}"))
         .header("x-version", version.to_string())
         .body(Body::from(bytes))
         .unwrap()
@@ -161,7 +79,7 @@ async fn a_body_over_the_limit_is_a_413_whether_or_not_it_says_how_long_it_is() 
     let router = node.router();
     // Within it.
     assert_eq!(
-        send(&router, search(body(&rows(100)))).await.status,
+        send(&router, search(body(&spread(100)))).await.status,
         StatusCode::OK
     );
     // Over it, and said so: refused before a byte is read.
@@ -191,7 +109,7 @@ async fn a_body_over_the_limit_is_a_413_whether_or_not_it_says_how_long_it_is() 
     );
     assert!(answer.error().contains("800"), "{}", answer.error());
     // The same for a write, and for a batch.
-    let answer = send(&router, put(2, body(&rows(101)))).await;
+    let answer = send(&router, put(2, body(&spread(101)))).await;
     assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE);
     let request = Request::post("/v1/refs:batch")
         .body(unending(vec![vec![0; 500], vec![0; 500]]))
@@ -209,17 +127,17 @@ async fn a_reference_of_too_many_rows_is_a_413_in_a_put_and_in_a_batch() {
     let node = start(&scratch, |c| c.max_rows = 10).await;
     let router = node.router();
     assert_eq!(
-        send(&router, put(2, body(&rows(10)))).await.status,
+        send(&router, put(2, body(&spread(10)))).await.status,
         StatusCode::OK
     );
-    let answer = send(&router, put(3, body(&rows(11)))).await;
+    let answer = send(&router, put(3, body(&spread(11)))).await;
     assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE);
     assert!(answer.error().contains("11 rows"), "{}", answer.error());
     let key = [0x5A; 16];
     let mut batch = BatchBuilder::new();
     batch
-        .upsert(&key, 4, rows(10))
-        .upsert(&[0x5B; 16], 1, rows(11));
+        .upsert(&key, 4, spread(10))
+        .upsert(&[0x5B; 16], 1, spread(11));
     let request = Request::post("/v1/refs:batch")
         .body(Body::from(batch.finish()))
         .unwrap();
@@ -228,7 +146,7 @@ async fn a_reference_of_too_many_rows_is_a_413_in_a_put_and_in_a_batch() {
     // A row count that is a lie, over the limit, is refused without being
     // believed: it asks for nothing.
     let mut lie = BatchBuilder::new();
-    lie.upsert(&key, 5, rows(1));
+    lie.upsert(&key, 5, spread(1));
     let mut lie = lie.finish();
     lie[25..29].copy_from_slice(&u32::MAX.to_le_bytes());
     let request = Request::post("/v1/refs:batch")
@@ -255,7 +173,7 @@ async fn a_body_that_does_not_come_in_time_is_a_408_for_a_search_a_write_and_a_b
         ),
         (
             "a write",
-            Request::put(format!("/v1/refs/{KEY}"))
+            Request::put(format!("/v1/refs/{KEY_UUID}"))
                 .header("x-version", "9")
                 .body(unending(vec![vec![0; 16]]))
                 .unwrap(),
@@ -288,13 +206,13 @@ async fn a_body_that_does_not_come_in_time_is_a_408_for_a_search_a_write_and_a_b
     }
     // A body that comes in time is not touched by the clock.
     assert_eq!(
-        send(&router, search(body(&rows(50)))).await.status,
+        send(&router, search(body(&spread(50)))).await.status,
         StatusCode::OK
     );
     // And the node is not the worse for it: nothing of the cut writes was
     // queued, the next write is applied.
     assert_eq!(
-        send(&router, put(2, body(&rows(20)))).await.status,
+        send(&router, put(2, body(&spread(20)))).await.status,
         StatusCode::OK
     );
     node.stop().await;
@@ -340,10 +258,10 @@ async fn bodies_that_would_pass_the_room_are_a_503_before_they_are_read() {
     assert!(started.elapsed() < Duration::from_secs(1));
     // One that says 200 does, and so does a lookup, which has no body.
     assert_eq!(
-        send(&router, search(body(&rows(25)))).await.status,
+        send(&router, search(body(&spread(25)))).await.status,
         StatusCode::OK
     );
-    let lookup = Request::get(format!("/v1/refs/{KEY}"))
+    let lookup = Request::get(format!("/v1/refs/{KEY_UUID}"))
         .body(Body::empty())
         .unwrap();
     assert_eq!(send(&router, lookup).await.status, StatusCode::OK);
@@ -362,14 +280,14 @@ async fn bodies_that_would_pass_the_room_are_a_503_before_they_are_read() {
         })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let answer = send(&router, search(body(&rows(2)))).await;
+    let answer = send(&router, search(body(&spread(2)))).await;
     assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
     chunked.abort();
     let _ = chunked.await;
     // The room is given back when a request goes: abandoned, or answered.
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
-        send(&router, search(body(&rows(25)))).await.status,
+        send(&router, search(body(&spread(25)))).await.status,
         StatusCode::OK
     );
     let text = send(
@@ -397,7 +315,7 @@ async fn a_search_for_more_memory_than_one_may_have_is_a_422() {
     let router = node.router();
     let search = |n| {
         Request::post("/v1/search")
-            .body(Body::from(body(&rows(n))))
+            .body(Body::from(body(&spread(n))))
             .unwrap()
     };
     // The rows of the one reference, which survives: 200 runs to read.
@@ -441,7 +359,7 @@ async fn a_query_that_asks_for_everything_is_answered_not_a_failure_of_the_searc
         "fanout=0&max_times=0&offset_tolerance=0&near_bins=0&min_noise_bins=0",
     ] {
         let request = Request::post(format!("/v1/search?{query}"))
-            .body(Body::from(body(&rows(200))))
+            .body(Body::from(body(&spread(200))))
             .unwrap();
         let answer = send(&router, request).await;
         assert!(

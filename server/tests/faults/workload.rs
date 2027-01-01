@@ -41,9 +41,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::client::{Client, Response};
 use crate::history::History;
-use crate::rng::Rng;
+use crate::support::client::{Client, Response};
+use crate::support::rng::Rng;
 
 /// The hash of key 0's rows; key `n` has `HASH_BASE + n`.
 pub const HASH_BASE: u32 = 0x1000_0000;
@@ -69,7 +69,6 @@ pub fn uuid(key: u32) -> String {
     text
 }
 
-/// The number of a key from its UUID.
 pub fn key_of(uuid: &str) -> Option<u32> {
     let hex: String = uuid.chars().filter(|c| *c != '-').collect();
     if hex.len() != 32 || !hex.starts_with("faceb00c") {
@@ -78,7 +77,6 @@ pub fn key_of(uuid: &str) -> Option<u32> {
     u32::from_str_radix(&hex[24..], 16).ok()
 }
 
-/// The rows of the reference a key has at `version`.
 pub fn rows(key: u32, version: u64) -> Vec<u8> {
     let hash = HASH_BASE + key;
     let mut bytes = Vec::with_capacity(8 * (usize::try_from(version).unwrap_or(0) + 1));
@@ -89,14 +87,12 @@ pub fn rows(key: u32, version: u64) -> Vec<u8> {
     bytes
 }
 
-/// The one row a search sends to find a key.
 pub fn probe(key: u32) -> [u8; 8] {
     let mut row = [0u8; 8];
     row[..4].copy_from_slice(&(HASH_BASE + key).to_le_bytes());
     row
 }
 
-/// What an operation does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Upsert,
@@ -146,14 +142,12 @@ struct Hot {
     version: u64,
 }
 
-/// What the threads of a run share.
 #[derive(Debug)]
 pub struct Shared {
     pub history: History,
     pub nodes: Nodes,
     /// The highest log position anything has been answered at.
     pub high: AtomicU64,
-    /// Keys made so far.
     pub next_key: AtomicU32,
     /// Writers and readers end when this is set; writers first finish the
     /// writes they have in hand, as long as `grace` lets them.
@@ -202,7 +196,6 @@ impl Shared {
         self.stop.load(SeqCst)
     }
 
-    /// Note a position that something was answered at.
     pub fn saw(&self, lsn: u64) {
         self.high.fetch_max(lsn, SeqCst);
     }
@@ -258,7 +251,6 @@ impl Pool {
     }
 }
 
-/// What one request came to.
 #[derive(Debug)]
 struct Attempt {
     http: u16,
@@ -363,7 +355,6 @@ fn attempt(pool: &mut Pool, node: (u64, SocketAddr), ops: &[Op], timeout: Durati
     }
 }
 
-/// The statuses and positions of an answer to a write of `n` operations.
 fn answers(body: &[u8], n: usize) -> Option<Vec<(String, u64)>> {
     let body: Value = serde_json::from_slice(body).ok()?;
     let one = |v: &Value| Some((v["status"].as_str()?.to_owned(), v["lsn"].as_u64()?));
@@ -749,11 +740,9 @@ pub fn lookup(
     lsn
 }
 
-/// The connections of a reader.
 #[derive(Debug, Default)]
 pub struct ReadPool(Pool);
 
-/// What a reader does until `stop`.
 pub fn reader(shared: &Shared, th: u64, seed: u64, pace: (u64, u64)) {
     let mut rng = Rng::stream(seed, 2000 + th);
     let mut pool = ReadPool::default();

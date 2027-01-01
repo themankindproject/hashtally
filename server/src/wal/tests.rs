@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
@@ -12,32 +12,7 @@ use super::record::HEAD_LEN;
 use super::segment::{HEADER_LEN, file_name};
 use super::*;
 use crate::release;
-
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-server-wal-{name}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, SeqCst)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::test_dir::TempDir;
 
 /// An owned record: payload bytes that are never zero, so that zeroing the
 /// bytes of a file always changes them.
@@ -123,7 +98,7 @@ fn assert_holds(wal: &Wal, first: u64, specs: &[Spec]) {
 
 #[test]
 fn what_is_appended_is_read_back_whole() {
-    let dir = TempDir::new("roundtrip");
+    let dir = TempDir::absent("roundtrip");
     let wal = open(dir.path());
     assert_eq!(wal.first_index(), None);
     assert_eq!(wal.last_id(), None);
@@ -174,7 +149,7 @@ fn what_is_appended_is_read_back_whole() {
 
 #[test]
 fn payloads_of_one_read_share_its_buffer() {
-    let dir = TempDir::new("shared");
+    let dir = TempDir::absent("shared");
     let wal = open(dir.path());
     let specs: Vec<Spec> = (0..3).map(|i| Spec::new(i, 100)).collect();
     wal.append(&records(&specs)).unwrap().wait().unwrap();
@@ -187,7 +162,7 @@ fn payloads_of_one_read_share_its_buffer() {
 
 #[test]
 fn append_at_must_follow_the_last_record() {
-    let dir = TempDir::new("append-at");
+    let dir = TempDir::absent("append-at");
     let wal = open(dir.path());
     let one = [Spec::new(0, 5)];
     // A log with no record takes any first index.
@@ -215,7 +190,6 @@ fn append_at_must_follow_the_last_record() {
     );
     assert_eq!(wal.append(&records(&one)).unwrap().wait().unwrap(), 12..13);
     assert_eq!(wal.first_index(), Some(10));
-    // Nothing to append is an append of nothing.
     let nothing = wal.append(&[]).unwrap().wait().unwrap();
     assert_eq!(nothing.start, nothing.end);
     assert_eq!(wal.next_index(), 13);
@@ -223,7 +197,7 @@ fn append_at_must_follow_the_last_record() {
 
 #[test]
 fn a_payload_over_the_limit_is_refused() {
-    let dir = TempDir::new("too-large");
+    let dir = TempDir::absent("too-large");
     let wal = open(dir.path());
     let big = vec![1u8; MAX_PAYLOAD + 1];
     let record = Record {
@@ -256,7 +230,7 @@ fn a_call_is_cut_into_batches_of_at_most_the_cap_and_a_big_record_is_one() {
 
 #[test]
 fn a_log_rolls_to_new_segments_and_reads_across_them() {
-    let dir = TempDir::new("roll");
+    let dir = TempDir::absent("roll");
     let wal = open_small(dir.path(), 400);
     let specs: Vec<Spec> = (0..30).map(|i| Spec::new(i, 20 + i % 7 * 15)).collect();
     for chunk in specs.chunks(4) {
@@ -294,7 +268,7 @@ struct Built {
 }
 
 fn build(segment_bytes: u64) -> Built {
-    let dir = TempDir::new("built");
+    let dir = TempDir::absent("built");
     let wal = open_small(dir.path(), segment_bytes);
     let lens = [0, 1, 40, 5, 300, 17, 90];
     let specs: Vec<Spec> = lens
@@ -347,7 +321,7 @@ enum Expect {
 
 /// Open a copy of `built` with segment `file` replaced by `damaged`.
 fn open_damaged(built: &Built, file: usize, damaged: &[u8]) -> (TempDir, Result<Wal, Error>) {
-    let dir = TempDir::new("damaged");
+    let dir = TempDir::absent("damaged");
     fs::create_dir_all(dir.path()).unwrap();
     for (f, (name, bytes)) in built.files.iter().enumerate() {
         let bytes = if f == file { damaged } else { bytes };
@@ -534,7 +508,7 @@ fn the_last_segment_of_a_longer_log_is_cut_and_the_others_stop_the_node() {
 #[test]
 fn a_hole_between_segments_stops_the_node() {
     let built = build(260);
-    let dir = TempDir::new("hole");
+    let dir = TempDir::absent("hole");
     fs::create_dir_all(dir.path()).unwrap();
     // Every segment but the second.
     for (f, (name, bytes)) in built.files.iter().enumerate() {
@@ -550,7 +524,7 @@ fn a_hole_between_segments_stops_the_node() {
 
 #[test]
 fn leftovers_of_an_interrupted_write_are_cleaned_up() {
-    let dir = TempDir::new("leftovers");
+    let dir = TempDir::absent("leftovers");
     let wal = open(dir.path());
     let specs = [Spec::new(0, 10), Spec::new(1, 10)];
     wal.append(&records(&specs)).unwrap().wait().unwrap();
@@ -579,7 +553,7 @@ fn id_of(wal: &Wal, index: u64) -> LogId {
 
 #[test]
 fn a_purge_drops_records_keeps_the_purged_id_and_leaves_a_first_index() {
-    let dir = TempDir::new("purge");
+    let dir = TempDir::absent("purge");
     let wal = open_small(dir.path(), 300);
     let specs: Vec<Spec> = (0..20).map(|i| Spec::new(i, 40)).collect();
     for chunk in specs.chunks(3) {
@@ -621,7 +595,7 @@ fn a_purge_drops_records_keeps_the_purged_id_and_leaves_a_first_index() {
 
 #[test]
 fn a_span_says_where_a_read_ends_and_how_large_it_is_without_reading() {
-    let dir = TempDir::new("span");
+    let dir = TempDir::absent("span");
     let wal = open_small(dir.path(), 300);
     let specs: Vec<Spec> = (0..20).map(|i| Spec::new(i, 40 + i)).collect();
     for chunk in specs.chunks(3) {
@@ -661,7 +635,7 @@ fn a_span_says_where_a_read_ends_and_how_large_it_is_without_reading() {
 
 #[test]
 fn purging_every_record_leaves_an_empty_log_that_takes_the_next_index() {
-    let dir = TempDir::new("purge-all");
+    let dir = TempDir::absent("purge-all");
     let wal = open(dir.path());
     let specs: Vec<Spec> = (0..4).map(|i| Spec::new(i, 9)).collect();
     wal.append(&records(&specs)).unwrap().wait().unwrap();
@@ -690,7 +664,7 @@ fn purging_every_record_leaves_an_empty_log_that_takes_the_next_index() {
 
 #[test]
 fn a_purge_past_the_last_record_empties_the_log_and_moves_its_end() {
-    let dir = TempDir::new("purge-past");
+    let dir = TempDir::absent("purge-past");
     let wal = open_small(dir.path(), 300);
     let specs: Vec<Spec> = (0..8).map(|i| Spec::new(i, 40)).collect();
     wal.append(&records(&specs)).unwrap().wait().unwrap();
@@ -736,7 +710,7 @@ fn a_purge_past_the_last_record_empties_the_log_and_moves_its_end() {
     assert_holds(&wal, 21, &next);
 
     // On a log that holds nothing at all, too.
-    let dir = TempDir::new("purge-past-empty");
+    let dir = TempDir::absent("purge-past-empty");
     let wal = open(dir.path());
     wal.purge(ahead).unwrap();
     assert_eq!(wal.purged(), Some(ahead));
@@ -747,7 +721,7 @@ fn a_purge_past_the_last_record_empties_the_log_and_moves_its_end() {
 
 #[test]
 fn a_crash_after_a_purge_record_past_the_end_is_finished_on_open() {
-    let dir = TempDir::new("purge-past-crash");
+    let dir = TempDir::absent("purge-past-crash");
     let wal = open_small(dir.path(), 300);
     let specs: Vec<Spec> = (0..8).map(|i| Spec::new(i, 40)).collect();
     wal.append(&records(&specs)).unwrap().wait().unwrap();
@@ -768,7 +742,7 @@ fn a_crash_after_a_purge_record_past_the_end_is_finished_on_open() {
 
 #[test]
 fn a_crash_between_the_purge_record_and_the_unlinks_is_finished_on_open() {
-    let dir = TempDir::new("purge-crash");
+    let dir = TempDir::absent("purge-crash");
     let wal = open_small(dir.path(), 300);
     let specs: Vec<Spec> = (0..20).map(|i| Spec::new(i, 40)).collect();
     for chunk in specs.chunks(3) {
@@ -787,7 +761,7 @@ fn a_crash_between_the_purge_record_and_the_unlinks_is_finished_on_open() {
 
 #[test]
 fn a_purge_record_that_is_damaged_or_leaves_a_hole_stops_the_node() {
-    let dir = TempDir::new("purge-damage");
+    let dir = TempDir::absent("purge-damage");
     let wal = open(dir.path());
     let specs: Vec<Spec> = (0..6).map(|i| Spec::new(i, 9)).collect();
     wal.append(&records(&specs)).unwrap().wait().unwrap();
@@ -813,7 +787,7 @@ fn a_purge_record_that_is_damaged_or_leaves_a_hole_stops_the_node() {
         Err(Error::Corrupt { .. })
     ));
     // A purge point past the start of the first segment: records are missing.
-    let wal_dir = TempDir::new("purge-hole");
+    let wal_dir = TempDir::absent("purge-hole");
     Wal::seed(
         wal_dir.path(),
         LogId {
@@ -836,7 +810,7 @@ fn a_purge_record_that_is_damaged_or_leaves_a_hole_stops_the_node() {
 
 #[test]
 fn a_seeded_log_starts_after_its_purge_point() {
-    let dir = TempDir::new("seed");
+    let dir = TempDir::absent("seed");
     let seed = LogId {
         term: 4,
         node: 2,
@@ -879,7 +853,7 @@ fn a_seeded_log_starts_after_its_purge_point() {
 
 #[test]
 fn a_truncation_cuts_the_tail_durably_and_the_log_goes_on_from_there() {
-    let dir = TempDir::new("truncate");
+    let dir = TempDir::absent("truncate");
     let wal = open_small(dir.path(), 300);
     let specs: Vec<Spec> = (0..20).map(|i| Spec::new(i, 40)).collect();
     for chunk in specs.chunks(5) {
@@ -929,7 +903,7 @@ fn a_truncation_cuts_the_tail_durably_and_the_log_goes_on_from_there() {
 
 #[test]
 fn a_truncation_cannot_go_below_the_purge_point() {
-    let dir = TempDir::new("truncate-purged");
+    let dir = TempDir::absent("truncate-purged");
     let wal = open(dir.path());
     let specs: Vec<Spec> = (0..8).map(|i| Spec::new(i, 9)).collect();
     wal.append(&records(&specs)).unwrap().wait().unwrap();
@@ -949,7 +923,7 @@ fn a_truncation_cannot_go_below_the_purge_point() {
 
 #[test]
 fn the_committed_position_is_kept_in_memory_only() {
-    let dir = TempDir::new("committed");
+    let dir = TempDir::absent("committed");
     let wal = open(dir.path());
     assert_eq!(wal.committed(), None);
     wal.append(&[Spec::new(0, 9).record()])
@@ -1070,7 +1044,7 @@ fn assert_extent(wal: &Wal, dir: &Path) {
 
 #[test]
 fn the_extent_follows_appends_rolls_purges_and_truncations() {
-    let dir = TempDir::new("extent");
+    let dir = TempDir::absent("extent");
     let wal = open_small(dir.path(), 300);
     let extent = wal.extent();
     // A log that holds nothing: its first record is index 1.
@@ -1131,7 +1105,7 @@ fn the_extent_follows_appends_rolls_purges_and_truncations() {
 
 #[test]
 fn a_caller_is_answered_only_after_a_sync_that_covers_its_records() {
-    let dir = TempDir::new("ack");
+    let dir = TempDir::absent("ack");
     let gate = Gate::new(false);
     let reports = Arc::new(Mutex::new(Vec::new()));
     let wal = Wal::open(dir.path(), gate.options(&reports)).unwrap();
@@ -1172,7 +1146,7 @@ fn a_caller_is_answered_only_after_a_sync_that_covers_its_records() {
 
 #[test]
 fn appends_that_arrive_during_a_sync_share_the_next_one() {
-    let dir = TempDir::new("group");
+    let dir = TempDir::absent("group");
     let gate = Gate::new(false);
     let reports = Arc::new(Mutex::new(Vec::new()));
     let wal = Wal::open(dir.path(), gate.options(&reports)).unwrap();
@@ -1230,7 +1204,7 @@ fn told_to(sender: mpsc::Sender<Told>) -> impl FnOnce(Result<(), Error>) + Send 
 
 #[test]
 fn a_callback_is_made_on_the_sync_thread_only_after_a_sync_covers_the_records() {
-    let dir = TempDir::new("then");
+    let dir = TempDir::absent("then");
     let gate = Gate::new(false);
     let reports = Arc::new(Mutex::new(Vec::new()));
     let wal = Wal::open(dir.path(), gate.options(&reports)).unwrap();
@@ -1271,7 +1245,7 @@ fn a_callback_is_made_on_the_sync_thread_only_after_a_sync_covers_the_records() 
 
 #[test]
 fn a_callback_shares_the_sync_with_the_waiters_that_arrive_with_it() {
-    let dir = TempDir::new("then-group");
+    let dir = TempDir::absent("then-group");
     let gate = Gate::new(false);
     let reports = Arc::new(Mutex::new(Vec::new()));
     let wal = Wal::open(dir.path(), gate.options(&reports)).unwrap();
@@ -1314,7 +1288,7 @@ fn a_callback_shares_the_sync_with_the_waiters_that_arrive_with_it() {
 
 #[test]
 fn a_long_call_with_a_callback_is_called_back_once_after_its_last_batch() {
-    let dir = TempDir::new("then-long");
+    let dir = TempDir::absent("then-long");
     let options = Options {
         max_batch_bytes: 100,
         ..Options::default()
@@ -1333,7 +1307,6 @@ fn a_long_call_with_a_callback_is_called_back_once_after_its_last_batch() {
             .1
             .is_ok()
     );
-    // Everything is durable by then.
     assert_eq!(wal.extent().durable(), 14);
     assert!(answer.recv_timeout(Duration::from_millis(100)).is_err());
     assert_holds(&wal, 5, &specs);
@@ -1341,7 +1314,7 @@ fn a_long_call_with_a_callback_is_called_back_once_after_its_last_batch() {
 
 #[test]
 fn a_callback_is_told_of_a_failed_sync_and_never_of_a_refused_append() {
-    let dir = TempDir::new("then-failed");
+    let dir = TempDir::absent("then-failed");
     let calls = Arc::new(AtomicUsize::new(0));
     let options = {
         let calls = calls.clone();
@@ -1369,7 +1342,7 @@ fn a_callback_is_told_of_a_failed_sync_and_never_of_a_refused_append() {
     assert!(answer.recv_timeout(Duration::from_millis(100)).is_err());
 
     // A gap is refused the same way.
-    let dir = TempDir::new("then-gap");
+    let dir = TempDir::absent("then-gap");
     let wal = open(dir.path());
     wal.append(&[Spec::new(0, 30).record()])
         .unwrap()
@@ -1383,7 +1356,7 @@ fn a_callback_is_told_of_a_failed_sync_and_never_of_a_refused_append() {
 
 #[test]
 fn an_empty_call_with_a_callback_is_called_back_at_once() {
-    let dir = TempDir::new("then-empty");
+    let dir = TempDir::absent("then-empty");
     let wal = open(dir.path());
     let (told, answer) = mpsc::channel();
     assert_eq!(wal.append_at_then(7, &[], told_to(told)).unwrap(), 7..7);
@@ -1395,7 +1368,7 @@ fn an_empty_call_with_a_callback_is_called_back_at_once() {
 
 #[test]
 fn a_failed_sync_stops_every_write_and_leaves_reads() {
-    let dir = TempDir::new("failed");
+    let dir = TempDir::absent("failed");
     let calls = Arc::new(AtomicUsize::new(0));
     let options = {
         let calls = calls.clone();
@@ -1439,7 +1412,7 @@ fn a_failed_sync_stops_every_write_and_leaves_reads() {
 
 #[test]
 fn a_roll_waits_for_the_sync_of_the_segment_it_leaves_before_creating_the_next() {
-    let dir = TempDir::new("roll-sync");
+    let dir = TempDir::absent("roll-sync");
     let gate = Gate::new(false);
     let reports = Arc::new(Mutex::new(Vec::new()));
     let mut options = gate.options(&reports);
@@ -1472,7 +1445,7 @@ fn a_roll_waits_for_the_sync_of_the_segment_it_leaves_before_creating_the_next()
 
 #[test]
 fn concurrent_writers_get_distinct_indexes_in_log_order() {
-    let dir = TempDir::new("writers");
+    let dir = TempDir::absent("writers");
     let wal = open_small(dir.path(), 4_096);
     let writers: Vec<_> = (0..8)
         .map(|w| {
@@ -1505,7 +1478,7 @@ fn concurrent_writers_get_distinct_indexes_in_log_order() {
 
 #[tokio::test]
 async fn an_append_can_be_awaited() {
-    let dir = TempDir::new("async");
+    let dir = TempDir::absent("async");
     let wal = open(dir.path());
     let spec = Spec::new(0, 100);
     let indexes = wal.append(&[spec.record()]).unwrap().await.unwrap();
@@ -1540,7 +1513,7 @@ fn body(term: u64, index: u64) -> Vec<u8> {
 
 #[test]
 fn reads_stay_whole_while_the_log_is_appended_cut_and_purged() {
-    let dir = TempDir::new("stress");
+    let dir = TempDir::absent("stress");
     let wal = open_small(dir.path(), 1_500);
     let stop = Arc::new(AtomicBool::new(false));
     let readers: Vec<_> = (0..3)
@@ -1608,7 +1581,7 @@ fn format_of(dir: &Path, first: u64) -> u16 {
 
 #[test]
 fn a_segment_is_made_in_the_format_the_level_asks_for_when_it_is_made() {
-    let dir = TempDir::new("levels");
+    let dir = TempDir::absent("levels");
     let level = Level::default();
     let options = Options {
         segment_bytes: 200,
@@ -1671,7 +1644,7 @@ fn a_segment_in_a_format_no_build_reads_stops_the_node_and_is_not_cut_as_a_torn_
     // What a release after this one's last segment looks like to this build,
     // or what this build's looks like to the release before: a good header of
     // a format that is not read. The node must stop, with the file whole.
-    let dir = TempDir::new("unread-format");
+    let dir = TempDir::absent("unread-format");
     {
         let wal = open(dir.path());
         wal.append(&[Spec::new(0, 40).record()])

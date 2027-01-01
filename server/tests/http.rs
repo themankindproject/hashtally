@@ -1,8 +1,6 @@
 //! The routes driven directly, against catalogs on disk.
 
-use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -17,87 +15,20 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
 
-#[path = "group/certs.rs"]
-mod certs;
-#[path = "group/credentials.rs"]
-mod credentials;
+mod support;
 
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
+use support::calls;
+use support::credentials;
+use support::dir::TempDir;
+use support::refs::{self, body, clip, rows, uuid};
 
-impl TempDir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-server-{name}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a fresh directory");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn key_of(r: u32) -> Key {
+    refs::key_of(0x5A, r)
 }
 
 /// The version reference 0 is added at; reference `r` is added at this
 /// plus `r`.
 const VERSION: u64 = 1_000;
-
-/// The rows of reference `r`: 300 hashes over 20,000, times from 100.
-fn rows(r: u32) -> Vec<(u32, u32)> {
-    let mut state = u64::from(r).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    (0..300)
-        .map(|i| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            ((state % 20_000) as u32, 100 + i * 30)
-        })
-        .collect()
-}
-
-/// A clip of reference `r` heard 40 frames into it, with noise.
-fn clip(r: u32) -> Vec<(u32, u32)> {
-    let mut out: Vec<(u32, u32)> = rows(r).into_iter().map(|(h, t)| (h, t - 40)).collect();
-    out.extend((0..100u32).map(|i| (20_000 + i, i)));
-    out
-}
-
-/// The key of reference `r`.
-fn key_of(r: u32) -> Key {
-    let mut key = [0x5A; 16];
-    key[12..].copy_from_slice(&r.to_be_bytes());
-    key
-}
-
-/// A key as a UUID string, written independently of the server.
-fn uuid(key: &Key) -> String {
-    let mut hex = String::new();
-    for byte in key {
-        write!(hex, "{byte:02x}").expect("a string takes text");
-    }
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
-}
-
-fn body(pairs: &[(u32, u32)]) -> Vec<u8> {
-    pairs
-        .iter()
-        .flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
-        .collect()
-}
 
 /// A catalog directory of references `0..refs`, each added with its key.
 fn store(dir: &Path, refs: u32) -> CatalogStore {
@@ -161,16 +92,8 @@ fn configured(scratch: &Path, dir: &Path, file: &str) -> Config {
 }
 
 async fn call_full(router: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let request = credentials::authorized(request);
-    let response = router.clone().oneshot(request).await.expect("an answer");
-    let (status, headers) = (response.status(), response.headers().clone());
-    let bytes = response
-        .into_body()
-        .collect()
-        .await
-        .expect("the body")
-        .to_bytes();
-    (status, headers, bytes.to_vec())
+    let answer = calls::send(router, request).await;
+    (answer.status, answer.headers, answer.body)
 }
 
 async fn call(router: &Router, request: Request<Body>) -> (StatusCode, Vec<u8>) {
@@ -195,7 +118,6 @@ async fn get_json(router: &Router, uri: &str) -> Value {
     found
 }
 
-/// The lines of `/metrics`.
 async fn metrics(router: &Router) -> String {
     let (status, text) = call(
         router,
@@ -206,7 +128,6 @@ async fn metrics(router: &Router) -> String {
     String::from_utf8(text).unwrap()
 }
 
-/// Wait until `/status` shows `field` at `want`.
 async fn wait_for(router: &Router, field: &str, want: u64) {
     let until = Instant::now() + Duration::from_secs(10);
     loop {
@@ -759,7 +680,6 @@ fn extras(found: &Value) -> Vec<(u64, Value, Value)> {
         .collect()
 }
 
-/// Whether `field` is there in each candidate.
 fn has(found: &Value, field: &str) -> Vec<bool> {
     found["candidates"]
         .as_array()

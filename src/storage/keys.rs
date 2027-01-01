@@ -19,11 +19,8 @@
 //! ```
 //!
 //! The checksum folds the version, `first | count << 32` and the records
-//! as little-endian 64-bit words, as [`Checksum`] does elsewhere. A save
-//! writes a key file for each run of ids with records it adds, and joins
-//! a new run with the key file before it once the new one holds half as
-//! many records or more, so a catalog keeps a handful of key files and a
-//! record is written again a few times at most.
+//! as little-endian 64-bit words, as [`Checksum`] does elsewhere. How a
+//! save joins key files is in `plan_keys`.
 
 use alloc::format;
 use alloc::string::String;
@@ -38,9 +35,7 @@ use crate::storage::snapshot::{Checksum, sums_match};
 /// A key of the caller's: 16 bytes, which hold a UUID or an integer id.
 pub type Key = [u8; 16];
 
-/// The first bytes of a key file.
 const MAGIC: &[u8; 4] = b"AFCK";
-/// Version of the key file format.
 const VERSION: u32 = 1;
 /// Bytes before the records.
 const HEAD: usize = 16;
@@ -80,12 +75,10 @@ impl KeyFile {
     }
 }
 
-/// The length of a key file of `count` records.
 pub(crate) fn file_len(count: u32) -> u64 {
     (HEAD + 8) as u64 + RECORD as u64 * u64::from(count)
 }
 
-/// The file name of key file `file`.
 pub(crate) fn key_file_name(file: u32) -> String {
     format!("keys-{file:08x}.afk")
 }
@@ -210,7 +203,6 @@ pub(crate) struct Latest {
 pub struct Keys {
     /// The key and version of each id that has them, by id.
     records: Vec<Option<(Key, u64)>>,
-    /// The latest record of each key.
     latest: HashMap<Key, Latest>,
     /// Keys whose latest record's id is live.
     live: usize,

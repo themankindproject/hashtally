@@ -17,8 +17,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -29,14 +27,14 @@ use http_body_util::BodyExt;
 use serde_json::{Number, Value, json};
 use tower::ServiceExt;
 
-#[path = "group/certs.rs"]
-mod certs;
-#[path = "group/credentials.rs"]
-mod credentials;
-#[path = "group/ports.rs"]
-mod ports;
+mod support;
 
-/// The committed document.
+use support::certs;
+use support::credentials;
+use support::dir::TempDir;
+use support::ports;
+use support::refs::{body, clip, rows, uuid};
+
 const DOCUMENT: &str = include_str!("../openapi.json");
 
 /// The key of reference 0, and the example key of the document.
@@ -133,51 +131,6 @@ const KEYWORDS: [&str; 19] = [
     "contentMediaType",
 ];
 
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-server-openapi-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a fresh directory");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// The rows of reference `r`: 300 hashes over 20,000, times from 100.
-fn rows(r: u32) -> Vec<(u32, u32)> {
-    let mut state = u64::from(r).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    (0..300)
-        .map(|i| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            ((state % 20_000) as u32, 100 + i * 30)
-        })
-        .collect()
-}
-
-/// A clip of reference `r` heard 40 frames into it, with noise.
-fn clip(r: u32) -> Vec<u8> {
-    let heard = rows(r).into_iter().map(|(h, t)| (h, t - 40));
-    heard
-        .chain((0..100u32).map(|i| (20_000 + i, i)))
-        .flat_map(|(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
-        .collect()
-}
-
 /// The key of reference `r` but 0, which has `LIVE_KEY`.
 fn key_of(r: u32) -> Key {
     if r == 0 {
@@ -201,22 +154,6 @@ fn parse_key(text: &str) -> Key {
     key
 }
 
-/// A key as a UUID string, written independently of the server.
-fn uuid(key: &Key) -> String {
-    let mut hex = String::new();
-    for byte in key {
-        write!(hex, "{byte:02x}").expect("a string takes text");
-    }
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
-}
-
 fn config(path: &std::path::Path) -> Config {
     let mut config = Config::new(Source::Dir {
         path: path.to_owned(),
@@ -229,7 +166,6 @@ fn config(path: &std::path::Path) -> Config {
     config
 }
 
-/// A token the nodes do not have.
 const UNKNOWN_TOKEN: &str = "u7Gd0TZq9WmB3xLhYp2NcVfK8sRjEa41";
 
 /// The token a request carries.
@@ -242,7 +178,6 @@ enum Token {
     Route,
     /// No `authorization` header.
     Missing,
-    /// A token no node has.
     Unknown,
     /// A header that is not `Bearer <token>`.
     Malformed,
@@ -266,7 +201,6 @@ enum Which {
     Group,
 }
 
-/// The id of the node of `Which::Group`.
 const GROUP_NODE: u64 = 1;
 
 struct Rig {
@@ -276,7 +210,7 @@ struct Rig {
 
 impl Rig {
     async fn start() -> Self {
-        let scratch = TempDir::new();
+        let scratch = TempDir::new("openapi");
         let dir = scratch.0.join("catalog");
         let written = scratch.0.join("written");
         for dir in [&dir, &written] {
@@ -477,7 +411,6 @@ impl Call {
         self
     }
 
-    /// Set a parameter, replacing one of the same name.
     fn with(mut self, place: Place, name: &str, value: &str) -> Self {
         let list = match place {
             Place::Query => &mut self.query,
@@ -517,22 +450,14 @@ impl Call {
     }
 }
 
-/// A search for the rows of reference 0.
 fn search() -> Call {
     Call::new("POST", "/v1/search")
         .with(Place::Header, "content-type", "application/octet-stream")
-        .body(clip(0))
+        .body(body(&clip(0)))
 }
 
 fn lookup(key: &str) -> Call {
     Call::new("GET", "/v1/refs/{key}").with(Place::Path, "key", key)
-}
-
-/// Rows as a body carries them: little-endian `u32` pairs.
-fn row_bytes(rows: &[(u32, u32)]) -> Vec<u8> {
-    rows.iter()
-        .flat_map(|(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
-        .collect()
 }
 
 /// An upsert of the rows of reference 0 to the writer, at version 0: below
@@ -543,7 +468,7 @@ fn put() -> Call {
         .with(Place::Path, "key", LIVE_KEY)
         .with(Place::Header, "x-version", "0")
         .with(Place::Header, "content-type", "application/octet-stream")
-        .body(row_bytes(&rows(0)))
+        .body(body(&rows(0)))
 }
 
 /// A removal of reference 0 from the writer at version 0: ignored, as
@@ -562,7 +487,7 @@ fn operation(tag: u8, key: &Key, version: u64, rows: &[(u32, u32)]) -> Vec<u8> {
     out.extend_from_slice(key);
     out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&u32::try_from(rows.len()).expect("a count").to_le_bytes());
-    out.extend(row_bytes(rows));
+    out.extend(body(rows));
     out
 }
 
@@ -577,7 +502,6 @@ fn batch() -> Call {
         .body(body)
 }
 
-/// The membership of the group.
 fn members() -> Call {
     Call::new("GET", "/v1/admin/members").on(Which::Group)
 }
@@ -587,7 +511,6 @@ fn members() -> Call {
 /// that never catches up.
 const MEMBER: &str = "7";
 
-/// Where node 7 is, and the body that says so.
 const MEMBER_BODY: &[u8] = br#"{"addr":"127.0.0.1:9"}"#;
 
 /// Add node 7 as a learner (or leave it as it is).
@@ -611,7 +534,6 @@ fn transfer_leader() -> Call {
     Call::new("POST", "/v1/admin/transfer-leader").on(Which::Group)
 }
 
-/// Checkpoint the group's node.
 fn checkpoint_now() -> Call {
     Call::new("POST", "/v1/admin/checkpoint").on(Which::Group)
 }
@@ -1009,7 +931,7 @@ fn write_scenarios() -> Vec<Scenario> {
         scenario(put().with(Place::Header, "x-version", "-1"), 400, vec![]),
         scenario(put().body(Vec::new()), 400, vec![]),
         scenario(put().body(vec![0; 9]), 400, vec![]),
-        scenario(put().body(row_bytes(&[(1, 1); 401])), 413, vec![]),
+        scenario(put().body(body(&[(1, 1); 401])), 413, vec![]),
         scenario(put().body(vec![0; 4_008]), 413, vec![]),
         scenario(put().draining(), 503, vec![]),
         scenario(remove_ref(), 200, vec![("/status", json!("ignored"))]),
@@ -1076,7 +998,6 @@ fn resolve<'a>(doc: &'a Value, mut node: &'a Value) -> Result<&'a Value, String>
     Err("references nest too deep".into())
 }
 
-/// Every operation of the document: method, path and the operation.
 fn operations(doc: &Value) -> Vec<(String, String, &Value)> {
     let mut found = Vec::new();
     for (template, item) in doc["paths"].as_object().into_iter().flatten() {
@@ -1089,7 +1010,6 @@ fn operations(doc: &Value) -> Vec<(String, String, &Value)> {
     found
 }
 
-/// A parameter an operation lists.
 struct Param {
     name: String,
     place: Place,
@@ -1127,7 +1047,6 @@ fn int(number: &Number) -> Option<i128> {
         .or_else(|| number.as_u64().map(i128::from))
 }
 
-/// The text of a value as a parameter carries it.
 fn text(value: &Value) -> String {
     value
         .as_str()
@@ -1200,7 +1119,6 @@ fn field_names(debug: &str) -> Vec<String> {
 struct Check<'a> {
     doc: &'a Value,
     errors: Vec<String>,
-    /// The method, path and status of every answer the server gave.
     answered: BTreeSet<(String, String, u16)>,
 }
 
@@ -1477,7 +1395,6 @@ fn is_type(value: &Value, kind: &str) -> bool {
     }
 }
 
-/// Every `$ref` in `value`.
 fn references(value: &Value, found: &mut Vec<String>) {
     match value {
         Value::Object(members) => {
@@ -1537,7 +1454,6 @@ fn examples<'a>(value: &'a Value, at: &str, found: &mut Vec<(String, &'a Value, 
     }
 }
 
-/// The names in braces in a path.
 fn placeholders(template: &str) -> Vec<&str> {
     template
         .split('{')
@@ -1546,7 +1462,6 @@ fn placeholders(template: &str) -> Vec<&str> {
         .collect()
 }
 
-/// An example of path parameter `name` of `template` from the document.
 fn path_example(doc: &Value, template: &str, name: &str) -> String {
     let operations = operations(doc);
     operations

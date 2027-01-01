@@ -48,7 +48,6 @@ impl History {
         self.ids.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Append a line.
     pub fn push(&self, line: &Value) {
         let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
         serde_json::to_writer(&mut *out, line).expect("JSON is written to a file");
@@ -91,7 +90,6 @@ impl History {
     }
 }
 
-/// The history's first line.
 pub fn meta(seed: u64, hash_base: u32, vmax: u64, nodes: &[u64], variant: &str) -> Value {
     json!({
         "e": "meta", "version": 1, "seed": seed, "hash_base": hash_base,

@@ -845,9 +845,8 @@ mod tests {
         Presets::from_settings(&toml::from_str(text).expect("settings")).expect("presets")
     }
 
-    /// Searches are counted for the preset they ran with, each preset with its
-    /// own series of every family, and a request over its preset's target is
-    /// counted beside it: the target is what the alert compares with.
+    /// A request over its preset's target is counted beside it: the target is
+    /// what the alert compares with.
     #[test]
     fn searches_are_counted_by_preset_and_over_their_target() {
         let presets = presets("[strict]\ntarget_ms = 50\n[loose]\ntarget_ms = 250\n");
@@ -901,8 +900,6 @@ mod tests {
         }
     }
 
-    /// A node with no preset that has a target says nothing of targets, and one
-    /// that has no certificates says nothing of them.
     /// The text of a scrape is made in the room the last one took.
     #[test]
     fn a_scrape_is_made_in_the_room_the_last_one_took() {

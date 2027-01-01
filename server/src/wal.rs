@@ -16,10 +16,7 @@
 //!
 //! The record's checksum covers every byte after it, so a damaged length is
 //! caught like a damaged payload, and a record of zeros (a file a crash
-//! extended but never wrote) does not pass for an empty one. The term, the
-//! leader's node id and the index are what openraft's log id holds; `kind` is
-//! a tag the caller owns, and the payload is opaque. An index is the log
-//! position the service answers as `lsn`.
+//! extended but never wrote) does not pass for an empty one.
 //!
 //! # Appending and syncing
 //!
@@ -65,15 +62,6 @@
 //! names; a follower is told a position is committed before its own copy of
 //! the entries is durable, so a copy written ahead of the sync pointed past the
 //! end of the log after a power cut and openraft refused to start.
-//!
-//! # Where the log stands
-//!
-//! [`Wal::extent`] is a handle on the first and last index, the last index a
-//! sync has made durable and the bytes of the segment files, read from
-//! atomics: the log stores them under the lock it holds to change what it
-//! has (three relaxed stores an append) and the sync thread stores the
-//! durable one after each sync. A gauge reads them without waiting for an
-//! append, a purge or a sync.
 //!
 //! Unix only: positional reads, directory syncs.
 
@@ -560,8 +548,7 @@ impl Wal {
     /// Append `records` after the last one, giving them the next indexes.
     ///
     /// The records are written before this returns, so a read sees them; the
-    /// [`Pending`] resolves when they are durable. Appends from many
-    /// threads or tasks that arrive while a sync runs share the next one.
+    /// [`Pending`] resolves when they are durable.
     ///
     /// # Errors
     ///

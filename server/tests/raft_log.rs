@@ -13,9 +13,7 @@
 
 #![cfg(unix)]
 
-use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
@@ -32,33 +30,11 @@ use openraft::testing::log::{StoreBuilder, Suite};
 use openraft::type_config::TypeConfigExt;
 use openraft::type_config::alias::StoredMembershipOf;
 
+mod support;
+
+use support::dir::TempDir;
+
 type StoredMembership = StoredMembershipOf<TypeConfig>;
-
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-server-raft-suite-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, SeqCst)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 #[derive(Default)]
 struct State {
@@ -169,7 +145,7 @@ impl StoreBuilder<TypeConfig, LogStore, MemoryStateMachine, TempDir> for Builder
         &self,
     ) -> Result<(TempDir, LogStore, MemoryStateMachine), StorageError<TypeConfig>> {
         self.built.fetch_add(1, SeqCst);
-        let dir = TempDir::new();
+        let dir = TempDir::absent("raft-suite");
         let store = LogStore::open(dir.path().join("log"), self.options.clone())
             .map_err(|e| StorageError::write(TypeConfig::err_from_error(&e)))?;
         Ok((dir, store, MemoryStateMachine::default()))

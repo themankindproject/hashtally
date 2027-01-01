@@ -5,9 +5,7 @@
 #![cfg(unix)]
 #![allow(clippy::float_cmp, reason = "gauges that hold whole numbers")]
 
-use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -17,116 +15,36 @@ use hashtally_server::archive::DirArchive;
 use hashtally_server::archive::log::{self, Chunk};
 use hashtally_server::wal::Entry;
 use hashtally_server::{ArchiveBackend, ArchiveConfig, Config, Log, Node, Source};
-use http_body_util::BodyExt;
-use tower::ServiceExt;
 
-#[path = "group/certs.rs"]
-mod certs;
-#[path = "group/credentials.rs"]
-mod credentials;
+mod support;
 
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
+use support::calls;
+use support::credentials;
+use support::dir::TempDir;
+use support::refs::{self, body, rows, uuid};
 
-impl TempDir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-archive-log-{name}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a fresh directory");
-        Self(dir)
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// The rows of reference `r`: 300 hashes over 20,000, times from 100.
-fn rows(r: u32) -> Vec<(u32, u32)> {
-    let mut state = u64::from(r).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    (0..300)
-        .map(|i| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            ((state % 20_000) as u32, 100 + i * 30)
-        })
-        .collect()
-}
-
+/// The key of reference `r`.
 fn key_of(r: u32) -> [u8; 16] {
-    let mut key = [0xA5; 16];
-    key[12..].copy_from_slice(&r.to_be_bytes());
-    key
+    refs::key_of(0xA5, r)
 }
 
-fn uuid(key: &[u8; 16]) -> String {
-    let hex = key.iter().fold(String::new(), |mut hex, b| {
-        let _ = write!(hex, "{b:02x}");
-        hex
-    });
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
-}
-
-fn body(pairs: &[(u32, u32)]) -> Vec<u8> {
-    pairs
-        .iter()
-        .flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
-        .collect()
-}
-
-/// The archive `dir` as a node's configuration names it.
 fn archived(scratch: &TempDir, every: Duration) -> Config {
     let mut config = Config::new(Source::Store {
-        path: scratch.path("store"),
-        wal: scratch.path("wal"),
+        path: scratch.join("store"),
+        wal: scratch.join("wal"),
     });
     config.search_threads = 2;
     config.log = Log::off();
     config.tokens = Some(credentials::credentials().token_source());
-    let mut archive = ArchiveConfig::new(ArchiveBackend::Dir(scratch.path("archive")));
+    let mut archive = ArchiveConfig::new(ArchiveBackend::Dir(scratch.join("archive")));
     archive.log_every = every;
     config.archive = Some(archive);
     config
 }
 
 async fn get(router: &Router, path: &str) -> (StatusCode, Vec<u8>) {
-    let response = router
-        .clone()
-        .oneshot(credentials::authorized(
-            Request::get(path).body(Body::empty()).unwrap(),
-        ))
-        .await
-        .expect("an answer");
-    let status = response.status();
-    (
-        status,
-        response
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
+    let answer = calls::get(router, path).await;
+    (answer.status, answer.body)
 }
 
 /// `PUT` reference `r`; its position in the log.
@@ -135,14 +53,9 @@ async fn put(router: &Router, r: u32) -> u64 {
         .header("x-version", "1")
         .body(Body::from(body(&rows(r))))
         .unwrap();
-    let response = router
-        .clone()
-        .oneshot(credentials::authorized(request))
-        .await
-        .expect("an answer");
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let answer = calls::send(router, request).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    let answer: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
     answer["lsn"].as_u64().expect("a position")
 }
 
@@ -240,7 +153,7 @@ async fn a_node_ships_its_log_and_a_restart_continues_the_archive_where_it_ended
         metric(&router, "hashtally_archive_log_errors_total").await,
         0.0
     );
-    let (entries, _) = read_archive(&scratch.path("archive"), 1, 10).await;
+    let (entries, _) = read_archive(&scratch.join("archive"), 1, 10).await;
     assert_eq!(entries.len(), 10);
     for (at, entry) in entries.iter().enumerate() {
         assert_is_the_write_of(entry, at as u32, at as u64 + 1);
@@ -250,7 +163,7 @@ async fn a_node_ships_its_log_and_a_restart_continues_the_archive_where_it_ended
         put(&router, r).await;
     }
     node.stop().await;
-    let (entries, chunks) = read_archive(&scratch.path("archive"), 1, 13).await;
+    let (entries, chunks) = read_archive(&scratch.join("archive"), 1, 13).await;
     assert_eq!(entries.len(), 13);
 
     // Another run over the same files continues the archive and writes nothing twice.
@@ -270,7 +183,7 @@ async fn a_node_ships_its_log_and_a_restart_continues_the_archive_where_it_ended
         metric(&router, "hashtally_archive_log_lsn").await == 18.0
     );
     node.stop().await;
-    let (entries, after) = read_archive(&scratch.path("archive"), 1, 18).await;
+    let (entries, after) = read_archive(&scratch.join("archive"), 1, 18).await;
     assert_eq!(entries.len(), 18);
     for (at, entry) in entries.iter().enumerate() {
         assert_is_the_write_of(entry, at as u32, at as u64 + 1);
@@ -307,9 +220,9 @@ async fn the_log_stays_on_the_node_while_the_archive_cannot_take_it_and_goes_whe
     );
 
     // The archive goes away: its directory is a file, as a bucket that does not answer.
-    let away = scratch.path("archive.away");
-    std::fs::rename(scratch.path("archive"), &away).unwrap();
-    std::fs::write(scratch.path("archive"), b"not a directory").unwrap();
+    let away = scratch.join("archive.away");
+    std::fs::rename(scratch.join("archive"), &away).unwrap();
+    std::fs::write(scratch.join("archive"), b"not a directory").unwrap();
     for r in 3..40 {
         put(&router, r).await;
     }
@@ -335,8 +248,8 @@ async fn the_log_stays_on_the_node_while_the_archive_cannot_take_it_and_goes_whe
     assert_eq!(metric(&router, "hashtally_archive_log_lsn").await, 3.0);
 
     // The archive comes back: it is shipped, and the log goes up to the checkpoint.
-    std::fs::remove_file(scratch.path("archive")).unwrap();
-    std::fs::rename(&away, scratch.path("archive")).unwrap();
+    std::fs::remove_file(scratch.join("archive")).unwrap();
+    std::fs::rename(&away, scratch.join("archive")).unwrap();
     until!(
         "the archive holds all",
         metric(&router, "hashtally_archive_log_lsn").await == 40.0
@@ -352,7 +265,7 @@ async fn the_log_stays_on_the_node_while_the_archive_cannot_take_it_and_goes_whe
     );
     // What was kept is what was archived: the archive reads as the writes.
     node.stop().await;
-    let (entries, _) = read_archive(&scratch.path("archive"), 1, 40).await;
+    let (entries, _) = read_archive(&scratch.join("archive"), 1, 40).await;
     assert_eq!(entries.len(), 40);
     for (at, entry) in entries.iter().enumerate() {
         assert_is_the_write_of(entry, at as u32, at as u64 + 1);

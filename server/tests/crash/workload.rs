@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::client::{Client, Response};
 use crate::model::{Model, Op, Status, key_of, row_bytes, uuid};
-use crate::rng::Rng;
+use crate::support::client::{Client, Response};
+use crate::support::rng::Rng;
 
 /// How long a writer waits for an answer: a node that is killed closes the
 /// connection, so this is only for one that hangs.
@@ -40,7 +40,6 @@ pub struct Outcome {
     pub violation: Option<String>,
 }
 
-/// One writer.
 #[derive(Debug)]
 pub struct Worker {
     /// Its number, which also says which keys are its own.
@@ -51,11 +50,8 @@ pub struct Worker {
     pub model: Model,
     /// The highest version it has sent for each key, answered or not.
     sent: Vec<u64>,
-    /// The writer's own stream of choices.
     rng: Rng,
-    /// The next variant of an upsert.
     variant: u32,
-    /// The log position of the last operation answered to it.
     last_lsn: u64,
 }
 

@@ -26,9 +26,9 @@
 //! not queued behind it. Three things say one is: another request is being served
 //! by this node (a lock tried, never waited for), the membership entry in effect
 //! is not yet committed (the leader's own change, or one its predecessor left in
-//! the log), or the membership is a joint one (these calls never make one, as
-//! each moves a single voter; it is a group another tool left between the two
-//! steps of a change, and it is reported and not added to, as it was found).
+//! the log), or the membership is a joint one (these calls never make one: it is
+//! a group another tool left between the two steps of a change, and it is
+//! reported and not added to, as it was found).
 //! openraft checks the same itself (`InProgress`) and the change is made only if
 //! the membership is still the one this request looked at (`Precondition::
 //! LastMembershipLogId`), so a change that slipped in from another node's request
@@ -999,7 +999,6 @@ impl Admin {
     }
 }
 
-/// openraft's refusal of a change as ours.
 fn refused(e: RaftError<TypeConfig, ClientWriteError<TypeConfig>>) -> Refused {
     let e = match e {
         RaftError::APIError(e) => e,

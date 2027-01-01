@@ -11,10 +11,9 @@
 //!
 //! **Two tokens a role** are valid at once, so that a rotation never cuts a
 //! caller off: add the new token as the second, move the callers, then drop the
-//! old one. The tokens are read from one file (`--tokens`; see [`Tokens::parse`]
-//! for its lines), which the node looks at again every few seconds and on
-//! `SIGHUP`, so a rotation needs no restart. A file that does not parse is
-//! refused as a whole and the node goes on with the tokens it has.
+//! old one. The file (`--tokens`; see [`Tokens::parse`]) is looked at again
+//! every few seconds and on `SIGHUP`; one that does not parse is refused as a
+//! whole and the node goes on with the tokens it has.
 //!
 //! **What is kept.** Only the SHA-256 of each token, never the token: a
 //! dump of the node's memory holds nothing a caller could present. A request's
@@ -257,10 +256,9 @@ impl Tokens {
         self.entries.iter().filter(|e| e.role == role).count()
     }
 
-    /// The role of `token`, or `None` if it is none of the tokens. The hash of
-    /// the token is compared with the hash of every token, none skipped, so that
-    /// the time taken is the same for any token that is not valid; nothing
-    /// branches on a comparison until all are made.
+    /// The role of `token`, or `None` if it is none of the tokens. Every hash is
+    /// compared, none skipped, and nothing branches on a comparison until all are
+    /// made (see the module's notes on why).
     #[must_use]
     pub fn role_of(&self, token: &[u8]) -> Option<Role> {
         if token.len() > MAX_TOKEN {
@@ -827,10 +825,10 @@ pub(crate) async fn guard(State(guard): State<Guard>, request: Request, next: Ne
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicUsize;
 
     use super::*;
     use crate::config::Config;
+    use crate::test_dir::TempDir;
     use crate::{Log, Source};
 
     const SEARCH: &str = "Ptd0DUwVcN6vJ8aW3hNqZgYHuFTLKcm1";
@@ -843,28 +841,6 @@ mod tests {
         format!(
             "# a rotation in progress\nsearch {SEARCH}\r\nsearch   {SEARCH2}\n\nwrite {WRITE}\nadmin {ADMIN}\nmetrics {METRICS}\n"
         )
-    }
-
-    /// A directory removed at the end of the test.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new() -> Self {
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "hashtally-server-auth-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Relaxed)
-            ));
-            fs::create_dir_all(&dir).expect("a directory");
-            Self(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
     }
 
     #[test]
@@ -1020,7 +996,7 @@ mod tests {
         no_tokens.log = Log::off();
         let error = Auth::new(&no_tokens).expect_err("no tokens");
         assert!(error.contains("--tokens"), "{error}");
-        let scratch = Scratch::new();
+        let scratch = TempDir::new("auth");
         let missing = Auth::new(&config(&scratch.0.join("nope"))).expect_err("no file");
         assert!(missing.contains("nope"), "{missing}");
         let path = scratch.0.join("tokens");
@@ -1032,7 +1008,7 @@ mod tests {
 
     #[test]
     fn a_rotation_takes_the_new_file_and_a_bad_file_changes_nothing() {
-        let scratch = Scratch::new();
+        let scratch = TempDir::new("auth");
         let path = scratch.0.join("tokens");
         let before = format!("search {SEARCH}\nwrite {WRITE}\nadmin {ADMIN}\nmetrics {METRICS}\n");
         fs::write(&path, &before).expect("a file");
@@ -1077,7 +1053,7 @@ mod tests {
 
     #[test]
     fn the_metrics_count_tokens_and_the_requests_each_took() {
-        let scratch = Scratch::new();
+        let scratch = TempDir::new("auth");
         let path = scratch.0.join("tokens");
         fs::write(&path, file()).expect("a file");
         let auth = Auth::new(&config(&path)).expect("tokens");

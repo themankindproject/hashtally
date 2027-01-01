@@ -6,9 +6,8 @@
 //! specification, and prints **one line of JSON**, the verdict, with the
 //! timings. It exits 0 when every condition held, 1 when one did not (the
 //! verdict names it), 2 for a command line it cannot read. An operator runs it
-//! by hand, and a scheduled job runs it unchanged (`.github/workflows/
-//! restore-drill.yml` runs it on a group of three processes; a job on staging
-//! runs it against the real archive and a follower).
+//! by hand, and a scheduled job runs it unchanged
+//! (`.github/workflows/restore-drill.yml`; server/README.md, "Restore drill").
 //!
 //! # The five conditions
 //!
@@ -189,7 +188,6 @@ impl Config {
     }
 }
 
-/// A seed from the clock and the process.
 fn clock_seed() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -606,7 +604,6 @@ fn edges(kept: &Kept) -> Vec<(&'static str, u64)> {
     found
 }
 
-/// The query string of a search: the preset, if one is named.
 fn preset_query(config: &Config) -> String {
     config
         .preset

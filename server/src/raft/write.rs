@@ -196,7 +196,6 @@ pub(crate) struct Writes {
     /// The node's state, vote and membership: it changes with the leader and
     /// not with every entry.
     status: WatchReceiverOf<TypeConfig, RaftServerMetrics<TypeConfig>>,
-    /// Tells a leader that is there from one that has gone.
     contact: Contact,
     forwarder: Forwarder,
     /// The node's room for writes: without, this node refuses what it would

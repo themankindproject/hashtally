@@ -15,7 +15,6 @@ fn secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// The number of the day a time is in, counted from 1970-01-01.
 fn day_number(secs: u64) -> i64 {
     i64::try_from(secs / DAY).unwrap_or(i64::MAX)
 }
@@ -55,7 +54,6 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     }
 }
 
-/// The calendar month a time is in, as one number.
 fn month_of(secs: u64) -> u64 {
     let (year, month, _) = civil_from_days(day_number(secs));
     (year * 12 + i64::from(month) - 1) as u64

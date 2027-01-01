@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,38 +15,13 @@ use openraft::type_config::TypeConfigExt;
 use tokio::time::timeout;
 
 use super::*;
+use crate::test_dir::TempDir;
 use crate::wal::{self, Options, SyncReport};
 
 #[track_caller]
 fn assert_empty<T: std::fmt::Debug>(items: impl AsRef<[T]>) {
     let items = items.as_ref();
     assert!(items.is_empty(), "{items:?}");
-}
-
-/// A directory removed at the end of the test.
-pub(super) struct TempDir(PathBuf);
-
-impl TempDir {
-    pub(super) fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-server-raft-{name}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, SeqCst)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        Self(dir)
-    }
-
-    pub(super) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 fn id(term: u64, index: u64) -> LogId {
@@ -175,7 +150,7 @@ async fn settle(what: &str, mut ready: impl FnMut() -> bool) {
 
 #[tokio::test]
 async fn blank_operation_and_membership_entries_are_read_back_as_written() {
-    let dir = TempDir::new("kinds");
+    let dir = TempDir::absent("kinds");
     let mut store = LogStore::open(dir.path(), Options::default()).unwrap();
     let finalize = Entry::new(
         id(1, 7),
@@ -228,7 +203,7 @@ async fn blank_operation_and_membership_entries_are_read_back_as_written() {
 
 #[tokio::test]
 async fn the_operations_of_a_read_are_slices_of_its_buffer() {
-    let dir = TempDir::new("zero-copy");
+    let dir = TempDir::absent("zero-copy");
     let mut store = LogStore::open(dir.path(), Options::default()).unwrap();
     append_durable(
         &mut store,
@@ -247,7 +222,7 @@ async fn the_operations_of_a_read_are_slices_of_its_buffer() {
 
 #[tokio::test]
 async fn an_entry_that_is_no_operation_is_refused_before_anything_is_written() {
-    let dir = TempDir::new("tags");
+    let dir = TempDir::absent("tags");
     let mut store = LogStore::open(dir.path(), Options::default()).unwrap();
     for tag in [0, BLANK, MEMBERSHIP, 6, 15] {
         let refused = append(&mut store, vec![blank(1), operation(2, tag, 10)])
@@ -286,7 +261,7 @@ async fn an_entry_that_is_no_operation_is_refused_before_anything_is_written() {
 
 #[tokio::test]
 async fn entries_that_are_not_consecutive_are_refused() {
-    let dir = TempDir::new("consecutive");
+    let dir = TempDir::absent("consecutive");
     let mut store = LogStore::open(dir.path(), Options::default()).unwrap();
     let refused = append(&mut store, vec![blank(1), blank(3)])
         .await
@@ -304,7 +279,7 @@ async fn entries_that_are_not_consecutive_are_refused() {
 
 #[tokio::test]
 async fn a_record_that_is_no_entry_is_an_error_when_read_not_something_to_skip() {
-    let dir = TempDir::new("odd-records");
+    let dir = TempDir::absent("odd-records");
     let store = LogStore::open(dir.path(), Options::default()).unwrap();
     let wal = store.wal().clone();
     let record = |kind, payload: &'static [u8]| wal::Record {
@@ -340,7 +315,7 @@ async fn a_record_that_is_no_entry_is_an_error_when_read_not_something_to_skip()
 
 #[tokio::test]
 async fn a_vote_is_replaced_atomically_and_survives_a_restart() {
-    let dir = TempDir::new("vote");
+    let dir = TempDir::absent("vote");
     let mut store = LogStore::open(dir.path(), Options::default()).unwrap();
     assert_eq!(
         store.get_log_reader().await.read_vote().await.unwrap(),
@@ -373,7 +348,7 @@ async fn a_vote_is_replaced_atomically_and_survives_a_restart() {
 
 #[tokio::test]
 async fn a_leftover_temporary_vote_is_removed_and_never_read() {
-    let dir = TempDir::new("vote-temp");
+    let dir = TempDir::absent("vote-temp");
     let mut store = LogStore::open(dir.path(), Options::default()).unwrap();
     let vote = Vote {
         leader_id: LeaderId {
@@ -396,7 +371,7 @@ async fn a_leftover_temporary_vote_is_removed_and_never_read() {
 
 #[test]
 fn a_damaged_vote_stops_the_node() {
-    let dir = TempDir::new("vote-damage");
+    let dir = TempDir::absent("vote-damage");
     {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -450,7 +425,7 @@ fn a_damaged_vote_stops_the_node() {
 
 #[tokio::test]
 async fn the_committed_position_is_kept_in_memory_and_never_written() {
-    let dir = TempDir::new("committed");
+    let dir = TempDir::absent("committed");
     let mut store = LogStore::open(dir.path(), Options::default()).unwrap();
     assert_eq!(store.read_committed().await.unwrap(), None);
     append_durable(&mut store, vec![blank(1), blank(2)]).await;
@@ -481,7 +456,7 @@ fn names(dir: &Path) -> Vec<String> {
 
 #[tokio::test]
 async fn a_purge_clips_reads_and_a_purge_past_the_end_moves_the_end_of_the_log() {
-    let dir = TempDir::new("purge");
+    let dir = TempDir::absent("purge");
     let options = Options {
         segment_bytes: 200,
         ..Options::default()
@@ -525,7 +500,7 @@ async fn a_purge_clips_reads_and_a_purge_past_the_end_moves_the_end_of_the_log()
 
 #[tokio::test]
 async fn a_seeded_directory_starts_after_the_checkpoint_with_the_vote_it_was_given() {
-    let dir = TempDir::new("seed");
+    let dir = TempDir::absent("seed");
     let path = dir.path().join("log");
     let vote = Vote {
         leader_id: LeaderId {
@@ -577,7 +552,7 @@ async fn a_seeded_directory_starts_after_the_checkpoint_with_the_vote_it_was_giv
 
 #[tokio::test]
 async fn a_read_for_replication_stops_at_the_byte_cap_and_a_big_entry_goes_alone() {
-    let dir = TempDir::new("read-cap");
+    let dir = TempDir::absent("read-cap");
     let mut store = LogStore::open(dir.path(), Options::default()).unwrap();
     // 300 KiB entries: three fit under 1 MiB, four do not.
     let mut entries: Vec<Entry> = (1..=8).map(|i| operation(i, 1, 300 << 10)).collect();
@@ -606,7 +581,7 @@ async fn a_read_for_replication_stops_at_the_byte_cap_and_a_big_entry_goes_alone
 
 #[tokio::test]
 async fn an_append_is_written_in_batches_of_at_most_a_mebibyte_and_synced_as_it_goes() {
-    let dir = TempDir::new("append-cap");
+    let dir = TempDir::absent("append-cap");
     let reports = Arc::new(Mutex::new(Vec::new()));
     let options = Options {
         observer: Some({
@@ -639,7 +614,7 @@ async fn an_append_is_written_in_batches_of_at_most_a_mebibyte_and_synced_as_it_
 
 #[tokio::test]
 async fn the_callback_comes_only_after_the_sync_and_a_reader_sees_the_entries_before_it() {
-    let dir = TempDir::new("callback");
+    let dir = TempDir::absent("callback");
     let gate = Gate::new(false);
     let reports = Arc::new(Mutex::new(Vec::new()));
     let mut store = LogStore::open(dir.path(), options_with_gate(&gate, &reports)).unwrap();
@@ -668,7 +643,7 @@ async fn the_callback_comes_only_after_the_sync_and_a_reader_sees_the_entries_be
 
 #[tokio::test]
 async fn appends_that_arrive_during_a_sync_share_the_next_one() {
-    let dir = TempDir::new("share");
+    let dir = TempDir::absent("share");
     let gate = Gate::new(false);
     let reports = Arc::new(Mutex::new(Vec::new()));
     let mut store = LogStore::open(dir.path(), options_with_gate(&gate, &reports)).unwrap();
@@ -706,7 +681,7 @@ async fn appends_that_arrive_during_a_sync_share_the_next_one() {
 
 #[tokio::test]
 async fn a_truncation_waits_for_the_appends_still_waiting_for_their_sync() {
-    let dir = TempDir::new("truncate-waits");
+    let dir = TempDir::absent("truncate-waits");
     let gate = Gate::new(true);
     let reports = Arc::new(Mutex::new(Vec::new()));
     let mut store = LogStore::open(dir.path(), options_with_gate(&gate, &reports)).unwrap();
@@ -753,7 +728,7 @@ async fn a_truncation_waits_for_the_appends_still_waiting_for_their_sync() {
 
 #[tokio::test]
 async fn a_truncation_to_nothing_empties_the_log_and_one_past_the_end_does_nothing() {
-    let dir = TempDir::new("truncate");
+    let dir = TempDir::absent("truncate");
     let mut store = LogStore::open(dir.path(), Options::default()).unwrap();
     append_durable(&mut store, (1..=5).map(blank).collect()).await;
     store.truncate_after(Some(id(1, 5))).await.unwrap();
@@ -768,7 +743,7 @@ async fn a_truncation_to_nothing_empties_the_log_and_one_past_the_end_does_nothi
 
 #[tokio::test]
 async fn a_failed_sync_reaches_openraft_as_an_error_and_stops_the_log() {
-    let dir = TempDir::new("failed");
+    let dir = TempDir::absent("failed");
     let calls = Arc::new(AtomicUsize::new(0));
     let options = {
         let calls = calls.clone();
@@ -797,7 +772,7 @@ async fn a_failed_sync_reaches_openraft_as_an_error_and_stops_the_log() {
 
 #[tokio::test]
 async fn a_record_damaged_on_disk_is_an_error_on_read() {
-    let dir = TempDir::new("damaged");
+    let dir = TempDir::absent("damaged");
     let mut store = LogStore::open(dir.path(), Options::default()).unwrap();
     append_durable(&mut store, vec![operation(1, 1, 100), operation(2, 1, 100)]).await;
     let segment = fs::read_dir(dir.path())
@@ -820,7 +795,7 @@ async fn a_record_damaged_on_disk_is_an_error_on_read() {
 
 #[tokio::test]
 async fn readers_clone_and_see_what_the_store_appends() {
-    let dir = TempDir::new("readers");
+    let dir = TempDir::absent("readers");
     let mut store = LogStore::open(dir.path(), Options::default()).unwrap();
     let mut a = store.get_log_reader().await;
     let mut b = a.clone();
@@ -843,7 +818,7 @@ async fn readers_clone_and_see_what_the_store_appends() {
 /// while the runtime's threads run: none is lost or reordered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn many_appends_in_flight_complete_in_log_order() {
-    let dir = TempDir::new("flood");
+    let dir = TempDir::absent("flood");
     let mut store = LogStore::open(dir.path(), Options::default()).unwrap();
     let mut done = Vec::new();
     for i in 1..=300u64 {

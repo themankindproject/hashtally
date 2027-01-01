@@ -1,10 +1,5 @@
 //! Certificates for tests: a group's authority, and the certificates it signs.
 
-#![allow(
-    dead_code,
-    reason = "each test that includes this file uses a part of it"
-)]
-
 use std::fs;
 use std::path::{Path, PathBuf};
 

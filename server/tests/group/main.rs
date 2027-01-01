@@ -7,23 +7,14 @@
 //! the sockets. After each step every node is asked what it holds: the
 //! digest of every reference (`GET /v1/admin/digests`) and the answer to a
 //! search must be the same on all of them.
-//!
-//! A write may go to any node's client port: a follower forwards it to the
-//! leader and answers as the leader does; a node that knows no leader answers
-//! 503 with a `Retry-After`, and the write succeeds when it is sent again. A
-//! search that carries the `lsn` of a write in `x-min-lsn` waits on whichever
-//! node it reaches until that node has applied it.
 
 #![cfg(target_os = "linux")]
 
 mod archive;
-mod certs;
-#[path = "../crash/client.rs"]
-mod client;
-mod credentials;
 mod drill;
-mod ports;
 mod restore;
+#[path = "../support/mod.rs"]
+mod support;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
@@ -34,9 +25,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use client::Client;
-use ports::free_port;
 use serde_json::Value;
+use support::certs;
+use support::client::{self, Client};
+use support::credentials;
+use support::dir::TempDir;
+use support::ports::free_port;
+use support::refs::{body as row_bytes, uuid};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_hashtally-server");
 
@@ -48,25 +43,6 @@ fn binary() -> String {
 
 /// How long to wait for the group to do anything: elect, catch up, copy.
 const PATIENCE: Duration = Duration::from_secs(90);
-
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("hashtally-group-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a directory");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// A server process. Dropping it kills it, so that a test that fails leaves
 /// nothing running.
@@ -143,8 +119,7 @@ impl Proc {
         lines[lines.len().saturating_sub(n)..].join("\n")
     }
 
-    /// Ask the process to stop as an orchestrator does (SIGTERM) and wait for
-    /// it to; how it ended.
+    /// Stop the process with SIGTERM, as an orchestrator does; how it ended.
     fn terminate(&mut self) -> std::process::ExitStatus {
         let sent = Command::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
@@ -194,9 +169,8 @@ impl Drop for Proc {
     }
 }
 
-/// The flags of a node with no group, over the directories `store` and `wal`
-/// of `dir`, listening on a port of its own, with the credentials of its client
-/// port.
+/// The flags of a node with no group, over the directories `store` and `wal` of
+/// `dir`, on a port of its own, with the credentials of its client port.
 fn single(dir: &std::path::Path) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--store".into(),
@@ -210,16 +184,14 @@ fn single(dir: &std::path::Path) -> Vec<String> {
     args
 }
 
-/// The group: where each node's peer port is, the certificates, and the
-/// processes that run.
 struct Group {
     dir: TempDir,
     peers: BTreeMap<u64, SocketAddr>,
     files: BTreeMap<u64, certs::Files>,
     flags: Vec<String>,
     procs: BTreeMap<u64, Proc>,
-    /// The nodes the group is bootstrapped with (the others are spares, which
-    /// are seeded and added to it).
+    /// The nodes the group is bootstrapped with; the others are spares, added
+    /// later.
     members: Vec<u64>,
 }
 
@@ -291,7 +263,6 @@ impl Group {
         if bootstrap {
             args.push("--bootstrap".into());
         }
-        // The client port: TLS, and tokens.
         args.extend(credentials::credentials().flags(&self.dir.0.join("client")));
         args.extend(self.flags.iter().cloned());
         let proc = Proc::spawn(&args).unwrap_or_else(|e| panic!("node {id}: {e}"));
@@ -303,8 +274,7 @@ impl Group {
         proc.kill();
     }
 
-    /// Stop node `id` with SIGTERM, as an orchestrator does: it must end
-    /// cleanly.
+    /// Stop node `id` with SIGTERM as an orchestrator does: it must end cleanly.
     fn shut_down(&mut self, id: u64) {
         let mut proc = self.procs.remove(&id).expect("a running node");
         let status = proc.terminate();
@@ -331,7 +301,6 @@ impl Group {
         serde_json::from_slice(&answer.body).expect("JSON")
     }
 
-    /// The counter `name` of node `id`'s metrics.
     fn counter(&self, id: u64, name: &str) -> u64 {
         let text = String::from_utf8(self.get(id, "/metrics").body).expect("text");
         text.lines()
@@ -339,7 +308,6 @@ impl Group {
             .unwrap_or_else(|| panic!("node {id} has no counter {name}"))
     }
 
-    /// Wait until `condition` holds, then return what it returned.
     fn wait<T>(&self, what: &str, mut condition: impl FnMut(&Self) -> Option<T>) -> T {
         let started = Instant::now();
         loop {
@@ -379,12 +347,10 @@ impl Group {
         seen.filter(|leader| self.procs.contains_key(leader))
     }
 
-    /// Wait until the running nodes agree on a leader, and which it is.
     fn elected(&self) -> u64 {
         self.wait("a leader", Self::leader)
     }
 
-    /// Wait until every running node has applied log position `lsn`.
     fn applied(&self, lsn: u64) {
         self.wait(&format!("every node to apply {lsn}"), |g| {
             g.procs
@@ -411,8 +377,6 @@ impl Group {
         lines
     }
 
-    /// Pause node `id` (it takes no connection and runs nothing) or let it
-    /// go on.
     fn pause(&self, id: u64) {
         self.procs[&id].signal("-STOP");
     }
@@ -441,7 +405,6 @@ impl Group {
         (answer.status, body)
     }
 
-    /// Search `clip` on node `id`: the candidates it answers.
     fn search(&self, id: u64, clip: &[(u32, u32)]) -> Value {
         let answer = self
             .client(id)
@@ -457,9 +420,8 @@ impl Group {
         body["candidates"].clone()
     }
 
-    /// Every node holds what every other does, and searches find what was
-    /// written: the digests are the same, and so is the answer to a search of
-    /// each clip.
+    /// Every node holds what every other does (the same digests), and a search of
+    /// each clip answers the same everywhere.
     fn assert_equal(&self, clips: &[Vec<(u32, u32)>]) {
         let ids: Vec<u64> = self.procs.keys().copied().collect();
         let first = self.digests(ids[0]);
@@ -490,29 +452,11 @@ impl Group {
     }
 }
 
-fn row_bytes(rows: &[(u32, u32)]) -> Vec<u8> {
-    rows.iter()
-        .flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
-        .collect()
-}
-
 fn key(n: u32) -> [u8; 16] {
     let mut key = [0u8; 16];
     key[..4].copy_from_slice(&[0xfa, 0xce, 0xb0, 0x0c]);
     key[12..].copy_from_slice(&n.to_be_bytes());
     key
-}
-
-fn uuid(key: &[u8; 16]) -> String {
-    use std::fmt::Write as _;
-    let mut text = String::with_capacity(36);
-    for (at, byte) in key.iter().enumerate() {
-        if matches!(at, 4 | 6 | 8 | 10) {
-            text.push('-');
-        }
-        write!(text, "{byte:02x}").expect("a string takes text");
-    }
-    text
 }
 
 /// A little generator: the tests are the same on every run.
@@ -534,10 +478,9 @@ impl Rng {
     }
 }
 
-/// Write reference `n` at `version` through node `id`'s client port: what the
-/// write did and its log position. A 503 is sent again, as the API tells a
-/// caller to: a leader that was just elected takes no write until a quorum has
-/// answered it.
+/// Write reference `n` at `version` through node `id`: what the write did and its
+/// log position. A 503 is sent again, as the API tells a caller to (a leader just
+/// elected takes no write until a quorum has answered it).
 fn put_status(group: &Group, id: u64, n: u32, version: u64, rows: &[(u32, u32)]) -> (String, u64) {
     let (status, lsn, _) = put_status_tried(group, id, n, version, rows);
     (status, lsn)
@@ -589,7 +532,6 @@ fn put_status_tried(
     )
 }
 
-/// The log position of the write of reference `n` at `version` through node `id`.
 fn put(group: &Group, id: u64, n: u32, version: u64, rows: &[(u32, u32)]) -> u64 {
     put_status(group, id, n, version, rows).1
 }
@@ -619,8 +561,7 @@ fn fill(group: &Group, id: u64, rng: &mut Rng, from: u32, to: u32) -> (Vec<(u32,
 /// of each step, which a search of every node must find.
 type Clips = Vec<Vec<(u32, u32)>>;
 
-/// Start the three nodes and wait until they agree on a leader and on the
-/// members: the leader.
+/// Start the three nodes and wait for a leader and the members; the leader.
 fn start_group(group: &mut Group) -> u64 {
     for id in [1, 2, 3] {
         group.start(id, id == 1);
@@ -639,10 +580,9 @@ fn start_group(group: &mut Group) -> u64 {
     leader
 }
 
-/// Every node takes a write and answers as the leader does: what the write
-/// did, and a log position that grows; sent again, it is ignored, at a later
-/// position; a removal and a batch through a follower answer too. The last
-/// position.
+/// Every node takes a write and answers as the leader does (a later position
+/// each time; sent again, it is ignored); so do a removal and a batch through a
+/// follower. The last position.
 fn every_node_takes_writes(group: &Group, leader: u64, follower: u64) -> u64 {
     let rows = [(1, 1), (2, 2), (3, 3)];
     let mut last = 0;
@@ -669,7 +609,6 @@ fn every_node_takes_writes(group: &Group, leader: u64, follower: u64) -> u64 {
         assert!(newer > again);
         last = newer;
     }
-    // A removal through the follower, a batch through the follower.
     let removed = group
         .client(follower)
         .send(
@@ -732,8 +671,8 @@ fn every_node_takes_writes(group: &Group, leader: u64, follower: u64) -> u64 {
     positions[2]
 }
 
-/// A node that is away while the group writes past what its log keeps is sent
-/// a checkpoint when it is back, and installs it. The last log position.
+/// Away past what its log keeps, a node is sent a checkpoint and installs it. The
+/// last log position.
 fn a_node_that_fell_behind_is_sent_a_checkpoint(
     group: &mut Group,
     leader: u64,
@@ -754,9 +693,9 @@ fn a_node_that_fell_behind_is_sent_a_checkpoint(
             .map(drop)
     });
     group.start(away, false);
-    // A search for the last position, sent to the node as it takes the
-    // checkpoint and the log after it, waits for it and finds what it has
-    // been written (the first big reference of the batch is 60).
+    // A search for the last position, sent as the node takes the checkpoint,
+    // waits and finds what was written (the first big reference of the batch is
+    // 60).
     let clip = clips.last().expect("a clip").clone();
     let answer = group.wait(
         "the node to answer a search for the position it is brought to",
@@ -793,10 +732,9 @@ fn a_node_that_fell_behind_is_sent_a_checkpoint(
 
 #[test]
 fn three_processes_elect_replicate_copy_a_checkpoint_and_elect_again() {
-    // Elections that take a second or two (a machine that is late with a
-    // heartbeat by half a second is no reason for one), a checkpoint every 20
-    // entries and a log kept 10 entries behind it, so that a node that is away
-    // for a while must be sent a checkpoint.
+    // Elections that take a second or two (a heartbeat half a second late is no
+    // reason for one), a checkpoint every 20 entries and a log kept 10 behind
+    // it, so that a node that is away for a while must be sent a checkpoint.
     let mut group = Group::new(
         "three",
         &[1, 2, 3],
@@ -831,7 +769,6 @@ fn three_processes_elect_replicate_copy_a_checkpoint_and_elect_again() {
     assert_eq!(group.counter(leader, "hashtally_forwarded_writes_total"), 0);
     assert!(group.counter(leader, "hashtally_forwards_received_total") > 0);
 
-    // What the leader is written is on every node.
     let mut rng = Rng(7);
     let (clip, last) = fill(&group, leader, &mut rng, 0, 60);
     let mut clips = vec![clip];
@@ -898,7 +835,6 @@ fn a_node_without_a_group_is_as_it_was_and_its_status_has_no_group() {
     assert!(!metrics.contains("hashtally_raft_"));
 }
 
-/// A write to `id` that is refused: its answer and its `retry-after`.
 fn refused_write(group: &Group, id: u64, n: u32) -> (u16, String, Option<String>) {
     let answer = group
         .client(id)
@@ -922,8 +858,8 @@ fn writes_during_an_election_get_503_and_succeed_when_sent_again() {
         "election",
         &[1, 2, 3],
         // Elections slow enough that the survivor is seen taking the dead
-        // leader for the leader (the first 1.5 s) on a machine that takes
-        // some hundreds of milliseconds to do anything at all.
+        // leader for the leader (the first 1.5 s), on a machine that takes
+        // hundreds of ms per step.
         &[
             "--heartbeat-ms",
             "50",
@@ -943,13 +879,12 @@ fn writes_during_an_election_get_503_and_succeed_when_sent_again() {
     let (clip, last) = fill(&group, survivor, &mut rng, 0, 20);
     group.applied(last);
 
-    // Two nodes of three are gone: no leader can be elected. The node that is
-    // left refuses writes with a 503 that says when to come back, from the
-    // moment the leader is gone (it still takes the dead one for the leader, and
-    // cannot reach it) and for as long as the election lasts (it knows none).
-    // The follower that is not asked goes first, so that the survivor's view
-    // of the leader changes only with the leader's own death, which is the
-    // last thing done before asking.
+    // Two of three are gone: no leader can be elected. The survivor refuses
+    // writes with a 503 that says when to come back, from the moment the leader
+    // is gone (it still takes the dead one for the leader, and cannot reach it)
+    // and while the election lasts (it knows none). The follower that is not
+    // asked goes first, so that the survivor's view of the leader changes only
+    // with the leader's own death, the last thing done before asking.
     group.stop(away);
     group.stop(leader);
     let started = Instant::now();
@@ -1039,8 +974,7 @@ fn the_clock_checkpoints_a_node_and_the_log_is_kept_for_a_time_past_the_checkpoi
             || group.status(1)["group"]["snapshot"].as_u64() < Some(last)
     );
 
-    // The clock makes a checkpoint of what was applied (there is no other
-    // trigger), and counts it.
+    // The clock alone makes a checkpoint of what was applied, and counts it.
     let snapshot = group.wait("the clock's checkpoint", |g| {
         g.status(1)["group"]["snapshot"]
             .as_u64()
@@ -1069,7 +1003,6 @@ fn the_clock_checkpoints_a_node_and_the_log_is_kept_for_a_time_past_the_checkpoi
     assert!(group.counter(1, "hashtally_raft_purges_total") >= 1);
 }
 
-/// Whether the answer to a search has the reference `n` among its candidates.
 fn finds(answer: &Value, n: u32) -> bool {
     let key = uuid(&key(n));
     answer["candidates"]
@@ -1079,9 +1012,8 @@ fn finds(answer: &Value, n: u32) -> bool {
 
 #[test]
 fn a_search_with_the_position_of_a_write_on_another_node_always_sees_it() {
-    // A longer deadline than the default: a node that is a little behind waits
-    // for what it is behind by, and the test is of what it finds, not of how
-    // fast.
+    // A longer deadline than the default: a node a little behind waits for what
+    // it is behind by; the test is of what it finds, not how fast.
     let mut group = Group::new(
         "min-lsn",
         &[1, 2, 3],
@@ -1100,9 +1032,9 @@ fn a_search_with_the_position_of_a_write_on_another_node_always_sees_it() {
     let ids = [1u64, 2, 3];
     let mut rng = Rng(23);
 
-    // A write through each node in turn, and at once a search through each of
-    // the others with the position it was answered: the write is in what it
-    // finds, whichever node is behind.
+    // A write through each node in turn, and at once a search through each
+    // other node with the position it was answered: the write is in what it
+    // finds.
     let mut last = 0;
     for round in 0..90u32 {
         let writer = ids[round as usize % 3];
@@ -1191,7 +1123,6 @@ fn the_roles_hold_on_every_node_and_a_follower_checks_the_token_of_the_write_it_
             format!("Bearer {}", credentials::credentials().token(role, which)),
         )
     };
-    // A request to node `id` that sends exactly the headers it is given.
     let call = |id: u64, method: &str, path: &str, headers: &[(&str, String)], body: &[u8]| {
         group
             .client(id)
@@ -1276,7 +1207,6 @@ fn the_roles_hold_on_every_node_and_a_follower_checks_the_token_of_the_write_it_
         )
     };
     assert_eq!((used(follower), used(leader)), (1, 0));
-    // A write through the leader with the first token.
     let answer = call(
         leader,
         "PUT",
@@ -1376,7 +1306,6 @@ fn the_roles_hold_on_every_node_and_a_follower_checks_the_token_of_the_write_it_
             );
         }
     }
-    // The leader's members, with the admin token.
     let members = group
         .client(leader)
         .get("/v1/admin/members")
@@ -1428,9 +1357,8 @@ fn a_follower_that_is_behind_makes_the_search_wait_until_it_has_caught_up() {
     let (_, first) = fill(&group, leader, &mut rng, 0, 5);
     group.applied(first);
 
-    // One follower is stopped in its tracks: the leader and the other
-    // follower are a majority, the writes are answered, and the stopped node
-    // takes none of them.
+    // One follower is stopped in its tracks: the leader and the other follower
+    // are a majority, the writes are answered, and the stopped node takes none.
     group.pause(behind);
     let (clip, last) = fill(&group, leader, &mut rng, 5, 45);
     assert!(last > first);
@@ -1477,8 +1405,7 @@ fn a_follower_that_is_behind_makes_the_search_wait_until_it_has_caught_up() {
 
 // Learners and membership changes.
 
-/// A copy of the files of directory `from` in `to`: what a checkpoint copied
-/// out of band to another node's volume is.
+/// Copy the files of `from` into `to`, as a checkpoint is copied out of band.
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<u64> {
     std::fs::create_dir_all(to)?;
     let mut bytes = 0;
@@ -1550,8 +1477,6 @@ impl Group {
         panic!("node {id}'s pin could not be copied");
     }
 
-    /// Run `hashtally-server seed` for node `id` over the checkpoint at
-    /// `checkpoint`, with the options `more`.
     fn seed(&self, id: u64, checkpoint: &std::path::Path, more: &[&str]) -> std::process::Output {
         seed_into(
             checkpoint,
@@ -1562,7 +1487,7 @@ impl Group {
         )
     }
 
-    /// An admin request to node `id`: the status, the body as JSON and
+    /// An admin request to node `id`: the status, the body as JSON,
     /// `retry-after`.
     fn admin(
         &self,
@@ -1584,8 +1509,8 @@ impl Group {
         )
     }
 
-    /// `PUT /v1/admin/members/{member}` through node `id`: node `member` at the
-    /// address its peer port listens at.
+    /// `PUT /v1/admin/members/{member}` through node `id`, at the member's peer
+    /// address.
     fn add_member(&self, id: u64, member: u64) -> (u16, Value) {
         let body = format!(r#"{{"addr":"{}"}}"#, self.peers[&member]);
         let (status, body, _) = self.admin(
@@ -1628,7 +1553,7 @@ impl Group {
             .collect()
     }
 
-    /// Wait until the leader's answer of `GET /v1/admin/members` satisfies
+    /// Wait until the leader's `GET /v1/admin/members` answer satisfies
     /// `condition`.
     fn members_of_leader<T>(
         &self,
@@ -1643,10 +1568,9 @@ impl Group {
     }
 }
 
-/// The flags of the groups of these tests: short timers, and a checkpoint every
-/// 40 entries, with the log kept as long as it is by default (an hour past a
-/// checkpoint), so that a node that takes up from a checkpoint finds the log
-/// after it.
+/// Short timers and a checkpoint every 40 entries, with the log kept as long as
+/// by default (an hour past a checkpoint), so that a node taking up from a
+/// checkpoint finds the log after it.
 const FAST: [&str; 10] = [
     "--heartbeat-ms",
     "50",
@@ -1680,8 +1604,7 @@ fn a_node_replaced_from_nothing_is_seeded_joins_as_a_learner_and_is_promoted_wit
     group.applied(last);
     group.assert_equal(&clips);
 
-    // The checkpoint of a node that stays, copied out of band to where the
-    // new node's volume is (a real copy of its files).
+    // The donor's checkpoint, copied out of band to the new node's volume.
     let snapshot = group.wait("a checkpoint of the donor's", |g| {
         g.status(donor)["group"]["snapshot"]
             .as_u64()
@@ -1937,7 +1860,6 @@ fn the_admin_routes_answer_as_documented_and_a_second_change_is_refused_while_on
         }
     }
 
-    // What a request that is wrong is told.
     let admin = |method: &str, path: &str, body: &[u8]| group.admin(leader, method, path, body);
     let good = format!(r#"{{"addr":"{}"}}"#, group.peers[&4]);
     for (path, body) in [
@@ -2122,7 +2044,6 @@ fn the_admin_routes_answer_as_documented_and_a_second_change_is_refused_while_on
         group.counter(leader, "hashtally_raft_membership_changing"),
         0
     );
-    // The next one goes through.
     let (status, body) = group.add_member(leader, 6);
     assert_eq!(
         (status, &body["changed"]),
@@ -2629,20 +2550,17 @@ fn learner_join_cost() {
     let _ = SeqCst;
 }
 
-// What a failover costs: the measurements of the failover settings.
-
 /// How long the group takes to replace a leader that is gone, as the clients
 /// see it, and what a leader that hands leadership over costs. Run it on a
 /// release build:
 /// `cargo test --release --test group -- --ignored --nocapture failover_takeover`
 ///
-/// Each round the leader is stopped (`TAKEOVER_MODE=kill`, SIGKILL: its
-/// sockets are closed at once; `pause`, SIGSTOP: they stay open and nothing
-/// answers) and the clock runs until a survivor says it leads, and until a
-/// write through the other survivor succeeds, tried again at once as a client
-/// that follows the retry rule does. The node is then started (or continued) and
-/// the group settles. `TAKEOVER_ROUNDS`, `TAKEOVER_HEARTBEAT`,
-/// `TAKEOVER_MIN` and `TAKEOVER_MAX` (milliseconds) set the rounds and the timers.
+/// Each round the leader is stopped (`TAKEOVER_MODE=kill`, SIGKILL: its sockets
+/// are closed at once; `pause`, SIGSTOP: they stay open and nothing answers)
+/// and the clock runs until a survivor says it leads, and until a write through
+/// the other survivor succeeds, tried again at once as a client that follows
+/// the retry rule does. `TAKEOVER_ROUNDS`, `TAKEOVER_HEARTBEAT`, `TAKEOVER_MIN`
+/// and `TAKEOVER_MAX` (milliseconds) set the rounds and the timers.
 #[test]
 #[ignore = "a measurement"]
 #[allow(
@@ -3468,7 +3386,6 @@ fn write_and_search_latency() {
     let (clip, last) = fill(&group, leader, &mut rng, 0, 40);
     group.applied(last);
     let search = row_bytes(&clip);
-    // A warm-up, then each kind.
     for (id, first, kind) in [
         (leader, 100_000, "group write at the leader"),
         (follower, 200_000, "group write at a follower"),

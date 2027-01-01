@@ -16,8 +16,7 @@
 //! - `store`: `LogStore::append` with openraft's `IOFlushed` callback, which
 //!   the log's sync thread calls itself (what the server runs);
 //! - `spawn`: the same append as `wal`, with a task spawned to await the
-//!   `Pending` and pass the news on (what the store did before it used the
-//!   sync thread's callback).
+//!   `Pending` and pass the news on.
 //!
 //! The time printed is from the call to the wake-up of the task that waited,
 //! less the `fdatasync` inside it. Then reads: a record and 31 of them through

@@ -352,7 +352,6 @@ impl<'a> Call<'a> {
         }
     }
 
-    /// A request to the bucket itself, as a listing is.
     fn bucket(method: Method) -> Self {
         Self {
             method,

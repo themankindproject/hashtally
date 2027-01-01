@@ -4,14 +4,13 @@
 //! Three `hashtally-server` processes in containers on a bridge network of
 //! their own, a driver on the host, and a checker. The driver writes and
 //! searches through every node while the network between the nodes is made to
-//! misbehave (netem delays, losses, duplicates and reorderings; iptables cuts
-//! that isolate the leader, a follower, a pair, or one direction; kill -9 and
-//! pauses; a node replaced by a seeded learner), and writes down every request
-//! and what came back. The history is then given to a checker (`checker/`, Go,
-//! on Porcupine) that says whether a correct service could have produced it.
-//! See the README's "Network faults" for the model and the faults, and
-//! `workload.rs`, `schedule.rs`, `membership.rs` and `failover.rs` (the standing
-//! test of phase 4) for the parts.
+//! misbehave (netem, iptables cuts, kill -9 and pauses, a node replaced by a
+//! seeded learner), and writes down every request and what came back. The
+//! history is then given to a checker (`checker/`, Go, on Porcupine) that says
+//! whether a correct service could have produced it. See the README's "Network
+//! faults" for the model and the faults, and `workload.rs`, `schedule.rs`,
+//! `membership.rs` and `failover.rs` (the standing test of phase 4) for the
+//! parts.
 //!
 //! ```text
 //! cargo test --release --test faults -- --ignored --nocapture smoke      # about 2 minutes
@@ -25,22 +24,10 @@
 
 #![cfg(target_os = "linux")]
 
-#[path = "../group/certs.rs"]
-mod certs;
-#[allow(
-    dead_code,
-    reason = "the parts of the crash tests' helper this test does not use"
-)]
-#[path = "../crash/client.rs"]
-mod client;
-#[path = "../group/credentials.rs"]
-mod credentials;
-#[allow(
-    dead_code,
-    reason = "the parts of the crash tests' helper this test does not use"
-)]
-#[path = "../crash/rng.rs"]
-mod rng;
+#[path = "../support/mod.rs"]
+mod support;
+
+use support::rng;
 
 mod alerts;
 mod cluster;
@@ -71,7 +58,6 @@ use history::History;
 use schedule::{Scenario, Script, Weather};
 use workload::{Nodes, ReadPool, Shared};
 
-/// A number from the environment.
 fn number(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |v| {
         v.parse()
@@ -79,7 +65,6 @@ fn number(name: &str, default: u64) -> u64 {
     })
 }
 
-/// What one run is.
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub name: String,
@@ -91,7 +76,6 @@ pub struct Settings {
     pub readers: usize,
     /// Versions a key is written at before its slot gets another key.
     pub vmax: u64,
-    /// Replace a node during the run.
     pub replace: bool,
     pub binary: PathBuf,
     /// The server of the release before, for a run that upgrades from it.
@@ -136,7 +120,6 @@ fn settings(name: &str, script: Script, seconds: u64, replace: bool, binary: Pat
     }
 }
 
-/// What a run found.
 #[derive(Debug)]
 pub struct Outcome {
     pub report: Value,
@@ -144,7 +127,6 @@ pub struct Outcome {
     pub coverage: Vec<String>,
     pub summary: String,
     pub history: PathBuf,
-    /// The leaders lost in failover rounds.
     pub lost: Vec<failover::Lost>,
     /// How much slower than it should be the machine was (`Scenario::slow`).
     pub slow: f64,
@@ -180,7 +162,6 @@ fn checker(dir: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Run the checker over a history: its report.
 fn check(dir: &Path, history: &Path) -> Result<Value, String> {
     let binary = checker(dir)?;
     let output = Command::new(&binary)

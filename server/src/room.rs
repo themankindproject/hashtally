@@ -12,13 +12,9 @@
 //! **The ids.** Every upsert that is not ignored, and every removal, gives a
 //! reference id, a `u32`, and none is given twice: a node that takes 100 writes a
 //! second for 497 days has given them all, however few references are live.
-//! Long before that they are a matter of memory (each takes about 73 bytes for
-//! ever, live or not), which is what the gauges are for:
-//! `hashtally_catalog_references` over `hashtally_catalog_live_references` says how
-//! many ids each live reference has cost, and a store that has given many more
-//! than it uses is built anew from the source of truth, which numbers its
-//! references from 0. This is the last line, so that a node that nobody watched
-//! says why it takes nothing more instead of stopping.
+//! This is the last line, so that a node that nobody watched says why it takes
+//! nothing more instead of stopping (the gauges and alerts: *Reference ids that
+//! run out* in `server/README.md`).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};

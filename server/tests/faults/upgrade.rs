@@ -11,15 +11,13 @@
 //! digests of every node at the end).
 //!
 //! - **upgrade**: the nodes are stopped with SIGTERM and run again on this
-//!   release, one at a time, the followers first, each caught up before the
-//!   next; leadership is then handed to an upgraded node and the old leader is
-//!   upgraded. While one node is still on the release before, the finalize
-//!   that is asked is refused and names it. Then the group is finalized: the
-//!   nodes write the new formats (checkpoints of format 3, segments of format
-//!   2), say so in `/status`, refuse a peer of the release before and a peer two
-//!   releases away; a node that is stopped and run again keeps its level, and
-//!   the release before, run over the files of a finalized node, ends and
-//!   leaves them as they were.
+//!   release, as `roll` does. While one node is still on the release before,
+//!   the finalize that is asked is refused and names it. Then the group is
+//!   finalized: the nodes write the new formats (checkpoints of format 3,
+//!   segments of format 2), say so in `/status`, refuse a peer of the release
+//!   before and a peer two releases away; a node that is stopped and run again
+//!   keeps its level, and the release before, run over the files of a finalized
+//!   node, ends and leaves them as they were.
 //! - **rollback**: every node is upgraded and then every node is put back on
 //!   the release before, the same way, without a finalize: the release before
 //!   reads what this release wrote.
@@ -51,7 +49,6 @@ const REPLICATION: u8 = 1;
 /// The id the driver says it is: a node that is not a member.
 const DRIVER_NODE: u64 = 8;
 
-/// A frame of the peer port.
 #[derive(Debug)]
 pub struct Frame {
     pub kind: u8,
@@ -133,7 +130,6 @@ mod kinds {
     pub const ROLLBACK: &str = "rollback-refused";
 }
 
-/// A check that says what it found.
 fn expect(holds: bool, what: impl FnOnce() -> String) -> Result<(), String> {
     if holds { Ok(()) } else { Err(what()) }
 }
@@ -209,7 +205,6 @@ impl Scenario<'_> {
             })
     }
 
-    /// A node's `release` object of `/status`.
     fn release_of_status(&self, id: u64) -> Result<Value, String> {
         let status = self
             .cluster
@@ -457,7 +452,6 @@ impl Scenario<'_> {
         Ok(())
     }
 
-    /// Hand leadership from `from` to `to`.
     fn hand_over(&self, from: u64, to: u64) -> Result<(), String> {
         let history = &self.shared.history;
         let start = history.now();
@@ -610,7 +604,6 @@ impl Scenario<'_> {
         )
     }
 
-    /// Every node says it is at `level`, within `limit`.
     fn wait_level(&self, finalized: bool) -> Result<(), String> {
         let limit = self.patience(Duration::from_secs(120));
         let ids = self.members.clone();
@@ -798,7 +791,6 @@ impl Scenario<'_> {
         Ok(answer)
     }
 
-    /// The upgrade.
     #[allow(
         clippy::too_many_lines,
         reason = "a run is its steps in order, each checked as it is done"
@@ -1020,9 +1012,8 @@ impl Scenario<'_> {
             )?;
         }
         // A checkpoint of this release's own, still of the release before's
-        // format (asked for on one node: it begins when the node's write buffer
-        // is cheap to flush, which under a steady stream of writes can be half
-        // a minute).
+        // format (asked for on one node; it can take half a minute to begin, as
+        // above).
         let id = self.members[0];
         self.checkpoint_now(id)?;
         let (format, level) = self.checkpoint_of(id)?;

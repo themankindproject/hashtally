@@ -22,9 +22,6 @@
 //! from 3 to 15 are left for the entries of the replication layer that are
 //! not operations: `raft::BLANK` = 3, `raft::MEMBERSHIP` = 4 and `raft::FINALIZE` = 5
 //! are in use.
-//! The count of a payload says how long it is, so a payload that is shorter
-//! or longer than its count is refused, in a batch and when a record of the
-//! log is applied.
 //!
 //! A reference of more than [`MAX_ROWS`] rows, and a request of more than
 //! [`MAX_BODY`] bytes, are refused when a request is read, not here: a log
@@ -420,14 +417,6 @@ impl BatchBuilder {
 pub fn upsert_payload(key: &Key, version: u64, rows: &[(u32, u32)]) -> Vec<u8> {
     let mut batch = BatchBuilder::new();
     batch.upsert(key, version, rows.iter().copied());
-    batch.finish().split_off(1)
-}
-
-/// The payload of a removal, as a log record carries it.
-#[must_use]
-pub fn removal_payload(key: &Key, version: u64) -> Vec<u8> {
-    let mut batch = BatchBuilder::new();
-    batch.remove(key, version);
     batch.finish().split_off(1)
 }
 

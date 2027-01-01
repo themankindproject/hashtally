@@ -56,7 +56,6 @@ impl Bytes {
     }
 }
 
-/// Mask of the low `bits` bits.
 const fn mask_of(bits: u32) -> u64 {
     if bits == 0 {
         0
@@ -213,7 +212,6 @@ impl Packed {
         out.finish()
     }
 
-    /// Value `i`.
     #[inline]
     pub(crate) fn get(&self, i: usize) -> u32 {
         debug_assert!(i < self.len, "index {i} past {}", self.len);
@@ -312,7 +310,6 @@ impl Packed {
         self.bytes.heap_bytes()
     }
 
-    /// Values `range`, in order.
     #[inline]
     pub(crate) fn iter(&self, range: Range<usize>) -> impl ExactSizeIterator<Item = u32> + '_ {
         range.map(move |i| self.get(i))
@@ -326,7 +323,6 @@ pub(crate) struct Blocks<'a, K> {
     kernel: K,
     /// Byte the next block's first value starts in.
     byte: usize,
-    /// Bytes per block.
     step: usize,
 }
 
@@ -380,7 +376,6 @@ pub(crate) struct View<'a> {
 }
 
 impl<'a> View<'a> {
-    /// Value `i`.
     #[inline]
     pub(crate) fn get(&self, i: usize) -> u32 {
         debug_assert!(i < self.len, "index {i} past {}", self.len);
@@ -627,7 +622,6 @@ pub(crate) struct PackedBuilder {
     fill: u32,
     bits: u32,
     mask: u64,
-    /// Values appended so far.
     len: usize,
 }
 
@@ -646,7 +640,6 @@ impl PackedBuilder {
         }
     }
 
-    /// Values appended so far.
     pub(crate) const fn len(&self) -> usize {
         self.len
     }
@@ -809,7 +802,6 @@ mod tests {
     use alloc::format;
     use core::iter::once;
 
-    /// `n` random values of at most `bits` bits.
     fn random(rng: &mut Rng, n: usize, bits: u32) -> Vec<u32> {
         (0..n).map(|_| rng.bits(bits)).collect()
     }

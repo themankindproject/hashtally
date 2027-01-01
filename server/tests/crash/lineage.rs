@@ -41,14 +41,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::client::Client;
 use crate::model::{Known, Model, Op, digest_line, distinct, key_of, rows_of, uuid};
 use crate::node::{Launch, Node, Opened, Pressure, has_temporary};
 use crate::power::{Class, Cut, Durable, Shim};
-use crate::rng::Rng;
+use crate::support::client::Client;
+use crate::support::rng::Rng;
 use crate::workload::{Outcome, Pace, Worker};
 
-/// How long a verification waits for an answer.
 const ANSWER_LIMIT: Duration = Duration::from_secs(60);
 
 /// How much longer than a round's delay a node may take to answer its first
@@ -69,14 +68,11 @@ pub enum Mode {
     Power,
 }
 
-/// What a run does.
 #[derive(Debug)]
 pub struct Settings {
-    /// The server binary.
     pub binary: PathBuf,
     /// The shim that journals syncs, where there is one.
     pub shim: Option<Shim>,
-    /// How nodes end.
     pub mode: Mode,
     /// The seed of every choice: the writes, and the faults.
     pub seed: u64,
@@ -86,9 +82,7 @@ pub struct Settings {
     pub rounds_per_store: u64,
     /// Where the stores are made; each is removed when its rounds pass.
     pub dir: PathBuf,
-    /// Writers a round runs.
     pub workers: usize,
-    /// Keys each owns.
     pub keys: usize,
     /// How a power cut loses the unsynced tail of a file: one way, or by
     /// a draw for each round.
@@ -100,11 +94,8 @@ pub struct Settings {
 /// What a run did, for the line it ends with.
 #[derive(Debug, Default)]
 pub struct Summary {
-    /// Rounds run.
     pub rounds: u64,
-    /// Stores made.
     pub stores: u64,
-    /// Operations answered.
     pub acked: u64,
     /// Operations of requests that were cut off.
     pub unanswered: u64,
@@ -126,7 +117,6 @@ pub struct Summary {
     pub from_checkpoint: u64,
     /// See [`Summary::from_checkpoint`].
     pub replays: u64,
-    /// Operations replayed in all.
     pub replayed: u64,
     /// Power cuts that took files back, and what they took.
     pub files_cut: u64,
@@ -134,9 +124,7 @@ pub struct Summary {
     pub files_removed: u64,
     /// See [`Summary::files_cut`].
     pub bytes_lost: u64,
-    /// Syncs the shim saw.
     pub syncs: u64,
-    /// How long it took.
     pub elapsed: Duration,
 }
 
@@ -150,7 +138,6 @@ pub struct Failure {
     /// no kill explains, a node that will not start), as against the
     /// harness not being able to do what it set out to.
     pub finding: bool,
-    /// What was wrong, with what is needed to look at it.
     pub message: String,
 }
 
@@ -204,9 +191,7 @@ struct Plan {
     crash: Option<(u64, Class)>,
     /// How the node is made to checkpoint, merge and roll its log.
     pressure: Pressure,
-    /// How a power cut loses a file's unsynced tail.
     cut: Cut,
-    /// How the writers pace themselves.
     pace: Pace,
 }
 
@@ -259,7 +244,6 @@ pub fn run(settings: &Settings) -> Result<Summary, Failure> {
 
 /// The rounds over one store.
 struct Lineage<'a> {
-    /// What the run does.
     settings: &'a Settings,
     /// Where the store, the log and the journal are.
     dir: PathBuf,
@@ -274,12 +258,10 @@ struct Lineage<'a> {
     answered: u64,
     /// The highest log position among them.
     highest: u64,
-    /// The stream the rounds' choices come from.
     rng: Rng,
 }
 
 impl<'a> Lineage<'a> {
-    /// The rounds over store number `store` of the run, in `dir`.
     fn new(settings: &'a Settings, dir: PathBuf, store: u64) -> Self {
         let seed = settings.seed ^ store.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         // The shim opens its journal when the node loads, before the node
@@ -299,12 +281,10 @@ impl<'a> Lineage<'a> {
         }
     }
 
-    /// The node's `--store`.
     fn store(&self) -> PathBuf {
         self.dir.join("store")
     }
 
-    /// The node's `--wal`.
     fn wal(&self) -> PathBuf {
         self.dir.join("wal")
     }
@@ -481,7 +461,6 @@ impl<'a> Lineage<'a> {
         }
     }
 
-    /// Start a node for `plan`.
     fn start(&self, plan: &Plan, journal: &Path, power: bool) -> Result<Node, String> {
         let settings = self.settings;
         let shim = settings
@@ -501,7 +480,9 @@ impl<'a> Lineage<'a> {
         // certificate and tokens of this process's credentials, kept beside
         // the stores, which are the only things a power cut reverts.
         let mut flags = plan.pressure.flags();
-        flags.extend(crate::credentials::credentials().flags(&self.dir.join("credentials")));
+        flags.extend(
+            crate::support::credentials::credentials().flags(&self.dir.join("credentials")),
+        );
         Node::spawn(&Launch {
             binary: settings.binary.clone(),
             store: self.store(),
@@ -589,11 +570,10 @@ impl<'a> Lineage<'a> {
         Ok(())
     }
 
-    /// Check the node, which has just started, against the model: the
-    /// writes answered before the kill are there, along with a prefix of
-    /// each unanswered request (see the module's notes), and every digest is
-    /// the model's. What the node kept of the unanswered requests becomes
-    /// the model.
+    /// Check the node, which has just started, against the model: the writes
+    /// answered before the kill are there, along with a prefix of each
+    /// unanswered request (see the module's notes), and every digest is the
+    /// model's.
     fn verify(&mut self, node: &Node, summary: &mut Summary) -> Result<(), Fault> {
         let opened = node
             .opened
@@ -758,7 +738,6 @@ enum Fault {
 }
 
 impl Fault {
-    /// What went wrong, whichever kind it was.
     fn into_message(self) -> String {
         match self {
             Self::Io(message) | Self::Wrong(message) => message,
@@ -784,11 +763,9 @@ struct Observed {
     seen: Vec<Option<Seen>>,
     /// The log position the lookups carried, if they did.
     lsn: Option<u64>,
-    /// The lines of the digests, parsed.
     digests: Vec<Value>,
 }
 
-/// Look up every key of the node at `addr`, and ask for its digests.
 fn observe(addr: SocketAddr, keys: usize) -> Result<Observed, Fault> {
     let io = |e: std::io::Error| Fault::Io(e.to_string());
     let mut client = Client::connect(addr, ANSWER_LIMIT).map_err(io)?;
@@ -826,7 +803,6 @@ fn observe(addr: SocketAddr, keys: usize) -> Result<Observed, Fault> {
 /// What a lookup answered.
 #[derive(Clone, Copy, Debug)]
 struct Seen {
-    /// Whether the key has a live reference.
     live: bool,
     /// The version of the key's last change.
     version: u64,
@@ -852,7 +828,6 @@ fn mismatch(state: &Model, seen: &[Option<Seen>]) -> Option<String> {
     None
 }
 
-/// Whether a lookup of key `index` answered what the model holds of it.
 fn same_key(index: usize, want: Known, got: Seen) -> bool {
     let rows = want
         .live

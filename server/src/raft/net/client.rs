@@ -550,7 +550,6 @@ impl Link {
         Err(failed)
     }
 
-    /// A request that is JSON, answered with JSON.
     async fn json<Q, A>(&mut self, request: u8, body: &Q, wait: Duration) -> io::Result<A>
     where
         Q: serde::Serialize,

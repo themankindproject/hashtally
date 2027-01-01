@@ -27,13 +27,12 @@
 //!
 //! A connection stays open between uses and is handed on: a link that is done
 //! with one that is whole gives it to the peer's small pool, and a link that
-//! needs one (a vote, a replication stream of the next leader) takes it before
-//! it dials. One that was left with a request unanswered, a request half
-//! written or a failure is closed, never reused. TCP keep-alive (Linux)
-//! finds a peer that vanished without a close in about 25 s; a connection no
-//! one used for a minute is closed rather than trusted. Every voter keeps two idle
-//! to each other voter, so that an election does not begin with a dial; see
-//! [`ready`].
+//! needs one takes it before it dials. One that was left with a request
+//! unanswered, a request half written or a failure is closed, never reused. TCP
+//! keep-alive (Linux) finds a peer that vanished without a close in about 25 s;
+//! a connection no one used for a minute is closed rather than trusted. Every
+//! voter keeps two idle to each other voter, so that an election does not begin
+//! with a dial; see [`ready`].
 //!
 //! Each end splits a connection into a reading and a writing task, so that a
 //! request that is being written never stops its answers from being read
@@ -45,11 +44,10 @@
 //! A write that reaches a follower goes to the leader over a forward connection
 //! and the leader's answer comes back as the follower's own. Many writes are in
 //! flight on the one connection, so it is the exception to "a reply is the next
-//! frame": a request is an id and the body of a `/v1/refs:batch` (the follower
-//! hands over the bytes it read, and the leader decodes them again before it
-//! appends anything), and the reply names the id and says, for each operation,
-//! what it did and at which log position, or why it was refused (not the leader,
-//! discarded in a change of leader, bad, too large, failed). The connection is
+//! frame": a request is an id and the body of a `/v1/refs:batch` (the leader
+//! decodes it again before it appends anything), and the reply names the id
+//! and says, for each operation, what it did and at which log position, or why
+//! it was refused. The connection is
 //! dialed when a write needs it, and closed when the leader changes or goes
 //! silent for `--peer-timeout-ms`; see [`forward`].
 //!
@@ -58,14 +56,11 @@
 //! openraft hands its network a stream of append requests and expects a
 //! stream of answers, in the order of the requests. This transport
 //! pipelines: a request is written as soon as openraft has made it, without
-//! waiting for the answer to the one before, as long as the requests in flight
-//! stay within a window of a number of requests and of bytes
-//! (`--peer-window`, `--peer-window-bytes`). openraft reads the log for a
-//! request when the stream is asked for one, so the window is what bounds the
-//! memory a slow follower costs the leader: it is not asked for the next while
-//! the window is full. The follower feeds the requests to openraft's own
-//! pipeline, which answers in order after each one is on disk.
-//!
+//! waiting for the answer to the one before, within a window of requests and of
+//! bytes (`--peer-window`, `--peer-window-bytes`). openraft reads the log for a
+//! request when the stream is asked for one, so the window bounds the memory a
+//! slow follower costs the leader. The follower feeds the requests to
+//! openraft's own pipeline, which answers in order after each one is on disk.
 //! When the follower answers a request with a conflict or a higher vote it
 //! ends the stream and closes the connection, since the requests behind it
 //! are no longer to be answered; the leader opens another for the next

@@ -35,7 +35,6 @@ use crate::codec::simd::{Decoder, LANES, Scalar, WINDOW};
 /// count, half the fields between blocks being read for half as many.
 pub(crate) const BLOCK: usize = 65;
 
-/// Bits of a width field.
 const WIDTH_BITS: u32 = 5;
 
 /// The width a field of value `x` is stored at: the bits of `x`, with 31
@@ -46,13 +45,11 @@ pub(crate) const fn width_of(x: u32) -> u32 {
     if bits == 31 { 32 } else { bits }
 }
 
-/// The five-bit field that names `width`.
 #[inline]
 const fn code_of(width: u32) -> u64 {
     if width == 32 { 31 } else { width as u64 }
 }
 
-/// The width the five-bit field at the bottom of `code` names.
 #[inline(always)]
 const fn width_of_code(code: u64) -> u32 {
     let code = (code & 31) as u32;
@@ -151,7 +148,6 @@ impl Layout {
         }
     }
 
-    /// The coding this layout is a form of.
     pub(crate) const fn coding(self) -> RefCoding {
         match self {
             Self::Packed(_) => RefCoding::Packed,
@@ -211,7 +207,6 @@ impl Refs {
         Self { bits, layout }
     }
 
-    /// How the references lie in the stream.
     #[inline]
     pub(crate) fn layout(&self) -> Layout {
         self.layout
@@ -224,7 +219,6 @@ impl Refs {
         &self.bits
     }
 
-    /// Bits in the stream.
     #[inline]
     pub(crate) fn bit_len(&self) -> u64 {
         self.bits.bit_len()
@@ -361,7 +355,6 @@ impl PartialEq for Refs {
 
 impl Eq for Refs {}
 
-/// Data bytes of a stream.
 fn data_len(bits: &Packed) -> usize {
     Packed::data_len(bits.len(), bits.bits())
 }
@@ -389,7 +382,6 @@ pub(crate) enum Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    /// The first (smallest) reference.
     #[inline]
     pub(crate) fn first(&self) -> u32 {
         match self {
@@ -539,13 +531,11 @@ pub(crate) struct Coded<'a> {
 /// What a block's first fields say.
 #[derive(Clone, Copy)]
 struct Head {
-    /// Its first reference.
     base: u32,
     /// The width of its gaps (0 for a block of one reference).
     width: u32,
     /// The bit its gaps start at.
     gaps: u64,
-    /// The bit after it.
     end: u64,
 }
 
@@ -628,7 +618,6 @@ impl<'a> Coded<'a> {
         )
     }
 
-    /// The first (smallest) reference.
     #[inline]
     pub(crate) fn first(&self) -> u32 {
         let (base_width, bit) = self.base_width();
@@ -649,7 +638,6 @@ impl<'a> Coded<'a> {
         bit
     }
 
-    /// The references in order, one at a time.
     #[inline]
     pub(crate) fn cursor(&self) -> GapCursor<'a> {
         let (base_width, bit) = self.base_width();
@@ -664,7 +652,6 @@ impl<'a> Coded<'a> {
         }
     }
 
-    /// Call `f` with every reference in order, decoded one at a time.
     #[inline]
     pub(crate) fn for_each(&self, mut f: impl FnMut(u32)) {
         self.for_each_in(Scalar, |_, r| f(r));
@@ -866,7 +853,6 @@ pub(crate) fn push_run(out: &mut PackedBuilder, refs: &[u32]) {
     }
 }
 
-/// The bits [`push_run`] codes `refs` in.
 #[cfg(test)]
 pub(crate) fn run_bits(refs: &[u32]) -> u64 {
     let mut out = PackedBuilder::with_capacity(0, 1);
@@ -880,7 +866,6 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    /// The run of `n` references coded from bit `at` of `refs`.
     fn gap_run(refs: &Refs, at: u64, n: usize) -> Coded<'_> {
         match refs.run(at, 0, n) {
             Run::Gaps(run) => run,

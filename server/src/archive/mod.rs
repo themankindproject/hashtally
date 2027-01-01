@@ -418,7 +418,6 @@ impl Archive for AnyArchive {
     }
 }
 
-/// The bytes a key or prefix may hold.
 fn key_byte_ok(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'=' | b':' | b'/')
 }

@@ -29,10 +29,9 @@ use serde_json::{Value, json};
 
 use crate::cluster::{Cluster, Netem, NodeView};
 use crate::failover::{How, Lost};
-use crate::rng::Rng;
+use crate::support::rng::Rng;
 use crate::workload::Shared;
 
-/// How the faults of a run are chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Script {
     /// One of each, in a fixed order.
@@ -82,7 +81,6 @@ impl Fault {
     }
 }
 
-/// A fault drawn by weight.
 pub fn draw(rng: &mut Rng) -> Fault {
     match rng.below(100) {
         0..22 => Fault::IsolateLeader,
@@ -98,7 +96,6 @@ pub fn draw(rng: &mut Rng) -> Fault {
     }
 }
 
-/// How the netem of a run is chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Weather {
     /// None, for a run that measures the group without it.
@@ -159,7 +156,6 @@ fn profile(drawn: u64) -> Netem {
 /// has been replaced, before the cut is lifted.
 const WRITE_AFTER_TAKEOVER: Duration = Duration::from_secs(4);
 
-/// What a run of the schedule did.
 #[derive(Debug, Default)]
 pub struct Done {
     pub rounds: u32,
@@ -168,7 +164,6 @@ pub struct Done {
     /// was isolated, killed or paused, with which it was.
     pub takeovers_ms: Vec<(String, u64)>,
     pub replaced: u32,
-    /// The leaders lost in failover rounds.
     pub lost: Vec<Lost>,
     /// Bytes the power cuts took: what was written and not synced.
     pub bytes_lost: u64,
@@ -176,7 +171,6 @@ pub struct Done {
 
 /// The driver's view of the group while it makes faults in it.
 pub struct Scenario<'a> {
-    /// The netem on the peer traffic.
     pub weather: Weather,
     pub cluster: &'a Cluster,
     pub shared: &'a Shared,
@@ -212,7 +206,6 @@ impl Scenario<'_> {
             .collect()
     }
 
-    /// Wait for a leader that the other nodes agree on.
     pub(crate) fn wait_leader(&self, limit: Duration) -> Option<NodeView> {
         self.cluster.wait(limit, |_| {
             let ids = self.up_members();
@@ -305,7 +298,6 @@ impl Scenario<'_> {
         }
     }
 
-    /// A netem for each node that is up.
     pub(crate) fn netem_round(&mut self) -> String {
         let mut said = Vec::new();
         for id in self.up_members() {
@@ -415,7 +407,6 @@ impl Scenario<'_> {
         self.done.rounds += 1;
     }
 
-    /// Wait out what is left of `hold` since `began`.
     fn hold_until(hold: Duration, began: Instant) {
         if let Some(left) = hold.checked_sub(began.elapsed()) {
             std::thread::sleep(left);
@@ -616,7 +607,6 @@ impl Scenario<'_> {
         std::thread::sleep(Duration::from_secs(rest));
     }
 
-    /// Run the schedule: `script` for `seconds`.
     pub fn run(&mut self, script: Script, seconds: u64, replace: bool) {
         match script {
             Script::Smoke | Script::Random => {}
@@ -685,12 +675,10 @@ impl Scenario<'_> {
     }
 }
 
-/// A `serde_json` object's string field.
 pub fn text<'v>(value: &'v Value, field: &str) -> &'v str {
     value[field].as_str().unwrap_or("")
 }
 
-/// The body of a membership request.
 pub fn addr_body(addr: &str) -> Vec<u8> {
     json!({"addr": addr}).to_string().into_bytes()
 }

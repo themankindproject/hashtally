@@ -21,28 +21,9 @@ use hashtally_server::archive::{
 };
 use tokio::task::JoinSet;
 
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
+mod support;
 
-impl TempDir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-server-archive-{name}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a fresh directory");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use support::dir::TempDir;
 
 /// `len` bytes from a seed, all values of a byte among them.
 fn pattern(len: usize, seed: u64) -> Vec<u8> {
@@ -77,12 +58,10 @@ impl<A: Archive> Fixture<A> {
         }
     }
 
-    /// A path in the scratch directory.
     fn path(&self, name: &str) -> PathBuf {
         self.scratch.0.join(name)
     }
 
-    /// A new file of `bytes` in the scratch directory.
     fn file(&self, bytes: &[u8]) -> PathBuf {
         let path = self.path(&format!(
             "src-{}",

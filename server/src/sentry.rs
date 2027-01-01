@@ -838,7 +838,6 @@ mod tests {
         );
     }
 
-    /// A Sentry that says it has had enough is left alone for as long as it asks.
     #[tokio::test]
     async fn a_429_pauses_the_sending_for_the_time_it_asks() {
         let fake = Fake::start(

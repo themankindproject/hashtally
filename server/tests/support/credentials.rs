@@ -3,13 +3,8 @@
 //! called. The authority callers trust, the node's certificate for
 //! `localhost` and the loopback addresses, and two tokens for each role. Made
 //! once for the test process (`credentials()`) and written where a node is
-//! started; the test client (`crash/client.rs`) trusts the authority and sends
+//! started; the test client (`client.rs`) trusts the authority and sends
 //! the token of the role a route takes.
-
-#![allow(
-    dead_code,
-    reason = "each test that includes this file uses a part of it"
-)]
 
 use std::fmt::Write as _;
 use std::fs;
@@ -18,7 +13,7 @@ use std::sync::OnceLock;
 
 use hashtally_server::{Role, TokenSource, Tokens};
 
-use crate::certs::Authority;
+use super::certs::Authority;
 
 /// A name of the node's certificate, which a client verifies the node by.
 pub const CLIENT_NAME: &str = "localhost";

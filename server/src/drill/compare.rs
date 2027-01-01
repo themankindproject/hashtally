@@ -40,7 +40,6 @@ pub(super) struct Answer {
 
 /// One end of a comparison.
 pub(super) trait Side: Sync {
-    /// How the verdict names it.
     fn name(&self) -> String;
 
     /// The digest lines of its catalog, streamed.

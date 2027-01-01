@@ -16,21 +16,16 @@ use hashtally::{
     set_max_threads,
 };
 
+#[allow(dead_code, reason = "this test uses a part of it")]
+#[path = "../src/util/test_util.rs"]
+mod test_util;
+
+use test_util::Rng;
+
 /// A segment this large has its runs walked on every core when it is
 /// loaded, and its directory filled on every core (it has more than 2^20
 /// keys).
 const BIG: usize = (1 << 22) + 60_000;
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-}
 
 /// `n` postings from references `0..refs`, over `hashes` hashes, in an
 /// order the sort has work to do on.

@@ -109,7 +109,6 @@ impl Scenario<'_> {
         }
     }
 
-    /// Replace one node of the group by a new one.
     pub fn replace_node(&mut self) {
         self.replace_node_on(Release::Next);
     }

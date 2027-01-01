@@ -19,6 +19,11 @@ use std::path::{Path, PathBuf};
 
 use hashtally::{Catalog, Query, RefCoding, Scratch, SearchOptions, Segment};
 
+#[cfg(feature = "mmap")]
+#[allow(dead_code, reason = "this test uses a part of it")]
+#[path = "../src/util/test_util.rs"]
+mod test_util;
+
 fn data(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/data/v1")
@@ -133,26 +138,9 @@ fn a_segment_snapshot_of_0_1_reads() {
 
 #[cfg(feature = "mmap")]
 mod directory {
+    use super::test_util::TempDir;
     use super::*;
     use hashtally::{CatalogStore, Manifest, MappedDir, replica};
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("hashtally-compat-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     /// The catalog directory in the files, saved three times: once with
     /// the base, once with a delta and a removal, once with another delta
@@ -174,7 +162,6 @@ mod directory {
         let _ = std::fs::remove_file(dir.join("LOCK"));
     }
 
-    /// The files of a directory, by name, with their bytes.
     fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
         let mut out: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
