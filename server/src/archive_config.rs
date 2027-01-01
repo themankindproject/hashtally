@@ -70,20 +70,13 @@ impl ArchiveBackend {
             Self::Dir(path) => DirArchive::open(path)
                 .map(|archive| archive.with_upload_rate(upload_rate).into())
                 .map_err(|e| e.to_string()),
-            Self::S3 {
-                bucket,
-                region,
-                endpoint,
-                prefix,
-            } => {
+            Self::S3 { bucket, region, endpoint, prefix } => {
                 let mut config = S3Config::new(bucket.clone());
                 config.region.clone_from(region);
                 config.endpoint.clone_from(endpoint);
                 config.prefix.clone_from(prefix);
                 config.upload_rate = upload_rate;
-                S3Archive::new(config)
-                    .map(Into::into)
-                    .map_err(|e| e.to_string())
+                S3Archive::new(config).map(Into::into).map_err(|e| e.to_string())
             }
         }
     }
@@ -311,12 +304,8 @@ impl ArchiveParts {
             }
             config.log_bytes = bytes;
         }
-        config.retention = retention(
-            keep_log_days,
-            keep_daily_days,
-            keep_monthly_months,
-            collect_grace,
-        )?;
+        config.retention =
+            retention(keep_log_days, keep_daily_days, keep_monthly_months, collect_grace)?;
         if let Some(every) = collect_every {
             config.collect_every = every;
         }
@@ -399,11 +388,7 @@ mod tests {
 
     #[test]
     fn the_retention_defaults_are_the_specs_and_the_options_change_them() {
-        let archive = args(&format!("{STORE} --archive-dir /a"))
-            .unwrap()
-            .unwrap()
-            .archive
-            .unwrap();
+        let archive = args(&format!("{STORE} --archive-dir /a")).unwrap().unwrap().archive.unwrap();
         assert_eq!(archive.retention.window, Duration::from_hours(14 * 24));
         assert_eq!(archive.retention.daily, Duration::from_hours(35 * 24));
         assert_eq!(archive.retention.monthly, 12);
@@ -466,11 +451,7 @@ mod tests {
         let archive = args(&line).unwrap().unwrap().archive.unwrap();
         assert_eq!(archive.log_every, Duration::from_millis(250));
         assert_eq!(archive.log_bytes, 4096);
-        assert_eq!(
-            archive.checkpoint_every,
-            Duration::from_mins(15),
-            "the rest is as it was"
-        );
+        assert_eq!(archive.checkpoint_every, Duration::from_mins(15), "the rest is as it was");
         for line in ["--archive-log-ms 1000", "--archive-log-bytes 1"] {
             let e = args(&format!("{STORE} {line}")).unwrap_err();
             assert!(e.contains("without an archive"), "{line}: {e}");
@@ -497,14 +478,11 @@ mod tests {
             .unwrap();
         assert_eq!(from_file.log_every, Duration::from_secs(2));
         assert_eq!(from_file.log_bytes, 1 << 20);
-        let flagged = args(&format!(
-            "{STORE} --config {} --archive-log-ms 5",
-            file.display()
-        ))
-        .unwrap()
-        .unwrap()
-        .archive
-        .unwrap();
+        let flagged = args(&format!("{STORE} --config {} --archive-log-ms 5", file.display()))
+            .unwrap()
+            .unwrap()
+            .archive
+            .unwrap();
         assert_eq!(flagged.log_every, Duration::from_millis(5));
         assert_eq!(flagged.log_bytes, 1 << 20);
         let _ = std::fs::remove_dir_all(&dir);
@@ -513,21 +491,12 @@ mod tests {
     #[test]
     fn options_that_do_not_make_an_archive_are_refused() {
         for (line, wanted) in [
-            (
-                "--archive-dir /a --archive-s3-bucket b",
-                "exclude each other",
-            ),
-            (
-                "--archive-dir /a --archive-s3-region eu-west-1",
-                "go with --archive-s3-bucket",
-            ),
+            ("--archive-dir /a --archive-s3-bucket b", "exclude each other"),
+            ("--archive-dir /a --archive-s3-region eu-west-1", "go with --archive-s3-bucket"),
             ("--archive-checkpoint-ms 1000", "without an archive"),
             ("--archive-s3-prefix p", "without an archive"),
             ("--archive-s3-bucket B", "bucket"),
-            (
-                "--archive-checkpoint-rate x --archive-dir /a",
-                "cannot read",
-            ),
+            ("--archive-checkpoint-rate x --archive-dir /a", "cannot read"),
         ] {
             let e = args(&format!("{STORE} {line}")).unwrap_err();
             assert!(e.contains(wanted), "{line}: {e}");

@@ -6,20 +6,12 @@ fn main() {
     // Three references of 200 rows each; reference 2 shares its first 120
     // rows with reference 1, shifted 1 000 frames later.
     let rows = |seed: u32| -> Vec<(u32, u32)> {
-        (0..200u32)
-            .map(|i| (seed.wrapping_mul(2_654_435_761).wrapping_add(i * 7), i * 5))
-            .collect()
+        (0..200u32).map(|i| (seed.wrapping_mul(2_654_435_761).wrapping_add(i * 7), i * 5)).collect()
     };
     let mut builder = Catalog::builder();
     let r0 = builder.add(rows(1));
     let r1 = builder.add(rows(2));
-    let r2 = builder.add(
-        rows(2)
-            .into_iter()
-            .take(120)
-            .map(|(h, t)| (h, t + 1_000))
-            .chain(rows(3)),
-    );
+    let r2 = builder.add(rows(2).into_iter().take(120).map(|(h, t)| (h, t + 1_000)).chain(rows(3)));
     let mut catalog = builder.build();
     println!("{catalog:?}");
 
@@ -49,10 +41,7 @@ fn main() {
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].reference, r2);
     assert_eq!(after[0].delta, 1_200);
-    println!(
-        "after removing {r1}: reference {} at Δ {}",
-        after[0].reference, after[0].delta
-    );
+    println!("after removing {r1}: reference {} at Δ {}", after[0].reference, after[0].delta);
 
     // Add a copy of the clip itself and find it at Δ 0.
     let r3 = catalog.add((0..query.hash_count()).flat_map(|i| {

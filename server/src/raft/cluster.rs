@@ -95,11 +95,7 @@ impl RaftNetworkFactory<TypeConfig> for Factory {
     type Network = Link;
 
     async fn new_client(&mut self, target: u64, _node: &BasicNode) -> Link {
-        Link {
-            net: self.net.clone(),
-            from: self.from,
-            to: target,
-        }
+        Link { net: self.net.clone(), from: self.from, to: target }
     }
 }
 
@@ -115,13 +111,8 @@ impl RaftNetworkV2<TypeConfig> for Link {
         rpc: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
-        let (raft, _) = self
-            .net
-            .route(self.from, self.to)
-            .map_err(|e| unreachable(&e))?;
-        raft.append_entries(rpc)
-            .await
-            .map_err(|e| RPCError::Network(NetworkError::new(&e)))
+        let (raft, _) = self.net.route(self.from, self.to).map_err(|e| unreachable(&e))?;
+        raft.append_entries(rpc).await.map_err(|e| RPCError::Network(NetworkError::new(&e)))
     }
 
     async fn vote(
@@ -129,13 +120,8 @@ impl RaftNetworkV2<TypeConfig> for Link {
         rpc: VoteRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
-        let (raft, _) = self
-            .net
-            .route(self.from, self.to)
-            .map_err(|e| unreachable(&e))?;
-        raft.vote(rpc)
-            .await
-            .map_err(|e| RPCError::Network(NetworkError::new(&e)))
+        let (raft, _) = self.net.route(self.from, self.to).map_err(|e| unreachable(&e))?;
+        raft.vote(rpc).await.map_err(|e| RPCError::Network(NetworkError::new(&e)))
     }
 
     async fn full_snapshot(
@@ -164,10 +150,7 @@ impl RaftNetworkV2<TypeConfig> for Link {
             synced.files_copied,
             synced.bytes_copied,
         ));
-        let received = Snapshot {
-            meta: snapshot.meta,
-            snapshot: Pinned::received(dir),
-        };
+        let received = Snapshot { meta: snapshot.meta, snapshot: Pinned::received(dir) };
         raft.install_full_snapshot(vote, received)
             .await
             .map_err(|e| StreamingError::Network(NetworkError::new(&e)))
@@ -188,10 +171,8 @@ pub(super) struct Node {
 /// merge limits, so that segments are flushed and merged and merges leave the
 /// apply thread, with the few thousand postings a test writes.
 pub(super) fn server_config(store: &Path, log: &Path) -> Config {
-    let mut config = Config::new(Source::Store {
-        path: store.to_path_buf(),
-        wal: log.to_path_buf(),
-    });
+    let mut config =
+        Config::new(Source::Store { path: store.to_path_buf(), wal: log.to_path_buf() });
     config.log = Log::off();
     config.buffer_postings = 160;
     config.merge_limit = 500;
@@ -307,10 +288,7 @@ pub(super) async fn start(id: u64, root: &Path, net: &Arc<Net>, config: &Arc<Raf
     let store_dir = root.join(format!("node{id}")).join("store");
     let mut store = LogStore::open(
         &log_dir,
-        wal::Options {
-            segment_bytes: 16 << 10,
-            ..wal::Options::default()
-        },
+        wal::Options { segment_bytes: 16 << 10, ..wal::Options::default() },
     )
     .expect("the log opens");
     let reader = store.get_log_reader().await;
@@ -319,22 +297,14 @@ pub(super) async fn start(id: u64, root: &Path, net: &Arc<Net>, config: &Arc<Raf
     let raft = Raft::new(
         id,
         config.clone(),
-        Factory {
-            net: net.clone(),
-            from: id,
-        },
+        Factory { net: net.clone(), from: id },
         store,
         machine.clone(),
     )
     .await
     .expect("the node starts");
     net.register(id, raft.clone(), machine.clone());
-    Node {
-        id,
-        raft,
-        machine,
-        reader,
-    }
+    Node { id, raft, machine, reader }
 }
 
 impl Node {
@@ -344,9 +314,7 @@ impl Node {
         net.unregister(self.id);
         self.raft.shutdown().await.expect("the node shuts down");
         let machine = self.machine.clone();
-        tokio::task::spawn_blocking(move || machine.stop())
-            .await
-            .expect("the state machine stops");
+        tokio::task::spawn_blocking(move || machine.stop()).await.expect("the state machine stops");
     }
 
     /// Stop the node as a crash would: openraft first, then the state
@@ -364,9 +332,7 @@ impl Node {
 
 /// The members of a group of `ids`.
 pub(super) fn members(ids: &[u64]) -> BTreeMap<u64, BasicNode> {
-    ids.iter()
-        .map(|&id| (id, BasicNode::new(format!("node{id}"))))
-        .collect()
+    ids.iter().map(|&id| (id, BasicNode::new(format!("node{id}")))).collect()
 }
 
 /// A group of the nodes `ids`, started and initialized by the first, with a
@@ -381,11 +347,7 @@ pub(super) async fn group(
     for &id in ids {
         nodes.push(start(id, root, &net, config).await);
     }
-    nodes[0]
-        .raft
-        .initialize(members(ids))
-        .await
-        .expect("the group is initialized");
+    nodes[0].raft.initialize(members(ids)).await.expect("the group is initialized");
     nodes[0]
         .raft
         .wait(Some(Duration::from_secs(10)))
@@ -415,13 +377,7 @@ pub(super) struct Held {
 pub(super) fn held(copy: &(hashtally::Catalog, Keys), clips: &[Vec<(u32, u32)>]) -> Held {
     let (catalog, keys) = copy;
     let references = (0..catalog.reference_count() as u32)
-        .map(|id| {
-            (
-                keys.key(id).copied(),
-                keys.version_of(id),
-                catalog.is_live(id),
-            )
-        })
+        .map(|id| (keys.key(id).copied(), keys.version_of(id), catalog.is_live(id)))
         .collect();
     let digests = ReferenceDigests::compute(catalog, keys, 1).iter().collect();
     let searches = clips
@@ -436,22 +392,11 @@ pub(super) fn held(copy: &(hashtally::Catalog, Keys), clips: &[Vec<(u32, u32)>])
                 .expect("a search");
             found
                 .iter()
-                .map(|c| {
-                    (
-                        keys.key(c.reference).copied(),
-                        c.votes,
-                        c.total_votes,
-                        c.delta,
-                    )
-                })
+                .map(|c| (keys.key(c.reference).copied(), c.votes, c.total_votes, c.delta))
                 .collect()
         })
         .collect();
-    Held {
-        references,
-        digests,
-        searches,
-    }
+    Held { references, digests, searches }
 }
 
 /// What a reader sees of what the node published: the searches it would run
@@ -464,11 +409,7 @@ pub(super) fn read_side(loaded: &Loaded, held: &Held, clips: &[Vec<(u32, u32)>])
         let id = (0..loaded.catalog.reference_count() as u32)
             .find(|&id| loaded.catalog.is_live(id) && keys.key(id) == Some(digest.key))
             .expect("a live reference with the key");
-        assert_eq!(
-            u64::from(loaded.rows_of(id)),
-            digest.rows,
-            "rows of a published reference"
-        );
+        assert_eq!(u64::from(loaded.rows_of(id)), digest.rows, "rows of a published reference");
     }
     for (clip, want) in clips.iter().zip(&held.searches) {
         let found = loaded
@@ -490,10 +431,7 @@ pub(super) fn read_side(loaded: &Loaded, held: &Held, clips: &[Vec<(u32, u32)>])
 impl Node {
     /// The catalog and keys the node's apply path holds now.
     pub(super) async fn copy(&self) -> (hashtally::Catalog, Keys) {
-        self.machine
-            .inspect(Applier::snapshot)
-            .await
-            .expect("the state machine runs")
+        self.machine.inspect(Applier::snapshot).await.expect("the state machine runs")
     }
 }
 
@@ -558,9 +496,8 @@ pub(super) fn random_operation(
         return (operation(&key_of(n), version, None), Vec::new());
     }
     let count = 1 + rng.below(40);
-    let mut rows: Vec<(u32, u32)> = (0..count)
-        .map(|_| (rng.below(300) as u32, rng.below(3000) as u32))
-        .collect();
+    let mut rows: Vec<(u32, u32)> =
+        (0..count).map(|_| (rng.below(300) as u32, rng.below(3000) as u32)).collect();
     if rng.below(2) == 0 {
         rows.sort_unstable();
     }

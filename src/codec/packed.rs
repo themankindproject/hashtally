@@ -41,9 +41,7 @@ impl Bytes {
         match self {
             Self::Owned(v) => v,
             #[cfg(feature = "mmap")]
-            Self::Mapped {
-                map, start, len, ..
-            } => &map[*start..*start + *len],
+            Self::Mapped { map, start, len, .. } => &map[*start..*start + *len],
         }
     }
 
@@ -56,13 +54,8 @@ impl Bytes {
     }
 }
 
-/// Mask of the low `bits` bits.
 const fn mask_of(bits: u32) -> u64 {
-    if bits == 0 {
-        0
-    } else {
-        u64::MAX >> (64 - bits)
-    }
+    if bits == 0 { 0 } else { u64::MAX >> (64 - bits) }
 }
 
 impl Packed {
@@ -72,12 +65,7 @@ impl Packed {
 
     /// `len` values of `bits` in `bytes`, slack included.
     fn new(bytes: Bytes, len: usize, bits: u32) -> Self {
-        Self {
-            bytes,
-            bits,
-            mask: mask_of(bits),
-            len,
-        }
+        Self { bytes, bits, mask: mask_of(bits), len }
     }
 
     /// Width that holds every value up to `max`.
@@ -110,11 +98,7 @@ impl Packed {
     #[cfg(feature = "std")]
     pub(crate) fn from_padded(bytes: Vec<u8>, len: usize, bits: u32) -> Self {
         assert!(bits <= u32::BITS, "width of {bits} bits is above 32");
-        assert_eq!(
-            bytes.len(),
-            Self::data_len(len, bits) + Self::SLACK,
-            "data and slack"
-        );
+        assert_eq!(bytes.len(), Self::data_len(len, bits) + Self::SLACK, "data and slack");
         Self::new(Bytes::Owned(bytes), len, bits)
     }
 
@@ -185,16 +169,7 @@ impl Packed {
         if start.checked_add(window)? > map.len() {
             return None;
         }
-        Some(Self::new(
-            Bytes::Mapped {
-                map,
-                start,
-                len: window,
-                lazy,
-            },
-            len,
-            bits,
-        ))
+        Some(Self::new(Bytes::Mapped { map, start, len: window, lazy }, len, bits))
     }
 
     /// Pack `values` at the width of the largest.
@@ -213,7 +188,6 @@ impl Packed {
         out.finish()
     }
 
-    /// Value `i`.
     #[inline]
     pub(crate) fn get(&self, i: usize) -> u32 {
         debug_assert!(i < self.len, "index {i} past {}", self.len);
@@ -242,13 +216,7 @@ impl Packed {
     /// refusal is ignored: the values arrive when read either way.
     pub(crate) fn will_need(&self, lo: usize, hi: usize) {
         #[cfg(all(feature = "mmap", unix))]
-        if let Bytes::Mapped {
-            map,
-            start,
-            len,
-            lazy: true,
-        } = &self.bytes
-        {
+        if let Bytes::Mapped { map, start, len, lazy: true } = &self.bytes {
             let bits = u64::from(self.bits);
             let first = (lo as u64 * bits / 8) as usize;
             let last = ((hi as u64 * bits).div_ceil(8) as usize + Self::SLACK).min(*len);
@@ -312,7 +280,6 @@ impl Packed {
         self.bytes.heap_bytes()
     }
 
-    /// Values `range`, in order.
     #[inline]
     pub(crate) fn iter(&self, range: Range<usize>) -> impl ExactSizeIterator<Item = u32> + '_ {
         range.map(move |i| self.get(i))
@@ -326,7 +293,6 @@ pub(crate) struct Blocks<'a, K> {
     kernel: K,
     /// Byte the next block's first value starts in.
     byte: usize,
-    /// Bytes per block.
     step: usize,
 }
 
@@ -380,7 +346,6 @@ pub(crate) struct View<'a> {
 }
 
 impl<'a> View<'a> {
-    /// Value `i`.
     #[inline]
     pub(crate) fn get(&self, i: usize) -> u32 {
         debug_assert!(i < self.len, "index {i} past {}", self.len);
@@ -507,11 +472,7 @@ impl<'a> View<'a> {
         debug_assert!(lo <= hi && hi <= self.len, "{lo}..{hi} past {}", self.len);
         debug_assert!(*filled <= N, "{filled} entries in a buffer of {N}");
         let (mut at, mut left) = (lo, hi - lo);
-        let blocks = if left >= Packed::BLOCK_MIN {
-            self.blocks(lo, decoder)
-        } else {
-            None
-        };
+        let blocks = if left >= Packed::BLOCK_MIN { self.blocks(lo, decoder) } else { None };
         if let Some(mut blocks) = blocks {
             while left >= LANES {
                 if N - *filled < LANES {
@@ -627,7 +588,6 @@ pub(crate) struct PackedBuilder {
     fill: u32,
     bits: u32,
     mask: u64,
-    /// Values appended so far.
     len: usize,
 }
 
@@ -636,17 +596,9 @@ impl PackedBuilder {
     pub(crate) fn with_capacity(len: usize, bits: u32) -> Self {
         assert!(bits <= u32::BITS, "width of {bits} bits is above 32");
         let room = Packed::data_len(len, bits).saturating_add(Packed::SLACK);
-        Self {
-            bytes: Vec::with_capacity(room),
-            acc: 0,
-            fill: 0,
-            bits,
-            mask: mask_of(bits),
-            len: 0,
-        }
+        Self { bytes: Vec::with_capacity(room), acc: 0, fill: 0, bits, mask: mask_of(bits), len: 0 }
     }
 
-    /// Values appended so far.
     pub(crate) const fn len(&self) -> usize {
         self.len
     }
@@ -659,11 +611,7 @@ impl PackedBuilder {
     pub(crate) fn extend(&mut self, values: impl Iterator<Item = u32>) {
         let (mut acc, mut fill, mut pushed) = (self.acc, self.fill, 0usize);
         for v in values {
-            debug_assert!(
-                u64::from(v) <= self.mask,
-                "{v} does not fit {} bits",
-                self.bits
-            );
+            debug_assert!(u64::from(v) <= self.mask, "{v} does not fit {} bits", self.bits);
             // Masked as well as asserted: a value too wide for the width
             // must not spill into its neighbours in a release build. At
             // most 31 pending bits and 32 new ones, so nothing is lost.
@@ -699,8 +647,7 @@ impl PackedBuilder {
         self.acc |= (v & mask_of(n)) << self.fill;
         self.fill += n;
         if self.fill >= u32::BITS {
-            self.bytes
-                .extend_from_slice(&(self.acc as u32).to_le_bytes());
+            self.bytes.extend_from_slice(&(self.acc as u32).to_le_bytes());
             self.acc >>= u32::BITS;
             self.fill -= u32::BITS;
         }
@@ -762,8 +709,7 @@ impl PackedBuilder {
     /// beyond them: a capacity hint can overshoot.
     pub(crate) fn finish(mut self) -> Packed {
         let pending = self.fill.div_ceil(8) as usize;
-        self.bytes
-            .extend_from_slice(&self.acc.to_le_bytes()[..pending]);
+        self.bytes.extend_from_slice(&self.acc.to_le_bytes()[..pending]);
         // A hard check, once per array: a count of bits that wrapped a
         // 32-bit `usize` (a gap-coded stream of 512 MiB) must not become a
         // snapshot that names fewer values than it holds.
@@ -809,7 +755,6 @@ mod tests {
     use alloc::format;
     use core::iter::once;
 
-    /// `n` random values of at most `bits` bits.
     fn random(rng: &mut Rng, n: usize, bits: u32) -> Vec<u32> {
         (0..n).map(|_| rng.bits(bits)).collect()
     }
@@ -885,12 +830,7 @@ mod tests {
             let values = random(&mut rng, 5_000, bits);
             let whole = Packed::pack(&values, bits, values.len());
             for lead in 0..9 {
-                for (lo, hi) in [
-                    (0, 5_000),
-                    (lead, 4_999),
-                    (3 * lead, 40),
-                    (17, 17 + 40 * lead),
-                ] {
+                for (lo, hi) in [(0, 5_000), (lead, 4_999), (3 * lead, 40), (17, 17 + 40 * lead)] {
                     let hi = hi.max(lo);
                     let mut b = PackedBuilder::with_capacity(0, bits);
                     b.extend(values[..lead].iter().copied());
@@ -922,15 +862,7 @@ mod tests {
         for bits in [0u32, 1, 7, 13, 17, 24, 31, 32] {
             let values = random(&mut rng, 500, bits);
             let p = Packed::pack(&values, bits, values.len());
-            for (lo, hi) in [
-                (0, 0),
-                (0, 1),
-                (0, 500),
-                (3, 4),
-                (5, 499),
-                (123, 321),
-                (499, 500),
-            ] {
+            for (lo, hi) in [(0, 0), (0, 1), (0, 500), (3, 4), (5, 499), (123, 321), (499, 500)] {
                 let mut got = Vec::new();
                 p.view().for_each(lo, hi, |v| got.push(v));
                 assert_eq!(got, values[lo..hi], "bits {bits}, {lo}..{hi}");
@@ -958,10 +890,9 @@ mod tests {
             }
             let mut filled = self.lead;
             let mut got = Vec::new();
-            self.view
-                .fill_chunks(self.lo, self.hi, decoder, &mut buf, &mut filled, |held| {
-                    got.extend_from_slice(held);
-                });
+            self.view.fill_chunks(self.lo, self.hi, decoder, &mut buf, &mut filled, |held| {
+                got.extend_from_slice(held);
+            });
             got.extend_from_slice(&buf[..filled]);
             got
         }
@@ -1001,12 +932,7 @@ mod tests {
                         .map(|i| MARK + i)
                         .chain(values[lo..hi].iter().copied())
                         .collect();
-                    let fill = || Fill::<N> {
-                        view: p.view(),
-                        lo,
-                        hi,
-                        lead,
-                    };
+                    let fill = || Fill::<N> { view: p.view(), lo, hi, lead };
                     let what = format!("{bits} bits, {lo}..{hi}, {lead} held of {N}");
                     assert_eq!(fill().run(Scalar), want, "scalar, {what}");
                     assert_eq!(simd::run(fill()), want, "picked, {what}");

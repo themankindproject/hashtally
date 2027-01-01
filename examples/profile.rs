@@ -55,7 +55,6 @@ use support::Rng;
 
 const MAX_TIME: u64 = 32_000;
 
-/// The rows of synthetic reference `reference`, times below `MAX_TIME`.
 fn rows_of(reference: u32, per_ref: usize, hashes: u64) -> Vec<(u32, u32)> {
     support::rows_in(reference, per_ref, hashes, MAX_TIME)
 }
@@ -162,11 +161,7 @@ fn run_spill(a: &[String]) {
             t.elapsed().as_secs_f64(),
         );
         let mut out = std::io::BufWriter::new(std::fs::File::create(&memory_file).unwrap());
-        in_memory
-            .segment(0)
-            .expect("one segment")
-            .write_to(&mut out)
-            .unwrap();
+        in_memory.segment(0).expect("one segment").write_to(&mut out).unwrap();
     }
     if half != "memory" {
         // Every merge goes to a file: the merge in memory is not what this
@@ -276,11 +271,7 @@ fn run_bulk(a: &[String]) {
 fn status_kb(field: &str) -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let line = status.lines().find(|l| l.starts_with(field))?;
-    line[field.len() + 1..]
-        .trim()
-        .trim_end_matches(" kB")
-        .parse()
-        .ok()
+    line[field.len() + 1..].trim().trim_end_matches(" kB").parse().ok()
 }
 
 /// The `build` mode: a synthetic catalog, written to `path`.
@@ -326,19 +317,14 @@ fn main() {
             if std::env::var("COMPACT").is_ok() {
                 catalog.compact();
             }
-            let sizes: Vec<_> = catalog
-                .segments()
-                .map(|s| (s.len(), s.hash_count()))
-                .collect();
+            let sizes: Vec<_> = catalog.segments().map(|s| (s.len(), s.hash_count())).collect();
             println!("segment sizes: {sizes:?}");
             let mut rng = Rng::seeded(0xBEEF);
             let queries: Vec<(Query, SearchOptions)> = (0..40)
                 .map(|_| {
                     let r = rng.below(refs as u64) as u32;
-                    let mut pairs: Vec<(u32, u32)> = rows_of(r, per_ref, hashes)
-                        .into_iter()
-                        .take(qrows * 2 / 3)
-                        .collect();
+                    let mut pairs: Vec<(u32, u32)> =
+                        rows_of(r, per_ref, hashes).into_iter().take(qrows * 2 / 3).collect();
                     let noise = qrows - pairs.len().min(qrows);
                     pairs.extend(
                         (0..noise).map(|_| (rng.below(hashes) as u32, rng.below(MAX_TIME) as u32)),
@@ -369,9 +355,8 @@ fn main() {
         "adds" => {
             let n = num(5);
             let mut catalog = Catalog::map_from_trusted(path).unwrap();
-            let rows: Vec<_> = (0..n)
-                .map(|i| rows_of((refs + i) as u32, per_ref, hashes))
-                .collect();
+            let rows: Vec<_> =
+                (0..n).map(|i| rows_of((refs + i) as u32, per_ref, hashes)).collect();
             let t = Instant::now();
             measured_adds(&mut catalog, rows);
             println!(
@@ -384,9 +369,8 @@ fn main() {
         "batch" => {
             let n = num(5);
             let mut catalog = Catalog::map_from_trusted(path).unwrap();
-            let rows: Vec<_> = (0..n)
-                .map(|i| rows_of((refs + i) as u32, per_ref, hashes))
-                .collect();
+            let rows: Vec<_> =
+                (0..n).map(|i| rows_of((refs + i) as u32, per_ref, hashes)).collect();
             let t = Instant::now();
             measured_batch(&mut catalog, rows);
             println!(

@@ -37,24 +37,18 @@
 //! # Starting a group
 //!
 //! A restore of a group's archive makes **one checkpoint**, which every node of
-//! the new group starts from, and prints the term of the vote to seed. Two ways:
-//!
-//! - restore once (`--checkpoint DIR`), copy the directory to each node's
-//!   volume by any means, and run `hashtally-server seed --checkpoint DIR --store
-//!   .. --wal .. --node-id N --vote-term T` on each (the existing command);
-//! - or run `restore --store .. --wal .. --node-id N` on each node, which
-//!   downloads from the archive itself and seeds in one step: three downloads
-//!   in parallel on three hosts, no copy between them. Give each the same
-//!   `--at-position` (found by `--plan`), so that every node is seeded at one
-//!   position; the vote term is the same on all of them by construction (one
-//!   above the highest term of the checkpoint and the log up to the position).
-//!
-//! The new nodes may have other addresses than the old ones: the membership a
-//! checkpoint records holds each member's peer address, so `--member ID=ADDR`
-//! (once for each node that moved) replaces the address of member ID in the
-//! membership the restored node starts with. A node not named keeps its old
-//! address. Then start each node with its usual options, no `--bootstrap` and
-//! no `--peer`: the membership is the checkpoint's.
+//! the new group starts from, and prints the term of the vote to seed. Either
+//! restore once (`--checkpoint DIR`), copy the directory to each node by any
+//! means and run `hashtally-server seed --checkpoint DIR ... --vote-term T` on
+//! each; or run `restore --store .. --wal .. --node-id N` on each node, which
+//! downloads from the archive and seeds in one step. Give each the same
+//! `--at-position` (found by `--plan`), so that every node is seeded at one
+//! position; the vote term is then the same on all of them by construction (one
+//! above the highest term of the checkpoint and the log up to the position).
+//! `--member ID=ADDR` replaces the address of a member that moved in the
+//! membership the restored node starts with. Start each node with no
+//! `--bootstrap` and no `--peer`: the membership is the checkpoint's (README,
+//! "Starting a group").
 //!
 //! **Give the restored group an archive of its own** (another bucket prefix or
 //! directory). Its first leader would continue the old archive from its end,
@@ -62,14 +56,14 @@
 //! than the end of the archive is behind it, and the history the group makes
 //! next is not the one the archive holds.
 //!
-//! A single node's archive restores to a single node: `--store` and `--wal` (the
-//! restored catalog is the store; the log starts after the position).
+//! A single node's archive restores to a single node: `--store` and `--wal`.
 //!
 //! # What a restore refuses
 //!
-//! Each has its own message, and none leaves anything behind:
+//! Each has its own message (server/README.md, "Restore", lists them), and none
+//! leaves anything behind:
 //!
-//! - **no archived checkpoint** (nothing to start from);
+//! - **no archived checkpoint**;
 //! - **a target before the oldest checkpoint** the archive keeps: its window
 //!   (14 days of PITR, with its dailies and monthlies before that) begins there;
 //! - **a target outside what the archive keeps**: below the position its log is
@@ -80,14 +74,10 @@
 //! - **a target past the archive's end**: a position above both the end of the log
 //!   and the newest checkpoint, or a time after the newest object the archive
 //!   holds, which can say nothing of what came after (ask for `--latest`);
-//! - **a gap in the log**: no chunk holds a position the restore needs; the
-//!   message says how far the archive does reach from that checkpoint;
-//! - **a diverged history**: two checkpoints at one position, two chunks that
-//!   end at one position with different last records, or a log whose record at
-//!   the checkpoint's position is not the one the checkpoint names;
-//! - **a damaged object**: a chunk that is not what its key says, a checkpoint
-//!   file of another length than its description, a catalog the verifier
-//!   faults.
+//! - **a gap in the log**, **a diverged history** (two checkpoints at one
+//!   position, two chunks that end at one position with different last
+//!   records, or a log whose record at the checkpoint's position is not the
+//!   one the checkpoint names) and **a damaged object**.
 //!
 //! # Times
 //!
@@ -99,12 +89,11 @@
 //!
 //! Time: the checkpoint's bytes downloaded and then verified, the log's bytes
 //! downloaded as fast as the apply path takes them (about 1.2 ms an upsert of
-//! 4,150 rows), a save of the new segments, and a second verification. The
-//! README's "Restore" section has the measured breakdown and the extrapolation
-//! to the design size. Memory: the apply path's (the store is mapped, not read
-//! into memory), one chunk or two (16 MiB each) and the table of the references
-//! the log added; the references of the checkpoint are not counted, which a node
-//! does when it starts.
+//! 4,150 rows), a save of the new segments, and a second verification (the
+//! README's "Restore" section has the breakdown). Memory: the apply path's (the
+//! store is mapped, not read into memory), one chunk or two (16 MiB each) and
+//! the table of the references the log added; the references of the checkpoint
+//! are not counted, which a node does when it starts.
 
 mod cli;
 mod plan;
@@ -222,21 +211,12 @@ pub enum Error {
 
 impl Error {
     fn io(op: &'static str, path: &Path, source: io::Error) -> Self {
-        Self::Io {
-            op,
-            path: path.to_owned(),
-            source,
-        }
+        Self::Io { op, path: path.to_owned(), source }
     }
 
     fn damaged(report: &verify::Report) -> Self {
         Self::Damaged {
-            faults: report
-                .faults
-                .iter()
-                .take(5)
-                .map(ToString::to_string)
-                .collect(),
+            faults: report.faults.iter().take(5).map(ToString::to_string).collect(),
             total: report.faults.len(),
         }
     }
@@ -260,11 +240,7 @@ impl fmt::Display for Error {
                 "the archive holds no archived checkpoint, so there is nothing to start a restore \
                  from (is this the archive, bucket and prefix the group wrote to?)",
             ),
-            Self::BeforeOldest {
-                target,
-                oldest,
-                earliest,
-            } => match earliest {
+            Self::BeforeOldest { target, oldest, earliest } => match earliest {
                 None => write!(
                     f,
                     "{target} is before the oldest checkpoint the archive keeps, at position \
@@ -278,11 +254,7 @@ impl fmt::Display for Error {
                     time::format(*earliest)
                 ),
             },
-            Self::PastEnd {
-                target,
-                end,
-                end_time,
-            } => match end_time {
+            Self::PastEnd { target, end, end_time } => match end_time {
                 None => write!(
                     f,
                     "{target} is past the end of the archive, which holds positions up to {end} \
@@ -297,11 +269,7 @@ impl fmt::Display for Error {
                     time::format(*end_time)
                 ),
             },
-            Self::Gap {
-                at,
-                checkpoint,
-                target,
-            } => write!(
+            Self::Gap { at, checkpoint, target } => write!(
                 f,
                 "the archived log has a gap: no chunk holds position {at}, which the restore needs \
                  (it starts from the checkpoint at position {checkpoint} and is to reach position \
@@ -553,22 +521,14 @@ pub async fn restore<A: Archive>(archive: &A, config: &Config) -> Result<Summary
     log_plan(log, &plan, timings.plan);
     if config.plan_only {
         timings.total = started.elapsed();
-        return Ok(Summary {
-            plan,
-            restored: None,
-            timings,
-        });
+        return Ok(Summary { plan, restored: None, timings });
     }
     let group = plan.description.group;
     let outputs = outputs(config, group)?;
 
     // Everything made from here is removed if the restore does not finish.
     let catalog = Made::new(&outputs.catalog)?;
-    let wal_dir = config
-        .node
-        .as_ref()
-        .map(|node| Made::new(&node.wal))
-        .transpose()?;
+    let wal_dir = config.node.as_ref().map(|node| Made::new(&node.wal)).transpose()?;
     let store_dir = match (&config.node, group) {
         (Some(node), true) => Some(Made::new(&node.store)?),
         _ => None,
@@ -687,11 +647,7 @@ pub async fn restore<A: Archive>(archive: &A, config: &Config) -> Result<Summary
         (Some(membership), true) => Some(remap(membership, &config.members)?),
         _ => None,
     };
-    let vote_term = if group {
-        Some(vote_term(config, replayed.max_term)?)
-    } else {
-        None
-    };
+    let vote_term = if group { Some(vote_term(config, replayed.max_term)?) } else { None };
     let position = replayed.position;
     let (entries, operations) = (replayed.entries, replayed.operations);
 
@@ -722,13 +678,7 @@ pub async fn restore<A: Archive>(archive: &A, config: &Config) -> Result<Summary
     }
     let seeding = Instant::now();
     if let Some(node) = &config.node {
-        let seeds = Seeds {
-            node,
-            group,
-            checkpoint: catalog.path(),
-            position,
-            vote_term,
-        };
+        let seeds = Seeds { node, group, checkpoint: catalog.path(), position, vote_term };
         seeds.make()?;
         log.info(
             "restore_seeded",
@@ -783,11 +733,7 @@ pub async fn restore<A: Archive>(archive: &A, config: &Config) -> Result<Summary
             ("total_ms", millis(timings.total).into()),
         ],
     );
-    Ok(Summary {
-        plan,
-        restored: Some(restored),
-        timings,
-    })
+    Ok(Summary { plan, restored: Some(restored), timings })
 }
 
 /// A line of the restore's log, with what the process holds appended: `rss_mib` is
@@ -812,18 +758,13 @@ fn held() -> [Field<'static>; 3] {
             .map(|kib| kib >> 10)
             .into()
     };
-    [
-        ("rss_mib", mib("VmRSS")),
-        ("anon_mib", mib("RssAnon")),
-        ("peak_rss_mib", mib("VmHWM")),
-    ]
+    [("rss_mib", mib("VmRSS")), ("anon_mib", mib("RssAnon")), ("peak_rss_mib", mib("VmHWM"))]
 }
 
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// A line that says what was chosen.
 fn log_plan(log: &Log, plan: &Plan, took: Duration) {
     let target = plan.target.to_string();
     let held = plan.held_at.map(time::format);
@@ -833,11 +774,7 @@ fn log_plan(log: &Log, plan: &Plan, took: Duration) {
         &[
             ("target", target.as_str().into()),
             ("position", plan.position.into()),
-            (
-                "held_at",
-                held.as_deref()
-                    .map_or(crate::log::Value::Null, crate::log::Value::from),
-            ),
+            ("held_at", held.as_deref().map_or(crate::log::Value::Null, crate::log::Value::from)),
             ("archive_end", plan.archive_end.into()),
             ("checkpoint", plan.point.index.into()),
             ("checkpoint_term", plan.point.term.into()),
@@ -888,14 +825,10 @@ fn outputs(config: &Config, group: bool) -> Result<Outputs, Error> {
                 "the archive is a group's: give --node-id N, the id this node runs as (a member \
                  of the membership the checkpoint records)",
             ),
-            (Some(dir), _) => Ok(Outputs {
-                catalog: dir.clone(),
-                staging: false,
-            }),
-            (None, Some(node)) => Ok(Outputs {
-                catalog: sibling(&node.store, ".restore"),
-                staging: true,
-            }),
+            (Some(dir), _) => Ok(Outputs { catalog: dir.clone(), staging: false }),
+            (None, Some(node)) => {
+                Ok(Outputs { catalog: sibling(&node.store, ".restore"), staging: true })
+            }
             (None, None) => usage("nothing to make"),
         };
     }
@@ -914,10 +847,7 @@ fn outputs(config: &Config, group: bool) -> Result<Outputs, Error> {
         Some(node) if node.node_id.is_some() || node.vote_term.is_some() => usage(
             "--node-id and --vote-term are for a group's archive; this one is a single node's",
         ),
-        Some(node) => Ok(Outputs {
-            catalog: node.store.clone(),
-            staging: false,
-        }),
+        Some(node) => Ok(Outputs { catalog: node.store.clone(), staging: false }),
         None => usage("the archive is a single node's: restore it into --store DIR --wal DIR"),
     }
 }
@@ -965,11 +895,7 @@ impl Made {
             }
         }
         fs::create_dir_all(path).map_err(|e| Error::io("create", path, e))?;
-        Ok(Self {
-            path: path.to_owned(),
-            created,
-            kept: Cell::new(false),
-        })
+        Ok(Self { path: path.to_owned(), created, kept: Cell::new(false) })
     }
 
     fn path(&self) -> &Path {
@@ -992,25 +918,15 @@ impl Drop for Made {
         } else if let Ok(entries) = fs::read_dir(&self.path) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                let _ = if path.is_dir() {
-                    fs::remove_dir_all(&path)
-                } else {
-                    fs::remove_file(&path)
-                };
+                let _ =
+                    if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
             }
         }
     }
 }
 
-/// A log id of the archive's records as openraft has it.
 fn to_raft(id: LogId) -> raft::LogId {
-    raft::LogId::new(
-        LeaderId {
-            term: id.term,
-            node_id: id.node,
-        },
-        id.index,
-    )
+    raft::LogId::new(LeaderId { term: id.term, node_id: id.node }, id.index)
 }
 
 /// `membership` with the address of each member `members` names replaced.
@@ -1023,19 +939,14 @@ fn remap(
         return Err(Error::Usage(format!(
             "--member {id}=..: node {id} is not a member of the group at the restored position \
              (its members are {})",
-            known
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
+            known.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
         )));
     }
     let nodes: BTreeMap<u64, BasicNode> = membership
         .nodes()
         .map(|(&id, node)| {
-            let node = members
-                .get(&id)
-                .map_or_else(|| node.clone(), |addr| BasicNode::new(addr.clone()));
+            let node =
+                members.get(&id).map_or_else(|| node.clone(), |addr| BasicNode::new(addr.clone()));
             (id, node)
         })
         .collect();
@@ -1063,9 +974,7 @@ fn vote_term(config: &Config, highest: u64) -> Result<u64, Error> {
 /// Verifies the checkpoint, opens it, and applies the records it is handed.
 struct Replay {
     dir: PathBuf,
-    /// The log id the checkpoint is as of.
     checkpoint: LogId,
-    /// The position the replay ends at.
     target: u64,
     group: bool,
     /// For a group: the membership the checkpoint records.
@@ -1078,7 +987,6 @@ struct Replay {
 /// A store brought to the target position.
 struct Replayed {
     applier: Applier,
-    /// The membership as of the position.
     membership: Option<StoredMembership>,
     /// The level the group had written at by the position: the checkpoint's,
     /// or a finalize entry's since.
@@ -1206,10 +1114,7 @@ impl Taking {
         self.max_term = self.max_term.max(id.term);
         self.entries += 1;
         let at = |e: &dyn fmt::Display| {
-            Error::Replay(format!(
-                "applying the archived log at position {}: {e}",
-                id.index
-            ))
+            Error::Replay(format!("applying the archived log at position {}: {e}", id.index))
         };
         match entry.kind {
             BLANK | MEMBERSHIP | FINALIZE if !self.group => {
@@ -1233,9 +1138,7 @@ impl Taking {
                 self.level = self.level.max(finalized);
             }
             kind if is_operation_tag(kind) => {
-                applier
-                    .apply(id, kind, &entry.payload)
-                    .map_err(|e| at(&e))?;
+                applier.apply(id, kind, &entry.payload).map_err(|e| at(&e))?;
                 self.operations += 1;
             }
             kind => {
@@ -1285,13 +1188,9 @@ fn save(
         .checkpoint_with(|_| metadata)
         .map_err(|e| fail("freezing the catalog", &e))?
         .ok_or_else(|| fail("freezing the catalog", &"no position"))?;
-    let written = frozen
-        .write()
-        .map_err(|e| fail("writing the checkpoint", &e))?;
-    let (saved, leftovers) = replayed
-        .applier
-        .finish(written)
-        .map_err(|e| fail("finishing the checkpoint", &e))?;
+    let written = frozen.write().map_err(|e| fail("writing the checkpoint", &e))?;
+    let (saved, leftovers) =
+        replayed.applier.finish(written).map_err(|e| fail("finishing the checkpoint", &e))?;
     let _ = leftovers.clear();
     let (catalog, _) = replayed.applier.snapshot();
     let (references, live_references, postings) = (
@@ -1325,7 +1224,6 @@ fn save(
 struct Seeds<'a> {
     node: &'a NodeDirs,
     group: bool,
-    /// The directory of the restored checkpoint.
     checkpoint: &'a Path,
     position: LogId,
     vote_term: Option<u64>,

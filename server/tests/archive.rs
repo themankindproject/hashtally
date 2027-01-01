@@ -21,28 +21,9 @@ use hashtally_server::archive::{
 };
 use tokio::task::JoinSet;
 
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
+mod support;
 
-impl TempDir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-server-archive-{name}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a fresh directory");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use support::dir::TempDir;
 
 /// `len` bytes from a seed, all values of a byte among them.
 fn pattern(len: usize, seed: u64) -> Vec<u8> {
@@ -70,45 +51,27 @@ impl<A: Archive> Fixture<A> {
     }
 
     fn with_scratch(archive: A, scratch: TempDir) -> Self {
-        Self {
-            archive,
-            scratch,
-            next: AtomicUsize::new(0),
-        }
+        Self { archive, scratch, next: AtomicUsize::new(0) }
     }
 
-    /// A path in the scratch directory.
     fn path(&self, name: &str) -> PathBuf {
         self.scratch.0.join(name)
     }
 
-    /// A new file of `bytes` in the scratch directory.
     fn file(&self, bytes: &[u8]) -> PathBuf {
-        let path = self.path(&format!(
-            "src-{}",
-            self.next.fetch_add(1, Ordering::Relaxed)
-        ));
+        let path = self.path(&format!("src-{}", self.next.fetch_add(1, Ordering::Relaxed)));
         std::fs::write(&path, bytes).expect("write a source file");
         path
     }
 
     async fn put_bytes(&self, key: &str, bytes: &[u8]) {
         let src = self.file(bytes);
-        self.archive
-            .put(key, &src)
-            .await
-            .unwrap_or_else(|e| panic!("put {key}: {e}"));
+        self.archive.put(key, &src).await.unwrap_or_else(|e| panic!("put {key}: {e}"));
     }
 
     async fn bytes_of(&self, key: &str) -> Vec<u8> {
-        let dest = self.path(&format!(
-            "dest-{}",
-            self.next.fetch_add(1, Ordering::Relaxed)
-        ));
-        self.archive
-            .get(key, &dest)
-            .await
-            .unwrap_or_else(|e| panic!("get {key}: {e}"));
+        let dest = self.path(&format!("dest-{}", self.next.fetch_add(1, Ordering::Relaxed)));
+        self.archive.get(key, &dest).await.unwrap_or_else(|e| panic!("get {key}: {e}"));
         std::fs::read(&dest).expect("read what get wrote")
     }
 
@@ -149,20 +112,12 @@ mod behaviours {
         let dest = fx.path("out.bin");
         let size = fx.archive.get("data/blob.bin", &dest).await.expect("get");
         assert_eq!(size, data.len() as u64);
-        assert!(
-            std::fs::read(&dest).expect("read") == data,
-            "the bytes differ"
-        );
+        assert!(std::fs::read(&dest).expect("read") == data, "the bytes differ");
     }
 
     pub async fn empty_objects<A: Archive>(fx: &Fixture<A>) {
         fx.put_bytes("empty", b"").await;
-        let info = fx
-            .archive
-            .head("empty")
-            .await
-            .expect("head")
-            .expect("present");
+        let info = fx.archive.head("empty").await.expect("head").expect("present");
         assert_eq!(info.size, 0);
         assert_eq!(fx.bytes_of("empty").await, b"");
     }
@@ -178,25 +133,13 @@ mod behaviours {
 
     pub async fn missing_get_is_not_found<A: Archive>(fx: &Fixture<A>) {
         let dest = fx.path("never");
-        let err = fx
-            .archive
-            .get("no/such/key", &dest)
-            .await
-            .expect_err("no object");
+        let err = fx.archive.get("no/such/key", &dest).await.expect_err("no object");
         assert!(err.is_not_found(), "{err}");
         // Not a directory-like prefix of an object either.
         fx.put_bytes("a/b", b"x").await;
-        let err = fx
-            .archive
-            .get("a", &dest)
-            .await
-            .expect_err("a prefix is not an object");
+        let err = fx.archive.get("a", &dest).await.expect_err("a prefix is not an object");
         assert!(err.is_not_found(), "{err}");
-        let err = fx
-            .archive
-            .get("a/b/c", &dest)
-            .await
-            .expect_err("below an object");
+        let err = fx.archive.get("a/b/c", &dest).await.expect_err("below an object");
         assert!(err.is_not_found(), "{err}");
         assert!(!dest.exists(), "a failed get created the file");
         assert_eq!(fx.leftovers(), Vec::<String>::new());
@@ -215,20 +158,10 @@ mod behaviours {
     pub async fn head_reports_size_and_time<A: Archive>(fx: &Fixture<A>) {
         assert_eq!(fx.archive.head("h/one").await.expect("head"), None);
         fx.put_bytes("h/one", b"12345").await;
-        let info = fx
-            .archive
-            .head("h/one")
-            .await
-            .expect("head")
-            .expect("present");
+        let info = fx.archive.head("h/one").await.expect("head").expect("present");
         assert_eq!((info.key.as_str(), info.size), ("h/one", 5));
-        let skew = SystemTime::now()
-            .duration_since(info.modified)
-            .unwrap_or_else(|e| e.duration());
-        assert!(
-            skew < Duration::from_secs(120),
-            "modified is {skew:?} from now"
-        );
+        let skew = SystemTime::now().duration_since(info.modified).unwrap_or_else(|e| e.duration());
+        assert!(skew < Duration::from_secs(120), "modified is {skew:?} from now");
         // A prefix of the key is not an object.
         assert_eq!(fx.archive.head("h").await.expect("head"), None);
         assert_eq!(fx.archive.head("h/one/more").await.expect("head"), None);
@@ -245,10 +178,7 @@ mod behaviours {
         // before the letters.
         let all = ["a.b", "a/1", "a/2", "a/b/3", "ab", "b/1", "c"];
         assert_eq!(fx.keys("", None).await, all);
-        assert_eq!(
-            fx.keys("a", None).await,
-            ["a.b", "a/1", "a/2", "a/b/3", "ab"]
-        );
+        assert_eq!(fx.keys("a", None).await, ["a.b", "a/1", "a/2", "a/b/3", "ab"]);
         assert_eq!(fx.keys("a/", None).await, ["a/1", "a/2", "a/b/3"]);
         assert_eq!(fx.keys("a/b", None).await, ["a/b/3"]);
         assert_eq!(fx.keys("a/1", None).await, ["a/1"]);
@@ -259,33 +189,18 @@ mod behaviours {
         for key in ["log/0001", "log/0002", "log/0010"] {
             fx.put_bytes(key, b"-").await;
         }
-        assert_eq!(
-            fx.keys("log/00", None).await,
-            ["log/0001", "log/0002", "log/0010"]
-        );
+        assert_eq!(fx.keys("log/00", None).await, ["log/0001", "log/0002", "log/0010"]);
         assert_eq!(fx.keys("log/001", None).await, ["log/0010"]);
-        assert_eq!(
-            fx.keys("lo", None).await,
-            ["log/0001", "log/0002", "log/0010"]
-        );
+        assert_eq!(fx.keys("lo", None).await, ["log/0001", "log/0002", "log/0010"]);
     }
 
     pub async fn list_after_a_key<A: Archive>(fx: &Fixture<A>) {
         for key in ["log/0001", "log/0002", "log/0003", "log/0004", "z/1"] {
             fx.put_bytes(key, b"-").await;
         }
-        assert_eq!(
-            fx.keys("log/", Some("log/0002")).await,
-            ["log/0003", "log/0004"]
-        );
-        assert_eq!(
-            fx.keys("log/", Some("log/0004")).await,
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            fx.keys("log/", Some("log/00025")).await,
-            ["log/0003", "log/0004"]
-        );
+        assert_eq!(fx.keys("log/", Some("log/0002")).await, ["log/0003", "log/0004"]);
+        assert_eq!(fx.keys("log/", Some("log/0004")).await, Vec::<String>::new());
+        assert_eq!(fx.keys("log/", Some("log/00025")).await, ["log/0003", "log/0004"]);
         assert_eq!(fx.keys("", Some("log/0004")).await, ["z/1"]);
         assert_eq!(fx.keys("", Some("a")).await.len(), 5);
         assert_eq!(fx.keys("", Some("z/1")).await, Vec::<String>::new());
@@ -305,13 +220,9 @@ mod behaviours {
         let listed = fx.archive.list("s/", None).await.expect("list");
         let seen: Vec<(&str, u64)> = listed.iter().map(|o| (o.key.as_str(), o.size)).collect();
         assert_eq!(seen, [("s/big", 70_000), ("s/small", 7)]);
-        let age = SystemTime::now()
-            .duration_since(listed[0].modified)
-            .unwrap_or_else(|e| e.duration());
-        assert!(
-            age < Duration::from_secs(120),
-            "modified is {age:?} from now"
-        );
+        let age =
+            SystemTime::now().duration_since(listed[0].modified).unwrap_or_else(|e| e.duration());
+        assert!(age < Duration::from_secs(120), "modified is {age:?} from now");
     }
 
     pub async fn delete_is_idempotent<A: Archive>(fx: &Fixture<A>) {
@@ -320,30 +231,19 @@ mod behaviours {
         fx.archive.delete("d/x").await.expect("delete");
         assert_eq!(fx.keys("d/", None).await, ["d/y"]);
         fx.archive.delete("d/x").await.expect("a second delete");
-        fx.archive
-            .delete("never/was")
-            .await
-            .expect("deleting what is not there");
+        fx.archive.delete("never/was").await.expect("deleting what is not there");
         // A key that is a prefix of others is not an object, and there is
         // nothing to delete.
         fx.archive.delete("d").await.expect("deleting a prefix");
         assert_eq!(fx.keys("d/", None).await, ["d/y"]);
-        let err = fx
-            .archive
-            .get("d/x", &fx.path("gone"))
-            .await
-            .expect_err("deleted");
+        let err = fx.archive.get("d/x", &fx.path("gone")).await.expect_err("deleted");
         assert!(err.is_not_found(), "{err}");
     }
 
     pub async fn put_if_absent_keeps_the_first<A: Archive>(fx: &Fixture<A>) {
         let (first, second) = (fx.file(b"first"), fx.file(b"second"));
-        let claim = async |src: &Path| {
-            fx.archive
-                .put_if_absent("p/k", src)
-                .await
-                .expect("put_if_absent")
-        };
+        let claim =
+            async |src: &Path| fx.archive.put_if_absent("p/k", src).await.expect("put_if_absent");
         assert_eq!(claim(&first).await, Stored::New);
         assert_eq!(claim(&second).await, Stored::Existing);
         assert_eq!(fx.bytes_of("p/k").await, b"first");
@@ -395,36 +295,20 @@ mod behaviours {
         ];
         for key in bad {
             let refused = |e: Error| matches!(e, Error::InvalidKey { .. });
-            assert!(
-                refused(fx.archive.put(key, &src).await.expect_err("put")),
-                "put {key:?}"
-            );
+            assert!(refused(fx.archive.put(key, &src).await.expect_err("put")), "put {key:?}");
             assert!(
                 refused(fx.archive.put_if_absent(key, &src).await.expect_err("pia")),
                 "pia {key:?}"
             );
-            assert!(
-                refused(fx.archive.get(key, &dest).await.expect_err("get")),
-                "get {key:?}"
-            );
-            assert!(
-                refused(fx.archive.head(key).await.expect_err("head")),
-                "head {key:?}"
-            );
-            assert!(
-                refused(fx.archive.delete(key).await.expect_err("delete")),
-                "delete {key:?}"
-            );
+            assert!(refused(fx.archive.get(key, &dest).await.expect_err("get")), "get {key:?}");
+            assert!(refused(fx.archive.head(key).await.expect_err("head")), "head {key:?}");
+            assert!(refused(fx.archive.delete(key).await.expect_err("delete")), "delete {key:?}");
         }
         for prefix in ["/", "a//", "../", "a b"] {
             let e = fx.archive.list(prefix, None).await.expect_err("list");
             assert!(matches!(e, Error::InvalidKey { .. }), "list {prefix:?}");
         }
-        let e = fx
-            .archive
-            .list("", Some("a b"))
-            .await
-            .expect_err("start_after");
+        let e = fx.archive.list("", Some("a b")).await.expect_err("start_after");
         assert!(matches!(e, Error::InvalidKey { .. }));
         assert_eq!(fx.keys("", None).await, Vec::<String>::new());
         assert!(!dest.exists());
@@ -451,17 +335,10 @@ mod behaviours {
     }
 
     pub async fn missing_source_leaves_nothing<A: Archive>(fx: &Fixture<A>) {
-        let err = fx
-            .archive
-            .put("m/key", &fx.path("no-such-file"))
-            .await
-            .expect_err("no such file");
+        let err =
+            fx.archive.put("m/key", &fx.path("no-such-file")).await.expect_err("no such file");
         assert!(matches!(err, Error::Io { .. }), "{err}");
-        let err = fx
-            .archive
-            .put("m/key", &fx.scratch.0)
-            .await
-            .expect_err("a directory");
+        let err = fx.archive.put("m/key", &fx.scratch.0).await.expect_err("a directory");
         assert!(matches!(err, Error::Io { .. }), "{err}");
         assert_eq!(fx.archive.head("m/key").await.expect("head"), None);
         assert_eq!(fx.keys("", None).await, Vec::<String>::new());
@@ -471,20 +348,14 @@ mod behaviours {
         // Around the sizes where an S3 upload goes from one request to
         // parts: the part size under test is 5 MiB.
         const MIB: usize = 1024 * 1024;
-        for (i, len) in [5 * MIB, 5 * MIB + 1, 10 * MIB, 12 * MIB + 123]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, len) in [5 * MIB, 5 * MIB + 1, 10 * MIB, 12 * MIB + 123].into_iter().enumerate() {
             let data = pattern(len, 10 + i as u64);
             let key = format!("big/{len}");
             fx.put_bytes(&key, &data).await;
             let dest = fx.path(&format!("big-{i}"));
             let size = fx.archive.get(&key, &dest).await.expect("get");
             assert_eq!(size, len as u64, "{key}");
-            assert!(
-                std::fs::read(&dest).expect("read") == data,
-                "{key}: the bytes differ"
-            );
+            assert!(std::fs::read(&dest).expect("read") == data, "{key}: the bytes differ");
             std::fs::remove_file(&dest).expect("remove");
         }
     }
@@ -533,10 +404,7 @@ mod directory {
     use super::*;
 
     // An `Option` like the S3 one's, which skips when there is no server.
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "the same shape as s3::make, for the macro"
-    )]
+    #[expect(clippy::unnecessary_wraps, reason = "the same shape as s3::make, for the macro")]
     fn make(name: &str) -> Option<Fixture<DirArchive>> {
         // The archive's directory is inside the scratch one, and goes with it.
         let scratch = TempDir::new(name);
@@ -603,9 +471,8 @@ fn s3_env() -> Option<S3Env> {
 /// A prefix no other test, run or process uses.
 fn unique_prefix(name: &str) -> String {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
+    let nanos =
+        SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     format!(
         "t-{}-{}-{nanos:x}-{}/",
         std::process::id(),
@@ -721,16 +588,7 @@ mod s3 {
         let archive = S3Archive::new(config).expect("config");
         let started = std::time::Instant::now();
         let err = archive.head("k").await.expect_err("refused");
-        assert!(
-            matches!(
-                &err,
-                Error::Remote {
-                    status: Some(403 | 401),
-                    ..
-                }
-            ),
-            "{err}"
-        );
+        assert!(matches!(&err, Error::Remote { status: Some(403 | 401), .. }), "{err}");
         assert!(started.elapsed() < Duration::from_secs(2), "it was retried");
     }
 }
@@ -753,19 +611,13 @@ mod directory_only {
         let src = fx.file(b"below it");
         let err = archive.put("a/b", &src).await.expect_err("a is an object");
         assert!(matches!(err, Error::Conflict { .. }), "{err}");
-        let err = archive
-            .put_if_absent("a/b/c", &src)
-            .await
-            .expect_err("a is an object");
+        let err = archive.put_if_absent("a/b/c", &src).await.expect_err("a is an object");
         assert!(matches!(err, Error::Conflict { .. }), "{err}");
         archive.delete("a").await.expect("delete");
         fx.put_bytes("a/b", b"below").await;
         let err = archive.put("a", &src).await.expect_err("a/b is an object");
         assert!(matches!(err, Error::Conflict { .. }), "{err}");
-        let err = archive
-            .put_if_absent("a", &src)
-            .await
-            .expect_err("a/b is an object");
+        let err = archive.put_if_absent("a", &src).await.expect_err("a/b is an object");
         assert!(matches!(err, Error::Conflict { .. }), "{err}");
         assert_eq!(fx.keys("", None).await, ["a/b"]);
         assert_eq!(fx.bytes_of("a/b").await, b"below");
@@ -779,10 +631,7 @@ mod directory_only {
         fx.put_bytes("log/0001", b"one").await;
         fx.put_bytes("log/0002", b"two").await;
         let base = root.0.join("archive");
-        assert_eq!(
-            std::fs::read(base.join("log/0001")).expect("a plain file"),
-            b"one"
-        );
+        assert_eq!(std::fs::read(base.join("log/0001")).expect("a plain file"), b"one");
         // No temporary file is left, and none is listed if one is.
         let tmp = base.join(".tmp");
         assert_eq!(std::fs::read_dir(&tmp).expect("tmp").count(), 0);
@@ -830,10 +679,7 @@ mod directory_only {
         assert_eq!(fx.bytes_of("k").await, b"through the enum");
         assert_eq!(fx.keys("", None).await, ["k"]);
         assert_eq!(
-            fx.archive
-                .put_if_absent("k", &fx.file(b"x"))
-                .await
-                .expect("put_if_absent"),
+            fx.archive.put_if_absent("k", &fx.file(b"x")).await.expect("put_if_absent"),
             Stored::Existing
         );
     }

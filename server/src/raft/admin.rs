@@ -26,9 +26,9 @@
 //! not queued behind it. Three things say one is: another request is being served
 //! by this node (a lock tried, never waited for), the membership entry in effect
 //! is not yet committed (the leader's own change, or one its predecessor left in
-//! the log), or the membership is a joint one (these calls never make one, as
-//! each moves a single voter; it is a group another tool left between the two
-//! steps of a change, and it is reported and not added to, as it was found).
+//! the log), or the membership is a joint one (these calls never make one: it is
+//! a group another tool left between the two steps of a change, and it is
+//! reported and not added to, as it was found).
 //! openraft checks the same itself (`InProgress`) and the change is made only if
 //! the membership is still the one this request looked at (`Precondition::
 //! LastMembershipLogId`), so a change that slipped in from another node's request
@@ -290,37 +290,24 @@ impl View {
         Self {
             me: metrics.id,
             silence: metrics.heartbeat.as_ref().map(|beats| {
-                beats
-                    .iter()
-                    .map(|(&id, at)| (id, at.as_ref().map(|at| at.elapsed())))
-                    .collect()
+                beats.iter().map(|(&id, at)| (id, at.as_ref().map(|at| at.elapsed()))).collect()
             }),
             leader: leader_in(metrics, contact),
             leading: metrics.state == ServerState::Leader,
             log_id: *stored.log_id(),
             committed: metrics.committed_membership_config.log_id() == stored.log_id(),
             joint: membership.get_joint_config().len() > 1,
-            nodes: membership
-                .nodes()
-                .map(|(&id, node)| (id, node.addr.clone()))
-                .collect(),
+            nodes: membership.nodes().map(|(&id, node)| (id, node.addr.clone())).collect(),
             voters: membership.voter_ids().collect(),
             last: metrics.last_log_index,
             matched: metrics.replication.as_ref().map(|replication| {
-                replication
-                    .iter()
-                    .map(|(&id, matched)| (id, matched.map(|m| m.index)))
-                    .collect()
+                replication.iter().map(|(&id, matched)| (id, matched.map(|m| m.index))).collect()
             }),
         }
     }
 
     fn role(&self, id: u64) -> &'static str {
-        if self.voters.contains(&id) {
-            "voter"
-        } else {
-            "learner"
-        }
+        if self.voters.contains(&id) { "voter" } else { "learner" }
     }
 
     /// Entries behind the leader's last the node `id` is, as the leader sees
@@ -356,16 +343,11 @@ impl View {
                 return Err(Refused::NotAVoter);
             }
             if !self.reaches(to, reach) {
-                return Err(Refused::Silent {
-                    silent: self.silence(to),
-                });
+                return Err(Refused::Silent { silent: self.silence(to) });
             }
             let behind = self.lag(to);
             if behind.is_none_or(|behind| behind > MAX_LAG) {
-                return Err(Refused::NotCaughtUp {
-                    lag: behind,
-                    max_lag: MAX_LAG,
-                });
+                return Err(Refused::NotCaughtUp { lag: behind, max_lag: MAX_LAG });
             }
             return Ok(to);
         }
@@ -389,10 +371,7 @@ impl View {
     }
 
     fn address_taken(&self, id: u64, addr: &str) -> Option<u64> {
-        self.nodes
-            .iter()
-            .find(|&(&other, at)| other != id && at == addr)
-            .map(|(&other, _)| other)
+        self.nodes.iter().find(|&(&other, at)| other != id && at == addr).map(|(&other, _)| other)
     }
 }
 
@@ -472,9 +451,7 @@ pub(crate) struct Admin {
 
 impl std::fmt::Debug for Admin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Admin")
-            .field("node", &self.node)
-            .finish_non_exhaustive()
+        f.debug_struct("Admin").field("node", &self.node).finish_non_exhaustive()
     }
 }
 
@@ -556,13 +533,7 @@ impl Admin {
                         (matched, Some(lag(view.last, matched)))
                     }
                 };
-                Member {
-                    id,
-                    addr: addr.clone(),
-                    role: view.role(id),
-                    matched,
-                    lag: behind,
-                }
+                Member { id, addr: addr.clone(), role: view.role(id), matched, lag: behind }
             })
             .collect();
         Roster {
@@ -598,14 +569,8 @@ impl Admin {
         let node = BasicNode::new(addr);
         let (edit, what) = match view.nodes.get(&id) {
             Some(at) if at == addr => return Ok(false),
-            Some(_) => (
-                ChangeMembers::SetNodes(BTreeMap::from([(id, node)])),
-                "address",
-            ),
-            None => (
-                ChangeMembers::AddNodes(BTreeMap::from([(id, node)])),
-                "learner",
-            ),
+            Some(_) => (ChangeMembers::SetNodes(BTreeMap::from([(id, node)])), "address"),
+            None => (ChangeMembers::AddNodes(BTreeMap::from([(id, node)])), "learner"),
         };
         if let Some(other) = view.address_taken(id, addr) {
             return Err(Refused::AddressTaken(other));
@@ -627,10 +592,7 @@ impl Admin {
         }
         let behind = view.lag(id);
         if behind.is_none_or(|behind| behind > max_lag) {
-            return Err(Refused::NotCaughtUp {
-                lag: behind,
-                max_lag,
-            });
+            return Err(Refused::NotCaughtUp { lag: behind, max_lag });
         }
         let edit = ChangeMembers::AddVoterIds(BTreeSet::from([id]));
         self.change(edit, &view, "promoted", id).await?;
@@ -651,22 +613,15 @@ impl Admin {
             if view.voters.len() == 1 {
                 return Err(Refused::LastVoter);
             }
-            self.hearing(|now| now.quorum_without(id, self.reach))
-                .await?;
+            self.hearing(|now| now.quorum_without(id, self.reach)).await?;
             if id == self.node {
                 let to = self.hearing(|now| now.successor(None, self.reach)).await?;
                 self.hand_to(to, Some(Role::Admin)).await?;
                 return Err(Refused::HandedOff(to));
             }
-            (
-                ChangeMembers::RemoveVoters(BTreeSet::from([id])),
-                "removed voter",
-            )
+            (ChangeMembers::RemoveVoters(BTreeSet::from([id])), "removed voter")
         } else {
-            (
-                ChangeMembers::RemoveNodes(BTreeSet::from([id])),
-                "removed learner",
-            )
+            (ChangeMembers::RemoveNodes(BTreeSet::from([id])), "removed learner")
         };
         self.change(edit, &view, what, id).await?;
         Ok(true)
@@ -774,11 +729,7 @@ impl Admin {
                     .map_err(|e| Refused::Stopped(e.to_string()))?;
             }
             let left = self.transfer_wait.saturating_sub(began.elapsed());
-            let step = if began.elapsed() < window {
-                RETRIGGER
-            } else {
-                left
-            };
+            let step = if began.elapsed() < window { RETRIGGER } else { left };
             if left.is_zero() {
                 break;
             }
@@ -813,9 +764,7 @@ impl Admin {
                 return Ok(());
             }
         }
-        Err(Refused::NotTransferred(
-            self.raft.metrics().borrow_watched().current_leader,
-        ))
+        Err(Refused::NotTransferred(self.raft.metrics().borrow_watched().current_leader))
     }
 
     /// Finalize the group at this node's release: every node writes the formats
@@ -839,21 +788,17 @@ impl Admin {
             });
         }
         let asked =
-            view.nodes
-                .iter()
-                .filter(|&(&id, _)| id != self.node)
-                .map(|(&id, addr)| async move {
-                    let said = client::probe(net, addr).await;
-                    (id, addr.as_str(), said)
-                });
+            view.nodes.iter().filter(|&(&id, _)| id != self.node).map(|(&id, addr)| async move {
+                let said = client::probe(net, addr).await;
+                (id, addr.as_str(), said)
+            });
         let mut behind = Vec::new();
         for (id, addr, said) in futures_util::future::join_all(asked).await {
             match said {
                 Ok((node, said)) if node == id && said == release => {}
-                Ok((node, said)) if node == id => behind.push(Behind {
-                    node: id,
-                    release: Some(said),
-                }),
+                Ok((node, said)) if node == id => {
+                    behind.push(Behind { node: id, release: Some(said) });
+                }
                 other => {
                     // What went wrong names an address: for the log.
                     self.log.warn(
@@ -863,21 +808,16 @@ impl Admin {
                             ("error", format!("{addr}: {other:?}").as_str().into()),
                         ],
                     );
-                    behind.push(Behind {
-                        node: id,
-                        release: None,
-                    });
+                    behind.push(Behind { node: id, release: None });
                 }
             }
         }
         if !behind.is_empty() {
             return Err(Refused::Releases(behind));
         }
-        let wrote = tokio::time::timeout(
-            self.wait,
-            self.raft.client_write(Operation::finalize(release)),
-        )
-        .await;
+        let wrote =
+            tokio::time::timeout(self.wait, self.raft.client_write(Operation::finalize(release)))
+                .await;
         let done = match wrote {
             Err(_) => return Err(Refused::Timeout),
             Ok(Err(e)) => return Err(refused(e)),
@@ -892,12 +832,7 @@ impl Admin {
                 ("index", index.into()),
             ],
         );
-        Ok(Finalized {
-            changed: true,
-            release: level.get(),
-            index: Some(index),
-            node: self.node,
-        })
+        Ok(Finalized { changed: true, release: level.get(), index: Some(index), node: self.node })
     }
 
     /// Make a checkpoint of what this node has applied, if none covers it,
@@ -907,35 +842,20 @@ impl Admin {
         let (applied, snapshot) = {
             let metrics = self.raft.metrics();
             let metrics = metrics.borrow_watched();
-            (
-                metrics.last_applied.map(|id| id.index),
-                metrics.snapshot.map(|id| id.index),
-            )
+            (metrics.last_applied.map(|id| id.index), metrics.snapshot.map(|id| id.index))
         };
         let covered = |applied: Option<u64>, snapshot: Option<u64>| match applied {
             None => true,
             Some(applied) => snapshot.is_some_and(|snapshot| snapshot >= applied),
         };
         if covered(applied, snapshot) {
-            return Ok(Checkpointed {
-                changed: false,
-                node: self.node,
-                snapshot,
-                applied,
-            });
+            return Ok(Checkpointed { changed: false, node: self.node, snapshot, applied });
         }
-        self.raft
-            .trigger()
-            .snapshot()
-            .await
-            .map_err(|e| Refused::Stopped(e.to_string()))?;
+        self.raft.trigger().snapshot().await.map_err(|e| Refused::Stopped(e.to_string()))?;
         let made = self
             .raft
             .wait(Some(wait))
-            .metrics(
-                |m| covered(applied, m.snapshot.map(|id| id.index)),
-                "the checkpoint is made",
-            )
+            .metrics(|m| covered(applied, m.snapshot.map(|id| id.index)), "the checkpoint is made")
             .await;
         match made {
             Ok(m) => Ok(Checkpointed {
@@ -957,14 +877,10 @@ impl Admin {
         what: &'static str,
         id: u64,
     ) -> Result<(), Refused> {
-        let guard = [Precondition::LastMembershipLogId {
-            last_membership_log_id: view.log_id,
-        }];
-        let wrote = tokio::time::timeout(
-            self.wait,
-            self.raft.change_membership_if(edit, false, guard),
-        )
-        .await;
+        let guard = [Precondition::LastMembershipLogId { last_membership_log_id: view.log_id }];
+        let wrote =
+            tokio::time::timeout(self.wait, self.raft.change_membership_if(edit, false, guard))
+                .await;
         let done = match wrote {
             Err(_) => return Err(Refused::Timeout),
             Ok(Err(e)) => return Err(refused(e)),
@@ -999,7 +915,6 @@ impl Admin {
     }
 }
 
-/// openraft's refusal of a change as ours.
 fn refused(e: RaftError<TypeConfig, ClientWriteError<TypeConfig>>) -> Refused {
     let e = match e {
         RaftError::APIError(e) => e,

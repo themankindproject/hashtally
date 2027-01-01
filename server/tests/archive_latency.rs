@@ -13,7 +13,6 @@
 //! `LATENCY_QPS` (searches a second, 100), `LATENCY_WINDOW_MS` (8000).
 #![cfg(unix)]
 
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -22,36 +21,19 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hashtally_server::{ArchiveBackend, ArchiveConfig, Config, Log, Node, Source};
-use http_body_util::BodyExt;
-use tower::ServiceExt;
 
-#[path = "group/certs.rs"]
-mod certs;
-#[path = "group/credentials.rs"]
-mod credentials;
+mod support;
 
-fn knob(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
-}
+use support::calls;
+use support::credentials;
+use support::refs::{self, body};
 
 fn uuid(r: u32) -> String {
-    let mut key = [0xA5u8; 16];
-    key[12..].copy_from_slice(&r.to_be_bytes());
-    let hex = key.iter().fold(String::new(), |mut hex, b| {
-        let _ = write!(hex, "{b:02x}");
-        hex
-    });
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
+    refs::uuid(&refs::key_of(0xA5, r))
+}
+
+fn knob(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 /// The rows of reference `r`: `rows` hashes over a million, times from 100.
@@ -67,18 +49,8 @@ fn rows_of(r: u32, rows: u32) -> Vec<(u32, u32)> {
         .collect()
 }
 
-fn body(pairs: &[(u32, u32)]) -> Vec<u8> {
-    pairs
-        .iter()
-        .flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
-        .collect()
-}
-
 fn config(dir: &Path) -> Config {
-    let mut config = Config::new(Source::Store {
-        path: dir.join("store"),
-        wal: dir.join("wal"),
-    });
+    let mut config = Config::new(Source::Store { path: dir.join("store"), wal: dir.join("wal") });
     config.search_threads = 2;
     config.log = Log::off();
     config.deadline = Duration::from_secs(30);
@@ -86,34 +58,9 @@ fn config(dir: &Path) -> Config {
     config
 }
 
-async fn status(router: &Router, request: Request<Body>) -> (StatusCode, Vec<u8>) {
-    let response = router
-        .clone()
-        .oneshot(credentials::authorized(request))
-        .await
-        .expect("an answer");
-    let status = response.status();
-    let bytes = response
-        .into_body()
-        .collect()
-        .await
-        .expect("a body")
-        .to_bytes();
-    (status, bytes.to_vec())
-}
-
 async fn metric(router: &Router, name: &str) -> u64 {
-    let (_, bytes) = status(
-        router,
-        Request::get("/metrics").body(Body::empty()).unwrap(),
-    )
-    .await;
-    String::from_utf8(bytes)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
-        .unwrap_or(0)
+    let answer = calls::get(router, "/metrics").await;
+    calls::sample(std::str::from_utf8(&answer.body).unwrap(), name).unwrap_or(0)
 }
 
 /// Make the store: `refs` references through the node, stopped at the end so
@@ -134,8 +81,8 @@ async fn make(dir: &Path, refs: u32, rows: u32) {
                     .header("x-version", "1")
                     .body(Body::from(body(&rows_of(r, rows))))
                     .unwrap();
-                let (code, answer) = status(&router, request).await;
-                assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&answer));
+                let calls::Answer { status, body, .. } = calls::send(&router, request).await;
+                assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
                 r += 24;
             }
         });
@@ -153,11 +100,7 @@ fn dir_bytes(dir: &Path) -> u64 {
             .flatten()
             .map(|e| {
                 let meta = e.metadata().unwrap();
-                if meta.is_dir() {
-                    dir_bytes(&e.path())
-                } else {
-                    meta.len()
-                }
+                if meta.is_dir() { dir_bytes(&e.path()) } else { meta.len() }
             })
             .sum()
     })
@@ -193,10 +136,8 @@ async fn round(dir: &Path, archive: Option<(&Path, u64)>, refs: u32, rows: u32) 
     let clips: Vec<Vec<u8>> = (0..64u32)
         .map(|i| {
             let r = (i * 613) % refs;
-            let mut clip: Vec<(u32, u32)> = rows_of(r, rows)
-                .into_iter()
-                .map(|(h, t)| (h, t - 40))
-                .collect();
+            let mut clip: Vec<(u32, u32)> =
+                rows_of(r, rows).into_iter().map(|(h, t)| (h, t - 40)).collect();
             clip.truncate(200);
             body(&clip)
         })
@@ -225,12 +166,10 @@ async fn round(dir: &Path, archive: Option<(&Path, u64)>, refs: u32, rows: u32) 
                 }
                 tokio::time::sleep_until(tokio::time::Instant::from_std(began + due)).await;
                 let request = Request::post("/v1/search")
-                    .body(Body::from(
-                        clips[(k as usize * 7 + c as usize) % clips.len()].clone(),
-                    ))
+                    .body(Body::from(clips[(k as usize * 7 + c as usize) % clips.len()].clone()))
                     .unwrap();
                 let sent = Instant::now();
-                let (code, _) = status(&router, request).await;
+                let code = calls::send(&router, request).await.status;
                 let took = sent.elapsed();
                 assert_eq!(code, StatusCode::OK);
                 out.push((sent - began, took.as_micros() as u64));
@@ -263,11 +202,7 @@ async fn round(dir: &Path, archive: Option<(&Path, u64)>, refs: u32, rows: u32) 
     let upload = watch.await.expect("a watcher");
     let uploaded = metric(&router, "hashtally_archive_checkpoint_uploaded_bytes_total").await;
     node.stop().await;
-    Round {
-        searches,
-        upload,
-        uploaded,
-    }
+    Round { searches, upload, uploaded }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -315,10 +250,7 @@ async fn searches_while_a_checkpoint_uploads() {
         std::env::var("HASHTALLY_LATENCY_DIR")
             .expect("HASHTALLY_LATENCY_DIR, a directory on a disk"),
     );
-    let (refs, rows) = (
-        knob("LATENCY_REFS", 40_000) as u32,
-        knob("LATENCY_ROWS", 600) as u32,
-    );
+    let (refs, rows) = (knob("LATENCY_REFS", 40_000) as u32, knob("LATENCY_ROWS", 600) as u32);
     let rate = knob("LATENCY_RATE", 64 << 20);
     let rounds = knob("LATENCY_ROUNDS", 6);
     let dir = base.join("node");
@@ -349,16 +281,9 @@ async fn searches_while_a_checkpoint_uploads() {
             .copied()
             .partition(|&(at, _)| at >= from && at <= to + Duration::from_millis(20));
         let d: Vec<u64> = d.into_iter().map(|(_, us)| us).collect();
-        let f: Vec<u64> = f
-            .into_iter()
-            .filter(|&(at, _)| at > to)
-            .map(|(_, us)| us)
-            .collect();
-        let (pa, pd, pf) = (
-            stats(a.searches.iter().map(|(_, us)| *us).collect()),
-            stats(d),
-            stats(f),
-        );
+        let f: Vec<u64> = f.into_iter().filter(|&(at, _)| at > to).map(|(_, us)| us).collect();
+        let (pa, pd, pf) =
+            (stats(a.searches.iter().map(|(_, us)| *us).collect()), stats(d), stats(f));
         eprintln!(
             "round {i}: upload {:.2}s-{:.2}s ({:.1} s, {} MB sent, {} MB in the archive)",
             from.as_secs_f64(),
@@ -375,11 +300,9 @@ async fn searches_while_a_checkpoint_uploads() {
         after.push(pf);
     }
     eprintln!("\nacross {rounds} rounds (median [min-max] of each round's figure):");
-    for (label, set) in [
-        ("no archive", &plain),
-        ("during upload", &during),
-        ("after upload", &after),
-    ] {
+    for (label, set) in
+        [("no archive", &plain), ("during upload", &during), ("after upload", &after)]
+    {
         let col = |f: fn(&Stats) -> u64| {
             let v: Vec<u64> = set.iter().map(f).collect();
             format!(

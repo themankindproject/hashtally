@@ -133,9 +133,7 @@ pub(super) fn start(
     log: Log,
     archived: Option<Arc<Archived>>,
 ) -> JoinHandle<()> {
-    tokio::spawn(run(
-        raft, writes, policy, age, counters, behind, log, archived,
-    ))
+    tokio::spawn(run(raft, writes, policy, age, counters, behind, log, archived))
 }
 
 #[allow(clippy::too_many_arguments, reason = "what the task is given to watch")]
@@ -185,18 +183,12 @@ async fn run(
 
         let (applied, snapshot) = {
             let data = data.borrow_watched();
-            (
-                data.last_applied.map(|id| id.index),
-                data.snapshot.map(|id| id.index),
-            )
+            (data.last_applied.map(|id| id.index), data.snapshot.map(|id| id.index))
         };
         if let Some(index) = snapshot {
             // The snapshot the node started with is as old as its directory;
             // any other is as old as it is first seen.
-            let at = age
-                .take()
-                .and_then(|age| now.checked_sub(age))
-                .unwrap_or(now);
+            let at = age.take().and_then(|age| now.checked_sub(age)).unwrap_or(now);
             history.record(at, index);
         }
 
@@ -204,11 +196,8 @@ async fn run(
             && let Some(applied) = applied
             && snapshot.is_none_or(|snapshot| applied > snapshot)
         {
-            let since = [history.newest(), asked_snapshot]
-                .into_iter()
-                .flatten()
-                .max()
-                .unwrap_or(started);
+            let since =
+                [history.newest(), asked_snapshot].into_iter().flatten().max().unwrap_or(started);
             if now.saturating_duration_since(since) >= policy.checkpoint_every {
                 asked_snapshot = Some(now);
                 counters.triggered.fetch_add(1, Relaxed);
@@ -270,10 +259,7 @@ mod tests {
         // And none before the hour is up for it.
         let mut again = History::default();
         again.record(at(0), 100);
-        assert_eq!(
-            again.purge_to(at(60) - Duration::from_millis(1), HOUR, 0),
-            None
-        );
+        assert_eq!(again.purge_to(at(60) - Duration::from_millis(1), HOUR, 0), None);
     }
 
     #[test]

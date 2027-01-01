@@ -61,9 +61,7 @@ pub(super) struct Follower {
 
 impl fmt::Debug for Follower {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Follower")
-            .field("base", &self.base)
-            .finish_non_exhaustive()
+        f.debug_struct("Follower").field("base", &self.base).finish_non_exhaustive()
     }
 }
 
@@ -75,9 +73,7 @@ impl Follower {
     /// A URL that is not `https`, or an authority file that cannot be read.
     pub(super) fn new(config: &FollowerConfig) -> Result<Self, String> {
         let base = config.url.trim_end_matches('/').to_owned();
-        let uri: hyper::Uri = base
-            .parse()
-            .map_err(|e| format!("--follower {base:?}: {e}"))?;
+        let uri: hyper::Uri = base.parse().map_err(|e| format!("--follower {base:?}: {e}"))?;
         if uri.scheme_str() != Some("https") || uri.host().is_none() {
             return Err(format!(
                 "--follower {base:?}: the node speaks TLS only, so the address is https://host:port"
@@ -109,9 +105,7 @@ impl Follower {
         token: Option<&str>,
         body: Bytes,
     ) -> Result<hyper::Response<hyper::body::Incoming>, String> {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(format!("{}{path}", self.base));
+        let mut request = Request::builder().method(method).uri(format!("{}{path}", self.base));
         if let Some(token) = token {
             request = request.header("authorization", token);
         }
@@ -133,10 +127,7 @@ impl Follower {
             return Err(format!("{}: /status answered {status}", self.base));
         }
         let body: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        Ok(body
-            .pointer("/group/state")
-            .and_then(Value::as_str)
-            .map(str::to_owned))
+        Ok(body.pointer("/group/state").and_then(Value::as_str).map(str::to_owned))
     }
 
     /// The address, for the verdict.
@@ -172,9 +163,7 @@ async fn read(response: hyper::Response<hyper::body::Incoming>) -> Result<Bytes,
 fn tls(ca: &Path) -> Result<ClientConfig, String> {
     let mut roots = RootCertStore::empty();
     for root in certificates(ca)? {
-        roots
-            .add(root)
-            .map_err(|e| format!("{}: {e}", ca.display()))?;
+        roots.add(root).map_err(|e| format!("{}: {e}", ca.display()))?;
     }
     Ok(ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])

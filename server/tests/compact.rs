@@ -1,33 +1,13 @@
 //! The compact command run as the program over a store made by the library.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hashtally::{CatalogStore, Manifest, Query, Scratch, SearchOptions, verify};
 
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
+mod support;
 
-impl TempDir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-server-compact-{name}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a fresh directory");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use support::dir::TempDir;
 
 fn compact(dir: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hashtally-server"))
@@ -37,7 +17,6 @@ fn compact(dir: &Path) -> Output {
         .expect("run compact")
 }
 
-/// The rows of reference `key`: `count` postings.
 fn rows(key: u32, count: u32) -> Vec<(u32, u32)> {
     (0..count).map(|t| ((key * 31 + t) % 5_000, t)).collect()
 }
@@ -48,9 +27,7 @@ fn store_of_segments(dir: &Path) {
     let mut store = CatalogStore::create(dir).expect("a store");
     // Each far smaller than the one before, so that no merge joins them.
     for (key, count) in [(1, 20_000), (2, 2_000), (3, 200), (4, 20)] {
-        store
-            .upsert([key; 16], 1, rows(u32::from(key), count))
-            .expect("an upsert");
+        store.upsert([key; 16], 1, rows(u32::from(key), count)).expect("an upsert");
     }
     store.remove_key([3; 16], 2).expect("a removal");
     store.set_metadata(b"position".to_vec());
@@ -90,10 +67,7 @@ fn compaction_leaves_one_segment_and_changes_no_answer() {
     assert_eq!(store.catalog().segment_count(), 1);
     assert_eq!(store.catalog().posting_count(), postings - 200);
     assert_eq!(answers(&store), before);
-    assert_eq!(
-        Manifest::read(&temp.0).expect("a manifest").metadata(),
-        b"position"
-    );
+    assert_eq!(Manifest::read(&temp.0).expect("a manifest").metadata(), b"position");
     // The keys are kept: an older version of one is still ignored.
     let ignored = store.upsert([2; 16], 0, rows(2, 10)).expect("an upsert");
     assert_eq!(format!("{ignored:?}"), "Ignored");

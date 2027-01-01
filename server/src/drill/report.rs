@@ -29,32 +29,19 @@ pub struct Check {
 
 impl Check {
     pub(super) fn pass(detail: impl Into<String>) -> Self {
-        Self {
-            status: Status::Pass,
-            detail: detail.into(),
-        }
+        Self { status: Status::Pass, detail: detail.into() }
     }
 
     pub(super) fn fail(detail: impl Into<String>) -> Self {
-        Self {
-            status: Status::Fail,
-            detail: detail.into(),
-        }
+        Self { status: Status::Fail, detail: detail.into() }
     }
 
     pub(super) fn skipped(detail: impl Into<String>) -> Self {
-        Self {
-            status: Status::Skipped,
-            detail: detail.into(),
-        }
+        Self { status: Status::Skipped, detail: detail.into() }
     }
 
     pub(super) fn of(held: bool, detail: impl Into<String>) -> Self {
-        if held {
-            Self::pass(detail)
-        } else {
-            Self::fail(detail)
-        }
+        if held { Self::pass(detail) } else { Self::fail(detail) }
     }
 }
 

@@ -32,11 +32,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::certs;
-use crate::client::Client;
-use crate::credentials;
 use crate::power::{Cut, Durable, Reverted, Shim};
-use crate::rng::Rng;
+use crate::support::certs;
+use crate::support::client::Client;
+use crate::support::credentials;
+use crate::support::rng::Rng;
 
 /// The peer port and the client port inside the containers.
 pub const PEER_PORT: u16 = 7000;
@@ -93,16 +93,11 @@ impl Netem {
         *self == Self::default()
     }
 
-    /// The arguments of `tc qdisc ... netem`.
     pub fn args(&self) -> String {
         use std::fmt::Write as _;
         let mut s = String::from("limit 10000");
         // Reordering needs a delay to reorder within.
-        let delay = if self.reorder_pct > 0.0 {
-            self.delay_ms.max(2)
-        } else {
-            self.delay_ms
-        };
+        let delay = if self.reorder_pct > 0.0 { self.delay_ms.max(2) } else { self.delay_ms };
         if delay > 0 {
             let _ = write!(s, " delay {delay}ms {}ms", self.jitter_ms);
         }
@@ -146,7 +141,6 @@ impl Release {
     }
 }
 
-/// What the cluster is made of.
 #[derive(Debug)]
 pub struct Plan {
     /// The server binary. With `previous` it is the release the run upgrades
@@ -156,11 +150,9 @@ pub struct Plan {
     /// nodes first run it, and the driver changes a node from one to the
     /// other (`Cluster::install`).
     pub previous: Option<PathBuf>,
-    /// The run's directory.
     pub dir: PathBuf,
     /// A name for what this run makes, unique on the machine.
     pub run: String,
-    /// More flags for every node.
     pub flags: Vec<String>,
     /// Memory limit of a container, as docker spells it.
     pub memory: String,
@@ -170,10 +162,8 @@ pub struct Plan {
     /// More mounts of every node, as docker's `-v` takes them.
     pub mounts: Vec<String>,
     /// The size of every node's volume, as tmpfs takes it (`40m`): a disk that
-    /// can be filled. `None` for the host's. A tmpfs volume is unmounted, and
-    /// what it holds is gone, when the last container that mounts it stops, so
-    /// each is held by a container of its own (see [`Cluster::hold`]) for the
-    /// run: a node that is killed and started again finds its data.
+    /// can be filled. `None` for the host's. Each is held for the run (see
+    /// [`Cluster::hold`]).
     pub volume_size: Option<String>,
 }
 
@@ -205,12 +195,10 @@ struct NodeState {
     joining: bool,
 }
 
-/// The cluster's containers and what is done to them.
 #[derive(Debug)]
 pub struct Cluster {
     pub plan: Plan,
     image: String,
-    /// The image of the release before, when the plan has one.
     previous_image: Option<String>,
     network: String,
     base: [u8; 3],
@@ -262,11 +250,7 @@ impl Cluster {
         // The certificates, one authority for all.
         let authority = certs::Authority::new("hashtally faults authority");
         for id in 1..=MAX_ID {
-            authority.write(
-                &dir.join("certs"),
-                &format!("node{id}"),
-                &["hashtally-peer"],
-            );
+            authority.write(&dir.join("certs"), &format!("node{id}"), &["hashtally-peer"]);
         }
         // The client port of every node: one certificate and the tokens of the
         // roles, beside the nodes' own, which the containers mount.
@@ -442,11 +426,7 @@ impl Cluster {
             self.hold(&volume)?;
         }
         // A run that has the release before starts on it.
-        let release = if self.previous_image.is_some() {
-            Release::Previous
-        } else {
-            Release::Next
-        };
+        let release = if self.previous_image.is_some() { Release::Previous } else { Release::Next };
         self.state(|nodes| {
             nodes.insert(
                 id,
@@ -497,7 +477,6 @@ impl Cluster {
         self.prepare_net(id)
     }
 
-    /// The image of a build.
     pub fn image_of(&self, release: Release) -> &str {
         match (release, &self.previous_image) {
             (Release::Previous, Some(previous)) => previous,
@@ -581,19 +560,14 @@ impl Cluster {
     /// What the container of a node that is about to be replaced logged, kept
     /// in the run's directory (the new container starts a log of its own).
     fn keep_logs(&self, id: u64) {
-        let n = self
-            .removed
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let n = self.removed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let release = self.release_of(id);
         let _ = std::fs::write(
-            self.plan
-                .dir
-                .join(format!("node{id}-replaced-{n}-{release:?}.log")),
+            self.plan.dir.join(format!("node{id}-replaced-{n}-{release:?}.log")),
             self.logs(id),
         );
     }
 
-    /// The build a node runs.
     pub fn release_of(&self, id: u64) -> Release {
         self.state(|n| n[&id].release)
     }
@@ -717,12 +691,7 @@ impl Cluster {
                 .unwrap_or_default();
             format!("{e}\nthe container: {state}\nthe node says:\n{said}")
         })?;
-        let netem = self
-            .netem
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&id)
-            .copied();
+        let netem = self.netem.lock().unwrap_or_else(PoisonError::into_inner).get(&id).copied();
         if let Some(netem) = netem.filter(|n| !n.is_none()) {
             self.set_netem(id, netem)?;
         }
@@ -740,7 +709,6 @@ impl Cluster {
         Ok(())
     }
 
-    /// Run a shell command in the node's container.
     pub fn exec(&self, id: u64, script: &str) -> Result<String, String> {
         self.exec_for(id, script, Duration::from_secs(60))
     }
@@ -749,20 +717,7 @@ impl Cluster {
     pub fn exec_for(&self, id: u64, script: &str, limit: Duration) -> Result<String, String> {
         let name = self.state(|n| n[&id].name.clone());
         // As root, whoever the server runs as, and not under its shim.
-        docker_for(
-            &[
-                "exec",
-                "-u",
-                "0",
-                "-e",
-                "LD_PRELOAD=",
-                &name,
-                "sh",
-                "-c",
-                script,
-            ],
-            limit,
-        )
+        docker_for(&["exec", "-u", "0", "-e", "LD_PRELOAD=", &name, "sh", "-c", script], limit)
     }
 
     /// The name of the network of the run, for a container that joins it.
@@ -797,31 +752,20 @@ impl Cluster {
     }
 
     pub fn set_netem(&self, id: u64, netem: Netem) -> Result<(), String> {
-        self.netem
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, netem);
+        self.netem.lock().unwrap_or_else(PoisonError::into_inner).insert(id, netem);
         self.exec(
             id,
-            &format!(
-                "tc qdisc change dev eth0 parent 1:3 handle 30: netem {}",
-                netem.args()
-            ),
+            &format!("tc qdisc change dev eth0 parent 1:3 handle 30: netem {}", netem.args()),
         )
         .map(|_| ())
     }
 
     /// Drop what `from` sends to `to` on the peer network.
     pub fn cut(&self, from: u64, to: u64) -> Result<(), String> {
-        self.cuts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert((from, to));
-        self.exec(from, &format!("iptables -A HT -d {} -j DROP", self.ip(to)))
-            .map(|_| ())
+        self.cuts.lock().unwrap_or_else(PoisonError::into_inner).insert((from, to));
+        self.exec(from, &format!("iptables -A HT -d {} -j DROP", self.ip(to))).map(|_| ())
     }
 
-    /// Cut both directions between two nodes.
     pub fn cut_both(&self, a: u64, b: u64) -> Result<(), String> {
         let (x, y) = (self.cut(a, b), self.cut(b, a));
         x.and(y)
@@ -840,11 +784,8 @@ impl Cluster {
     /// moment, by one command in its own network. When that was: docker may take
     /// its time to say that the command has ended.
     pub fn isolate_at_once(&self, id: u64, others: &[u64]) -> Result<Instant, String> {
-        let ips: Vec<String> = others
-            .iter()
-            .filter(|&&o| o != id)
-            .map(|&o| self.ip(o).to_string())
-            .collect();
+        let ips: Vec<String> =
+            others.iter().filter(|&&o| o != id).map(|&o| self.ip(o).to_string()).collect();
         let ips = ips.join(",");
         let said = self.exec(
             id,
@@ -852,9 +793,7 @@ impl Cluster {
                 "iptables -A HT -d {ips} -j DROP && iptables -A HT -s {ips} -j DROP && date +%s%N"
             ),
         )?;
-        let nanos: u64 = said
-            .parse()
-            .map_err(|e| format!("the time of the cut, {said:?}: {e}"))?;
+        let nanos: u64 = said.parse().map_err(|e| format!("the time of the cut, {said:?}: {e}"))?;
         let ago = SystemTime::now()
             .duration_since(UNIX_EPOCH + Duration::from_nanos(nanos))
             .unwrap_or_default();
@@ -863,17 +802,10 @@ impl Cluster {
             .ok_or_else(|| format!("the cut was {ago:?} ago, before the clock began"))
     }
 
-    /// Lift every cut.
     pub fn heal(&self) -> Result<(), String> {
-        self.cuts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        self.cuts.lock().unwrap_or_else(PoisonError::into_inner).clear();
         let running: Vec<u64> = self.state(|n| {
-            n.iter()
-                .filter(|(_, s)| s.started && !s.paused)
-                .map(|(&id, _)| id)
-                .collect()
+            n.iter().filter(|(_, s)| s.started && !s.paused).map(|(&id, _)| id).collect()
         });
         let mut result = Ok(());
         for id in running {
@@ -887,15 +819,9 @@ impl Cluster {
         result
     }
 
-    /// Stop every netem.
     pub fn clear_netem(&self) -> Result<(), String> {
-        let ids: Vec<u64> = self
-            .netem
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys()
-            .copied()
-            .collect();
+        let ids: Vec<u64> =
+            self.netem.lock().unwrap_or_else(PoisonError::into_inner).keys().copied().collect();
         let mut result = Ok(());
         for id in ids {
             let r = self.set_netem(id, Netem::none());
@@ -966,10 +892,7 @@ impl Cluster {
     pub fn vote(&self, id: u64) -> Option<(u64, u64)> {
         let bytes = std::fs::read(self.node_dir(id).join("wal/vote")).ok()?;
         let (numbers, _) = bytes.as_chunks::<8>();
-        Some((
-            u64::from_le_bytes(*numbers.first()?),
-            u64::from_le_bytes(*numbers.get(1)?),
-        ))
+        Some((u64::from_le_bytes(*numbers.first()?), u64::from_le_bytes(*numbers.get(1)?)))
     }
 
     /// Kill nodes that can lose their power, at one moment: by a signal to their
@@ -1042,9 +965,7 @@ impl Cluster {
             let bytes = std::fs::read(&journal).map_err(|e| say("reading a journal", e))?;
             durable.replay(&bytes)?;
             lost.push(
-                durable
-                    .revert(&files, cut, rng)
-                    .map_err(|e| say("putting the files back", e))?,
+                durable.revert(&files, cut, rng).map_err(|e| say("putting the files back", e))?,
             );
             // What is there now is what the disk holds.
             *durable = Durable::baseline(&files).map_err(|e| say("reading the files", e))?;
@@ -1094,10 +1015,7 @@ impl Cluster {
             let _ = docker(&["rm", "-f", &format!("{}-hold", s.volume)]);
             let _ = docker(&["volume", "rm", "-f", &s.volume]);
         }
-        self.netem
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
+        self.netem.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
         self.cuts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1132,29 +1050,21 @@ impl Cluster {
                 },
             );
         });
-        let mut full: Vec<String> = [
-            "run",
-            "--rm",
-            "--memory",
-            "256m",
-            "-v",
-            &format!("{volume}:/data"),
-        ]
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+        let mut full: Vec<String> =
+            ["run", "--rm", "--memory", "256m", "-v", &format!("{volume}:/data")]
+                .iter()
+                .map(ToString::to_string)
+                .collect();
         full.extend(args.iter().map(ToString::to_string));
         let refs: Vec<&str> = full.iter().map(String::as_str).collect();
         docker_for(&refs, Duration::from_secs(120))
     }
 
-    /// Copy a directory out of a node's container.
     pub fn copy_out(&self, id: u64, path: &str, to: &Path) -> Result<(), String> {
         let name = self.state(|n| n[&id].name.clone());
         docker(&["cp", &format!("{name}:{path}"), &to.display().to_string()]).map(|_| ())
     }
 
-    /// What the node logged.
     pub fn logs(&self, id: u64) -> String {
         let Some(name) = self.state(|n| n.get(&id).map(|s| s.name.clone())) else {
             return String::new();
@@ -1162,16 +1072,12 @@ impl Cluster {
         docker_for(&["logs", &name], Duration::from_secs(60)).unwrap_or_default()
     }
 
-    /// Whether the disks of the nodes lie about what is durable.
     pub fn disk_lies(&self) -> bool {
-        self.plan
-            .power
-            .as_ref()
-            .is_some_and(|power| power.lie.is_some())
+        self.plan.power.as_ref().is_some_and(|power| power.lie.is_some())
     }
 
     /// `GET path` on a node, or `None` if it does not answer in time.
-    pub fn get(&self, id: u64, path: &str) -> Option<crate::client::Response> {
+    pub fn get(&self, id: u64, path: &str) -> Option<crate::support::client::Response> {
         let mut client = Client::connect_within(
             self.client_addr(id),
             Duration::from_millis(1500),
@@ -1189,14 +1095,13 @@ impl Cluster {
         path: &str,
         body: &[u8],
         limit: Duration,
-    ) -> Option<crate::client::Response> {
+    ) -> Option<crate::support::client::Response> {
         let mut client =
             Client::connect_within(self.client_addr(id), Duration::from_millis(1500), limit)
                 .ok()?;
         client.send(method, path, &[], body).ok()
     }
 
-    /// A node's `/status`.
     pub fn status(&self, id: u64) -> Option<Value> {
         let answer = self.get(id, "/status")?;
         if answer.status != 200 {
@@ -1205,7 +1110,6 @@ impl Cluster {
         serde_json::from_slice(&answer.body).ok()
     }
 
-    /// Wait until `condition` holds, or `limit` passes.
     pub fn wait<T>(&self, limit: Duration, condition: impl FnMut(&Self) -> Option<T>) -> Option<T> {
         self.poll(limit, Duration::from_millis(100), condition)
     }
@@ -1232,10 +1136,8 @@ impl Cluster {
     /// What each of the nodes that are up says of itself.
     pub fn views(&self, ids: &[u64]) -> Vec<NodeView> {
         thread::scope(|scope| {
-            let tasks: Vec<_> = ids
-                .iter()
-                .map(|&id| scope.spawn(move || (id, self.status(id))))
-                .collect();
+            let tasks: Vec<_> =
+                ids.iter().map(|&id| scope.spawn(move || (id, self.status(id)))).collect();
             tasks
                 .into_iter()
                 .filter_map(|t| {
@@ -1268,9 +1170,7 @@ impl Cluster {
         let list = |kind: &[&str]| -> Vec<String> {
             let mut args = kind.to_vec();
             args.extend(["--filter", &label, "-q"]);
-            docker(&args)
-                .map(|s| s.lines().map(str::to_owned).collect())
-                .unwrap_or_default()
+            docker(&args).map(|s| s.lines().map(str::to_owned).collect()).unwrap_or_default()
         };
         for id in list(&["ps", "-a"]) {
             let _ = docker(&["rm", "-f", &id]);
@@ -1325,10 +1225,7 @@ mod tests {
             "limit 10000 delay 40ms 20ms loss 2% 25% duplicate 1% reorder 10% 50%"
         );
         // Reordering without a delay gets one.
-        let n = Netem {
-            reorder_pct: 5.0,
-            ..Netem::none()
-        };
+        let n = Netem { reorder_pct: 5.0, ..Netem::none() };
         assert!(n.args().contains("delay 2ms"));
     }
 }

@@ -30,11 +30,6 @@
 //! them is not committed; a crash it saves is made a test in `server/tests` or
 //! in the module it is found in, with the fix. The dictionaries in `dict/` are
 //! for the targets whose bytes are text (`-dict=dict/search.dict`).
-//!
-//! The text targets split their input on separators so that a dictionary and
-//! the corpus keep working: `search` is `query\nx-deadline-ms\nx-min-lsn\nbody`,
-//! `write` is `key\nx-version\nbody`, `tokens` is `role byte, file NUL header NUL
-//! header...`, `checkpoint` is `description NUL manifest`.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -49,11 +44,7 @@ pub fn catalog() -> &'static Catalog {
     CATALOG.get_or_init(|| {
         let mut catalog = Catalog::new();
         let refs: Vec<Vec<(u32, u32)>> = (0..8u32)
-            .map(|r| {
-                (0..64u32)
-                    .map(|i| ((i * 7 + r * 13) % 97, 100 + i * 5))
-                    .collect()
-            })
+            .map(|r| (0..64u32).map(|i| ((i * 7 + r * 13) % 97, 100 + i * 5)).collect())
             .collect();
         catalog.add_many(refs);
         catalog

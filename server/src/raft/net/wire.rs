@@ -172,11 +172,7 @@ impl Out {
     pub(crate) fn new(kind: u8, capacity: usize) -> Self {
         let mut head = Vec::with_capacity(HEADER + capacity);
         head.extend_from_slice(&[0; HEADER]);
-        Self {
-            kind,
-            head,
-            parts: Vec::new(),
-        }
+        Self { kind, head, parts: Vec::new() }
     }
 
     /// A frame of `kind` with exactly the bytes `body`.
@@ -311,11 +307,7 @@ pub(crate) async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Resu
     while filled < HEADER {
         let n = reader.read(&mut header[filled..]).await?;
         if n == 0 {
-            return if filled == 0 {
-                Ok(None)
-            } else {
-                Err(io::ErrorKind::UnexpectedEof.into())
-            };
+            return if filled == 0 { Ok(None) } else { Err(io::ErrorKind::UnexpectedEof.into()) };
         }
         filled += n;
     }
@@ -334,10 +326,7 @@ pub(crate) async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Resu
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
     }
-    Ok(Some(Frame {
-        kind: header[0],
-        body: body.freeze(),
-    }))
+    Ok(Some(Frame { kind: header[0], body: body.freeze() }))
 }
 
 pub(crate) fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
@@ -370,21 +359,15 @@ impl Reader {
     }
 
     pub(crate) fn u16(&mut self) -> io::Result<u16> {
-        Ok(u16::from_le_bytes(
-            self.take(2)?.try_into().expect("2 bytes"),
-        ))
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("2 bytes")))
     }
 
     pub(crate) fn u32(&mut self) -> io::Result<u32> {
-        Ok(u32::from_le_bytes(
-            self.take(4)?.try_into().expect("4 bytes"),
-        ))
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
     }
 
     pub(crate) fn u64(&mut self) -> io::Result<u64> {
-        Ok(u64::from_le_bytes(
-            self.take(8)?.try_into().expect("8 bytes"),
-        ))
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
     }
 
     /// The next `n` bytes, shared.
@@ -427,10 +410,7 @@ fn get_vote(reader: &mut Reader) -> io::Result<Vote> {
         1 => true,
         other => return Err(invalid(format!("a vote with flag {other}"))),
     };
-    Ok(Vote {
-        leader_id: LeaderId { term, node_id },
-        committed,
-    })
+    Ok(Vote { leader_id: LeaderId { term, node_id }, committed })
 }
 
 fn put_log_id(out: &mut Out, id: Option<&LogId>) {
@@ -523,18 +503,10 @@ pub(crate) fn decode_append(body: Bytes) -> io::Result<AppendEntriesRequest<Type
             tag if is_operation_tag(tag) => EntryPayload::Normal(Operation::new(tag, payload)),
             tag => return Err(invalid(format!("an entry of kind {tag}"))),
         };
-        entries.push(Entry::new(
-            LogId::new(LeaderId { term, node_id }, index),
-            payload,
-        ));
+        entries.push(Entry::new(LogId::new(LeaderId { term, node_id }, index), payload));
     }
     reader.finish()?;
-    Ok(AppendEntriesRequest {
-        vote,
-        prev_log_id,
-        entries,
-        leader_commit,
-    })
+    Ok(AppendEntriesRequest { vote, prev_log_id, entries, leader_commit })
 }
 
 /// The answer to an append request, as a frame.
@@ -754,10 +726,7 @@ pub(crate) fn decode_forward_reply(body: Bytes) -> io::Result<(u64, Answer)> {
             let mut done = Vec::with_capacity(count);
             for _ in 0..count {
                 let applied = status_of(reader.u8()?)?;
-                done.push(Done {
-                    applied,
-                    lsn: reader.u64()?,
-                });
+                done.push(Done { applied, lsn: reader.u64()? });
             }
             reader.finish()?;
             Ok(done)
@@ -776,10 +745,7 @@ pub(crate) fn decode_forward_reply(body: Bytes) -> io::Result<(u64, Answer)> {
         4 => Err(Refusal::Failed(text(&reader))),
         5 => {
             let too_large = reader.u8()? != 0;
-            Err(Refusal::Invalid {
-                too_large,
-                message: text(&reader),
-            })
+            Err(Refusal::Invalid { too_large, message: text(&reader) })
         }
         6 => Err(Refusal::NoRoom(text(&reader))),
         other => return Err(invalid(format!("a forward answer of kind {other}"))),

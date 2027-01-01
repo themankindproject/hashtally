@@ -32,21 +32,14 @@ fn layout(seg: &Segment) -> (usize, usize, usize, usize, usize, usize, usize) {
     let keys = refs_end.next_multiple_of(8);
     let offsets = (keys + 4 * k).next_multiple_of(8);
     // Packed references store no reference offsets.
-    let offset_arrays = if seg.ref_coding() == RefCoding::Gaps {
-        2
-    } else {
-        1
-    };
+    let offset_arrays = if seg.ref_coding() == RefCoding::Gaps { 2 } else { 1 };
     let mults = offsets + offset_arrays * 8 * (k + 1);
     let footer = (mults + k).next_multiple_of(8);
     (keys, offsets, mults, refs, times, refs_end, footer)
 }
 
 fn query() -> Query {
-    Query::from_pairs(
-        (0..200u32).map(|i| (i.wrapping_mul(0x9E37_79B1) % 700, i)),
-        Some(64),
-    )
+    Query::from_pairs((0..200u32).map(|i| (i.wrapping_mul(0x9E37_79B1) % 700, i)), Some(64))
 }
 
 #[test]
@@ -90,17 +83,11 @@ fn corruption_of(seg: &Segment) {
 
     let mut bad = good.clone();
     bad[0] = b'X';
-    assert!(matches!(
-        Segment::read_from(bad.as_slice()),
-        Err(StorageError::BadMagic)
-    ));
+    assert!(matches!(Segment::read_from(bad.as_slice()), Err(StorageError::BadMagic)));
 
     let mut bad = good.clone();
     bad[4] = 9;
-    assert!(matches!(
-        Segment::read_from(bad.as_slice()),
-        Err(StorageError::UnsupportedVersion(9))
-    ));
+    assert!(matches!(Segment::read_from(bad.as_slice()), Err(StorageError::UnsupportedVersion(9))));
     // No other version is read, a later one or none at all.
     for version in [0u8, 2] {
         let mut bad = good.clone();
@@ -113,10 +100,7 @@ fn corruption_of(seg: &Segment) {
 
     for cut in [HEADER - 1, offsets_at + 3, footer_at, good.len() - 1] {
         let err = Segment::read_from(&good[..cut]).unwrap_err();
-        assert!(
-            matches!(err, StorageError::Truncated),
-            "cut at {cut}: {err}"
-        );
+        assert!(matches!(err, StorageError::Truncated), "cut at {cut}: {err}");
     }
 
     // Claim more postings than a segment may hold, or more keys than there
@@ -131,14 +115,7 @@ fn corruption_of(seg: &Segment) {
     assert!(matches!(err, StorageError::Corrupt(_)), "{err}");
 
     // Any flipped data byte fails the checksum (padding is not data).
-    for at in [
-        keys_at,
-        offsets_at + 8,
-        mults_at + 2,
-        refs_at + 5,
-        times_at + 9,
-        refs_end - 1,
-    ] {
+    for at in [keys_at, offsets_at + 8, mults_at + 2, refs_at + 5, times_at + 9, refs_end - 1] {
         let mut bad = good.clone();
         bad[at] ^= 0x40;
         let err = Segment::read_from(bad.as_slice()).unwrap_err();
@@ -146,10 +123,7 @@ fn corruption_of(seg: &Segment) {
     }
     let mut bad = good.clone();
     bad[footer_at] ^= 1;
-    assert!(matches!(
-        Segment::read_from(bad.as_slice()),
-        Err(StorageError::Checksum)
-    ));
+    assert!(matches!(Segment::read_from(bad.as_slice()), Err(StorageError::Checksum)));
 
     // The header is covered too: a width change that keeps the packed
     // length (two 1-bit times read as 2-bit) fails the checksum instead
@@ -159,10 +133,7 @@ fn corruption_of(seg: &Segment) {
     tiny.write_to(&mut bytes).unwrap();
     assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 1);
     bytes[8] = 2;
-    assert!(matches!(
-        Segment::read_from(bytes.as_slice()),
-        Err(StorageError::Checksum)
-    ));
+    assert!(matches!(Segment::read_from(bytes.as_slice()), Err(StorageError::Checksum)));
 
     // Error values display and chain.
     let err = Segment::read_from(&good[..10]).unwrap_err();
@@ -190,12 +161,7 @@ fn catalog_snapshot_keeps_ids_liveness_and_segments() {
         assert!(cat.remove(id));
     }
     let q = Query::from_pairs(
-        (0..100u32).map(|j| {
-            (
-                33u32.wrapping_mul(2_654_435_761).wrapping_add(j * 7) % 5_000,
-                j,
-            )
-        }),
+        (0..100u32).map(|j| (33u32.wrapping_mul(2_654_435_761).wrapping_add(j * 7) % 5_000, j)),
         Some(64),
     );
     let o = SearchOptions::default();
@@ -274,12 +240,7 @@ fn catalog_snapshot_keeps_the_reference_coding() {
     }
     cat.remove(3);
     let q = Query::from_pairs(
-        (0..80u32).map(|j| {
-            (
-                11u32.wrapping_mul(2_654_435_761).wrapping_add(j * 5) % 3_000,
-                j,
-            )
-        }),
+        (0..80u32).map(|j| (11u32.wrapping_mul(2_654_435_761).wrapping_add(j * 5) % 3_000, j)),
         Some(64),
     );
     let o = SearchOptions::default();
@@ -291,26 +252,16 @@ fn catalog_snapshot_keeps_the_reference_coding() {
     cat.write_to(&mut bytes).unwrap();
     let mut back = Catalog::read_from(bytes.as_slice()).unwrap();
     assert_eq!(back.ref_coding(), RefCoding::Gaps);
-    assert!(
-        back.segments()
-            .all(|seg| seg.ref_coding() == RefCoding::Gaps)
-    );
+    assert!(back.segments().all(|seg| seg.ref_coding() == RefCoding::Gaps));
     assert_eq!(back.search(&q, &o, &mut s).unwrap(), before);
     back.add([(1, 1)]);
-    assert!(
-        back.segments()
-            .all(|seg| seg.ref_coding() == RefCoding::Gaps)
-    );
+    assert!(back.segments().all(|seg| seg.ref_coding() == RefCoding::Gaps));
 
     let mut packed = Catalog::read_from(bytes.as_slice()).unwrap();
     packed.set_ref_coding(RefCoding::Packed);
     packed.compact();
     assert_eq!(packed.segment_count(), 1);
-    assert!(
-        packed
-            .segments()
-            .all(|seg| seg.ref_coding() == RefCoding::Packed)
-    );
+    assert!(packed.segments().all(|seg| seg.ref_coding() == RefCoding::Packed));
     assert_eq!(packed.search(&q, &o, &mut s).unwrap(), before);
 }
 
@@ -362,10 +313,7 @@ fn trusted_catalog_loads_match_full_ones() {
     // The liveness bitmap is still checked.
     let mut bad = bytes;
     bad[CATALOG_HEADER] ^= 1;
-    assert!(matches!(
-        Catalog::read_from_trusted(bad.as_slice()),
-        Err(StorageError::Checksum)
-    ));
+    assert!(matches!(Catalog::read_from_trusted(bad.as_slice()), Err(StorageError::Checksum)));
 }
 
 #[test]
@@ -379,24 +327,15 @@ fn catalog_snapshot_corruption_is_reported() {
     cat.write_to(&mut good).unwrap();
 
     // The two kinds do not read as each other.
-    assert!(matches!(
-        Segment::read_from(good.as_slice()),
-        Err(StorageError::BadMagic)
-    ));
+    assert!(matches!(Segment::read_from(good.as_slice()), Err(StorageError::BadMagic)));
     let mut seg_bytes = Vec::new();
     cat.segment(0).unwrap().write_to(&mut seg_bytes).unwrap();
-    assert!(matches!(
-        Catalog::read_from(seg_bytes.as_slice()),
-        Err(StorageError::BadMagic)
-    ));
+    assert!(matches!(Catalog::read_from(seg_bytes.as_slice()), Err(StorageError::BadMagic)));
 
     // Flip a liveness bit: the bitmap checksum catches it.
     let mut bad = good.clone();
     bad[CATALOG_HEADER] ^= 1;
-    assert!(matches!(
-        Catalog::read_from(bad.as_slice()),
-        Err(StorageError::Checksum)
-    ));
+    assert!(matches!(Catalog::read_from(bad.as_slice()), Err(StorageError::Checksum)));
 
     // Truncate inside a segment.
     let err = Catalog::read_from(&good[..good.len() - 4]).unwrap_err();
@@ -405,18 +344,12 @@ fn catalog_snapshot_corruption_is_reported() {
     // An implausible segment count is refused before reading any segment.
     let mut bad = good.clone();
     bad[24..32].copy_from_slice(&(1u64 << 40).to_le_bytes());
-    assert!(matches!(
-        Catalog::read_from(bad.as_slice()),
-        Err(StorageError::Corrupt(_))
-    ));
+    assert!(matches!(Catalog::read_from(bad.as_slice()), Err(StorageError::Corrupt(_))));
 
     // An id space wider than `u32` is refused before the bitmap is read.
     let mut bad = good.clone();
     bad[16..24].copy_from_slice(&(1u64 << 32).to_le_bytes());
-    assert!(matches!(
-        Catalog::read_from(bad.as_slice()),
-        Err(StorageError::Corrupt(_))
-    ));
+    assert!(matches!(Catalog::read_from(bad.as_slice()), Err(StorageError::Corrupt(_))));
 
     // The header counts are checksummed: a smaller segment count would
     // silently drop a segment, and an id space grown within the same
@@ -424,16 +357,10 @@ fn catalog_snapshot_corruption_is_reported() {
     assert_eq!(cat.segment_count(), 2, "a large and a small segment");
     let mut bad = good.clone();
     bad[24..32].copy_from_slice(&1u64.to_le_bytes());
-    assert!(matches!(
-        Catalog::read_from(bad.as_slice()),
-        Err(StorageError::Checksum)
-    ));
+    assert!(matches!(Catalog::read_from(bad.as_slice()), Err(StorageError::Checksum)));
     let mut bad = good.clone();
     bad[16..24].copy_from_slice(&3u64.to_le_bytes());
-    assert!(matches!(
-        Catalog::read_from(bad.as_slice()),
-        Err(StorageError::Checksum)
-    ));
+    assert!(matches!(Catalog::read_from(bad.as_slice()), Err(StorageError::Checksum)));
 }
 
 #[test]
@@ -460,23 +387,14 @@ type Fingerprint = (usize, u64);
 /// Length and FNV-1a hash of the fixed catalog's and the fixed segment's
 /// snapshots (format version 1), references packed and coded as gaps.
 const GOLDEN: [(RefCoding, Fingerprint, Fingerprint); 2] = [
-    (
-        RefCoding::Packed,
-        (96_960, 10_744_184_903_463_216_290),
-        (32_096, 8_595_667_794_029_778_045),
-    ),
-    (
-        RefCoding::Gaps,
-        (141_368, 340_112_865_334_995_590),
-        (48_912, 11_881_422_705_215_068_046),
-    ),
+    (RefCoding::Packed, (96_960, 10_744_184_903_463_216_290), (32_096, 8_595_667_794_029_778_045)),
+    (RefCoding::Gaps, (141_368, 340_112_865_334_995_590), (48_912, 11_881_422_705_215_068_046)),
 ];
 
-/// FNV-1a over `bytes`.
 fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3)
-    })
+    bytes
+        .iter()
+        .fold(0xCBF2_9CE4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3))
 }
 
 /// The format is a contract with the files already written: a fixed
@@ -498,10 +416,7 @@ fn snapshot_bytes_are_stable() {
 fn fixed_snapshots(coding: RefCoding) -> (Fingerprint, Fingerprint) {
     let rows = |seed: u32| {
         (0..300u32).map(move |j| {
-            (
-                seed.wrapping_mul(2_654_435_761).wrapping_add(j * 7) % 4_000,
-                j * 3 % 1_000,
-            )
+            (seed.wrapping_mul(2_654_435_761).wrapping_add(j * 7) % 4_000, j * 3 % 1_000)
         })
     };
     let mut builder = Catalog::builder();
@@ -530,7 +445,6 @@ fn fixed_snapshots(coding: RefCoding) -> (Fingerprint, Fingerprint) {
     (catalog, (bytes.len(), fnv1a(&bytes)))
 }
 
-/// Memory-mapped snapshots (`mmap` feature).
 #[cfg(feature = "mmap")]
 mod mapped {
     use super::*;
@@ -560,12 +474,7 @@ mod mapped {
             assert!(cat.remove(id));
         }
         let q = Query::from_pairs(
-            (0..100u32).map(|j| {
-                (
-                    33u32.wrapping_mul(2_654_435_761).wrapping_add(j * 7) % 5_000,
-                    j,
-                )
-            }),
+            (0..100u32).map(|j| (33u32.wrapping_mul(2_654_435_761).wrapping_add(j * 7) % 5_000, j)),
             Some(64),
         );
         (cat, q)
@@ -605,12 +514,7 @@ mod mapped {
         let mut m = mapped.clone();
         assert_eq!(m.add([(1, 1)]), 45);
         assert!(m.remove(33));
-        assert!(
-            m.search(&q, &o, &mut s)
-                .unwrap()
-                .iter()
-                .all(|c| c.reference != 33)
-        );
+        assert!(m.search(&q, &o, &mut s).unwrap().iter().all(|c| c.reference != 33));
         m.compact();
         assert_eq!(m.segment_count(), 1);
         assert_eq!(m.posting_count(), 40 * 100 + 1);
@@ -677,12 +581,7 @@ mod mapped {
             assert!(matches!(err, StorageError::Checksum), "byte {at}: {err}");
         }
         // Truncated anywhere: refused, never read past the file.
-        for cut in [
-            CATALOG_HEADER - 1,
-            good.len() / 3,
-            good.len() - 4,
-            good.len() - 1,
-        ] {
+        for cut in [CATALOG_HEADER - 1, good.len() / 3, good.len() - 4, good.len() - 1] {
             std::fs::write(&path, &good[..cut]).unwrap();
             let err = Catalog::map_from(&path).unwrap_err();
             assert!(
@@ -691,25 +590,13 @@ mod mapped {
             );
         }
         std::fs::write(&path, b"AFCT").unwrap();
-        assert!(matches!(
-            Catalog::map_from(&path).unwrap_err(),
-            StorageError::Truncated
-        ));
+        assert!(matches!(Catalog::map_from(&path).unwrap_err(), StorageError::Truncated));
         std::fs::remove_file(&path).unwrap();
-        assert!(matches!(
-            Catalog::map_from(&path).unwrap_err(),
-            StorageError::Io(_)
-        ));
+        assert!(matches!(Catalog::map_from(&path).unwrap_err(), StorageError::Io(_)));
         // A segment file is not a catalog and the other way round.
         let seg_path = temp("seg.afx");
-        cat.segment(0)
-            .unwrap()
-            .write_to(std::fs::File::create(&seg_path).unwrap())
-            .unwrap();
-        assert!(matches!(
-            Catalog::map_from(&seg_path).unwrap_err(),
-            StorageError::BadMagic
-        ));
+        cat.segment(0).unwrap().write_to(std::fs::File::create(&seg_path).unwrap()).unwrap();
+        assert!(matches!(Catalog::map_from(&seg_path).unwrap_err(), StorageError::BadMagic));
         std::fs::remove_file(&seg_path).unwrap();
     }
 }

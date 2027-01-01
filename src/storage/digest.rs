@@ -12,15 +12,12 @@
 //! changes the checksum, and with it the digest, except with probability
 //! 2<sup>-64</sup>; a different version or key shows in its own field.
 //!
-//! The row checksum is XXH64 with seed 0 of the row's eight bytes, which is
-//! what a system that holds the same rows as `(hash UInt32, t_anchor UInt32)`
-//! reproduces with one query: `ClickHouse`'s `xxHash64` of the row as a
-//! `UInt64`, summed with `sum`. The usage guide writes it out.
+//! The row checksum is [`ReferenceDigest::row_checksum`].
 //!
-//! [`ReferenceDigests::compute`] makes them all in one pass over the catalog's
-//! postings, which is what a restore drill (a restored store against a
-//! follower) and a reconciliation against another store of the same
-//! references compare.
+//! They are what a restore drill (a restored store against a follower) and
+//! a reconciliation against another store of the same references compare;
+//! [`ReferenceDigests::compute`] makes them all in one pass over the
+//! catalog's postings.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -183,23 +180,12 @@ impl<'a> ReferenceDigests<'a> {
         order
             .extend((0..ids as u32).filter(|&id| catalog.is_live(id) && keys.record(id).is_some()));
         if order.is_empty() {
-            return Self {
-                keys,
-                order,
-                sums: Vec::new(),
-            };
+            return Self { keys, order, sums: Vec::new() };
         }
         order.sort_unstable_by(|&a, &b| key_of(keys, a).cmp(key_of(keys, b)));
-        let threads = if catalog.posting_count() < PARALLEL_MIN {
-            1
-        } else {
-            threads.clamp(1, hardware())
-        };
-        Self {
-            keys,
-            order,
-            sums: sums_of(catalog, threads, TASK_KEYS),
-        }
+        let threads =
+            if catalog.posting_count() < PARALLEL_MIN { 1 } else { threads.clamp(1, hardware()) };
+        Self { keys, order, sums: sums_of(catalog, threads, TASK_KEYS) }
     }
 
     /// The number of digests: live references that have a key.
@@ -227,10 +213,7 @@ impl<'a> ReferenceDigests<'a> {
     /// by key, `O(log n)` lookups.
     #[must_use]
     pub fn get(&self, key: &Key) -> Option<ReferenceDigest> {
-        let at = self
-            .order
-            .binary_search_by(|&id| key_of(self.keys, id).cmp(key))
-            .ok()?;
+        let at = self.order.binary_search_by(|&id| key_of(self.keys, id).cmp(key)).ok()?;
         Some(self.digest(self.order[at]))
     }
 
@@ -241,35 +224,22 @@ impl<'a> ReferenceDigests<'a> {
     }
 
     fn digest(&self, id: u32) -> ReferenceDigest {
-        let &(key, version) = self
-            .keys
-            .record(id)
-            .expect("a digest is made for an id that has a record");
+        let &(key, version) =
+            self.keys.record(id).expect("a digest is made for an id that has a record");
         let sum = self.sums.get(id as usize).copied().unwrap_or_default();
-        ReferenceDigest {
-            key,
-            version,
-            rows: sum.rows,
-            checksum: sum.checksum,
-        }
+        ReferenceDigest { key, version, rows: sum.rows, checksum: sum.checksum }
     }
 }
 
 impl fmt::Debug for ReferenceDigests<'_> {
     /// Counted rather than listed: one digest per live keyed reference.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReferenceDigests")
-            .field("len", &self.order.len())
-            .finish_non_exhaustive()
+        f.debug_struct("ReferenceDigests").field("len", &self.order.len()).finish_non_exhaustive()
     }
 }
 
-/// The key of an id that has a record.
 fn key_of(keys: &Keys, id: u32) -> &Key {
-    &keys
-        .record(id)
-        .expect("a digest is made for an id that has a record")
-        .0
+    &keys.record(id).expect("a digest is made for an id that has a record").0
 }
 
 /// The sums of every reference id of `catalog`, one entry per id up to the
@@ -296,10 +266,7 @@ fn sums_of(catalog: &Catalog, threads: usize, task_keys: usize) -> Vec<Sum> {
                 .map(move |from| (s, from..(from + task_keys.max(1)).min(keys)))
         })
         .collect();
-    let threads = threads
-        .min(SUMS_BYTES / (ids.max(1) * size_of::<Sum>()))
-        .min(tasks.len())
-        .max(1);
+    let threads = threads.min(SUMS_BYTES / (ids.max(1) * size_of::<Sum>())).min(tasks.len()).max(1);
     if threads == 1 {
         let mut sums = vec![Sum::default(); ids];
         for (s, keys) in tasks {
@@ -336,9 +303,7 @@ fn sums_of(catalog: &Catalog, threads: usize, task_keys: usize) -> Vec<Sum> {
 fn add_rows(segment: &Segment, keys: Range<usize>, sums: &mut [Sum]) {
     segment.for_each_posting(keys, |hash, reference, time| {
         let sum = &mut sums[reference as usize];
-        sum.checksum = sum
-            .checksum
-            .wrapping_add(ReferenceDigest::row_checksum(hash, time));
+        sum.checksum = sum.checksum.wrapping_add(ReferenceDigest::row_checksum(hash, time));
         sum.rows += 1;
     });
 }
@@ -356,9 +321,7 @@ mod tests {
     fn xxh64(data: &[u8], seed: u64) -> u64 {
         let word = |at: &[u8]| u64::from_le_bytes(at[..8].try_into().expect("8 bytes"));
         let round = |acc: u64, input: u64| {
-            acc.wrapping_add(input.wrapping_mul(P2))
-                .rotate_left(31)
-                .wrapping_mul(P1)
+            acc.wrapping_add(input.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1)
         };
         let merge =
             |acc: u64, value: u64| (acc ^ round(0, value)).wrapping_mul(P1).wrapping_add(P4);
@@ -387,24 +350,16 @@ mod tests {
         };
         h = h.wrapping_add(data.len() as u64);
         while rest.len() >= 8 {
-            h = (h ^ round(0, word(rest)))
-                .rotate_left(27)
-                .wrapping_mul(P1)
-                .wrapping_add(P4);
+            h = (h ^ round(0, word(rest))).rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
             rest = &rest[8..];
         }
         if rest.len() >= 4 {
             let four = u64::from(u32::from_le_bytes(rest[..4].try_into().expect("4 bytes")));
-            h = (h ^ four.wrapping_mul(P1))
-                .rotate_left(23)
-                .wrapping_mul(P2)
-                .wrapping_add(P3);
+            h = (h ^ four.wrapping_mul(P1)).rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
             rest = &rest[4..];
         }
         for &byte in rest {
-            h = (h ^ u64::from(byte).wrapping_mul(P5))
-                .rotate_left(11)
-                .wrapping_mul(P1);
+            h = (h ^ u64::from(byte).wrapping_mul(P5)).rotate_left(11).wrapping_mul(P1);
         }
         h ^= h >> 33;
         h = h.wrapping_mul(P2);
@@ -426,22 +381,11 @@ mod tests {
                 b"The quick brown fox jumps over the lazy dog, again and again and again",
                 820_183_466_028_621_060,
             ),
-            (
-                b"0123456789abcdef0123456789abcdef",
-                7_217_744_722_875_508_421,
-            ),
-            (
-                b"abcdefghijklmnopqrstuvwxyz0123456789ABCDEF",
-                1_539_807_644_204_849_525,
-            ),
+            (b"0123456789abcdef0123456789abcdef", 7_217_744_722_875_508_421),
+            (b"abcdefghijklmnopqrstuvwxyz0123456789ABCDEF", 1_539_807_644_204_849_525),
         ];
         for (input, want) in known {
-            assert_eq!(
-                xxh64(input, 0),
-                want,
-                "{:?}",
-                String::from_utf8_lossy(input)
-            );
+            assert_eq!(xxh64(input, 0), want, "{:?}", String::from_utf8_lossy(input));
         }
     }
 
@@ -460,11 +404,7 @@ mod tests {
             (7, 168_749, 16_108_847_182_202_270_275),
         ];
         for (hash, time, want) in from_clickhouse {
-            assert_eq!(
-                ReferenceDigest::row_checksum(hash, time),
-                want,
-                "row ({hash}, {time})"
-            );
+            assert_eq!(ReferenceDigest::row_checksum(hash, time), want, "row ({hash}, {time})");
         }
         let mut rng = Rng(0x5848_4836_3400_0001);
         for _ in 0..2_000 {
@@ -500,9 +440,7 @@ mod tests {
     /// A reference's rows: some hashes shared with the others and some
     /// repeated, and times that repeat so that rows are duplicated.
     fn rows(rng: &mut Rng, n: usize) -> Vec<(u32, u32)> {
-        (0..n)
-            .map(|_| (rng.below(400) as u32 * 3, rng.below(30) as u32 * 5))
-            .collect()
+        (0..n).map(|_| (rng.below(400) as u32 * 3, rng.below(30) as u32 * 5)).collect()
     }
 
     /// Every number of threads and every size of task gives the sums of
@@ -516,11 +454,7 @@ mod tests {
             catalog.set_ref_coding(coding);
             let mut references = Vec::new();
             for r in 0..70 {
-                let n = if r == 3 {
-                    0
-                } else {
-                    1 + rng.below(120) as usize
-                };
+                let n = if r == 3 { 0 } else { 1 + rng.below(120) as usize };
                 let rows = rows(&mut rng, n);
                 assert_eq!(catalog.add(rows.iter().copied()), r);
                 references.push(rows);
@@ -607,10 +541,7 @@ mod tests {
         // Removed references are left out of a flush; their sums are not
         // asked for.
         let live = |sums: Vec<Sum>| -> Vec<(usize, Sum)> {
-            sums.into_iter()
-                .enumerate()
-                .filter(|&(id, _)| cat.is_live(id as u32))
-                .collect()
+            sums.into_iter().enumerate().filter(|&(id, _)| cat.is_live(id as u32)).collect()
         };
         assert_eq!(live(sums_of(&cat, 2, 64)), live(sums_of(&flushed, 2, 64)));
     }

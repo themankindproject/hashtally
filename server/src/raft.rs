@@ -13,7 +13,7 @@
 //!
 //! # What is kept where
 //!
-//! Everything lives in the WAL's directory.
+//! Everything lives in the WAL's directory (the table is in server/README.md).
 //!
 //! - **Entries** are WAL records: the term, the leader's node id and the
 //!   index of the entry's log id, a one-byte `kind`, and a payload. An
@@ -30,10 +30,9 @@
 //!   it is written only when no node runs one). A kind this module does not
 //!   know (0, or 6 to 15) is an error when read, not a record to skip, and an
 //!   operation whose tag is one of those is refused when appended.
-//! - **The vote** is its own file, `vote`, replaced atomically on every
-//!   change (written beside, synced, renamed over, the directory synced), so
-//!   it is the old vote or the new one after a crash and never half of either.
-//!   `save_vote` returns only after that. The file is 21 bytes, little-endian:
+//! - **The vote** is its own file, `vote`, replaced atomically (see the `vote`
+//!   module) and synced before `save_vote` returns. The file is 21 bytes,
+//!   little-endian:
 //!
 //!   ```text
 //!   vote  term u64 | node u64 | committed u8 | crc32c u32
@@ -53,26 +52,21 @@
 //!
 //! # Leader ids
 //!
-//! The type configuration uses openraft's advanced leader id, the one that
-//! holds a term and a node id (several candidates may lead in one term; the
-//! total order on the pair keeps it safe). That is what the WAL's record
-//! carries beside the index: a log id is `(term, node, index)` here and in the
-//! archive. A log written under one leader id type cannot be read under the
-//! other, so this is a format decision, not a tuning one.
+//! The type configuration uses openraft's advanced leader id (a term and a node
+//! id: several candidates may lead in one term, and the total order on the
+//! pair keeps it safe), which the WAL's record carries beside the index: a log
+//! id is `(term, node, index)` here and in the archive. A log written under the
+//! other leader id type cannot be read under this one.
 //!
 //! # Byte caps
 //!
 //! openraft counts entries, not bytes, and the service's entries are up to
-//! 16 MiB. The store caps by bytes in both directions, at the WAL's
-//! `max_batch_bytes` (1 MiB):
-//!
-//! - an `append` is cut by the WAL into batches of at most that, each written
-//!   with one vectored write and synced as it goes, so a long append does not
-//!   wait for its own tail;
-//! - `limited_get_log_entries`, which replication reads through, returns
-//!   entries until that many bytes (heads included) have been taken, and at
-//!   least one entry, so an entry over the cap is sent alone.
-//!
+//! 16 MiB, so the store caps by bytes in both directions, at the WAL's
+//! `max_batch_bytes` (1 MiB): an `append` is cut by the WAL into batches of at
+//! most that, each synced as it goes, so a long append does not wait for its
+//! own tail; `limited_get_log_entries`, which replication reads through,
+//! returns entries until that many bytes (heads included) have been taken, and
+//! at least one, so an entry over the cap is sent alone.
 //! `try_get_log_entries` is not capped: openraft's contract is to return every
 //! entry in the range (it reads the apply range and the membership scan
 //! through it).
@@ -104,18 +98,15 @@
 //! [`StateMachine`] applies the entries openraft commits to a
 //! [`CatalogStore`](hashtally::CatalogStore) with the apply path a node that
 //! leads its own log runs, and answers the request that wrote an entry from
-//! the apply: the entry's response is an [`Applied`], what the operation did.
-//! openraft's first entry (the membership a group is started with) is at log
-//! index 0, where the log of a single node starts at 1, and blank entries and
-//! membership changes only move the applied position on.
+//! the apply: the entry's response is an [`Applied`]. openraft's first entry
+//! (the membership a group is started with) is at log index 0, where the log of
+//! a single node starts at 1, and blank entries and membership changes only
+//! move the applied position on.
 //!
-//! Its snapshots are the store's checkpoints: built on request from a freeze of
-//! the catalog, written by a thread of its own while entries go on being
-//! applied, and then **pinned** by hard links, so that what a peer copies out
-//! of band stays as it was whatever the store does next (see [`Pinned`]). A
-//! snapshot a peer sent is installed by checking it, linking it into a new
-//! generation of the store and swapping that in, which takes as long as the
-//! checks and the row count: no byte of the checkpoint goes through openraft.
+//! Its snapshots are the store's checkpoints, **pinned** by hard links so that
+//! what a peer copies out of band stays as it was whatever the store does next
+//! (see [`Pinned`]). An installed snapshot takes as long as the checks and the
+//! row count: no byte of the checkpoint goes through openraft.
 //!
 //! Unix only, like the WAL.
 

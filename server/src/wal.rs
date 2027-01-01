@@ -16,10 +16,7 @@
 //!
 //! The record's checksum covers every byte after it, so a damaged length is
 //! caught like a damaged payload, and a record of zeros (a file a crash
-//! extended but never wrote) does not pass for an empty one. The term, the
-//! leader's node id and the index are what openraft's log id holds; `kind` is
-//! a tag the caller owns, and the payload is opaque. An index is the log
-//! position the service answers as `lsn`.
+//! extended but never wrote) does not pass for an empty one.
 //!
 //! # Appending and syncing
 //!
@@ -65,15 +62,6 @@
 //! names; a follower is told a position is committed before its own copy of
 //! the entries is durable, so a copy written ahead of the sync pointed past the
 //! end of the log after a power cut and openraft refused to start.
-//!
-//! # Where the log stands
-//!
-//! [`Wal::extent`] is a handle on the first and last index, the last index a
-//! sync has made durable and the bytes of the segment files, read from
-//! atomics: the log stores them under the lock it holds to change what it
-//! has (three relaxed stores an append) and the sync thread stores the
-//! durable one after each sync. A gauge reads them without waiting for an
-//! append, a purge or a sync.
 //!
 //! Unix only: positional reads, directory syncs.
 
@@ -194,8 +182,7 @@ impl Extent {
     /// Publish what `state` holds.
     fn publish(&self, state: &State) {
         let last = state.last.or(state.purged).map_or(0, |id| id.index);
-        self.first
-            .store(state.first_index().unwrap_or(last + 1), Relaxed);
+        self.first.store(state.first_index().unwrap_or(last + 1), Relaxed);
         self.last.store(last, Relaxed);
         self.bytes.store(state.bytes, Relaxed);
     }
@@ -295,10 +282,7 @@ impl Pending {
     pub fn wait(self) -> Result<Range<u64>, Error> {
         match self.done {
             None => Ok(self.indexes),
-            Some(done) => done
-                .blocking_recv()
-                .map_err(|_| Error::Closed)?
-                .map(|()| self.indexes),
+            Some(done) => done.blocking_recv().map_err(|_| Error::Closed)?.map(|()| self.indexes),
         }
     }
 }
@@ -458,9 +442,7 @@ pub struct Wal {
 
 impl fmt::Debug for Wal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Wal")
-            .field("dir", &self.inner.dir)
-            .finish_non_exhaustive()
+        f.debug_struct("Wal").field("dir", &self.inner.dir).finish_non_exhaustive()
     }
 }
 
@@ -486,20 +468,9 @@ impl Wal {
         options.validate()?;
         let dir = dir.as_ref().to_path_buf();
         create_dir(&dir)?;
-        let recover::Recovered {
-            segments,
-            purged,
-            last,
-            stats,
-        } = recover::recover(&dir)?;
+        let recover::Recovered { segments, purged, last, stats } = recover::recover(&dir)?;
         let options = Arc::new(options);
-        let mut state = State {
-            segments,
-            purged,
-            last,
-            committed: None,
-            bytes: 0,
-        };
+        let mut state = State { segments, purged, last, committed: None, bytes: 0 };
         state.recount();
         let extent = Arc::new(Extent::default());
         extent.publish(&state);
@@ -530,10 +501,7 @@ impl Wal {
         let dir = dir.as_ref();
         create_dir(dir)?;
         if purged::read(dir)?.is_some() || !recover::list(dir)?.is_empty() {
-            return Err(Error::Invalid(format!(
-                "{} already holds a log",
-                dir.display()
-            )));
+            return Err(Error::Invalid(format!("{} already holds a log", dir.display())));
         }
         purged::write(dir, purged)?;
         Ok(())
@@ -560,8 +528,7 @@ impl Wal {
     /// Append `records` after the last one, giving them the next indexes.
     ///
     /// The records are written before this returns, so a read sees them; the
-    /// [`Pending`] resolves when they are durable. Appends from many
-    /// threads or tasks that arrive while a sync runs share the next one.
+    /// [`Pending`] resolves when they are durable.
     ///
     /// # Errors
     ///
@@ -608,8 +575,7 @@ impl Wal {
         then: impl FnOnce(Result<(), Error>) + Send + 'static,
     ) -> Result<Range<u64>, Error> {
         let then: Callback = Box::new(then);
-        self.append_records(Some(first), records, Some(then))
-            .map(|(indexes, _)| indexes)
+        self.append_records(Some(first), records, Some(then)).map(|(indexes, _)| indexes)
     }
 
     /// Write `records` and queue them for their sync. Returns their indexes
@@ -623,19 +589,13 @@ impl Wal {
     ) -> Result<(Range<u64>, Option<Answer>), Error> {
         self.check()?;
         if let Some(r) = records.iter().find(|r| r.payload.len() > MAX_PAYLOAD) {
-            return Err(Error::TooLarge {
-                len: r.payload.len(),
-                max: MAX_PAYLOAD,
-            });
+            return Err(Error::TooLarge { len: r.payload.len(), max: MAX_PAYLOAD });
         }
         let mut state = self.inner.state.write().expect("lock poisoned");
         let next = state.next_index();
         let first = match first {
             Some(first) if first != next && !state.is_fresh() => {
-                return Err(Error::Gap {
-                    expected: next,
-                    got: first,
-                });
+                return Err(Error::Gap { expected: next, got: first });
             }
             Some(first) => first,
             None => next,
@@ -668,11 +628,7 @@ impl Wal {
         let mut from = 0;
         while from < records.len() {
             let to = from + batch_len(&records[from..], self.inner.options.max_batch_bytes);
-            let done = if to == records.len() {
-                done.take()
-            } else {
-                None
-            };
+            let done = if to == records.len() { done.take() } else { None };
             self.write_batch(&mut state, first + from as u64, &records[from..to], done)?;
             from = to;
         }
@@ -681,11 +637,7 @@ impl Wal {
             then(Ok(()));
         }
         // The mutant of the crash loops: a log that answers before its sync.
-        let waiting = if cfg!(feature = "mutant-ack-before-sync") {
-            None
-        } else {
-            wait
-        };
+        let waiting = if cfg!(feature = "mutant-ack-before-sync") { None } else { wait };
         Ok((first..end, waiting))
     }
 
@@ -699,14 +651,9 @@ impl Wal {
         done: Option<Done>,
     ) -> Result<(), Error> {
         let inner = &*self.inner;
-        let bytes: u64 = records
-            .iter()
-            .map(|r| (HEAD_LEN + r.payload.len()) as u64)
-            .sum();
-        let roll = state
-            .segments
-            .last()
-            .is_none_or(|s| s.end + bytes > inner.options.segment_bytes);
+        let bytes: u64 = records.iter().map(|r| (HEAD_LEN + r.payload.len()) as u64).sum();
+        let roll =
+            state.segments.last().is_none_or(|s| s.end + bytes > inner.options.segment_bytes);
         if roll {
             // The segment being left is made durable before the next one
             // exists: a crash then never leaves a torn record before a
@@ -731,11 +678,7 @@ impl Wal {
         }
         segment.end = at;
         let tail = records.last().expect("a batch holds a record");
-        state.last = Some(LogId {
-            term: tail.term,
-            node: tail.node,
-            index: last_index,
-        });
+        state.last = Some(LogId { term: tail.term, node: tail.node, index: last_index });
         state.bytes += bytes + if roll { segment::HEADER_LEN } else { 0 };
         inner.extent.publish(state);
         inner.flusher.queue().submit(Request {
@@ -764,10 +707,7 @@ impl Wal {
         loop {
             let (plan, generation) = {
                 let state = self.inner.state.read().expect("lock poisoned");
-                (
-                    state.plan(&range, max_bytes),
-                    self.inner.generation.load(Acquire),
-                )
+                (state.plan(&range, max_bytes), self.inner.generation.load(Acquire))
             };
             if let Some(entries) = self.fetch(&plan, generation)? {
                 return Ok(entries);
@@ -863,11 +803,7 @@ impl Wal {
         state.recount();
         inner.extent.publish(&state);
         // What was durable above the cut is gone.
-        inner
-            .extent
-            .durable
-            .0
-            .fetch_min(inner.extent.last(), Relaxed);
+        inner.extent.durable.0.fetch_min(inner.extent.last(), Relaxed);
         cut.map_err(|e| self.fail(e))
     }
 
@@ -881,11 +817,7 @@ impl Wal {
         };
         // Back to front, so that a crash part-way leaves a shorter log, never
         // one with a hole.
-        while state
-            .segments
-            .last()
-            .is_some_and(|s| s.first >= remove_from)
-        {
+        while state.segments.last().is_some_and(|s| s.first >= remove_from) {
             let gone = state.segments.pop().expect("checked");
             fs::remove_file(inner.dir.join(file_name(gone.first)))?;
         }
@@ -963,11 +895,7 @@ impl Wal {
         state.purged = Some(id);
         inner.generation.fetch_add(1, Release);
         let mut removed = false;
-        while state
-            .segments
-            .first()
-            .is_some_and(|s| s.next_index() <= id.index + 1)
-        {
+        while state.segments.first().is_some_and(|s| s.next_index() <= id.index + 1) {
             let gone = state.segments.remove(0);
             fs::remove_file(inner.dir.join(file_name(gone.first)))?;
             removed = true;
@@ -984,11 +912,7 @@ impl Wal {
     /// The lowest index a read returns: after a purge, the one past the purge
     /// point. `None` when the log holds no record.
     pub fn first_index(&self) -> Option<u64> {
-        self.inner
-            .state
-            .read()
-            .expect("lock poisoned")
-            .first_index()
+        self.inner.state.read().expect("lock poisoned").first_index()
     }
 
     /// What a read of `range` would return before its bytes pass `max_bytes`

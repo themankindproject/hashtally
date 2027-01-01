@@ -30,13 +30,10 @@
 //! a caller without a token is refused by the role check (see [`crate::auth`])
 //! before it is given any of a body's memory.
 //!
-//! None of it may cost what a search costs. The clocks on the head and on the
-//! body of a connection's requests share one timer of the runtime's (see
-//! `clock`), the room for bodies is one atomic, and the layers make no future
-//! of their own: a node that answers tens of thousands of small searches a
-//! second took a tenth fewer of them with a timer of the runtime's for each
-//! clock, and with a semaphore for the room (whose permit is given back under a
-//! lock that every connection meets).
+//! None of it may cost what a search costs: the clocks on a connection's
+//! requests share one timer of the runtime's (see `clock`), the room for
+//! bodies is one atomic (see `Inflight`), and the layers make no future of
+//! their own.
 
 use std::convert::Infallible;
 use std::error::Error as StdError;
@@ -95,11 +92,7 @@ pub(crate) struct BodyTimeout(Duration);
 
 impl fmt::Display for BodyTimeout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "the request body did not arrive within {} ms",
-            self.0.as_millis()
-        )
+        write!(f, "the request body did not arrive within {} ms", self.0.as_millis())
     }
 }
 
@@ -211,10 +204,7 @@ impl<S> Layer<S> for BodyClock {
     type Service = Clocked<S>;
 
     fn layer(&self, inner: S) -> Clocked<S> {
-        Clocked {
-            inner,
-            limit: self.0,
-        }
+        Clocked { inner, limit: self.0 }
     }
 }
 
@@ -258,8 +248,7 @@ impl Service<hyper::Request<Incoming>> for Served {
     }
 
     fn call(&mut self, request: hyper::Request<Incoming>) -> Self::Future {
-        self.routes
-            .call(clock(request, self.limit, Some(&self.timer)))
+        self.routes.call(clock(request, self.limit, Some(&self.timer)))
     }
 }
 
@@ -302,31 +291,21 @@ impl Inflight {
     /// `limit` bytes of one.
     pub(crate) fn new(total: usize, limit: usize, metrics: Arc<Metrics>) -> Self {
         Self {
-            shared: Arc::new(Room {
-                used: AtomicUsize::new(0),
-                total: total.max(1),
-                metrics,
-            }),
+            shared: Arc::new(Room { used: AtomicUsize::new(0), total: total.max(1), metrics }),
             limit,
         }
     }
 
     /// The same room, for a route whose limit on a body is `limit`.
     pub(crate) fn for_route(&self, limit: usize) -> Self {
-        Self {
-            limit,
-            ..self.clone()
-        }
+        Self { limit, ..self.clone() }
     }
 
     /// What a request that says it is `declared` bytes, or does not say, is
     /// counted for: the route's limit at most, and the room there is at most,
     /// so that a request is always one that can be taken when nothing else is.
     fn count(&self, declared: Option<usize>) -> usize {
-        declared
-            .unwrap_or(self.limit)
-            .min(self.limit)
-            .min(self.shared.total)
+        declared.unwrap_or(self.limit).min(self.limit).min(self.shared.total)
     }
 
     /// Take `bytes` of the room, if there are so many.
@@ -335,10 +314,7 @@ impl Inflight {
         let mut used = room.used.load(Relaxed);
         loop {
             let next = used.checked_add(bytes).filter(|next| *next <= room.total)?;
-            match room
-                .used
-                .compare_exchange_weak(used, next, Acquire, Relaxed)
-            {
+            match room.used.compare_exchange_weak(used, next, Acquire, Relaxed) {
                 Ok(_) => return Some(Held { room, bytes }),
                 Err(now) => used = now,
             }
@@ -406,11 +382,7 @@ struct Watched<S> {
 
 impl<S> Watched<S> {
     fn new(inner: S, stall: Duration) -> Self {
-        Self {
-            inner,
-            stall,
-            clock: None,
-        }
+        Self { inner, stall, clock: None }
     }
 
     /// What a write that returned `polled` comes to: its result, or a timeout
@@ -425,9 +397,7 @@ impl<S> Watched<S> {
             return polled;
         }
         let stall = self.stall;
-        let clock = self
-            .clock
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(stall)));
+        let clock = self.clock.get_or_insert_with(|| Box::pin(tokio::time::sleep(stall)));
         if clock.as_mut().poll(cx).is_ready() {
             self.clock = None;
             return Poll::Ready(Err(io::Error::new(
@@ -544,11 +514,7 @@ async fn connection<Io>(
         .header_read_timeout(limits.header)
         .max_buf_size(MAX_HEAD)
         .keep_alive(true);
-    let service = Served {
-        routes,
-        limit: limits.body,
-        timer,
-    };
+    let service = Served { routes, limit: limits.body, timer };
     let io = TokioIo::new(Watched::new(io, limits.write));
     let mut served = pin!(http.serve_connection(io, TowerToHyperService::new(service)));
     let mut told = false;
@@ -605,18 +571,11 @@ mod tests {
         let stuck = Request::new(Body::new(Stuck(Some(Bytes::from_static(b"abc")))));
         let timed = clock(stuck, Duration::from_millis(100), None);
         let started = Instant::now();
-        let error = timed
-            .into_body()
-            .collect()
-            .await
-            .expect_err("it never ends");
+        let error = timed.into_body().collect().await.expect_err("it never ends");
         assert!(is_body_timeout(&error), "{error}");
         assert!(error.to_string().len() < 200 || is_body_timeout(&error));
         let took = started.elapsed();
-        assert!(
-            took >= Duration::from_millis(90) && took < Duration::from_secs(3),
-            "{took:?}"
-        );
+        assert!(took >= Duration::from_millis(90) && took < Duration::from_secs(3), "{took:?}");
         // Any other error is not that.
         let other = std::io::Error::other("not a clock");
         assert!(!is_body_timeout(&other));
@@ -626,12 +585,7 @@ mod tests {
     async fn a_body_that_comes_in_time_is_the_body_and_one_that_is_empty_is_left_alone() {
         let whole = Request::new(Body::from("some rows"));
         let timed = clock(whole, Duration::from_millis(100), None);
-        let bytes = timed
-            .into_body()
-            .collect()
-            .await
-            .expect("it comes")
-            .to_bytes();
+        let bytes = timed.into_body().collect().await.expect("it comes").to_bytes();
         assert_eq!(&bytes[..], b"some rows");
         // Slower than the clock after the body is whole: nothing more is read.
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -661,9 +615,9 @@ mod tests {
     /// how long it is (a chunked one).
     fn post_of(length: Option<usize>) -> Request<Body> {
         match length {
-            Some(length) => Request::post("/")
-                .header(header::CONTENT_LENGTH, length)
-                .body(Body::empty()),
+            Some(length) => {
+                Request::post("/").header(header::CONTENT_LENGTH, length).body(Body::empty())
+            }
             None => Request::post("/").body(Body::from_stream(futures_util::stream::pending::<
                 Result<Bytes, io::Error>,
             >())),
@@ -707,10 +661,7 @@ mod tests {
         let _ = known.await;
         // A request that takes no body takes none of the room.
         let lookup = Request::get("/lookup").body(Body::empty()).unwrap();
-        assert_eq!(
-            router.clone().oneshot(lookup).await.unwrap().status(),
-            StatusCode::OK
-        );
+        assert_eq!(router.clone().oneshot(lookup).await.unwrap().status(), StatusCode::OK);
         assert_eq!(free(), 100);
         assert_eq!(metrics.busy.load(std::sync::atomic::Ordering::Relaxed), 2);
 
@@ -732,16 +683,10 @@ mod tests {
         let (near, _far) = tokio::io::duplex(64);
         let mut watched = Watched::new(near, Duration::from_millis(100));
         let started = Instant::now();
-        let error = watched
-            .write_all(&vec![0u8; 1 << 20])
-            .await
-            .expect_err("no one reads");
+        let error = watched.write_all(&vec![0u8; 1 << 20]).await.expect_err("no one reads");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         let took = started.elapsed();
-        assert!(
-            took >= Duration::from_millis(90) && took < Duration::from_secs(3),
-            "{took:?}"
-        );
+        assert!(took >= Duration::from_millis(90) && took < Duration::from_secs(3), "{took:?}");
 
         // 1 KiB through 64 bytes of room, a reader taking 64 bytes every 30 ms:
         // 480 ms in all, four times the clock, and never a stall of it.
@@ -760,10 +705,7 @@ mod tests {
             all.len()
         });
         let mut watched = Watched::new(near, Duration::from_millis(120));
-        watched
-            .write_all(&[1u8; 1024])
-            .await
-            .expect("a reader that reads");
+        watched.write_all(&[1u8; 1024]).await.expect("a reader that reads");
         watched.flush().await.expect("flushed");
         assert_eq!(reader.await.unwrap(), 1024);
     }

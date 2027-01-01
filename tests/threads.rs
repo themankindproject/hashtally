@@ -16,21 +16,16 @@ use hashtally::{
     set_max_threads,
 };
 
+#[allow(dead_code, reason = "this test uses a part of it")]
+#[path = "../src/util/test_util.rs"]
+mod test_util;
+
+use test_util::Rng;
+
 /// A segment this large has its runs walked on every core when it is
 /// loaded, and its directory filled on every core (it has more than 2^20
 /// keys).
 const BIG: usize = (1 << 22) + 60_000;
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-}
 
 /// `n` postings from references `0..refs`, over `hashes` hashes, in an
 /// order the sort has work to do on.
@@ -63,17 +58,13 @@ fn catalog() -> Catalog {
     let mut builder = Catalog::builder();
     for i in 0..45u32 {
         builder.add(
-            rows(u64::from(i) + 1, 12_000, 4_000, 500)
-                .into_iter()
-                .map(|p| (p.hash, p.time + i)),
+            rows(u64::from(i) + 1, 12_000, 4_000, 500).into_iter().map(|p| (p.hash, p.time + i)),
         );
     }
     let mut cat = builder.build();
     for i in 45..200u32 {
         cat.add(
-            rows(u64::from(i) + 1, 8_000, 4_000, 500)
-                .into_iter()
-                .map(|p| (p.hash, p.time + i)),
+            rows(u64::from(i) + 1, 8_000, 4_000, 500).into_iter().map(|p| (p.hash, p.time + i)),
         );
     }
     for id in (0..200u32).step_by(9) {
@@ -82,10 +73,7 @@ fn catalog() -> Catalog {
     // A merge takes threads from 2^20 postings on, and each compaction
     // merges everything it is given: the base for `compact`, the deltas
     // for `compact_deltas`.
-    assert!(
-        cat.posting_count() > 1 << 20,
-        "both compactions take threads"
-    );
+    assert!(cat.posting_count() > 1 << 20, "both compactions take threads");
     cat
 }
 
@@ -114,11 +102,7 @@ fn work(big: &[u8], base: &Catalog) -> Output {
     let mut compacted = base.clone();
     compacted.compact();
     let candidates = compacted
-        .search(
-            &query(4_000),
-            &SearchOptions::default(),
-            &mut Scratch::new(),
-        )
+        .search(&query(4_000), &SearchOptions::default(), &mut Scratch::new())
         .expect("a search within the vote limit");
     assert!(!candidates.is_empty(), "the query finds something");
     Output {

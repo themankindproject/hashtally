@@ -86,9 +86,7 @@ impl Refs {
     pub(crate) fn new() -> Self {
         Self {
             chunks: ArcSwap::from_pointee(Vec::new()),
-            latest: (0..1usize << SHARD_BITS)
-                .map(|_| RwLock::new(HashMap::new()))
-                .collect(),
+            latest: (0..1usize << SHARD_BITS).map(|_| RwLock::new(HashMap::new())).collect(),
             live: AtomicUsize::new(0),
             known: AtomicUsize::new(0),
         }
@@ -107,16 +105,11 @@ impl Refs {
             let entry = Entry {
                 key,
                 version,
-                rows: if live {
-                    rows.get(id as usize).copied().unwrap_or(0)
-                } else {
-                    0
-                },
+                rows: if live { rows.get(id as usize).copied().unwrap_or(0) } else { 0 },
             };
             // Ids come in ascending order, so a key's last record is its
             // latest; the ids are the catalog's, each once.
-            refs.record(id, entry, live)
-                .expect("the ids of a catalog are distinct");
+            refs.record(id, entry, live).expect("the ids of a catalog are distinct");
         }
         refs
     }
@@ -160,20 +153,12 @@ impl Refs {
     /// What is known of reference `id`; `None` for an id that has no key.
     pub(crate) fn entry(&self, id: u32) -> Option<Entry> {
         let chunks = self.chunks.load();
-        chunks
-            .get((id >> CHUNK_BITS) as usize)?
-            .get(id as usize & (CHUNK - 1))?
-            .get()
-            .copied()
+        chunks.get((id >> CHUNK_BITS) as usize)?.get(id as usize & (CHUNK - 1))?.get().copied()
     }
 
     /// The latest record of `key`.
     pub(crate) fn latest(&self, key: &Key) -> Option<Latest> {
-        self.latest[shard(key)]
-            .read()
-            .expect("lock poisoned")
-            .get(key)
-            .copied()
+        self.latest[shard(key)].read().expect("lock poisoned").get(key).copied()
     }
 
     /// The ids recorded so far, to look keys up in without a lookup of the
@@ -260,17 +245,13 @@ impl KeyTable {
     /// What `key` is at.
     pub(crate) fn find(&self, key: &Key) -> Option<Known> {
         match self {
-            Self::Saved(keys) => keys.version(key).map(|version| Known {
-                version,
-                live: keys.id(key),
-            }),
+            Self::Saved(keys) => {
+                keys.version(key).map(|version| Known { version, live: keys.id(key) })
+            }
             Self::Live(refs) => {
                 let latest = refs.latest(key)?;
                 let entry = refs.entry(latest.id)?;
-                Some(Known {
-                    version: entry.version,
-                    live: latest.live.then_some(latest.id),
-                })
+                Some(Known { version: entry.version, live: latest.live.then_some(latest.id) })
             }
         }
     }

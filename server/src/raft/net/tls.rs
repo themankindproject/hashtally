@@ -40,9 +40,7 @@ pub(crate) struct Tls {
 
 impl std::fmt::Debug for Tls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Tls")
-            .field("name", &self.name)
-            .finish_non_exhaustive()
+        f.debug_struct("Tls").field("name", &self.name).finish_non_exhaustive()
     }
 }
 
@@ -58,9 +56,7 @@ impl Tls {
     pub(crate) fn load(ca: &Path, cert: &Path, key: &Path, name: &str) -> Result<Self, String> {
         let mut roots = RootCertStore::empty();
         for root in certificates(ca)? {
-            roots
-                .add(root)
-                .map_err(|e| format!("{}: {e}", ca.display()))?;
+            roots.add(root).map_err(|e| format!("{}: {e}", ca.display()))?;
         }
         let ca_not_after = certificates(ca)?
             .iter()
@@ -69,10 +65,7 @@ impl Tls {
             .unwrap_or(0);
         let roots = Arc::new(roots);
         let chain = certificates(cert)?;
-        let not_after = chain
-            .first()
-            .and_then(|leaf| crate::x509::not_after(leaf))
-            .unwrap_or(0);
+        let not_after = chain.first().and_then(|leaf| crate::x509::not_after(leaf)).unwrap_or(0);
         let key =
             PrivateKeyDer::from_pem_file(key).map_err(|e| format!("{}: {e}", key.display()))?;
         let provider = provider();

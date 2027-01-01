@@ -7,9 +7,7 @@
 //!
 //! A node's threads do not write the lines themselves ([`Log::queued`]): the
 //! standard output is a pipe to the log driver, and one that is behind or stuck
-//! fills it, after which a write waits for as long as that lasts. The lines go
-//! to a queue in memory that a thread of its own writes, and a line the queue has
-//! no room for is lost and counted, in `/metrics` and in the log.
+//! fills it, after which a write waits for as long as that lasts.
 //!
 //! A line holds only what the server itself knows: numbers, fixed words,
 //! names from its own configuration, and the errors of its own operations
@@ -198,10 +196,7 @@ impl Queue {
                     if waiting.closed {
                         return;
                     }
-                    waiting = self
-                        .filled
-                        .wait(waiting)
-                        .unwrap_or_else(PoisonError::into_inner);
+                    waiting = self.filled.wait(waiting).unwrap_or_else(PoisonError::into_inner);
                 }
                 if waiting.lost > 0 {
                     let lost = std::mem::take(&mut waiting.lost);
@@ -237,11 +232,8 @@ impl Queue {
             if left.is_zero() {
                 return false;
             }
-            waiting = self
-                .emptied
-                .wait_timeout(waiting, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            waiting =
+                self.emptied.wait_timeout(waiting, left).unwrap_or_else(PoisonError::into_inner).0;
         }
     }
 }
@@ -301,13 +293,8 @@ impl Log {
     pub fn queued(out: impl Write + Send + 'static) -> io::Result<Self> {
         let queue = Arc::new(Queue::default());
         let writer = queue.clone();
-        std::thread::Builder::new()
-            .name("log".into())
-            .spawn(move || writer.write_to(out))?;
-        Ok(Self {
-            sink: Some(Arc::new(Sink::Queued(Queued(queue)))),
-            errors: None,
-        })
+        std::thread::Builder::new().name("log".into()).spawn(move || writer.write_to(out))?;
+        Ok(Self { sink: Some(Arc::new(Sink::Queued(Queued(queue)))), errors: None })
     }
 
     /// Wait until every line logged so far is written, for `wait` at most:
@@ -343,19 +330,13 @@ impl Log {
     /// A log that writes nothing.
     #[must_use]
     pub fn off() -> Self {
-        Self {
-            sink: None,
-            errors: None,
-        }
+        Self { sink: None, errors: None }
     }
 
     /// This log, that also reports each event of level error to `errors`.
     #[must_use]
     pub(crate) fn with_errors(self, errors: Arc<Reporter>) -> Self {
-        Self {
-            errors: Some(errors),
-            ..self
-        }
+        Self { errors: Some(errors), ..self }
     }
 
     pub(crate) fn info(&self, event: &'static str, fields: &[Field<'_>]) {
@@ -485,11 +466,7 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let shifted_month = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    };
+    let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 };
     let year = year_of_era + era * 400 + u64::from(month <= 2);
     (year, month, day)
 }
@@ -539,10 +516,7 @@ mod tests {
                 ("status", 200u16.into()),
             ],
         );
-        assert!(
-            text.ends_with("}\n") && text.matches('\n').count() == 1,
-            "{text:?}"
-        );
+        assert!(text.ends_with("}\n") && text.matches('\n').count() == 1, "{text:?}");
         assert!(
             text.starts_with(
                 r#"{"ts":"2023-11-14T22:13:20.123Z","level":"warn","event":"slow_search","#
@@ -665,11 +639,7 @@ mod tests {
     impl Write for Gated {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             let (open, opened) = &*self.open;
-            drop(
-                opened
-                    .wait_while(open.lock().unwrap(), |open| !*open)
-                    .unwrap(),
-            );
+            drop(opened.wait_while(open.lock().unwrap(), |open| !*open).unwrap());
             self.to.write(bytes)
         }
 
@@ -685,11 +655,7 @@ mod tests {
     fn a_queued_log_waits_for_no_one_and_says_what_it_lost() {
         let shared = Shared::default();
         let open = Arc::new((Mutex::new(false), Condvar::new()));
-        let log = Log::queued(Gated {
-            open: open.clone(),
-            to: shared.clone(),
-        })
-        .expect("a thread");
+        let log = Log::queued(Gated { open: open.clone(), to: shared.clone() }).expect("a thread");
         // More than the queue and what the thread took hold: about 70 bytes each.
         let logged = 40_000u64;
         for i in 0..logged {
@@ -706,10 +672,8 @@ mod tests {
         assert!(log.flush(Duration::from_secs(10)));
 
         let text = String::from_utf8(shared.0.lock().unwrap().clone()).unwrap();
-        let lines: Vec<Json> = text
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("a whole line"))
-            .collect();
+        let lines: Vec<Json> =
+            text.lines().map(|line| serde_json::from_str(line).expect("a whole line")).collect();
         let kept = (logged - lost) as usize;
         assert_eq!(lines.len(), kept + 2, "the ticks, the gap and the last");
         for (i, line) in lines[..kept].iter().enumerate() {
@@ -728,8 +692,6 @@ mod tests {
         );
     }
 
-    /// The lines still queued when the last handle goes are written, and the
-    /// thread ends.
     #[test]
     fn a_queued_log_writes_its_last_lines_and_ends_with_its_last_handle() {
         let shared = Shared::default();

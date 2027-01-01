@@ -51,9 +51,7 @@ pub(crate) fn client() -> Client {
         .https_or_http()
         .enable_http1()
         .wrap_connector(http);
-    HyperClient::builder(TokioExecutor::new())
-        .pool_idle_timeout(POOL_IDLE)
-        .build(https)
+    HyperClient::builder(TokioExecutor::new()).pool_idle_timeout(POOL_IDLE).build(https)
 }
 
 /// A request body: nothing, some bytes, or a range of a file read as the
@@ -62,10 +60,7 @@ pub(crate) fn client() -> Client {
 pub(crate) enum ReqBody {
     Empty,
     Whole(Bytes),
-    File {
-        chunks: mpsc::Receiver<io::Result<Bytes>>,
-        len: u64,
-    },
+    File { chunks: mpsc::Receiver<io::Result<Bytes>>, len: u64 },
 }
 
 impl ReqBody {
@@ -128,9 +123,9 @@ impl Body for ReqBody {
             Self::Empty => Poll::Ready(None),
             Self::Whole(bytes) if bytes.is_empty() => Poll::Ready(None),
             Self::Whole(bytes) => Poll::Ready(Some(Ok(Frame::data(std::mem::take(bytes))))),
-            Self::File { chunks, .. } => chunks
-                .poll_recv(cx)
-                .map(|chunk| chunk.map(|chunk| chunk.map(Frame::data))),
+            Self::File { chunks, .. } => {
+                chunks.poll_recv(cx).map(|chunk| chunk.map(|chunk| chunk.map(Frame::data)))
+            }
         }
     }
 

@@ -64,10 +64,8 @@ struct Results(Vec<()>);
 impl Serialize for Results {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[cfg(unix)]
-        return serializer.collect_seq(self.0.iter().map(|o| Done {
-            status: o.status.word(),
-            lsn: o.lsn,
-        }));
+        return serializer
+            .collect_seq(self.0.iter().map(|o| Done { status: o.status.word(), lsn: o.lsn }));
         #[cfg(not(unix))]
         serializer.collect_seq(self.0.iter())
     }
@@ -97,16 +95,12 @@ fn body_of(config: &Config, body: Result<Bytes, BytesRejection>) -> Result<Bytes
 }
 
 fn key_of(key: &str) -> Result<Uuid, Response> {
-    key.parse::<Uuid>()
-        .map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))
+    key.parse::<Uuid>().map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))
 }
 
 /// `PUT /v1/refs/{key}`: add the reference of the key, or replace the one it
 /// has, with the rows of the body at the version of the `x-version` header.
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "extractors are taken by value"
-)]
+#[allow(clippy::needless_pass_by_value, reason = "extractors are taken by value")]
 pub(crate) async fn put(
     State(app): State<Arc<App>>,
     Path(key): Path<String>,
@@ -130,10 +124,7 @@ pub(crate) fn parse_put(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Batch, Response> {
     let key = key_of(key)?;
-    let version = match headers
-        .get(VERSION_HEADER)
-        .map(|v| v.to_str().map(str::parse::<u64>))
-    {
+    let version = match headers.get(VERSION_HEADER).map(|v| v.to_str().map(str::parse::<u64>)) {
         Some(Ok(Ok(version))) => version,
         Some(_) => {
             return Err(error(
@@ -160,10 +151,7 @@ pub(crate) fn parse_put(
     if rows > config.max_rows {
         return Err(error(
             StatusCode::PAYLOAD_TOO_LARGE,
-            format!(
-                "{rows} rows are over the limit of {} for one reference",
-                config.max_rows
-            ),
+            format!("{rows} rows are over the limit of {} for one reference", config.max_rows),
         ));
     }
     Ok(Batch::upsert(&key.0, version, &body))
@@ -182,10 +170,7 @@ fn counted(app: &App, response: Response) -> Response {
 
 /// `DELETE /v1/refs/{key}?version=N`: remove the reference of the key at
 /// version `N`, leaving a removal record.
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "extractors are taken by value"
-)]
+#[allow(clippy::needless_pass_by_value, reason = "extractors are taken by value")]
 pub(crate) async fn delete(
     State(app): State<Arc<App>>,
     Path(key): Path<String>,
@@ -202,10 +187,7 @@ pub(crate) async fn delete(
 /// `POST /v1/refs:batch`: many upserts and removals in one body, each an
 /// operation's tag byte and its payload, back to back (see [`crate::ops`]).
 /// Applied in order, each with its own status and log position.
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "extractors are taken by value"
-)]
+#[allow(clippy::needless_pass_by_value, reason = "extractors are taken by value")]
 pub(crate) async fn batch(
     State(app): State<Arc<App>>,
     body: Result<Bytes, BytesRejection>,
@@ -330,16 +312,9 @@ fn answer_of(outcomes: Vec<crate::write::Outcome>, shape: Shape) -> Response {
     match shape {
         Shape::One => {
             let outcome = outcomes[0];
-            Json(Done {
-                status: outcome.status.word(),
-                lsn: outcome.lsn,
-            })
-            .into_response()
+            Json(Done { status: outcome.status.word(), lsn: outcome.lsn }).into_response()
         }
-        Shape::Many => Json(BatchDone {
-            results: Results(outcomes),
-        })
-        .into_response(),
+        Shape::Many => Json(BatchDone { results: Results(outcomes) }).into_response(),
     }
 }
 
@@ -366,11 +341,7 @@ async fn submit_to_group(
     // The room in the queue is held until the write is answered, as the queue
     // of a node that leads its own log holds it: past it the caller is told to
     // try again at once, and not left to wait with its body in memory.
-    let _queued = match app
-        .group_queue
-        .as_ref()
-        .map(|queue| queue.take(batch.as_bytes().len()))
-    {
+    let _queued = match app.group_queue.as_ref().map(|queue| queue.take(batch.as_bytes().len())) {
         Some(None) => return unavailable("the write queue is full"),
         Some(Some(admission)) => Some(admission),
         None => None,
@@ -381,11 +352,7 @@ async fn submit_to_group(
         Ok(Ok(done)) => {
             let outcomes: Option<Vec<Outcome>> = done
                 .iter()
-                .map(|d| {
-                    d.applied
-                        .status()
-                        .map(|status| Outcome { status, lsn: d.lsn })
-                })
+                .map(|d| d.applied.status().map(|status| Outcome { status, lsn: d.lsn }))
                 .collect();
             match outcomes {
                 Some(outcomes) => answer_of(outcomes, shape),
@@ -412,11 +379,7 @@ async fn submit_to_group(
         Ok(Err(Refusal::Unreachable(_))) => unavailable("the leader could not be reached"),
         Ok(Err(Refusal::Stopped(_))) => unavailable("the node is stopping"),
         Ok(Err(Refusal::Invalid { too_large, message })) => error(
-            if too_large {
-                StatusCode::PAYLOAD_TOO_LARGE
-            } else {
-                StatusCode::BAD_REQUEST
-            },
+            if too_large { StatusCode::PAYLOAD_TOO_LARGE } else { StatusCode::BAD_REQUEST },
             message,
         ),
         Ok(Err(Refusal::NoRoom(why))) => no_room(&why),
@@ -425,10 +388,7 @@ async fn submit_to_group(
                 "write_failed",
                 &[("stage", "group".into()), ("error", why.as_str().into())],
             );
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "the write failed (see the log)",
-            )
+            error(StatusCode::INTERNAL_SERVER_ERROR, "the write failed (see the log)")
         }
         Err(_) => error(
             StatusCode::GATEWAY_TIMEOUT,
@@ -453,27 +413,17 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("hashtally-no-ids-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut config = Config::new(Source::Store {
-            path: dir.join("store"),
-            wal: dir.join("wal"),
-        });
+        let mut config =
+            Config::new(Source::Store { path: dir.join("store"), wal: dir.join("wal") });
         config.search_threads = 1;
         config.log = crate::Log::off();
         let tokens = ["search", "write", "admin", "metrics"]
             .map(|role| format!("{role} {role}-Zc7YrTn4XwVqLk2oMs9PbJhUfAe3dG5i\n"));
-        config.tokens = Some(TokenSource::Fixed(
-            Tokens::parse(&tokens.concat()).expect("tokens"),
-        ));
+        config.tokens = Some(TokenSource::Fixed(Tokens::parse(&tokens.concat()).expect("tokens")));
         let node = Node::start(config).await.expect("a node");
         let app = &node.app;
-        let write = || {
-            super::submit(
-                app,
-                Batch::removal(&[7; 16], 1),
-                super::Shape::One,
-                Instant::now(),
-            )
-        };
+        let write =
+            || super::submit(app, Batch::removal(&[7; 16], 1), super::Shape::One, Instant::now());
 
         // As if the log held as many records to apply as there are ids.
         let extent = app.writes.as_ref().expect("a node that writes").extent();
@@ -492,13 +442,7 @@ mod tests {
 
     #[test]
     fn the_answer_is_status_and_position() {
-        let done = super::Done {
-            status: "added",
-            lsn: 7,
-        };
-        assert_eq!(
-            serde_json::to_string(&done).unwrap(),
-            r#"{"status":"added","lsn":7}"#
-        );
+        let done = super::Done { status: "added", lsn: 7 };
+        assert_eq!(serde_json::to_string(&done).unwrap(), r#"{"status":"added","lsn":7}"#);
     }
 }

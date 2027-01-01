@@ -6,7 +6,6 @@
 //! openraft commits are applied in log order to a
 //! [`CatalogStore`](hashtally::CatalogStore), the catalog is published to
 //! searches, and the request that wrote an entry is answered from the apply.
-//! Nothing of the single-node write path changes: this is the other mode.
 //!
 //! # Applying
 //!
@@ -75,11 +74,10 @@
 //! flight at a time: a request that comes while one is joins it and gets its
 //! pin. The write path never waits for more than the freeze and the finish.
 //!
-//! The log up to a snapshot can then go: openraft purges it after the snapshot
-//! is built (`max_in_snapshot_log_to_keep`, `purge_batch_size`). When the node,
-//! not openraft, decides how long the log is kept (the archive, the hour the
-//! specification keeps it past a checkpoint), the node sets the policy so that
-//! openraft purges nothing and purges itself.
+//! The log up to a snapshot is then purged by openraft
+//! (`max_in_snapshot_log_to_keep`, `purge_batch_size`); a node that decides
+//! itself how long it is kept (the archive, an hour past a checkpoint) sets the
+//! policy to purge nothing and purges itself.
 //!
 //! ## Out of band, and a small install
 //!
@@ -99,11 +97,6 @@
 //!
 //! Searches go on on the old catalog until the swap and finish on it after.
 //! The install waits for a checkpoint in flight to finish first.
-//!
-//! A node can also start from a checkpoint without any of it:
-//! [`StateMachine::seed`] makes the directory of a node from a copied
-//! checkpoint, and [`LogStore::seed`](super::LogStore::seed) the log that goes
-//! with it.
 //!
 //! # Where things are
 //!
@@ -188,7 +181,6 @@ struct Inner {
     dir: PathBuf,
     pins: Pins,
     applied: Mutex<AppliedState>,
-    /// The number of the store directory in use.
     generation: AtomicU64,
     metrics: Arc<Metrics>,
     /// The node's, which a failure clears.
@@ -210,9 +202,7 @@ struct Shared {
 
 impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Shared")
-            .field("dir", &self.inner.dir)
-            .finish_non_exhaustive()
+        f.debug_struct("Shared").field("dir", &self.inner.dir).finish_non_exhaustive()
     }
 }
 
@@ -231,11 +221,7 @@ impl Shared {
     /// entry applied, and pin it.
     async fn checkpoint(&self, force: bool) -> io::Result<Snapshot> {
         let (reply, answer) = oneshot::channel();
-        self.send(Step::Checkpoint(Request {
-            force,
-            since: Instant::now(),
-            reply,
-        }))?;
+        self.send(Step::Checkpoint(Request { force, since: Instant::now(), reply }))?;
         answer.await.map_err(|_| stopped())?
     }
 }
@@ -244,12 +230,7 @@ impl Drop for Shared {
     fn drop(&mut self) {
         // The merge and checkpoint threads hold senders of the steps too:
         // the apply thread is told, not left to see the channel close.
-        if let Some(steps) = self
-            .steps
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
+        if let Some(steps) = self.steps.get_mut().unwrap_or_else(PoisonError::into_inner).take() {
             let _ = steps.send(Step::Close { checkpoint: false });
         }
     }
@@ -293,12 +274,7 @@ impl StateMachine {
     /// store that is not there, a store whose checkpoint was not written by a
     /// node of a group, or one that another process holds.
     pub fn open(config: &Config, dir: impl Into<PathBuf>) -> Result<Self, String> {
-        Self::open_with(
-            config,
-            dir,
-            Arc::new(AtomicBool::new(true)),
-            Arc::new(Metrics::default()),
-        )
+        Self::open_with(config, dir, Arc::new(AtomicBool::new(true)), Arc::new(Metrics::default()))
     }
 
     /// [`StateMachine::open`] for a node that has the flag and the metrics
@@ -337,12 +313,7 @@ impl StateMachine {
             &[
                 ("lsn", applier.applied().into()),
                 ("generation", generation.into()),
-                (
-                    "count_ms",
-                    u64::try_from(counting.as_millis())
-                        .unwrap_or(u64::MAX)
-                        .into(),
-                ),
+                ("count_ms", u64::try_from(counting.as_millis()).unwrap_or(u64::MAX).into()),
             ],
         );
         let inner = Arc::new(Inner {
@@ -360,15 +331,8 @@ impl StateMachine {
         let current = applier.current().clone();
         let progress = applier.progress();
         let (steps, receiver) = mpsc::channel();
-        let threads = start(
-            &inner,
-            applier,
-            meta.last_membership,
-            generation,
-            &steps,
-            receiver,
-        )
-        .map_err(|e| fail("starting the threads", &e))?;
+        let threads = start(&inner, applier, meta.last_membership, generation, &steps, receiver)
+            .map_err(|e| fail("starting the threads", &e))?;
         Ok(Self {
             shared: Arc::new(Shared {
                 inner,
@@ -454,10 +418,7 @@ impl StateMachine {
         }
         pins::level_of(manifest.metadata())?;
         let meta = pins::meta_of(manifest.metadata())?;
-        Ok(Seeded {
-            position: meta.last_log_id,
-            membership: meta.last_membership,
-        })
+        Ok(Seeded { position: meta.last_log_id, membership: meta.last_membership })
     }
 
     /// A path in the pins' directory for a peer's checkpoint to be copied
@@ -474,11 +435,7 @@ impl StateMachine {
     /// holds a manifest, and a start keeps the newest copy that does not.
     #[must_use]
     pub fn resume_dir(&self, key: &str) -> PathBuf {
-        self.shared
-            .inner
-            .pins
-            .dir()
-            .join(format!("{}{key}", pins::RECEIVING))
+        self.shared.inner.pins.dir().join(format!("{}{key}", pins::RECEIVING))
     }
 
     /// The directory of the pins, which holds the copies being received.
@@ -565,21 +522,12 @@ impl StateMachine {
     }
 
     fn stop_with(&self, checkpoint: bool) {
-        let steps = self
-            .shared
-            .steps
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let steps = self.shared.steps.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(steps) = steps {
             let _ = steps.send(Step::Close { checkpoint });
         }
         let threads = std::mem::take(
-            &mut *self
-                .shared
-                .threads
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
+            &mut *self.shared.threads.lock().unwrap_or_else(PoisonError::into_inner),
         );
         for thread in threads {
             let _ = thread.join();
@@ -720,23 +668,19 @@ fn start(
         // no use to a node that stops. It gives up what it wrote when no one
         // takes it.
         let (results, inner, cpus) = (steps.clone(), inner.clone(), cpus.clone());
-        thread::Builder::new()
-            .name("raft-merge".into())
-            .spawn(move || {
-                let _abort = abort::OnPanic::new(inner.config.log.clone(), "raft-merge");
-                priority::enter(priority::MERGE, &cpus);
-                merge_all(&merging, &results, &inner);
-            })?;
+        thread::Builder::new().name("raft-merge".into()).spawn(move || {
+            let _abort = abort::OnPanic::new(inner.config.log.clone(), "raft-merge");
+            priority::enter(priority::MERGE, &cpus);
+            merge_all(&merging, &results, &inner);
+        })?;
     }
     let checkpoint_thread = {
         let (results, inner, cpus) = (steps.clone(), inner.clone(), cpus.clone());
-        thread::Builder::new()
-            .name("raft-checkpoint".into())
-            .spawn(move || {
-                let _abort = abort::OnPanic::new(inner.config.log.clone(), "raft-checkpoint");
-                priority::enter(priority::MERGE, &cpus);
-                checkpoint_all(&checkpointing, &results, &inner);
-            })?
+        thread::Builder::new().name("raft-checkpoint".into()).spawn(move || {
+            let _abort = abort::OnPanic::new(inner.config.log.clone(), "raft-checkpoint");
+            priority::enter(priority::MERGE, &cpus);
+            checkpoint_all(&checkpointing, &results, &inner);
+        })?
     };
     let on_disk = applier.position().map(|p| p.index);
     let machine = Machine {
@@ -759,13 +703,11 @@ fn start(
         closing: None,
         inner: inner.clone(),
     };
-    let apply_thread = thread::Builder::new()
-        .name("raft-apply".into())
-        .spawn(move || {
-            let _abort = abort::OnPanic::new(machine.inner.config.log.clone(), "raft-apply");
-            priority::enter(priority::WRITE, &cpus);
-            machine.run(&receiver);
-        })?;
+    let apply_thread = thread::Builder::new().name("raft-apply".into()).spawn(move || {
+        let _abort = abort::OnPanic::new(machine.inner.config.log.clone(), "raft-apply");
+        priority::enter(priority::WRITE, &cpus);
+        machine.run(&receiver);
+    })?;
     Ok(vec![apply_thread, checkpoint_thread])
 }
 
@@ -857,10 +799,7 @@ impl Machine {
         }
         // Entries that wait here wait for a merge, not for this thread: a
         // freeze holds none of them up.
-        Some(
-            self.lull
-                .begins_at(since, self.applier.buffered(), Queue::Empty),
-        )
+        Some(self.lull.begins_at(since, self.applier.buffered(), Queue::Empty))
     }
 
     /// Apply up to [CHUNK] entries of the call in front, publish, and answer.
@@ -911,10 +850,7 @@ impl Machine {
         if level > level_before {
             self.inner.config.log.info(
                 "finalized",
-                &[
-                    ("release", level.into()),
-                    ("lsn", self.applier.applied().into()),
-                ],
+                &[("release", level.into()), ("lsn", self.applier.applied().into())],
             );
         }
         // What was applied is published before it is answered: a request that
@@ -941,11 +877,7 @@ impl Machine {
     /// Tell openraft, which asks for them, the position and membership
     /// reached.
     fn sync_state(&mut self) {
-        let mut state = self
-            .inner
-            .applied
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.inner.applied.lock().unwrap_or_else(PoisonError::into_inner);
         state.position = self.applier.position();
         if std::mem::take(&mut self.membership_changed) {
             state.membership.clone_from(&self.membership);
@@ -998,10 +930,8 @@ impl Machine {
             match self.inner.pins.current() {
                 Some((meta, pinned)) if meta.last_log_id.map(|id| id.index) == applied => {
                     for reply in waiters {
-                        let _ = reply.send(Ok(Snapshot {
-                            meta: meta.clone(),
-                            snapshot: pinned.clone(),
-                        }));
+                        let _ = reply
+                            .send(Ok(Snapshot { meta: meta.clone(), snapshot: pinned.clone() }));
                     }
                 }
                 _ => self.pin(PinJob {
@@ -1020,9 +950,7 @@ impl Machine {
         let waiters = self.waiting.drain(..).map(|r| r.reply).collect();
         if let Some(checkpoint) = self.freeze(waiters) {
             // The checkpoint thread goes only with the node.
-            let _ = self
-                .checkpoints
-                .send(CheckpointJob::Write(Box::new(checkpoint)));
+            let _ = self.checkpoints.send(CheckpointJob::Write(Box::new(checkpoint)));
         }
         // The flush of the write buffer may have left a merge.
         self.hand_over();
@@ -1048,12 +976,8 @@ impl Machine {
         self.inner.metrics.writes.checkpoint_freeze.observe(freeze);
         match frozen {
             Ok(Some((checkpoint, position))) => {
-                self.flight = Some(Flight {
-                    position,
-                    membership: self.membership.clone(),
-                    freeze,
-                    waiters,
-                });
+                self.flight =
+                    Some(Flight { position, membership: self.membership.clone(), freeze, waiters });
                 Some(checkpoint)
             }
             Ok(None) => {
@@ -1073,13 +997,7 @@ impl Machine {
     /// The checkpoint in flight was written, or failed to be: finish it and
     /// hand it to the checkpoint thread to pin.
     fn written(&mut self, written: Result<Written, StorageError>, took: Duration) {
-        let Some(Flight {
-            position,
-            membership,
-            freeze,
-            waiters,
-        }) = self.flight.take()
-        else {
+        let Some(Flight { position, membership, freeze, waiters }) = self.flight.take() else {
             return;
         };
         let metrics = &self.inner.metrics.writes;
@@ -1121,7 +1039,6 @@ impl Machine {
         }
     }
 
-    /// Hand a pin to the checkpoint thread.
     fn pin(&mut self, job: PinJob) {
         self.pinning += 1;
         if let Err(mpsc::SendError(CheckpointJob::Pin(job))) =
@@ -1138,18 +1055,11 @@ impl Machine {
     /// are answered to the requests that waited, and openraft, which asked for
     /// a snapshot it did not get, stops too.
     fn checkpoint_failed(&mut self, waiters: Vec<Reply>, e: &StorageError) {
-        self.inner
-            .metrics
-            .writes
-            .checkpoint_errors
-            .fetch_add(1, Relaxed);
+        self.inner.metrics.writes.checkpoint_errors.fetch_add(1, Relaxed);
         let position = self.applier.applied();
         self.inner.config.log.error(
             "checkpoint_failed",
-            &[
-                ("lsn", position.into()),
-                ("error", e.to_string().as_str().into()),
-            ],
+            &[("lsn", position.into()), ("error", e.to_string().as_str().into())],
         );
         answer_error(waiters, &io::Error::other(e.to_string()));
         if matches!(e, StorageError::SyncFailed(_) | StorageError::Conflict) {
@@ -1163,16 +1073,15 @@ impl Machine {
         if self.failed.is_none() {
             self.failed = Some(format!("{stage}: {error}"));
             self.inner.ready.store(false, Relaxed);
-            self.inner.config.log.error(
-                "write_failed",
-                &[("stage", stage.into()), ("error", error.into())],
-            );
+            self.inner
+                .config
+                .log
+                .error("write_failed", &[("stage", stage.into()), ("error", error.into())]);
         }
         let failure = self.failed.clone().unwrap_or_default();
         self.abort(&failure);
     }
 
-    /// Answer what waits with an error.
     fn abort(&mut self, why: &str) {
         for job in self.jobs.drain(..) {
             let _ = job.done.send(Err(io::Error::other(why.to_string())));
@@ -1181,10 +1090,7 @@ impl Machine {
             let _ = request.reply.send(Err(io::Error::other(why.to_string())));
         }
         if let Some(flight) = self.flight.as_mut() {
-            answer_error(
-                std::mem::take(&mut flight.waiters),
-                &io::Error::other(why.to_string()),
-            );
+            answer_error(std::mem::take(&mut flight.waiters), &io::Error::other(why.to_string()));
         }
     }
 
@@ -1207,15 +1113,8 @@ impl Machine {
 
     /// Swap in a store prepared from a snapshot that was received.
     fn replace(&mut self, replacement: Replacement, steps: &Receiver<Step>) {
-        let Replacement {
-            store,
-            refs,
-            position,
-            snapshot,
-            generation,
-            store_dir,
-            reply,
-        } = replacement;
+        let Replacement { store, refs, position, snapshot, generation, store_dir, reply } =
+            replacement;
         self.drain(steps);
         if let Some(failure) = &self.failed {
             let _ = reply.send(Err(io::Error::other(failure.clone())));
@@ -1243,9 +1142,7 @@ impl Machine {
                 ("generation", generation.into()),
                 (
                     "swap_us",
-                    u64::try_from(started.elapsed().as_micros())
-                        .unwrap_or(u64::MAX)
-                        .into(),
+                    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX).into(),
                 ),
             ],
         );
@@ -1333,10 +1230,7 @@ fn merge_all(merges: &Receiver<(u64, StoreMerge)>, results: &Sender<Step>, inner
                 &[
                     ("postings", postings.into()),
                     ("segments", segments.into()),
-                    (
-                        "ms",
-                        u64::try_from(took.as_millis()).unwrap_or(u64::MAX).into(),
-                    ),
+                    ("ms", u64::try_from(took.as_millis()).unwrap_or(u64::MAX).into()),
                 ],
             );
         }
@@ -1377,13 +1271,7 @@ fn checkpoint_all(jobs: &Receiver<CheckpointJob>, results: &Sender<Step>, inner:
 /// Make a pin of the checkpoint the store's directory holds, make it the
 /// node's snapshot, and answer the requests that wait for it.
 fn pin(inner: &Inner, job: PinJob) {
-    let PinJob {
-        store_dir,
-        leftovers,
-        position,
-        membership,
-        waiters,
-    } = job;
+    let PinJob { store_dir, leftovers, position, membership, waiters } = job;
     let started = Instant::now();
     let pinned = inner.pins.make(&store_dir, position);
     let took = started.elapsed();
@@ -1396,33 +1284,22 @@ fn pin(inner: &Inner, job: PinJob) {
     }
     match pinned {
         Ok(pinned) => {
-            let meta = SnapshotMeta {
-                last_log_id: position.map(from_wal),
-                last_membership: membership,
-            };
+            let meta =
+                SnapshotMeta { last_log_id: position.map(from_wal), last_membership: membership };
             inner.pins.publish(&meta, &pinned);
             inner.config.log.info(
                 "pinned",
                 &[
                     ("lsn", position.map_or(0, |p| p.index).into()),
-                    (
-                        "pin_us",
-                        u64::try_from(took.as_micros()).unwrap_or(u64::MAX).into(),
-                    ),
+                    ("pin_us", u64::try_from(took.as_micros()).unwrap_or(u64::MAX).into()),
                 ],
             );
             for reply in waiters {
-                let _ = reply.send(Ok(Snapshot {
-                    meta: meta.clone(),
-                    snapshot: pinned.clone(),
-                }));
+                let _ = reply.send(Ok(Snapshot { meta: meta.clone(), snapshot: pinned.clone() }));
             }
         }
         Err(e) => {
-            inner
-                .config
-                .log
-                .error("pin_failed", &[("error", e.to_string().as_str().into())]);
+            inner.config.log.error("pin_failed", &[("error", e.to_string().as_str().into())]);
             answer_error(waiters, &storage_error(e));
         }
     }
@@ -1460,12 +1337,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     type SnapshotBuilder = SnapshotBuilder;
 
     async fn applied_state(&mut self) -> io::Result<(Option<LogId>, StoredMembership)> {
-        let state = self
-            .shared
-            .inner
-            .applied
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let state = self.shared.inner.applied.lock().unwrap_or_else(PoisonError::into_inner);
         Ok((state.position.map(from_wal), state.membership.clone()))
     }
 
@@ -1484,25 +1356,16 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             return Ok(());
         }
         let (done, finished) = oneshot::channel();
-        self.shared.send(Step::Apply(Job {
-            entries: batch.into_iter(),
-            done,
-        }))?;
+        self.shared.send(Step::Apply(Job { entries: batch.into_iter(), done }))?;
         finished.await.map_err(|_| stopped())?
     }
 
     async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<SnapshotBuilder> {
-        Some(SnapshotBuilder {
-            shared: self.shared.clone(),
-            force,
-        })
+        Some(SnapshotBuilder { shared: self.shared.clone(), force })
     }
 
     async fn get_snapshot_builder(&mut self) -> SnapshotBuilder {
-        SnapshotBuilder {
-            shared: self.shared.clone(),
-            force: true,
-        }
+        SnapshotBuilder { shared: self.shared.clone(), force: true }
     }
 
     async fn install_snapshot(
@@ -1525,10 +1388,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             .inner
             .pins
             .current()
-            .map(|(meta, pinned)| Snapshot {
-                meta,
-                snapshot: pinned,
-            }))
+            .map(|(meta, pinned)| Snapshot { meta, snapshot: pinned }))
     }
 }
 
@@ -1565,10 +1425,7 @@ fn prepare(
     let pinned = if data.path().parent() == Some(inner.pins.dir()) {
         data
     } else {
-        inner
-            .pins
-            .make(data.path(), position)
-            .map_err(storage_error)?
+        inner.pins.make(data.path(), position).map_err(storage_error)?
     };
     let generation = inner.generation.load(Acquire) + 1;
     let store_dir = live_dir(&inner.dir, generation);
@@ -1605,7 +1462,6 @@ fn prepare(
     })
 }
 
-/// The directory of the store of generation `n`.
 fn live_dir(dir: &Path, n: u64) -> PathBuf {
     dir.join(format!("live-{n}"))
 }
@@ -1626,11 +1482,7 @@ fn open_live(config: &Config, dir: &Path) -> Result<(CatalogStore, u64), String>
     };
     if let Some(generation) = live {
         let path = live_dir(dir, generation);
-        if !path
-            .join(hashtally::Manifest::FILE_NAME)
-            .try_exists()
-            .map_err(|e| fail(&e))?
-        {
+        if !path.join(hashtally::Manifest::FILE_NAME).try_exists().map_err(|e| fail(&e))? {
             return Err(fail(&format!(
                 "{LIVE} names the store {}, which holds no catalog",
                 path.display()

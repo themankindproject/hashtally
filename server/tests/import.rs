@@ -2,11 +2,9 @@
 //! standard input, becomes a catalog directory that verifies and that a node
 //! serves under the UUIDs the export holds.
 
-use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -18,10 +16,11 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
 
-#[path = "group/certs.rs"]
-mod certs;
-#[path = "group/credentials.rs"]
-mod credentials;
+mod support;
+
+use support::credentials;
+use support::dir::TempDir;
+use support::refs;
 
 /// The UUID ClickHouse's documentation gives, and the 16 bytes it writes for
 /// it: the first of the references of the export.
@@ -30,35 +29,7 @@ const DOCS_WIRE: [u8; 16] = [
     0xE7, 0x11, 0xB3, 0x5C, 0x04, 0xC4, 0xF0, 0x61, 0xA0, 0xDB, 0xD3, 0x6A, 0x00, 0xA6, 0x7B, 0x90,
 ];
 
-/// References in the export.
 const REFS: u32 = 40;
-
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-server-import-{name}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a fresh directory");
-        Self(dir)
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// The 16 bytes ClickHouse writes for reference `r`'s UUID.
 fn wire(r: u32) -> [u8; 16] {
@@ -77,18 +48,7 @@ fn text(wire: [u8; 16]) -> String {
     let mut bytes = wire;
     bytes[..8].reverse();
     bytes[8..].reverse();
-    let mut hex = String::new();
-    for byte in bytes {
-        write!(hex, "{byte:02x}").expect("a string takes text");
-    }
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
+    refs::uuid(&bytes)
 }
 
 /// The rows of reference `r` at `salt`: 300 distinct rows.
@@ -114,16 +74,9 @@ fn version(r: u32) -> u64 {
 /// four columns, ordered by `audio_id, index_version`.
 fn export() -> Vec<u8> {
     let mut out = vec![4];
-    for text in [
-        "audio_id",
-        "hash",
-        "t_anchor",
-        "index_version",
-        "UUID",
-        "UInt32",
-        "UInt32",
-        "UInt64",
-    ] {
+    for text in
+        ["audio_id", "hash", "t_anchor", "index_version", "UUID", "UInt32", "UInt32", "UInt64"]
+    {
         out.push(text.len() as u8);
         out.extend_from_slice(text.as_bytes());
     }
@@ -162,7 +115,6 @@ fn import(args: &[&str], stdin: &[u8]) -> Output {
     output
 }
 
-/// The JSON lines of a program's standard output.
 fn lines(output: &Output) -> Vec<Value> {
     String::from_utf8(output.stdout.clone())
         .expect("UTF-8")
@@ -178,11 +130,7 @@ fn path(path: &Path) -> &str {
 /// What the export must give: a reference for each of the UUIDs, at its
 /// last version, with the rows of that version only.
 fn assert_imported(dir: &Path, output: &Output) {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(output.stderr.is_empty(), "nothing on the standard error");
     let lines = lines(output);
     let end = lines.last().expect("a line");
@@ -213,24 +161,11 @@ fn an_export_on_a_file_becomes_a_catalog_that_verifies() {
     let file = scratch.join("export.bin");
     std::fs::write(&file, export()).unwrap();
     let dir = scratch.join("catalog");
-    let output = import(
-        &[
-            "--from",
-            path(&file),
-            "--dir",
-            path(&dir),
-            "--progress-s",
-            "0",
-        ],
-        b"",
-    );
+    let output = import(&["--from", path(&file), "--dir", path(&dir), "--progress-s", "0"], b"");
     assert_imported(&dir, &output);
     let events: Vec<Value> = lines(&output);
     assert_eq!(events[0]["event"], "import_started");
-    assert_eq!(
-        events[0]["total_bytes"],
-        std::fs::metadata(&file).unwrap().len()
-    );
+    assert_eq!(events[0]["total_bytes"], std::fs::metadata(&file).unwrap().len());
     assert_eq!(events.len(), 3, "started, read, finished");
 }
 
@@ -250,15 +185,9 @@ fn a_node_serves_the_catalog_under_the_uuids_of_the_export() {
     let output = import(&["--from", "-", "--dir", path(&dir)], &export());
     assert_imported(&dir, &output);
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
-        let mut config = Config::new(Source::Dir {
-            path: dir.clone(),
-            sync_from: None,
-        });
+        let mut config = Config::new(Source::Dir { path: dir.clone(), sync_from: None });
         config.search_threads = 2;
         config.poll = Duration::from_secs(60);
         config.log = Log::off();
@@ -328,15 +257,9 @@ fn an_import_that_cannot_finish_says_so_and_leaves_no_catalog() {
     let output = import(&["--from", "-", "--dir", path(&dir)], &bytes);
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("ordered by audio_id, index_version"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("ordered by audio_id, index_version"), "{stderr}");
     let end = lines(&output).pop().expect("a line");
-    assert_eq!(
-        (end["level"].as_str(), end["event"].as_str()),
-        (Some("error"), Some("failed"))
-    );
+    assert_eq!((end["level"].as_str(), end["event"].as_str()), (Some("error"), Some("failed")));
     assert!(!dir.join("MANIFEST").exists());
 
     // The same directory takes an export that is right; then it is taken.
@@ -347,15 +270,8 @@ fn an_import_that_cannot_finish_says_so_and_leaves_no_catalog() {
     assert!(verify::dir(&dir).is_clean(), "the catalog is as it was");
 
     // A file that is not there, and a command line that is not understood.
-    let output = import(
-        &[
-            "--from",
-            path(&scratch.join("none")),
-            "--dir",
-            path(&scratch.join("x")),
-        ],
-        b"",
-    );
+    let output =
+        import(&["--from", path(&scratch.join("none")), "--dir", path(&scratch.join("x"))], b"");
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot open"));
     let output = import(&["--dir", path(&scratch.join("y"))], b"");

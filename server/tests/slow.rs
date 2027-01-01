@@ -12,147 +12,25 @@
 
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
+use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
-use hashtally::{CatalogStore, Key};
 use hashtally_server::Role;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
-use serde_json::Value;
 
-#[path = "group/certs.rs"]
-mod certs;
-#[path = "crash/client.rs"]
-mod client;
-#[path = "group/credentials.rs"]
-mod credentials;
+mod support;
 
-use client::Client;
-use credentials::{ClientFiles, credentials};
-
-const BINARY: &str = env!("CARGO_BIN_EXE_hashtally-server");
-
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-server-slow-{name}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a fresh directory");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn key() -> Key {
-    [0x5A; 16]
-}
-
-fn rows() -> Vec<(u32, u32)> {
-    (0..200u32)
-        .map(|i| (i.wrapping_mul(2_654_435_761) % 50_000, 100 + i * 30))
-        .collect()
-}
-
-fn body() -> Vec<u8> {
-    rows()
-        .iter()
-        .flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
-        .collect()
-}
-
-/// A server process, and the lines it logs. Dropping it kills it.
-struct Server {
-    child: Child,
-    lines: Arc<Mutex<Vec<String>>>,
-    reader: Option<JoinHandle<()>>,
-    addr: SocketAddr,
-}
+use support::client::{self, Client};
+use support::credentials::{self, credentials};
+use support::dir::TempDir;
+use support::process::Server;
+use support::refs::{body, spread};
 
 impl Server {
-    /// Start a node over a catalog of `scratch` with the flags `extra`.
-    fn start(scratch: &TempDir, files: &ClientFiles, extra: &[&str]) -> Self {
-        let dir = scratch.0.join("catalog");
-        if !dir.exists() {
-            let mut store = CatalogStore::create(&dir).expect("a store");
-            store.upsert(key(), 1, rows()).expect("an upsert");
-            store.save().expect("a save");
-        }
-        let mut child = Command::new(BINARY)
-            .args(["--dir", dir.to_str().unwrap(), "--listen", "127.0.0.1:0"])
-            .args(["--search-threads", "2", "--poll-ms", "60000"])
-            .arg("--tls-cert")
-            .arg(&files.cert)
-            .arg("--tls-key")
-            .arg(&files.key)
-            .arg("--tokens")
-            .arg(&files.tokens)
-            .args(extra)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("the server");
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let (send, listening) = std::sync::mpsc::channel();
-        let stdout = child.stdout.take().unwrap();
-        let sink = lines.clone();
-        let reader = std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Ok(event) = serde_json::from_str::<Value>(&line)
-                    && event["event"] == "listening"
-                    && let Some(addr) = event["addr"].as_str().and_then(|a| a.parse().ok())
-                {
-                    let _ = send.send(addr);
-                }
-                sink.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(line);
-            }
-        });
-        let addr = listening
-            .recv_timeout(Duration::from_secs(60))
-            .unwrap_or_else(|_| {
-                let _ = child.kill();
-                panic!(
-                    "the node did not listen:\n{}",
-                    lines.lock().unwrap().join("\n")
-                );
-            });
-        Self {
-            child,
-            lines,
-            reader: Some(reader),
-            addr,
-        }
-    }
-
-    /// Everything the node has logged so far.
-    fn log(&self) -> String {
-        self.lines
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .join("\n")
-    }
-
     /// A caller that sends the token of each route's role and reads what it
     /// is answered.
     fn client(&self) -> Client {
@@ -167,16 +45,6 @@ impl Server {
         text.lines()
             .find_map(|l| l.strip_prefix(name)?.trim().parse().ok())
             .unwrap_or_else(|| panic!("no {name} in {text}"))
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
     }
 }
 
@@ -196,10 +64,7 @@ fn raw(addr: SocketAddr, timeout: Duration) -> Raw {
     let conn = ClientConnection::new(client::tls_config(credentials().ca_pem()), name).unwrap();
     let mut stream = StreamOwned::new(conn, tcp);
     while stream.conn.is_handshaking() {
-        stream
-            .conn
-            .complete_io(&mut stream.sock)
-            .expect("a handshake");
+        stream.conn.complete_io(&mut stream.sock).expect("a handshake");
     }
     stream.sock.set_read_timeout(Some(timeout)).unwrap();
     stream.sock.set_write_timeout(Some(timeout)).unwrap();
@@ -212,9 +77,8 @@ fn bearer(role: Role) -> String {
 
 /// The head of a request, with the token of `role`.
 fn head(method: &str, path: &str, role: Option<Role>, length: usize) -> String {
-    let authorization = role.map_or_else(String::new, |role| {
-        format!("authorization: {}\r\n", bearer(role))
-    });
+    let authorization =
+        role.map_or_else(String::new, |role| format!("authorization: {}\r\n", bearer(role)));
     format!(
         "{method} {path} HTTP/1.1\r\nhost: node\r\n{authorization}content-length: {length}\r\n\r\n"
     )
@@ -244,46 +108,29 @@ fn read_until_closed(stream: &mut Raw, within: Duration) -> (Vec<u8>, bool) {
 
 fn status_of(answer: &[u8]) -> Option<u16> {
     let text = String::from_utf8_lossy(answer);
-    text.strip_prefix("HTTP/1.1 ")?
-        .split(' ')
-        .next()?
-        .parse()
-        .ok()
+    text.strip_prefix("HTTP/1.1 ")?.split(' ').next()?.parse().ok()
 }
 
 /// The flags of clocks of a fraction of a second.
-const FAST: [&str; 6] = [
-    "--header-timeout-ms",
-    "600",
-    "--body-timeout-ms",
-    "600",
-    "--write-timeout-ms",
-    "600",
-];
+const FAST: [&str; 6] =
+    ["--header-timeout-ms", "600", "--body-timeout-ms", "600", "--write-timeout-ms", "600"];
 
 #[test]
 fn a_head_that_does_not_come_ends_the_connection_and_holds_up_nobody() {
     let scratch = TempDir::new("head");
     let files = credentials().write(&scratch.0.join("client"));
-    let server = Server::start(&scratch, &files, &FAST);
+    let server = Server::start(&scratch.0, &files, &FAST);
 
     // Half a head, and then nothing: the slowloris.
     let started = Instant::now();
     let mut slow = raw(server.addr, Duration::from_millis(100));
-    slow.write_all(b"POST /v1/search HTTP/1.1\r\nhost: node\r\nx-a: b\r\n")
-        .unwrap();
+    slow.write_all(b"POST /v1/search HTTP/1.1\r\nhost: node\r\nx-a: b\r\n").unwrap();
     // Others are answered while it stalls.
-    assert_eq!(
-        server.client().get("/readyz").expect("an answer").status,
-        200
-    );
+    assert_eq!(server.client().get("/readyz").expect("an answer").status, 200);
     let (seen, closed) = read_until_closed(&mut slow, Duration::from_secs(10));
     let took = started.elapsed();
     assert!(closed, "the connection is still open after {took:?}");
-    assert!(
-        took >= Duration::from_millis(500) && took < Duration::from_secs(5),
-        "{took:?}"
-    );
+    assert!(took >= Duration::from_millis(500) && took < Duration::from_secs(5), "{took:?}");
     // Cut off, or told so; never answered as a request.
     assert!(
         seen.is_empty() || status_of(&seen) == Some(408),
@@ -292,10 +139,7 @@ fn a_head_that_does_not_come_ends_the_connection_and_holds_up_nobody() {
     );
     // Nothing of the caller is logged: not where it came from.
     let log = server.log();
-    assert!(
-        !log.contains("127.0.0.1") || log.contains("\"listening\""),
-        "{log}"
-    );
+    assert!(!log.contains("127.0.0.1") || log.contains("\"listening\""), "{log}");
     for line in log.lines().filter(|l| !l.contains("\"listening\"")) {
         assert!(!line.contains("127.0.0.1"), "{line}");
     }
@@ -305,7 +149,7 @@ fn a_head_that_does_not_come_ends_the_connection_and_holds_up_nobody() {
 fn a_head_that_trickles_is_cut_off_at_the_time_of_the_head_not_of_each_byte() {
     let scratch = TempDir::new("trickle");
     let files = credentials().write(&scratch.0.join("client"));
-    let server = Server::start(&scratch, &files, &FAST);
+    let server = Server::start(&scratch.0, &files, &FAST);
 
     let started = Instant::now();
     let mut slow = raw(server.addr, Duration::from_millis(20));
@@ -348,63 +192,39 @@ fn a_head_that_trickles_is_cut_off_at_the_time_of_the_head_not_of_each_byte() {
 fn an_idle_connection_is_closed_after_the_clock() {
     let scratch = TempDir::new("idle");
     let files = credentials().write(&scratch.0.join("client"));
-    let server = Server::start(&scratch, &files, &FAST);
+    let server = Server::start(&scratch.0, &files, &FAST);
 
     let mut conn = raw(server.addr, Duration::from_millis(100));
-    conn.write_all(
-        head("GET", "/readyz", None, 0)
-            .replace("content-length: 0\r\n", "")
-            .as_bytes(),
-    )
-    .unwrap();
+    conn.write_all(head("GET", "/readyz", None, 0).replace("content-length: 0\r\n", "").as_bytes())
+        .unwrap();
     let started = Instant::now();
     let (seen, closed) = read_until_closed(&mut conn, Duration::from_secs(10));
     assert!(closed, "an idle connection is kept");
-    assert_eq!(
-        status_of(&seen),
-        Some(200),
-        "{:?}",
-        String::from_utf8_lossy(&seen)
-    );
+    assert_eq!(status_of(&seen), Some(200), "{:?}", String::from_utf8_lossy(&seen));
     let took = started.elapsed();
-    assert!(
-        took >= Duration::from_millis(400) && took < Duration::from_secs(5),
-        "{took:?}"
-    );
+    assert!(took >= Duration::from_millis(400) && took < Duration::from_secs(5), "{took:?}");
 }
 
 #[test]
 fn a_body_that_does_not_come_is_answered_408_and_the_connection_closed() {
     let scratch = TempDir::new("body");
     let files = credentials().write(&scratch.0.join("client"));
-    let server = Server::start(&scratch, &files, &FAST);
+    let server = Server::start(&scratch.0, &files, &FAST);
 
     let mut slow = raw(server.addr, Duration::from_millis(100));
-    let rows = body();
-    slow.write_all(head("POST", "/v1/search", Some(Role::Search), rows.len()).as_bytes())
-        .unwrap();
+    let rows = body(&spread(200));
+    slow.write_all(head("POST", "/v1/search", Some(Role::Search), rows.len()).as_bytes()).unwrap();
     slow.write_all(&rows[..100]).unwrap();
     let started = Instant::now();
     let (seen, closed) = read_until_closed(&mut slow, Duration::from_secs(10));
-    assert_eq!(
-        status_of(&seen),
-        Some(408),
-        "{:?}",
-        String::from_utf8_lossy(&seen)
-    );
-    assert!(
-        closed,
-        "the connection is kept after a body that was cut off"
-    );
+    assert_eq!(status_of(&seen), Some(408), "{:?}", String::from_utf8_lossy(&seen));
+    assert!(closed, "the connection is kept after a body that was cut off");
     let took = started.elapsed();
     assert!(took < Duration::from_secs(4), "{took:?}");
     let text = String::from_utf8_lossy(&seen);
     assert!(text.contains("did not arrive"), "{text}");
     // The same body sent whole, on a new connection, is a search.
-    let found = server
-        .client()
-        .send("POST", "/v1/search", &[], &rows)
-        .expect("an answer");
+    let found = server.client().send("POST", "/v1/search", &[], &rows).expect("an answer");
     assert_eq!(found.status, 200);
 }
 
@@ -413,20 +233,14 @@ fn a_body_with_no_token_is_refused_before_a_byte_of_it_is_read() {
     let scratch = TempDir::new("untoken");
     let files = credentials().write(&scratch.0.join("client"));
     // A body clock that would be seen if the body were waited for.
-    let server = Server::start(&scratch, &files, &["--body-timeout-ms", "20000"]);
+    let server = Server::start(&scratch.0, &files, &["--body-timeout-ms", "20000"]);
 
     for (role, wanted) in [(None, 401), (Some(Role::Write), 403)] {
         let mut conn = raw(server.addr, Duration::from_millis(100));
-        conn.write_all(head("POST", "/v1/search", role, 8 << 20).as_bytes())
-            .unwrap();
+        conn.write_all(head("POST", "/v1/search", role, 8 << 20).as_bytes()).unwrap();
         let started = Instant::now();
         let (seen, _) = read_until_closed(&mut conn, Duration::from_millis(1500));
-        assert_eq!(
-            status_of(&seen),
-            Some(wanted),
-            "{:?}",
-            String::from_utf8_lossy(&seen)
-        );
+        assert_eq!(status_of(&seen), Some(wanted), "{:?}", String::from_utf8_lossy(&seen));
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
@@ -436,21 +250,17 @@ fn connections_past_the_limit_are_closed_and_counted() {
     let scratch = TempDir::new("many");
     let files = credentials().write(&scratch.0.join("client"));
     let server = Server::start(
-        &scratch,
+        &scratch.0,
         &files,
         &["--max-connections", "6", "--header-timeout-ms", "20000"],
     );
 
     // Six held: every place there is.
-    let mut held: Vec<Raw> = (0..6)
-        .map(|_| raw(server.addr, Duration::from_secs(5)))
-        .collect();
+    let mut held: Vec<Raw> = (0..6).map(|_| raw(server.addr, Duration::from_secs(5))).collect();
     // The seventh finds no room: its TCP connection is closed, so that its
     // handshake does not finish.
     let seventh = TcpStream::connect_timeout(&server.addr, Duration::from_secs(5)).unwrap();
-    seventh
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    seventh.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut late = StreamOwned::new(
         ClientConnection::new(
             client::tls_config(credentials().ca_pem()),
@@ -492,50 +302,30 @@ fn bodies_being_read_are_bounded_and_the_room_is_given_back() {
     let files = credentials().write(&scratch.0.join("client"));
     // Room for 100 KB of bodies in flight; a clock that does not matter here.
     let server = Server::start(
-        &scratch,
+        &scratch.0,
         &files,
-        &[
-            "--max-inflight-bytes",
-            "100000",
-            "--body-timeout-ms",
-            "30000",
-        ],
+        &["--max-inflight-bytes", "100000", "--body-timeout-ms", "30000"],
     );
 
     // A holds all of it: a body that says it is 100 KB, and sends a little.
     let mut a = raw(server.addr, Duration::from_millis(100));
-    a.write_all(head("POST", "/v1/search", Some(Role::Search), 100_000).as_bytes())
-        .unwrap();
-    a.write_all(&body()[..64]).unwrap();
+    a.write_all(head("POST", "/v1/search", Some(Role::Search), 100_000).as_bytes()).unwrap();
+    a.write_all(&body(&spread(200))[..64]).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     // B is answered 503 at once, with a retry-after, and without its body.
     let started = Instant::now();
-    let refused = server
-        .client()
-        .send("POST", "/v1/search", &[], &body())
-        .expect("an answer");
-    assert_eq!(
-        refused.status,
-        503,
-        "{:?}",
-        String::from_utf8_lossy(&refused.body)
-    );
+    let refused =
+        server.client().send("POST", "/v1/search", &[], &body(&spread(200))).expect("an answer");
+    assert_eq!(refused.status, 503, "{:?}", String::from_utf8_lossy(&refused.body));
     assert_eq!(refused.header("retry-after"), Some("1"));
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
     // Not for a request that has no body to read.
-    assert_eq!(
-        server.client().get("/readyz").expect("an answer").status,
-        200
-    );
+    assert_eq!(server.client().get("/readyz").expect("an answer").status, 200);
     // When A goes, the room is free again.
     drop(a);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let again = server.client().send("POST", "/v1/search", &[], &body());
+        let again = server.client().send("POST", "/v1/search", &[], &body(&spread(200)));
         if again.is_ok_and(|r| r.status == 200) {
             break;
         }
@@ -549,7 +339,7 @@ fn bodies_being_read_are_bounded_and_the_room_is_given_back() {
 fn a_head_over_the_limit_is_refused() {
     let scratch = TempDir::new("big");
     let files = credentials().write(&scratch.0.join("client"));
-    let server = Server::start(&scratch, &files, &FAST);
+    let server = Server::start(&scratch.0, &files, &FAST);
 
     let mut conn = raw(server.addr, Duration::from_millis(100));
     let padding = "a".repeat(200 << 10);
@@ -565,23 +355,19 @@ fn a_head_over_the_limit_is_refused() {
         String::from_utf8_lossy(&seen)
     );
     // And the node is as it was.
-    assert_eq!(
-        server.client().get("/readyz").expect("an answer").status,
-        200
-    );
+    assert_eq!(server.client().get("/readyz").expect("an answer").status, 200);
 }
 
 #[test]
 fn a_node_told_to_stop_does_not_wait_for_a_caller_that_has_stopped_sending() {
     let scratch = TempDir::new("stop");
     let files = credentials().write(&scratch.0.join("client"));
-    let mut server = Server::start(&scratch, &files, &FAST);
+    let mut server = Server::start(&scratch.0, &files, &FAST);
 
     // In the middle of a body, and silent.
     let mut slow = raw(server.addr, Duration::from_millis(100));
-    slow.write_all(head("POST", "/v1/search", Some(Role::Search), 1600).as_bytes())
-        .unwrap();
-    slow.write_all(&body()[..100]).unwrap();
+    slow.write_all(head("POST", "/v1/search", Some(Role::Search), 1600).as_bytes()).unwrap();
+    slow.write_all(&body(&spread(200))[..100]).unwrap();
     std::thread::sleep(Duration::from_millis(100));
     let sent = Command::new("kill")
         .args(["-TERM", &server.child.id().to_string()])
@@ -593,10 +379,7 @@ fn a_node_told_to_stop_does_not_wait_for_a_caller_that_has_stopped_sending() {
         if let Some(status) = server.child.try_wait().expect("wait") {
             break status;
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "the node did not stop"
-        );
+        assert!(started.elapsed() < Duration::from_secs(10), "the node did not stop");
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(status.success(), "{status}");

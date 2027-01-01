@@ -28,16 +28,13 @@ pub struct Opened {
     pub replayed: u64,
 }
 
-/// How to start a node.
 #[derive(Debug)]
 pub struct Launch {
-    /// The server binary.
     pub binary: PathBuf,
     /// `--store`.
     pub store: PathBuf,
     /// `--wal`.
     pub wal: PathBuf,
-    /// More flags.
     pub flags: Vec<String>,
     /// More environment, for a shim that is preloaded.
     pub env: Vec<(String, String)>,
@@ -55,7 +52,6 @@ enum Seen {
 /// that a test that fails does not leave servers behind.
 #[derive(Debug)]
 pub struct Node {
-    /// The process.
     child: Child,
     /// What the reader threads make of the node's log, as it comes.
     events: Receiver<Seen>,
@@ -84,18 +80,14 @@ impl Node {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("starting {}: {e}", launch.binary.display()))?;
+        let mut child =
+            command.spawn().map_err(|e| format!("starting {}: {e}", launch.binary.display()))?;
         let (send, events) = mpsc::channel();
         let lines = Arc::new(Mutex::new(Vec::new()));
         let mut readers = Vec::new();
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
-        for stream in [
-            Box::new(stdout) as Box<dyn std::io::Read + Send>,
-            Box::new(stderr),
-        ] {
+        for stream in [Box::new(stdout) as Box<dyn std::io::Read + Send>, Box::new(stderr)] {
             let (send, lines) = (send.clone(), lines.clone());
             readers.push(thread::spawn(move || {
                 for line in BufReader::new(stream).lines().map_while(Result::ok) {
@@ -119,21 +111,11 @@ impl Node {
                             _ => {}
                         }
                     }
-                    lines
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(line);
+                    lines.lock().unwrap_or_else(PoisonError::into_inner).push(line);
                 }
             }));
         }
-        Ok(Self {
-            child,
-            events,
-            lines,
-            readers,
-            addr: None,
-            opened: None,
-        })
+        Ok(Self { child, events, lines, readers, addr: None, opened: None })
     }
 
     /// Wait until the node listens. An error says why it did not: it ended
@@ -167,7 +149,6 @@ impl Node {
         }
     }
 
-    /// Whether the process has ended, and how.
     pub fn ended(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().ok().flatten()
     }
@@ -186,13 +167,11 @@ impl Node {
         }
     }
 
-    /// The last `n` lines it logged, as text.
     pub fn tail(&self, n: usize) -> String {
         let lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
         lines[lines.len().saturating_sub(n)..].join("\n")
     }
 
-    /// How many events named `name` it has logged.
     pub fn count(&self, name: &str) -> usize {
         let needle = format!("\"event\":\"{name}\"");
         self.lines
@@ -231,7 +210,6 @@ pub struct Pressure {
 }
 
 impl Pressure {
-    /// The command line flags.
     pub fn flags(&self) -> Vec<String> {
         let mut flags = Vec::new();
         for (name, value) in [
@@ -257,8 +235,6 @@ impl Pressure {
 /// `.tmp`, which a checkpoint makes before it renames the file into place.
 pub fn has_temporary(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|entries| {
-        entries
-            .filter_map(Result::ok)
-            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        entries.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
     })
 }

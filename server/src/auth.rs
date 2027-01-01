@@ -11,10 +11,9 @@
 //!
 //! **Two tokens a role** are valid at once, so that a rotation never cuts a
 //! caller off: add the new token as the second, move the callers, then drop the
-//! old one. The tokens are read from one file (`--tokens`; see [`Tokens::parse`]
-//! for its lines), which the node looks at again every few seconds and on
-//! `SIGHUP`, so a rotation needs no restart. A file that does not parse is
-//! refused as a whole and the node goes on with the tokens it has.
+//! old one. The file (`--tokens`; see [`Tokens::parse`]) is looked at again
+//! every few seconds and on `SIGHUP`; one that does not parse is refused as a
+//! whole and the node goes on with the tokens it has.
 //!
 //! **What is kept.** Only the SHA-256 of each token, never the token: a
 //! dump of the node's memory holds nothing a caller could present. A request's
@@ -114,11 +113,7 @@ impl Clone for Tokens {
             entries: self
                 .entries
                 .iter()
-                .map(|e| Entry {
-                    role: e.role,
-                    hash: e.hash,
-                    used: AtomicU64::new(0),
-                })
+                .map(|e| Entry { role: e.role, hash: e.hash, used: AtomicU64::new(0) })
                 .collect(),
         }
     }
@@ -146,14 +141,8 @@ fn hash(token: &[u8]) -> [u8; 32] {
 /// letters, digits and `-._~+/`, then any `=`), so that it is one header word that no
 /// log line has to escape.
 fn is_token68(token: &[u8]) -> bool {
-    let end = token
-        .iter()
-        .rposition(|&b| b != b'=')
-        .map_or(0, |at| at + 1);
-    end > 0
-        && token[..end]
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+    let end = token.iter().rposition(|&b| b != b'=').map_or(0, |at| at + 1);
+    end > 0 && token[..end].iter().all(|&b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
 }
 
 impl Tokens {
@@ -191,26 +180,17 @@ impl Tokens {
             })?;
             let token = token.as_bytes();
             if token.len() < MIN_TOKEN {
-                return Err(format!(
-                    "line {n}: a token has {MIN_TOKEN} characters at least"
-                ));
+                return Err(format!("line {n}: a token has {MIN_TOKEN} characters at least"));
             }
             if token.len() > MAX_TOKEN {
-                return Err(format!(
-                    "line {n}: a token has {MAX_TOKEN} characters at most"
-                ));
+                return Err(format!("line {n}: a token has {MAX_TOKEN} characters at most"));
             }
             if !is_token68(token) {
-                return Err(format!(
-                    "line {n}: a token is letters, digits and - . _ ~ + / only"
-                ));
+                return Err(format!("line {n}: a token is letters, digits and - . _ ~ + / only"));
             }
             let hash = hash(token);
             if let Some(same) = entries.iter().position(|e| e.hash == hash) {
-                return Err(format!(
-                    "line {n}: the same token as on line {}",
-                    lines[same]
-                ));
+                return Err(format!("line {n}: the same token as on line {}", lines[same]));
             }
             if entries.iter().filter(|e| e.role == role).count() == MAX_PER_ROLE {
                 return Err(format!(
@@ -218,11 +198,7 @@ impl Tokens {
                     role.name()
                 ));
             }
-            entries.push(Entry {
-                role,
-                hash,
-                used: AtomicU64::new(0),
-            });
+            entries.push(Entry { role, hash, used: AtomicU64::new(0) });
             lines.push(n);
         }
         let tokens = Self { entries };
@@ -257,10 +233,9 @@ impl Tokens {
         self.entries.iter().filter(|e| e.role == role).count()
     }
 
-    /// The role of `token`, or `None` if it is none of the tokens. The hash of
-    /// the token is compared with the hash of every token, none skipped, so that
-    /// the time taken is the same for any token that is not valid; nothing
-    /// branches on a comparison until all are made.
+    /// The role of `token`, or `None` if it is none of the tokens. Every hash is
+    /// compared, none skipped, and nothing branches on a comparison until all are
+    /// made (see the module's notes on why).
     #[must_use]
     pub fn role_of(&self, token: &[u8]) -> Option<Role> {
         if token.len() > MAX_TOKEN {
@@ -293,12 +268,7 @@ enum Denied {
 }
 
 impl Denied {
-    const ALL: [Self; 4] = [
-        Self::Missing,
-        Self::Malformed,
-        Self::Unknown,
-        Self::Forbidden,
-    ];
+    const ALL: [Self; 4] = [Self::Missing, Self::Malformed, Self::Unknown, Self::Forbidden];
 
     const fn name(self) -> &'static str {
         match self {
@@ -389,25 +359,17 @@ struct Limiter {
 
 impl Limiter {
     fn new() -> Self {
-        Self {
-            started: Instant::now(),
-            logged: AtomicU64::new(0),
-            unlogged: AtomicU64::new(0),
-        }
+        Self { started: Instant::now(), logged: AtomicU64::new(0), unlogged: AtomicU64::new(0) }
     }
 
     /// Whether a line may be logged now, and if so how many events the ones
     /// it follows were.
     fn allow(&self) -> Option<u64> {
-        let at = u64::try_from(self.started.elapsed().as_millis())
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
+        let at =
+            u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX).saturating_add(1);
         let last = self.logged.load(Relaxed);
         if (last != 0 && at < last.saturating_add(LOG_EVERY_MS))
-            || self
-                .logged
-                .compare_exchange(last, at, Relaxed, Relaxed)
-                .is_err()
+            || self.logged.compare_exchange(last, at, Relaxed, Relaxed).is_err()
         {
             self.unlogged.fetch_add(1, Relaxed);
             return None;
@@ -435,12 +397,7 @@ struct Seen {
 impl Watch {
     /// A watch on files whose text is `files`, as just read and in force.
     pub(crate) fn new(files: &[Vec<u8>]) -> Self {
-        Self {
-            seen: Mutex::new(Seen {
-                files: fingerprint(files),
-                failure: None,
-            }),
-        }
+        Self { seen: Mutex::new(Seen { files: fingerprint(files), failure: None }) }
     }
 
     fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
@@ -597,10 +554,7 @@ impl Auth {
         if seen.failure.as_deref() != Some(message.as_str()) {
             self.log.error(
                 "credentials_reload_failed",
-                &[
-                    ("what", what.name().into()),
-                    ("error", message.as_str().into()),
-                ],
+                &[("what", what.name().into()), ("error", message.as_str().into())],
             );
             seen.failure = Some(message.clone());
         }
@@ -661,10 +615,7 @@ impl Auth {
                 StatusCode::UNAUTHORIZED,
                 "the authorization header is not 'Bearer <token>', once".to_owned(),
             ),
-            Denied::Unknown => (
-                StatusCode::UNAUTHORIZED,
-                "the token is not valid".to_owned(),
-            ),
+            Denied::Unknown => (StatusCode::UNAUTHORIZED, "the token is not valid".to_owned()),
             Denied::Forbidden => (
                 StatusCode::FORBIDDEN,
                 format!("this route takes a token of the {} role", needed.name()),
@@ -688,10 +639,7 @@ impl Auth {
             &[
                 ("reason", why.name().into()),
                 ("needed", needed.name().into()),
-                (
-                    "presented",
-                    presented.map_or(Value::Null, |role| Value::Str(role.name())),
-                ),
+                ("presented", presented.map_or(Value::Null, |role| Value::Str(role.name()))),
                 ("also", also.into()),
             ],
         );
@@ -708,11 +656,7 @@ impl Auth {
         );
         for why in Denied::ALL {
             let n = stats.denied[why as usize].load(Relaxed);
-            let _ = writeln!(
-                out,
-                "hashtally_auth_denied_total{{reason=\"{}\"}} {n}",
-                why.name()
-            );
+            let _ = writeln!(out, "hashtally_auth_denied_total{{reason=\"{}\"}} {n}", why.name());
         }
         let tokens = self.tokens.load();
         out.push_str(
@@ -778,10 +722,7 @@ impl Auth {
              they ended; shed ones found too many handshakes under way.\n\
              # TYPE hashtally_tls_handshakes_total counter\n",
         );
-        for (outcome, n) in ["ok", "failed", "timeout", "shed"]
-            .iter()
-            .zip(&stats.handshakes)
-        {
+        for (outcome, n) in ["ok", "failed", "timeout", "shed"].iter().zip(&stats.handshakes) {
             let _ = writeln!(
                 out,
                 "hashtally_tls_handshakes_total{{outcome=\"{outcome}\"}} {}",
@@ -827,10 +768,10 @@ pub(crate) async fn guard(State(guard): State<Guard>, request: Request, next: Ne
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicUsize;
 
     use super::*;
     use crate::config::Config;
+    use crate::test_dir::TempDir;
     use crate::{Log, Source};
 
     const SEARCH: &str = "Ptd0DUwVcN6vJ8aW3hNqZgYHuFTLKcm1";
@@ -845,36 +786,10 @@ mod tests {
         )
     }
 
-    /// A directory removed at the end of the test.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new() -> Self {
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "hashtally-server-auth-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Relaxed)
-            ));
-            fs::create_dir_all(&dir).expect("a directory");
-            Self(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn a_file_has_one_token_or_two_for_each_role() {
         let tokens = Tokens::parse(&file()).expect("a good file");
-        assert_eq!(
-            Role::ALL.map(|role| tokens.count(role)),
-            [2, 1, 1, 1],
-            "{tokens:?}"
-        );
+        assert_eq!(Role::ALL.map(|role| tokens.count(role)), [2, 1, 1, 1], "{tokens:?}");
         for (token, role) in [
             (SEARCH, Role::Search),
             (SEARCH2, Role::Search),
@@ -930,14 +845,8 @@ mod tests {
                 "search {}\nwrite {WRITE}\nadmin {ADMIN}\nmetrics {METRICS}\n",
                 "a b".repeat(20)
             ),
-            format!(
-                "search {}\nwrite {WRITE}\nadmin {ADMIN}\nmetrics {METRICS}\n",
-                "ä".repeat(20)
-            ),
-            format!(
-                "search {}\nwrite {WRITE}\nadmin {ADMIN}\nmetrics {METRICS}\n",
-                "=".repeat(40)
-            ),
+            format!("search {}\nwrite {WRITE}\nadmin {ADMIN}\nmetrics {METRICS}\n", "ä".repeat(20)),
+            format!("search {}\nwrite {WRITE}\nadmin {ADMIN}\nmetrics {METRICS}\n", "=".repeat(40)),
             format!(
                 "search {}\"\nwrite {WRITE}\nadmin {ADMIN}\nmetrics {METRICS}\n",
                 "a".repeat(40)
@@ -948,10 +857,7 @@ mod tests {
             for word in text.split_whitespace().filter(|w| w.len() >= 8) {
                 assert!(!error.contains(word), "{error:?} has a word of {text:?}");
             }
-            assert!(
-                error.starts_with("line") || error.starts_with("no token"),
-                "{error}"
-            );
+            assert!(error.starts_with("line") || error.starts_with("no token"), "{error}");
         }
         let error = parse(&[0xff, 0xfe]).expect_err("not text");
         assert!(error.contains("UTF-8"), "{error}");
@@ -1020,7 +926,7 @@ mod tests {
         no_tokens.log = Log::off();
         let error = Auth::new(&no_tokens).expect_err("no tokens");
         assert!(error.contains("--tokens"), "{error}");
-        let scratch = Scratch::new();
+        let scratch = TempDir::new("auth");
         let missing = Auth::new(&config(&scratch.0.join("nope"))).expect_err("no file");
         assert!(missing.contains("nope"), "{missing}");
         let path = scratch.0.join("tokens");
@@ -1032,7 +938,7 @@ mod tests {
 
     #[test]
     fn a_rotation_takes_the_new_file_and_a_bad_file_changes_nothing() {
-        let scratch = Scratch::new();
+        let scratch = TempDir::new("auth");
         let path = scratch.0.join("tokens");
         let before = format!("search {SEARCH}\nwrite {WRITE}\nadmin {ADMIN}\nmetrics {METRICS}\n");
         fs::write(&path, &before).expect("a file");
@@ -1044,20 +950,14 @@ mod tests {
         // The new token beside the old: both are valid.
         fs::write(&path, file()).expect("a file");
         assert_eq!(auth.reload(), Ok(true));
-        assert_eq!(
-            (role(SEARCH), role(SEARCH2)),
-            (Some(Role::Search), Some(Role::Search))
-        );
+        assert_eq!((role(SEARCH), role(SEARCH2)), (Some(Role::Search), Some(Role::Search)));
         assert_eq!(auth.reload(), Ok(false));
 
         // A file that is not whole: refused, said once, and the tokens stay.
         fs::write(&path, "search\n").expect("a file");
         let error = auth.reload().expect_err("a bad file");
         assert!(error.contains("line 1"), "{error}");
-        assert_eq!(
-            (role(SEARCH), role(SEARCH2)),
-            (Some(Role::Search), Some(Role::Search))
-        );
+        assert_eq!((role(SEARCH), role(SEARCH2)), (Some(Role::Search), Some(Role::Search)));
         assert_eq!(auth.reload(), Ok(false), "the same text is not tried again");
         fs::remove_file(&path).expect("removed");
         assert!(auth.reload().is_err(), "a file that is gone");
@@ -1077,7 +977,7 @@ mod tests {
 
     #[test]
     fn the_metrics_count_tokens_and_the_requests_each_took() {
-        let scratch = Scratch::new();
+        let scratch = TempDir::new("auth");
         let path = scratch.0.join("tokens");
         fs::write(&path, file()).expect("a file");
         let auth = Auth::new(&config(&path)).expect("tokens");

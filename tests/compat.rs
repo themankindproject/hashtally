@@ -19,19 +19,19 @@ use std::path::{Path, PathBuf};
 
 use hashtally::{Catalog, Query, RefCoding, Scratch, SearchOptions, Segment};
 
+#[cfg(feature = "mmap")]
+#[allow(dead_code, reason = "this test uses a part of it")]
+#[path = "../src/util/test_util.rs"]
+mod test_util;
+
 fn data(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/data/v1")
-        .join(name)
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/v1").join(name)
 }
 
 /// A reference's rows: a hundred, over a few hundred hashes.
 fn rows(seed: u32) -> impl Iterator<Item = (u32, u32)> {
     (0..100u32).map(move |j| {
-        (
-            seed.wrapping_mul(2_654_435_761).wrapping_add(j * 7) % 400,
-            j * 5 + seed % 13,
-        )
+        (seed.wrapping_mul(2_654_435_761).wrapping_add(j * 7) % 400, j * 5 + seed % 13)
     })
 }
 
@@ -62,9 +62,8 @@ fn content(catalog: &Catalog) -> String {
         catalog.posting_count(),
         catalog.ref_coding(),
     );
-    let live: Vec<u32> = (0..catalog.reference_count() as u32)
-        .filter(|&id| catalog.is_live(id))
-        .collect();
+    let live: Vec<u32> =
+        (0..catalog.reference_count() as u32).filter(|&id| catalog.is_live(id)).collect();
     writeln!(out, "live {live:?}").unwrap();
     let mut options = SearchOptions::default();
     options.min_total_votes = 1;
@@ -94,18 +93,12 @@ fn content(catalog: &Catalog) -> String {
 
 /// The segment snapshot in the files.
 fn fixture_segment() -> Segment {
-    fixture(RefCoding::Gaps)
-        .segment(0)
-        .expect("a base segment")
-        .clone()
+    fixture(RefCoding::Gaps).segment(0).expect("a base segment").clone()
 }
 
 #[test]
 fn a_catalog_snapshot_of_0_1_reads() {
-    for (name, coding) in [
-        ("packed.afc", RefCoding::Packed),
-        ("gaps.afc", RefCoding::Gaps),
-    ] {
+    for (name, coding) in [("packed.afc", RefCoding::Packed), ("gaps.afc", RefCoding::Gaps)] {
         let want = fixture(coding);
         let bytes = std::fs::read(data(name)).unwrap();
         let read = Catalog::read_from(bytes.as_slice()).unwrap();
@@ -133,26 +126,9 @@ fn a_segment_snapshot_of_0_1_reads() {
 
 #[cfg(feature = "mmap")]
 mod directory {
+    use super::test_util::TempDir;
     use super::*;
     use hashtally::{CatalogStore, Manifest, MappedDir, replica};
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("hashtally-compat-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     /// The catalog directory in the files, saved three times: once with
     /// the base, once with a delta and a removal, once with another delta
@@ -174,17 +150,11 @@ mod directory {
         let _ = std::fs::remove_file(dir.join("LOCK"));
     }
 
-    /// The files of a directory, by name, with their bytes.
     fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
         let mut out: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap())
-            .map(|e| {
-                (
-                    e.file_name().into_string().unwrap(),
-                    std::fs::read(e.path()).unwrap(),
-                )
-            })
+            .map(|e| (e.file_name().into_string().unwrap(), std::fs::read(e.path()).unwrap()))
             .filter(|(name, _)| name != "LOCK")
             .collect();
         out.sort();
@@ -203,10 +173,7 @@ mod directory {
         assert_eq!(content(&Catalog::map_dir_trusted(&dir).unwrap()), want);
         let report = hashtally::verify::dir(&dir);
         assert!(report.is_clean(), "{:?}", report.faults);
-        assert_eq!(
-            report.manifest.as_ref().map(Manifest::format_version),
-            Some(1)
-        );
+        assert_eq!(report.manifest.as_ref().map(Manifest::format_version), Some(1));
 
         // A store opens a copy (it takes the directory's lock) and goes on.
         let scratch = TempDir::new("open");
@@ -235,11 +202,7 @@ mod directory {
         let id = store.store_id();
         drop(store);
         // Its first save writes format 2, with the id the store drew.
-        let MappedDir {
-            catalog: reopened,
-            manifest,
-            ..
-        } = MappedDir::map(&copy).unwrap();
+        let MappedDir { catalog: reopened, manifest, .. } = MappedDir::map(&copy).unwrap();
         assert_eq!(reopened.live_count(), 32);
         assert_eq!(manifest.format_version(), 2);
         assert_eq!(manifest.store_id(), Some(id));
@@ -263,10 +226,7 @@ mod directory {
                 assert!(got == want, "{name}: the bytes written changed");
             }
         }
-        let (got, want) = (
-            Manifest::read(&dir).unwrap(),
-            Manifest::read(data("store")).unwrap(),
-        );
+        let (got, want) = (Manifest::read(&dir).unwrap(), Manifest::read(data("store")).unwrap());
         assert_eq!((got.format_version(), want.format_version()), (2, 1));
         assert!(got.store_id().is_some() && got.metadata().is_empty());
         assert_eq!(got.generation(), want.generation());
@@ -288,10 +248,7 @@ fn write_fixtures() {
     };
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join(out);
     std::fs::create_dir_all(&out).unwrap();
-    for (name, coding) in [
-        ("packed.afc", RefCoding::Packed),
-        ("gaps.afc", RefCoding::Gaps),
-    ] {
+    for (name, coding) in [("packed.afc", RefCoding::Packed), ("gaps.afc", RefCoding::Gaps)] {
         let mut bytes = Vec::new();
         fixture(coding).write_to(&mut bytes).unwrap();
         std::fs::write(out.join(name), bytes).unwrap();

@@ -135,15 +135,9 @@ impl Dsn {
         if parts.iter().any(|part| !part.chars().all(token)) {
             return Err("its path has characters a path does not");
         }
-        let host = authority
-            .rsplit_once(':')
-            .map_or(authority, |(host, port)| {
-                if port.chars().all(|c| c.is_ascii_digit()) {
-                    host
-                } else {
-                    authority
-                }
-            });
+        let host = authority.rsplit_once(':').map_or(authority, |(host, port)| {
+            if port.chars().all(|c| c.is_ascii_digit()) { host } else { authority }
+        });
         if host.is_empty()
             || !host
                 .chars()
@@ -161,11 +155,7 @@ impl Dsn {
         Ok(Self {
             scheme,
             authority: authority.to_owned(),
-            prefix: if parts.is_empty() {
-                String::new()
-            } else {
-                format!("/{}", parts.join("/"))
-            },
+            prefix: if parts.is_empty() { String::new() } else { format!("/{}", parts.join("/")) },
             key: key.to_owned(),
             project: project.to_owned(),
         })
@@ -328,11 +318,7 @@ impl Reporter {
             started,
         };
         tokio::spawn(sender.run(events));
-        Arc::new(Self {
-            queue,
-            shared,
-            started,
-        })
+        Arc::new(Self { queue, shared, started })
     }
 
     /// An error event of the log: queue it, or drop it and count why. Never waits.
@@ -349,10 +335,7 @@ impl Reporter {
         let event = Event {
             at: SystemTime::now(),
             name,
-            fields: fields
-                .iter()
-                .map(|(field, value)| (*field, Owned::of(value)))
-                .collect(),
+            fields: fields.iter().map(|(field, value)| (*field, Owned::of(value))).collect(),
         };
         self.shared.pending.fetch_add(1, Relaxed);
         if self.queue.try_send(event).is_err() {
@@ -374,15 +357,8 @@ impl Reporter {
     /// then one more each [`REFILL`].
     fn allow(&self, name: &'static str) -> bool {
         let now = Instant::now();
-        let mut allowed = self
-            .shared
-            .allowed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let one = allowed.entry(name).or_insert(Allowance {
-            left: f64::from(BURST),
-            at: now,
-        });
+        let mut allowed = self.shared.allowed.lock().unwrap_or_else(PoisonError::into_inner);
+        let one = allowed.entry(name).or_insert(Allowance { left: f64::from(BURST), at: now });
         let earned = now.saturating_duration_since(one.at).as_secs_f64() / REFILL.as_secs_f64();
         one.left = (one.left + earned).min(f64::from(BURST));
         one.at = now;
@@ -506,10 +482,7 @@ impl Sender {
             let _ = write!(hex, "{byte:02x}");
             hex
         });
-        let seconds = event
-            .at
-            .duration_since(UNIX_EPOCH)
-            .map_or(0.0, |since| since.as_secs_f64());
+        let seconds = event.at.duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64());
         let mut extra = Map::new();
         for (name, value) in &event.fields {
             extra.insert((*name).to_owned(), value.json());
@@ -571,16 +544,10 @@ mod tests {
     #[test]
     fn a_dsn_is_read_and_never_shown() {
         let dsn = Dsn::parse("https://abc123@o1.ingest.example.com/4500\n").unwrap();
-        assert_eq!(
-            dsn.envelope_url(),
-            "https://o1.ingest.example.com/api/4500/envelope/"
-        );
+        assert_eq!(dsn.envelope_url(), "https://o1.ingest.example.com/api/4500/envelope/");
         assert_eq!(format!("{dsn:?}"), "Dsn(..)");
         let dsn = Dsn::parse("https://k:oldsecret@sentry.internal:9000/errors/7").unwrap();
-        assert_eq!(
-            dsn.envelope_url(),
-            "https://sentry.internal:9000/errors/api/7/envelope/"
-        );
+        assert_eq!(dsn.envelope_url(), "https://sentry.internal:9000/errors/api/7/envelope/");
         assert_eq!(dsn.key, "k", "the secret key of an old DSN is not kept");
         // A relay on this machine may be plain.
         assert!(Dsn::parse("http://k@127.0.0.1:3000/1").is_ok());
@@ -598,10 +565,7 @@ mod tests {
         ] {
             let error = Dsn::parse(bad).unwrap_err();
             assert!(error.contains(why), "{bad:?}: {error}");
-            assert!(
-                !error.contains(bad) || bad.is_empty(),
-                "the text is quoted: {error}"
-            );
+            assert!(!error.contains(bad) || bad.is_empty(), "the text is quoted: {error}");
         }
     }
 
@@ -613,26 +577,16 @@ mod tests {
         let said = scrub(&format!(
             "no {token} and {uuid} and {digest}, only 31 chars: abcdefghijklmnopqrstuvwxyz01234"
         ));
-        assert!(
-            !said.contains(token) && !said.contains(uuid) && !said.contains(digest),
-            "{said}"
-        );
+        assert!(!said.contains(token) && !said.contains(uuid) && !said.contains(digest), "{said}");
         assert_eq!(said.matches("[redacted]").count(), 3, "{said}");
-        assert!(
-            said.contains("abcdefghijklmnopqrstuvwxyz01234"),
-            "31 characters are not a token"
-        );
+        assert!(said.contains("abcdefghijklmnopqrstuvwxyz01234"), "31 characters are not a token");
         // A path of the node's own is not one: its slashes and dots break the run.
         let path = "/data/store/segments/seg-0000002a.afs: No space left on device";
         assert_eq!(scrub(path), path);
         // Long text is cut on a character.
         let long = "é ".repeat(FIELD_BYTES);
         let cut = scrub(&long);
-        assert!(
-            cut.len() <= FIELD_BYTES + 4 && cut.ends_with('…'),
-            "{}",
-            cut.len()
-        );
+        assert!(cut.len() <= FIELD_BYTES + 4 && cut.ends_with('…'), "{}", cut.len());
     }
 
     /// A server that answers every request with `status` (and `extra` header
@@ -681,9 +635,7 @@ mod tests {
                             if body.len() < length {
                                 continue;
                             }
-                            kept.lock()
-                                .unwrap()
-                                .push((head.to_owned(), body.to_owned()));
+                            kept.lock().unwrap().push((head.to_owned(), body.to_owned()));
                             tokio::time::sleep(delay).await;
                             let answer = format!(
                                 "HTTP/1.1 {status}\r\ncontent-length: 2\r\n{extra}connection: close\r\n\r\n{{}}"
@@ -728,27 +680,15 @@ mod tests {
             &[
                 ("stage", "group".into()),
                 ("cause", "log".into()),
-                (
-                    "error",
-                    format!("key {key}: authorization Bearer {token}")
-                        .as_str()
-                        .into(),
-                ),
+                ("error", format!("key {key}: authorization Bearer {token}").as_str().into()),
                 ("lsn", 77u64.into()),
             ],
         );
         assert!(reporter.flush(Duration::from_secs(10)).await);
         assert_eq!(fake.events(), 1, "the error and nothing else");
         let (head, body) = fake.got.lock().unwrap()[0].clone();
-        assert!(
-            head.starts_with("POST /api/42/envelope/ HTTP/1.1"),
-            "{head}"
-        );
-        assert!(
-            head.to_lowercase()
-                .contains("x-sentry-auth: sentry sentry_version=7"),
-            "{head}"
-        );
+        assert!(head.starts_with("POST /api/42/envelope/ HTTP/1.1"), "{head}");
+        assert!(head.to_lowercase().contains("x-sentry-auth: sentry sentry_version=7"), "{head}");
         assert!(head.contains("sentry_key=publickey"), "{head}");
         let lines: Vec<&str> = body.lines().collect();
         assert_eq!(lines.len(), 3, "{body}");
@@ -765,10 +705,7 @@ mod tests {
         assert_eq!(event["extra"]["lsn"], 77);
         assert_eq!(event["extra"]["stage"], "group");
         assert_eq!(event["fingerprint"], json!(["write_failed", "log"]));
-        assert!(
-            lines[0].contains(event["event_id"].as_str().unwrap()),
-            "{body}"
-        );
+        assert!(lines[0].contains(event["event_id"].as_str().unwrap()), "{body}");
         for secret in [token, key, "127.0.0.1"] {
             assert!(!body.contains(secret), "{secret} left the node: {body}");
         }
@@ -811,10 +748,7 @@ mod tests {
         let dead = Dsn::parse("http://k@127.0.0.1:9/1").unwrap();
         let reporter = Reporter::to(&dead, "staging", None, https_client());
         Log::off().with_errors(reporter.clone()).error("x", &[]);
-        assert!(
-            reporter.flush(Duration::from_secs(10)).await,
-            "a refused connection ends at once"
-        );
+        assert!(reporter.flush(Duration::from_secs(10)).await, "a refused connection ends at once");
         assert_eq!(count(&reporter, |c| &c.failed), 1);
         assert_eq!(count(&reporter, |c| &c.sent), 0);
     }
@@ -832,21 +766,12 @@ mod tests {
         log.error("node_failed", &[("cause", "wal".into())]);
         assert!(reporter.flush(Duration::from_secs(10)).await);
         assert_eq!(fake.events(), BURST as usize + 1);
-        assert_eq!(
-            count(&reporter, |c| &c.rate_limited),
-            100 - u64::from(BURST)
-        );
+        assert_eq!(count(&reporter, |c| &c.rate_limited), 100 - u64::from(BURST));
     }
 
-    /// A Sentry that says it has had enough is left alone for as long as it asks.
     #[tokio::test]
     async fn a_429_pauses_the_sending_for_the_time_it_asks() {
-        let fake = Fake::start(
-            "429 Too Many Requests",
-            "retry-after: 1\r\n",
-            Duration::ZERO,
-        )
-        .await;
+        let fake = Fake::start("429 Too Many Requests", "retry-after: 1\r\n", Duration::ZERO).await;
         let reporter = fake.reporter(None);
         let log = Log::off().with_errors(reporter.clone());
         log.error("first", &[]);
@@ -869,24 +794,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("dsn");
         std::fs::write(&file, "https://key@example.com/\n").unwrap();
-        let config = SentryConfig {
-            dsn_file: file.clone(),
-            environment: "staging".into(),
-        };
+        let config = SentryConfig { dsn_file: file.clone(), environment: "staging".into() };
         let error = Reporter::start(&config, None).unwrap_err();
-        assert!(
-            error.contains("project") && !error.contains("key@example"),
-            "{error}"
-        );
-        let missing = SentryConfig {
-            dsn_file: dir.join("nope"),
-            environment: "staging".into(),
-        };
-        assert!(
-            Reporter::start(&missing, None)
-                .unwrap_err()
-                .contains("nope")
-        );
+        assert!(error.contains("project") && !error.contains("key@example"), "{error}");
+        let missing = SentryConfig { dsn_file: dir.join("nope"), environment: "staging".into() };
+        assert!(Reporter::start(&missing, None).unwrap_err().contains("nope"));
         std::fs::write(&file, "https://key@example.com/1\n").unwrap();
         assert!(Reporter::start(&config, Some(1)).is_ok());
         let _ = std::fs::remove_dir_all(&dir);

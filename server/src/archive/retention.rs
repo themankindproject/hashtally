@@ -28,10 +28,6 @@
 //!   (a group with no writes makes no checkpoints) must not lose the one it
 //!   has, whatever its age.
 //!
-//! Of a day or a month the *last* checkpoint is kept, as restic and borg do:
-//! it is the state at the end of the period, and it is the one that is the
-//! newest of its period while the period is still going on.
-//!
 //! A checkpoint outside the window is a point, not a range: the log between it
 //! and the next is not kept, so a restore can target exactly the position of a
 //! daily or monthly checkpoint and nothing near it.
@@ -41,11 +37,10 @@
 //! The archive's. A checkpoint's age is the modified time of its description
 //! (S3's last-modified, to the second; a file's modified time in a directory):
 //! the description is written last and never replaced, so that is when the
-//! checkpoint came to exist, and it does not depend on the clock of the node
-//! that uploaded it, which may have been wrong. "Now" is the archive's too: the
-//! collector writes a one-byte object and reads its modified time back (see
-//! [`collect::clock`](super::collect::clock)), so no node's clock decides
-//! what is deleted.
+//! checkpoint came to exist, whatever the clock of the node that uploaded it.
+//! "Now" is the archive's too: the collector writes a one-byte object and reads
+//! its modified time back (see [`collect::clock`](super::collect::clock)), so no
+//! node's clock decides what is deleted.
 //!
 //! # What is deleted late
 //!
@@ -143,15 +138,9 @@ mod tests {
         assert_eq!(policy.window, Duration::from_hours(14 * 24));
         assert_eq!(policy.daily, Duration::from_hours(35 * 24));
         assert_eq!(policy.monthly, 12);
-        assert!(
-            policy.grace >= Duration::from_hours(1),
-            "hours, not minutes"
-        );
+        assert!(policy.grace >= Duration::from_hours(1), "hours, not minutes");
         assert!(policy.check().is_ok());
-        let empty = Policy {
-            window: Duration::ZERO,
-            ..policy
-        };
+        let empty = Policy { window: Duration::ZERO, ..policy };
         assert!(empty.check().is_err());
     }
 }

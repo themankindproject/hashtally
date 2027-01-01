@@ -96,11 +96,7 @@ pub(crate) struct Queue {
 impl Queue {
     /// Hand a written batch to the flusher.
     pub(crate) fn submit(&self, request: Request) {
-        self.pending
-            .lock()
-            .expect("lock poisoned")
-            .requests
-            .push(request);
+        self.pending.lock().expect("lock poisoned").requests.push(request);
         self.ready.notify_one();
     }
 
@@ -112,11 +108,7 @@ impl Queue {
     }
 
     pub(crate) fn failure(&self) -> Option<&Failure> {
-        if self.failed.load(Acquire) {
-            self.failure.get()
-        } else {
-            None
-        }
+        if self.failed.load(Acquire) { self.failure.get() } else { None }
     }
 
     fn close(&self) {
@@ -137,17 +129,12 @@ impl Flusher {
         let queue = Arc::new(Queue::default());
         let thread = {
             let queue = queue.clone();
-            thread::Builder::new()
-                .name("wal-flusher".into())
-                .spawn(move || {
-                    let _abort = abort::OnPanic::new(Log::stdout(), "wal-flusher");
-                    run(&queue, &options, &dir, &extent);
-                })?
+            thread::Builder::new().name("wal-flusher".into()).spawn(move || {
+                let _abort = abort::OnPanic::new(Log::stdout(), "wal-flusher");
+                run(&queue, &options, &dir, &extent);
+            })?
         };
-        Ok(Self {
-            queue,
-            thread: Mutex::new(Some(thread)),
-        })
+        Ok(Self { queue, thread: Mutex::new(Some(thread)) })
     }
 
     pub(crate) fn queue(&self) -> &Queue {
@@ -225,11 +212,7 @@ fn sync_group(
         extent.durable.0.store(last.last, Relaxed);
     }
     if let Some(observe) = &options.observer {
-        observe(&SyncReport {
-            took: started.elapsed(),
-            bytes,
-            batches: group.len(),
-        });
+        observe(&SyncReport { took: started.elapsed(), bytes, batches: group.len() });
     }
     Ok(())
 }

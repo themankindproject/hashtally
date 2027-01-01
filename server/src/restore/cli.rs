@@ -137,18 +137,12 @@ impl Config {
                 other => return Err(format!("unknown option {other:?}")),
             }
         }
-        let archive = archive
-            .finish()?
-            .ok_or("restore needs --archive-dir or --archive-s3-bucket")?;
+        let archive =
+            archive.finish()?.ok_or("restore needs --archive-dir or --archive-s3-bucket")?;
         let (backend, retention) = (archive.backend, archive.retention);
         let target = target.ok_or("restore needs --latest, --at-position or --at-time")?;
         let node = match (store, wal) {
-            (Some(store), Some(wal)) => Some(NodeDirs {
-                store,
-                wal,
-                node_id,
-                vote_term,
-            }),
+            (Some(store), Some(wal)) => Some(NodeDirs { store, wal, node_id, vote_term }),
             (None, None) if node_id.is_none() && vote_term.is_none() => None,
             (None, None) => {
                 return Err("--node-id and --vote-term go with --store and --wal".into());
@@ -222,14 +216,12 @@ mod tests {
         assert_eq!(config.target, Target::Latest);
         assert_eq!(config.checkpoint, Some("/c".into()));
 
-        let config = args("--archive-dir /a --at-position 9 --from-checkpoint 4 --plan")
-            .unwrap()
-            .unwrap();
+        let config =
+            args("--archive-dir /a --at-position 9 --from-checkpoint 4 --plan").unwrap().unwrap();
         assert_eq!(config.from_checkpoint, Some(4));
 
-        let config = args("--archive-dir /a --at-time 2023-11-14T22:13:20.5Z --plan")
-            .unwrap()
-            .unwrap();
+        let config =
+            args("--archive-dir /a --at-time 2023-11-14T22:13:20.5Z --plan").unwrap().unwrap();
         assert_eq!(
             config.target,
             Target::Time(UNIX_EPOCH + Duration::from_millis(1_700_000_000_500))
@@ -246,41 +238,20 @@ mod tests {
             ("--archive-dir /a --latest --at-position 3 --plan", "one of"),
             ("--archive-dir /a --latest", "an output"),
             ("--archive-dir /a --latest --store /s", "go together"),
-            (
-                "--archive-dir /a --latest --node-id 1 --checkpoint /c",
-                "go with --store",
-            ),
+            ("--archive-dir /a --latest --node-id 1 --checkpoint /c", "go with --store"),
             (
                 "--archive-dir /a --archive-s3-bucket my-bucket --latest --plan",
                 "exclude each other",
             ),
-            (
-                "--archive-dir /a --latest --plan --archive-log-ms 5",
-                "unknown option",
-            ),
+            ("--archive-dir /a --latest --plan --archive-log-ms 5", "unknown option"),
             ("--archive-dir /a --latest --plan --member 1", "ID=ADDR"),
-            (
-                "--archive-dir /a --latest --plan --member x=a:1",
-                "cannot read",
-            ),
+            ("--archive-dir /a --latest --plan --member x=a:1", "cannot read"),
             ("--archive-dir /a --latest --plan --member 1=", "no address"),
-            (
-                "--archive-dir /a --latest --plan --member 1=a:1 --member 1=b:1",
-                "twice",
-            ),
-            (
-                "--archive-dir /a --at-time yesterday --plan",
-                "2026-12-10T12:15:00Z",
-            ),
+            ("--archive-dir /a --latest --plan --member 1=a:1 --member 1=b:1", "twice"),
+            ("--archive-dir /a --at-time yesterday --plan", "2026-12-10T12:15:00Z"),
             ("--archive-dir /a --at-position x --plan", "cannot read"),
-            (
-                "--archive-dir /a --latest --plan --parallel 0",
-                "at least 1",
-            ),
-            (
-                "--archive-dir /a --latest --plan --from-checkpoint x",
-                "cannot read",
-            ),
+            ("--archive-dir /a --latest --plan --parallel 0", "at least 1"),
+            ("--archive-dir /a --latest --plan --from-checkpoint x", "cannot read"),
             ("--archive-dir /a --latest --plan --nope", "unknown option"),
             ("--archive-dir /a --latest --plan --store", "needs a value"),
         ] {

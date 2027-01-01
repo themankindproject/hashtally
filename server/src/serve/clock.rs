@@ -89,19 +89,12 @@ impl Shared {
     fn lock(&self) -> Locked<'_> {
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         self.owner.store(me(), Relaxed);
-        Locked {
-            shared: self,
-            guard,
-        }
+        Locked { shared: self, guard }
     }
 
     /// A clock that ends at `deadline`.
     pub(crate) fn alarm(self: &Arc<Self>, deadline: Instant) -> Alarm {
-        Alarm {
-            shared: self.clone(),
-            id: self.next.fetch_add(1, Relaxed),
-            deadline,
-        }
+        Alarm { shared: self.clone(), id: self.next.fetch_add(1, Relaxed), deadline }
     }
 }
 
@@ -152,12 +145,7 @@ impl Inner {
         self.sleep.as_mut().reset(nearest);
         self.armed = Some(nearest);
         let wakeup = self.wakeup.clone();
-        if self
-            .sleep
-            .as_mut()
-            .poll(&mut Context::from_waker(&wakeup))
-            .is_ready()
-        {
+        if self.sleep.as_mut().poll(&mut Context::from_waker(&wakeup)).is_ready() {
             self.armed = None;
             self.wake_all();
         }
@@ -318,10 +306,7 @@ mod tests {
         assert!(early + Duration::from_millis(5) >= STEP, "{early:?}");
         assert!(middle + Duration::from_millis(5) >= STEP * 2, "{middle:?}");
         assert!(late + Duration::from_millis(5) >= STEP * 4, "{late:?}");
-        assert!(
-            early < middle && middle < late,
-            "{early:?} {middle:?} {late:?}"
-        );
+        assert!(early < middle && middle < late, "{early:?} {middle:?} {late:?}");
         assert!(shared.lock().waiters.is_empty());
     }
 
@@ -333,18 +318,10 @@ mod tests {
         for _ in 0..1000 {
             let mut alarm = pin!(shared.alarm(Instant::now() + Duration::from_secs(30)));
             let waker = Waker::noop();
-            assert!(
-                alarm
-                    .as_mut()
-                    .poll(&mut Context::from_waker(waker))
-                    .is_pending()
-            );
+            assert!(alarm.as_mut().poll(&mut Context::from_waker(waker)).is_pending());
         }
         assert!(shared.lock().waiters.is_empty());
-        assert!(
-            shared.lock().armed.is_some(),
-            "the timer is still set for the first"
-        );
+        assert!(shared.lock().armed.is_some(), "the timer is still set for the first");
         // A clock nearer than that is set for, and ends on time.
         let started = StdInstant::now();
         shared.alarm(Instant::now() + STEP).await;
@@ -356,19 +333,11 @@ mod tests {
         let shared = Shared::new();
         let weak = Arc::downgrade(&shared);
         let mut alarm = Box::pin(shared.alarm(Instant::now() + Duration::from_secs(30)));
-        assert!(
-            alarm
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
+        assert!(alarm.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
         assert!(shared.lock().armed.is_some());
         drop(alarm);
         drop(shared);
-        assert!(
-            weak.upgrade().is_none(),
-            "the timer is held by the runtime's"
-        );
+        assert!(weak.upgrade().is_none(), "the timer is held by the runtime's");
     }
 
     struct Count(Arc<std::sync::atomic::AtomicUsize>);
@@ -385,23 +354,14 @@ mod tests {
         let woke = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let waker = Waker::from(Arc::new(Count(woke.clone())));
         let mut alarm = pin!(shared.alarm(Instant::now() + Duration::from_secs(30)));
-        assert!(
-            alarm
-                .as_mut()
-                .poll(&mut Context::from_waker(&waker))
-                .is_pending()
-        );
+        assert!(alarm.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
         {
             let inner = shared.lock();
             // The runtime's timer firing in the middle of a call that holds the
             // lock: this waited for ever, for a lock that its own thread holds.
             let wakeup = inner.wakeup.clone();
             wakeup.wake_by_ref();
-            assert_eq!(
-                woke.load(Relaxed),
-                0,
-                "the holder wakes the clocks as it lets go"
-            );
+            assert_eq!(woke.load(Relaxed), 0, "the holder wakes the clocks as it lets go");
         }
         assert_eq!(woke.load(Relaxed), 1);
         assert!(shared.lock().armed.is_none());
@@ -421,26 +381,11 @@ mod tests {
         let timer = ConnTimer(shared.clone());
         let mut sleep = timer.sleep(Duration::from_secs(30));
         let waker = Waker::noop();
-        assert!(
-            sleep
-                .as_mut()
-                .poll(&mut Context::from_waker(waker))
-                .is_pending()
-        );
+        assert!(sleep.as_mut().poll(&mut Context::from_waker(waker)).is_pending());
         timer.reset(&mut sleep, StdInstant::now());
-        assert!(
-            sleep
-                .as_mut()
-                .poll(&mut Context::from_waker(waker))
-                .is_ready()
-        );
+        assert!(sleep.as_mut().poll(&mut Context::from_waker(waker)).is_ready());
         // And moved later, it waits.
         timer.reset(&mut sleep, StdInstant::now() + Duration::from_secs(30));
-        assert!(
-            sleep
-                .as_mut()
-                .poll(&mut Context::from_waker(waker))
-                .is_pending()
-        );
+        assert!(sleep.as_mut().poll(&mut Context::from_waker(waker)).is_pending());
     }
 }

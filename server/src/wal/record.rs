@@ -96,11 +96,7 @@ pub(crate) fn parse_head(head: &Head) -> ParsedHead {
     ParsedHead {
         crc: u32_at(0),
         len: u32_at(4) as usize,
-        id: LogId {
-            term: u64_at(8),
-            node: u64_at(16),
-            index: u64_at(24),
-        },
+        id: LogId { term: u64_at(8), node: u64_at(16), index: u64_at(24) },
         kind: head[32],
     }
 }
@@ -116,23 +112,11 @@ mod tests {
 
     #[test]
     fn a_head_parses_to_what_was_encoded() {
-        let record = Record {
-            term: 7,
-            node: 3,
-            kind: 9,
-            payload: b"hello",
-        };
+        let record = Record { term: 7, node: 3, kind: 9, payload: b"hello" };
         let head = encode_head(42, &record);
         let parsed = parse_head(&head);
         assert_eq!(parsed.len, 5);
-        assert_eq!(
-            parsed.id,
-            LogId {
-                term: 7,
-                node: 3,
-                index: 42
-            }
-        );
+        assert_eq!(parsed.id, LogId { term: 7, node: 3, index: 42 });
         assert_eq!(parsed.kind, 9);
         assert_eq!(parsed.crc, checksum(&head, b"hello"));
         assert_ne!(parsed.crc, checksum(&head, b"hellp"));
@@ -140,12 +124,7 @@ mod tests {
 
     #[test]
     fn every_field_of_the_head_is_under_the_checksum() {
-        let record = Record {
-            term: 7,
-            node: 3,
-            kind: 9,
-            payload: b"hello",
-        };
+        let record = Record { term: 7, node: 3, kind: 9, payload: b"hello" };
         let head = encode_head(42, &record);
         let crc = parse_head(&head).crc;
         for byte in 4..HEAD_LEN {

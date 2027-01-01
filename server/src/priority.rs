@@ -76,9 +76,7 @@ fn allowed() -> Result<Vec<usize>, String> {
     #[cfg(target_os = "linux")]
     {
         let set = rustix::thread::sched_getaffinity(None).map_err(|e| format!("the CPUs: {e}"))?;
-        Ok((0..rustix::thread::CpuSet::MAX_CPU)
-            .filter(|&cpu| set.is_set(cpu))
-            .collect())
+        Ok((0..rustix::thread::CpuSet::MAX_CPU).filter(|&cpu| set.is_set(cpu)).collect())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -103,20 +101,14 @@ pub(crate) fn keep_off(writes: &[usize]) -> Result<(), String> {
             list(&allowed)
         ));
     }
-    let rest: Vec<usize> = allowed
-        .into_iter()
-        .filter(|cpu| !writes.contains(cpu))
-        .collect();
+    let rest: Vec<usize> = allowed.into_iter().filter(|cpu| !writes.contains(cpu)).collect();
     if rest.is_empty() {
         return Err("--write-cpus leaves no CPU to the searches".into());
     }
     if pin(&rest) {
         Ok(())
     } else {
-        Err(format!(
-            "--write-cpus: could not keep to CPUs {}",
-            list(&rest)
-        ))
+        Err(format!("--write-cpus: could not keep to CPUs {}", list(&rest)))
     }
 }
 
@@ -150,11 +142,7 @@ fn list(cpus: &[usize]) -> String {
     let mut out = String::new();
     let mut rest = cpus;
     while let Some(&first) = rest.first() {
-        let run = rest
-            .iter()
-            .zip(first..)
-            .take_while(|(cpu, want)| **cpu == *want)
-            .count();
+        let run = rest.iter().zip(first..).take_while(|(cpu, want)| **cpu == *want).count();
         let last = rest[run - 1];
         let comma = if out.is_empty() { "" } else { "," };
         let _ = if run > 1 {
@@ -218,9 +206,8 @@ mod tests {
                 return (writes, mine, Vec::new());
             }
             keep_off(&writes).expect("kept off");
-            let child = std::thread::spawn(|| allowed().expect("the CPUs"))
-                .join()
-                .expect("the child");
+            let child =
+                std::thread::spawn(|| allowed().expect("the CPUs")).join().expect("the child");
             (writes, allowed().expect("the CPUs"), child)
         })
         .join()
@@ -229,9 +216,6 @@ mod tests {
             assert!(!rest.contains(&writes[0]));
             assert_eq!(child, rest, "a thread it starts inherits it");
         }
-        assert!(
-            keep_off(&[usize::MAX - 1]).is_err(),
-            "a CPU it may not run on"
-        );
+        assert!(keep_off(&[usize::MAX - 1]).is_err(), "a CPU it may not run on");
     }
 }

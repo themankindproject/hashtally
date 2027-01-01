@@ -162,11 +162,9 @@ struct Accepted {
 async fn accepted(net: &Net, tcp: TcpStream) -> io::Result<Accepted> {
     tcp.set_nodelay(true)?;
     keep_alive(&tcp);
-    let tls = timeout(HANDSHAKE, net.tls.acceptor.accept(tcp))
-        .await
-        .map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "the TLS handshake took too long")
-        })??;
+    let tls = timeout(HANDSHAKE, net.tls.acceptor.accept(tcp)).await.map_err(|_| {
+        io::Error::new(io::ErrorKind::TimedOut, "the TLS handshake took too long")
+    })??;
     let (mut reader, mut writer) = split(tls);
 
     let first = timeout(HANDSHAKE, wire::read_frame(&mut reader))
@@ -174,10 +172,7 @@ async fn accepted(net: &Net, tcp: TcpStream) -> io::Result<Accepted> {
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no hello"))??
         .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
     if first.kind != kind::HELLO {
-        return Err(wire::invalid(format!(
-            "a first frame of kind {}, not a hello",
-            first.kind
-        )));
+        return Err(wire::invalid(format!("a first frame of kind {}, not a hello", first.kind)));
     }
     let (protocol, peer, role) = wire::decode_hello(first.body)?;
     if let Err(refusal) = net.versions.admit(peer, protocol) {
@@ -195,16 +190,9 @@ async fn accepted(net: &Net, tcp: TcpStream) -> io::Result<Accepted> {
         Out::error(&message).write(&mut writer).await?;
         return Err(wire::invalid(format!("node {peer}: {message}")));
     }
-    wire::encode_hello_reply_as(net.versions.release, net.node, role)
-        .write(&mut writer)
-        .await?;
+    wire::encode_hello_reply_as(net.versions.release, net.node, role).write(&mut writer).await?;
     writer.flush().await?;
-    Ok(Accepted {
-        reader,
-        writer,
-        peer,
-        role,
-    })
+    Ok(Accepted { reader, writer, peer, role })
 }
 
 /// Write the frames queued, in order, until the queue ends or an error frame
@@ -234,19 +222,13 @@ async fn take_forward(shared: &Arc<Shared>, out: &mpsc::Sender<Out>, body: Bytes
     true
 }
 
-/// Serve one peer's connection until it ends.
 async fn connection(
     shared: &Arc<Shared>,
     tcp: TcpStream,
     mut stopped: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let net = &shared.net;
-    let Accepted {
-        mut reader,
-        writer,
-        peer,
-        role,
-    } = accepted(net, tcp).await?;
+    let Accepted { mut reader, writer, peer, role } = accepted(net, tcp).await?;
 
     let (out, queue) = mpsc::channel::<Out>(16);
     let writing = tokio::spawn(write_frames(writer, queue));

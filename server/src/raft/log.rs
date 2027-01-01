@@ -141,16 +141,11 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         let wal = &self.shared.wal;
         let last_purged_log_id = wal.purged().map(from_wal);
         let last_log_id = wal.last_id().map(from_wal).or(last_purged_log_id);
-        Ok(LogState {
-            last_purged_log_id,
-            last_log_id,
-        })
+        Ok(LogState { last_purged_log_id, last_log_id })
     }
 
     async fn get_log_reader(&mut self) -> LogReader {
-        LogReader {
-            shared: self.shared.clone(),
-        }
+        LogReader { shared: self.shared.clone() }
     }
 
     async fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {
@@ -223,10 +218,9 @@ impl RaftLogStorage<TypeConfig> for LogStore {
                 let (kind, payload): (u8, &[u8]) = match &entry.payload {
                     EntryPayload::Blank => (BLANK, &[]),
                     EntryPayload::Normal(operation) => (operation.tag(), operation.payload()),
-                    EntryPayload::Membership(_) => (
-                        MEMBERSHIP,
-                        encoded.next().expect("one encoding per membership entry"),
-                    ),
+                    EntryPayload::Membership(_) => {
+                        (MEMBERSHIP, encoded.next().expect("one encoding per membership entry"))
+                    }
                 };
                 Record {
                     term: entry.log_id.leader_id.term,
@@ -297,7 +291,6 @@ impl Appends {
         Open(self.clone())
     }
 
-    /// Wait until no append is waiting for its sync.
     async fn idle(&self) {
         loop {
             let mut idle = pin!(self.idle.notified());
@@ -324,15 +317,12 @@ impl Drop for Open {
     }
 }
 
-/// Run blocking file work on the blocking pool.
 async fn blocking<T, F>(work: F) -> io::Result<T>
 where
     F: FnOnce() -> io::Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(io::Error::other)?
+    tokio::task::spawn_blocking(work).await.map_err(io::Error::other)?
 }
 
 /// The indexes a range names, as a half-open range.
@@ -351,24 +341,13 @@ fn bounds(range: &impl RangeBounds<u64>) -> Range<u64> {
 }
 
 pub(super) fn to_wal(id: LogId) -> wal::LogId {
-    wal::LogId {
-        term: id.leader_id.term,
-        node: id.leader_id.node_id,
-        index: id.index,
-    }
+    wal::LogId { term: id.leader_id.term, node: id.leader_id.node_id, index: id.index }
 }
 
 pub(super) fn from_wal(id: wal::LogId) -> LogId {
-    LogId::new(
-        LeaderId {
-            term: id.term,
-            node_id: id.node,
-        },
-        id.index,
-    )
+    LogId::new(LeaderId { term: id.term, node_id: id.node }, id.index)
 }
 
-/// An entry as openraft has it, from the record that held it.
 fn decode(record: wal::Entry) -> io::Result<Entry> {
     let wal::Entry { id, kind, payload } = record;
     let corrupt = |what: &str| invalid_data(format!("the record at index {} is {what}", id.index));

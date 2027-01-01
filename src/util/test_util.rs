@@ -18,11 +18,7 @@ impl Rng {
 
     /// A value of at most `bits` bits.
     pub(crate) fn bits(&mut self, bits: u32) -> u32 {
-        if bits == 0 {
-            0
-        } else {
-            (self.next() & (u64::MAX >> (64 - bits))) as u32
-        }
+        if bits == 0 { 0 } else { (self.next() & (u64::MAX >> (64 - bits))) as u32 }
     }
 }
 

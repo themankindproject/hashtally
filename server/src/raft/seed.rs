@@ -90,13 +90,7 @@ impl Config {
         else {
             return Err("seed needs --checkpoint, --store, --wal and --node-id".into());
         };
-        Ok(Some(Self {
-            checkpoint,
-            store,
-            wal,
-            node_id,
-            vote_term,
-        }))
+        Ok(Some(Self { checkpoint, store, wal, node_id, vote_term }))
     }
 }
 
@@ -215,19 +209,14 @@ fn run_with(config: &Config, verified: bool) -> Result<Summary, String> {
     } else {
         StateMachine::seed(&config.store, checkpoint)
     };
-    let made = seeding
-        .map_err(|e| format!("{}: {e}", config.store.display()))
-        .and_then(|_| {
-            let vote = config.vote_term.map(|term| Vote {
-                leader_id: LeaderId {
-                    term,
-                    node_id: config.node_id,
-                },
-                committed: false,
-            });
-            LogStore::seed(&config.wal, position, vote)
-                .map_err(|e| format!("{}: {e}", config.wal.display()))
+    let made = seeding.map_err(|e| format!("{}: {e}", config.store.display())).and_then(|_| {
+        let vote = config.vote_term.map(|term| Vote {
+            leader_id: LeaderId { term, node_id: config.node_id },
+            committed: false,
         });
+        LogStore::seed(&config.wal, position, vote)
+            .map_err(|e| format!("{}: {e}", config.wal.display()))
+    });
     if let Err(e) = made {
         if !store_there {
             let _ = std::fs::remove_dir_all(&config.store);
@@ -250,10 +239,5 @@ fn run_with(config: &Config, verified: bool) -> Result<Summary, String> {
             bytes += meta.len();
         }
     }
-    Ok(Summary {
-        position,
-        files,
-        bytes,
-        elapsed: started.elapsed(),
-    })
+    Ok(Summary { position, files, bytes, elapsed: started.elapsed() })
 }

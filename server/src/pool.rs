@@ -90,12 +90,7 @@ impl Budget {
     fn new(total: usize, threads: usize, scratch_limit: usize, metrics: Arc<Metrics>) -> Self {
         let threads = threads.max(1);
         let keep = scratch_limit.min(total / 2 / threads);
-        Self {
-            total,
-            keep,
-            most: total - keep * (threads - 1),
-            metrics,
-        }
+        Self { total, keep, most: total - keep * (threads - 1), metrics }
     }
 }
 
@@ -171,12 +166,7 @@ impl Pool {
         let (tx, rx) = sync_channel(queue);
         let rx = Arc::new(Mutex::new(rx));
         let stopping = Arc::new(AtomicBool::new(false));
-        let budget = Arc::new(Budget::new(
-            search_memory,
-            threads,
-            scratch_limit,
-            metrics.clone(),
-        ));
+        let budget = Arc::new(Budget::new(search_memory, threads, scratch_limit, metrics.clone()));
         let mut handles = Vec::with_capacity(threads);
         for i in 0..threads {
             let worker = Worker {
@@ -184,10 +174,7 @@ impl Pool {
                 stopping: stopping.clone(),
                 current: current.clone(),
                 metrics: metrics.clone(),
-                share: Share {
-                    budget: budget.clone(),
-                    held: 0,
-                },
+                share: Share { budget: budget.clone(), held: 0 },
             };
             handles.push(
                 std::thread::Builder::new()
@@ -195,12 +182,7 @@ impl Pool {
                     .spawn(move || worker.run())?,
             );
         }
-        Ok(Self {
-            queue: tx,
-            stopping,
-            threads: Mutex::new(handles),
-            metrics: metrics.clone(),
-        })
+        Ok(Self { queue: tx, stopping, threads: Mutex::new(handles), metrics: metrics.clone() })
     }
 
     /// Queue `job`; `false` when the queue is full or the pool stopped.
@@ -240,10 +222,7 @@ pub(crate) fn run_query(
 ) -> Result<Vec<Candidate>, SearchError> {
     let (pairs, _) = body.as_chunks::<8>();
     let pairs = pairs.iter().map(|&[a, b, c, d, e, f, g, h]| {
-        (
-            u32::from_le_bytes([a, b, c, d]),
-            u32::from_le_bytes([e, f, g, h]),
-        )
+        (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))
     });
     let query = Query::from_pairs(pairs, max_times);
     catalog.search_within(&query, options, scratch, allow)
@@ -261,11 +240,7 @@ impl Worker {
     fn run(mut self) {
         let mut scratch = Scratch::new();
         loop {
-            let next = self
-                .rx
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .recv_timeout(IDLE);
+            let next = self.rx.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(IDLE);
             let job = match next {
                 Ok(job) => job,
                 Err(RecvTimeoutError::Timeout) if !self.stopping.load(Relaxed) => continue,
@@ -286,10 +261,7 @@ impl Worker {
         // or as its connection closed.
         let given_up = || job.reply.is_closed() || Instant::now() >= job.deadline;
         if given_up() {
-            return Reply {
-                answer: Answer::Expired,
-                took: Duration::ZERO,
-            };
+            return Reply { answer: Answer::Expired, took: Duration::ZERO };
         }
         // A strong handle: a reload waits for it before pruning the files.
         let loaded = self.current.load_full();
@@ -299,18 +271,11 @@ impl Worker {
         // The most the search asked to hold for its votes.
         let mut asked = 0;
         let searched = catch_unwind(AssertUnwindSafe(|| {
-            run_query(
-                &loaded.catalog,
-                &job.body,
-                job.max_times,
-                &job.options,
-                scratch,
-                |bytes| {
-                    late = given_up();
-                    asked = asked.max(bytes);
-                    !late && share.grow_to(bytes)
-                },
-            )
+            run_query(&loaded.catalog, &job.body, job.max_times, &job.options, scratch, |bytes| {
+                late = given_up();
+                asked = asked.max(bytes);
+                !late && share.grow_to(bytes)
+            })
         }));
         let took = started.elapsed();
         self.metrics.preset(job.preset).searched(
@@ -323,19 +288,12 @@ impl Worker {
             },
         );
         let answer = match searched {
-            Ok(Ok(candidates)) => Answer::Done {
-                candidates,
-                loaded: loaded.clone(),
-            },
+            Ok(Ok(candidates)) => Answer::Done { candidates, loaded: loaded.clone() },
             Ok(Err(SearchError::Refused { .. })) if late => Answer::Expired,
             Ok(Err(SearchError::Refused { bytes })) => {
                 self.metrics.memory_refusals.fetch_add(1, Relaxed);
                 let most = self.share.budget.most;
-                if bytes > most {
-                    Answer::TooLarge { bytes, most }
-                } else {
-                    Answer::Busy
-                }
+                if bytes > most { Answer::TooLarge { bytes, most } } else { Answer::Busy }
             }
             Ok(Err(e)) => Answer::Failed(e),
             Err(_) => {
@@ -381,9 +339,8 @@ mod tests {
 
     /// Queue a search that every reference survives.
     fn search(pool: &Pool) -> oneshot::Receiver<Reply> {
-        let body: Vec<u8> = (0..HASHES)
-            .flat_map(|h| [h.to_le_bytes(), h.to_le_bytes()].concat())
-            .collect();
+        let body: Vec<u8> =
+            (0..HASHES).flat_map(|h| [h.to_le_bytes(), h.to_le_bytes()].concat()).collect();
         let (reply, answer) = oneshot::channel();
         let mut options = SearchOptions::default();
         options.min_total_votes = 2;
@@ -405,10 +362,7 @@ mod tests {
     /// The bytes a search of [`search`] asks for at the most.
     fn asked() -> usize {
         let (pool, _) = pool(1, 1);
-        let Answer::TooLarge {
-            bytes: mut asked, ..
-        } = answer(&pool)
-        else {
+        let Answer::TooLarge { bytes: mut asked, .. } = answer(&pool) else {
             panic!("a byte is not enough");
         };
         pool.stop();
@@ -466,10 +420,7 @@ mod tests {
             let all: Vec<_> = (0..threads).map(|_| search(&pool)).collect();
             for answer in all {
                 let answer = answer.blocking_recv().expect("a reply").answer;
-                assert!(
-                    matches!(answer, Answer::Done { .. } | Answer::Busy),
-                    "{answer:?}"
-                );
+                assert!(matches!(answer, Answer::Done { .. } | Answer::Busy), "{answer:?}");
             }
         }
         pool.stop();
@@ -482,10 +433,7 @@ mod tests {
         // One that keeps the thread as the next one is queued and dropped.
         let first = search(&pool);
         drop(search(&pool));
-        assert!(matches!(
-            first.blocking_recv().expect("a reply").answer,
-            Answer::Done { .. }
-        ));
+        assert!(matches!(first.blocking_recv().expect("a reply").answer, Answer::Done { .. }));
         assert!(matches!(answer(&pool), Answer::Done { .. }));
         pool.stop();
         assert_eq!(metrics.abandoned.load(Relaxed), 1);

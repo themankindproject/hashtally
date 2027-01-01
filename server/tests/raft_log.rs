@@ -13,9 +13,7 @@
 
 #![cfg(unix)]
 
-use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
@@ -32,33 +30,11 @@ use openraft::testing::log::{StoreBuilder, Suite};
 use openraft::type_config::TypeConfigExt;
 use openraft::type_config::alias::StoredMembershipOf;
 
+mod support;
+
+use support::dir::TempDir;
+
 type StoredMembership = StoredMembershipOf<TypeConfig>;
-
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "hashtally-server-raft-suite-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, SeqCst)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 #[derive(Default)]
 struct State {
@@ -83,15 +59,10 @@ impl RaftSnapshotBuilder<TypeConfig> for MemoryStateMachine {
 
     async fn build_snapshot(&mut self) -> io::Result<Snapshot<LogIdLeader, Membership, Vec<u8>>> {
         let mut state = self.state.lock().expect("lock poisoned");
-        let meta = SnapshotMeta {
-            last_log_id: state.applied,
-            last_membership: state.membership.clone(),
-        };
+        let meta =
+            SnapshotMeta { last_log_id: state.applied, last_membership: state.membership.clone() };
         state.snapshot = Some((meta.clone(), Vec::new()));
-        Ok(Snapshot {
-            meta,
-            snapshot: Vec::new(),
-        })
+        Ok(Snapshot { meta, snapshot: Vec::new() })
     }
 }
 
@@ -146,10 +117,10 @@ impl RaftStateMachine<TypeConfig> for MemoryStateMachine {
         &mut self,
     ) -> io::Result<Option<Snapshot<LogIdLeader, Membership, Vec<u8>>>> {
         let state = self.state.lock().expect("lock poisoned");
-        Ok(state.snapshot.as_ref().map(|(meta, data)| Snapshot {
-            meta: meta.clone(),
-            snapshot: data.clone(),
-        }))
+        Ok(state
+            .snapshot
+            .as_ref()
+            .map(|(meta, data)| Snapshot { meta: meta.clone(), snapshot: data.clone() }))
     }
 }
 
@@ -169,7 +140,7 @@ impl StoreBuilder<TypeConfig, LogStore, MemoryStateMachine, TempDir> for Builder
         &self,
     ) -> Result<(TempDir, LogStore, MemoryStateMachine), StorageError<TypeConfig>> {
         self.built.fetch_add(1, SeqCst);
-        let dir = TempDir::new();
+        let dir = TempDir::absent("raft-suite");
         let store = LogStore::open(dir.path().join("log"), self.options.clone())
             .map_err(|e| StorageError::write(TypeConfig::err_from_error(&e)))?;
         Ok((dir, store, MemoryStateMachine::default()))
@@ -181,16 +152,10 @@ fn run(options: Options) {
     TypeConfig::run({
         let built = built.clone();
         async move {
-            Suite::test_all(Builder { options, built })
-                .await
-                .expect("the suite passes");
+            Suite::test_all(Builder { options, built }).await.expect("the suite passes");
         }
     });
-    assert_eq!(
-        built.load(SeqCst),
-        CASES + EXTRA_STORES,
-        "the suite ran every case"
-    );
+    assert_eq!(built.load(SeqCst), CASES + EXTRA_STORES, "the suite ran every case");
 }
 
 #[test]
@@ -201,19 +166,11 @@ fn the_suite_passes_with_the_wals_own_settings() {
 #[test]
 fn the_suite_passes_with_segments_and_batches_of_a_few_records() {
     // A record of a blank entry is 33 bytes: five to a segment, two to a batch.
-    run(Options {
-        segment_bytes: 200,
-        max_batch_bytes: 80,
-        ..Options::default()
-    });
+    run(Options { segment_bytes: 200, max_batch_bytes: 80, ..Options::default() });
 }
 
 #[test]
 fn the_suite_passes_with_a_segment_that_holds_one_record() {
     // The smallest segment: every append rolls, every purge removes a file.
-    run(Options {
-        segment_bytes: 53,
-        max_batch_bytes: 1,
-        ..Options::default()
-    });
+    run(Options { segment_bytes: 53, max_batch_bytes: 1, ..Options::default() });
 }

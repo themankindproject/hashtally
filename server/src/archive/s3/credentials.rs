@@ -82,10 +82,7 @@ impl fmt::Debug for Credentials {
         f.debug_struct("Credentials")
             .field("access_key_id", &self.access_key_id)
             .field("secret_access_key", &"<redacted>")
-            .field(
-                "session_token",
-                &self.session_token.as_ref().map(|_| "<redacted>"),
-            )
+            .field("session_token", &self.session_token.as_ref().map(|_| "<redacted>"))
             .field("expires", &self.expires)
             .finish()
     }
@@ -102,10 +99,7 @@ pub(super) struct Source {
 impl Source {
     /// Given credentials, or the chain when there are none.
     pub(super) fn new(fixed: Option<Credentials>) -> Self {
-        Self {
-            fixed: fixed.map(Arc::new),
-            current: Mutex::new(None),
-        }
+        Self { fixed: fixed.map(Arc::new), current: Mutex::new(None) }
     }
 
     /// Credentials good for a request that starts now.
@@ -171,9 +165,7 @@ fn from_env(env: Env<'_>) -> Option<Credentials> {
 fn from_file(env: Env<'_>, read: &dyn Fn(&Path) -> Option<String>) -> Option<Credentials> {
     let path = match non_empty(env, "AWS_SHARED_CREDENTIALS_FILE") {
         Some(path) => PathBuf::from(path),
-        None => PathBuf::from(non_empty(env, "HOME")?)
-            .join(".aws")
-            .join("credentials"),
+        None => PathBuf::from(non_empty(env, "HOME")?).join(".aws").join("credentials"),
     };
     let profile = non_empty(env, "AWS_PROFILE").unwrap_or_else(|| "default".to_owned());
     parse_profile(&read(&path)?, &profile)
@@ -227,9 +219,7 @@ async fn metadata(
         }
         String::from_utf8(body.to_vec()).map_err(|e| e.to_string())
     };
-    tokio::time::timeout(IMDS_WAIT, answer)
-        .await
-        .map_err(|_| format!("no answer from {url}"))?
+    tokio::time::timeout(IMDS_WAIT, answer).await.map_err(|_| format!("no answer from {url}"))?
 }
 
 /// The instance role's credentials, by `IMDSv2`: a session token first, then
@@ -255,11 +245,7 @@ async fn from_metadata(http: &Client, base: &str) -> Result<Credentials, String>
     let auth = ("x-aws-ec2-metadata-token", token.trim());
     let roles = format!("{base}/latest/meta-data/iam/security-credentials/");
     let listing = metadata(http, Method::GET, &roles, auth).await?;
-    let role = listing
-        .lines()
-        .next()
-        .map(str::trim)
-        .filter(|r| !r.is_empty());
+    let role = listing.lines().next().map(str::trim).filter(|r| !r.is_empty());
     let role = role.ok_or("the instance has no role")?;
     let body = metadata(http, Method::GET, &format!("{roles}{role}"), auth).await?;
     let doc: Document = serde_json::from_str(&body).map_err(|e| format!("credentials: {e}"))?;
@@ -276,10 +262,8 @@ mod tests {
     use super::*;
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + Sync {
-        let map: HashMap<String, String> = pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
+        let map: HashMap<String, String> =
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
         move |name| map.get(name).cloned()
     }
 
@@ -292,11 +276,7 @@ mod tests {
         ]);
         let found = from_env(&get).expect("credentials");
         assert_eq!(
-            (
-                found.access_key_id(),
-                found.secret_access_key(),
-                found.session_token()
-            ),
+            (found.access_key_id(), found.secret_access_key(), found.session_token()),
             ("AKIA", "s3cr3t", Some("tok"))
         );
         // A key with no secret, or an empty one, is nothing.
@@ -317,11 +297,7 @@ mod tests {
         assert_eq!(found.session_token(), None);
         let found = parse_profile(FILE, "ci").expect("ci");
         assert_eq!(
-            (
-                found.access_key_id(),
-                found.secret_access_key(),
-                found.session_token()
-            ),
+            (found.access_key_id(), found.secret_access_key(), found.session_token()),
             ("CIID", "CISECRET", Some("CITOKEN"))
         );
         assert!(parse_profile(FILE, "missing").is_none());
@@ -337,11 +313,8 @@ mod tests {
         };
         let by_home = from_file(&env(&[("HOME", "/home/u")]), &read).expect("by home");
         assert_eq!(by_home.access_key_id(), "DEFAULTID");
-        let named = from_file(
-            &env(&[("AWS_SHARED_CREDENTIALS_FILE", "/elsewhere")]),
-            &read,
-        )
-        .expect("named");
+        let named = from_file(&env(&[("AWS_SHARED_CREDENTIALS_FILE", "/elsewhere")]), &read)
+            .expect("named");
         assert_eq!(named.access_key_id(), "ELSEID");
         let profile =
             from_file(&env(&[("HOME", "/home/u"), ("AWS_PROFILE", "ci")]), &read).expect("profile");
@@ -369,9 +342,7 @@ mod tests {
     ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let base = format!("http://{}", listener.local_addr().expect("addr"));
         let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
         let kept = heads.clone();
@@ -421,15 +392,9 @@ mod tests {
             r#"{"Code":"Success","Type":"AWS-HMAC","AccessKeyId":"ASIAROLE","SecretAccessKey":"rolesecret","Token":"roletoken","Expiration":"2030-01-01T06:00:00Z"}"#,
         )
         .await;
-        let found = from_metadata(&super::super::http::client(), &base)
-            .await
-            .expect("credentials");
+        let found = from_metadata(&super::super::http::client(), &base).await.expect("credentials");
         assert_eq!(
-            (
-                found.access_key_id(),
-                found.secret_access_key(),
-                found.session_token()
-            ),
+            (found.access_key_id(), found.secret_access_key(), found.session_token()),
             ("ASIAROLE", "rolesecret", Some("roletoken"))
         );
         assert_eq!(found.expires, parse_iso8601("2030-01-01T06:00:00Z"));
@@ -437,26 +402,16 @@ mod tests {
         let heads = heads.lock().expect("lock").clone();
         assert_eq!(heads.len(), 3, "token, role, credentials: {heads:?}");
         assert!(heads[0].starts_with("PUT /latest/api/token "));
-        assert!(
-            heads[0]
-                .to_lowercase()
-                .contains("x-aws-ec2-metadata-token-ttl-seconds: 21600")
-        );
+        assert!(heads[0].to_lowercase().contains("x-aws-ec2-metadata-token-ttl-seconds: 21600"));
         for head in &heads[1..] {
-            assert!(
-                head.to_lowercase()
-                    .contains("x-aws-ec2-metadata-token: token123"),
-                "{head}"
-            );
+            assert!(head.to_lowercase().contains("x-aws-ec2-metadata-token: token123"), "{head}");
         }
     }
 
     #[tokio::test]
     async fn a_service_that_refuses_is_an_error_naming_what_was_asked() {
         // Answers 404 to the token request, as a host with no metadata does.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let base = format!("http://{}", listener.local_addr().expect("addr"));
         tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -470,13 +425,8 @@ mod tests {
                     .await;
             }
         });
-        let why = from_metadata(&super::super::http::client(), &base)
-            .await
-            .expect_err("refused");
-        assert!(
-            why.contains("404") && why.contains("/latest/api/token"),
-            "{why}"
-        );
+        let why = from_metadata(&super::super::http::client(), &base).await.expect_err("refused");
+        assert!(why.contains("404") && why.contains("/latest/api/token"), "{why}");
     }
 
     #[test]
@@ -484,9 +434,6 @@ mod tests {
         let c = Credentials::new("AKIAEXAMPLE", "topsecretvalue").with_session_token("tokenvalue");
         let shown = format!("{c:?}");
         assert!(shown.contains("AKIAEXAMPLE"));
-        assert!(
-            !shown.contains("topsecretvalue") && !shown.contains("tokenvalue"),
-            "{shown}"
-        );
+        assert!(!shown.contains("topsecretvalue") && !shown.contains("tokenvalue"), "{shown}");
     }
 }

@@ -201,11 +201,7 @@ fn run_drill(args: impl Iterator<Item = String>) -> ExitCode {
     if let Err(e) = &recorded {
         eprintln!("hashtally-server drill: recording the verdict in the archive: {e}");
     }
-    if verdict.pass && recorded.is_ok() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+    if verdict.pass && recorded.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 #[cfg(not(unix))]

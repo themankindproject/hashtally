@@ -181,18 +181,11 @@ impl Error {
     }
 
     pub(crate) fn invalid(key: &str, reason: &'static str) -> Self {
-        Self::InvalidKey {
-            key: key.to_owned(),
-            reason,
-        }
+        Self::InvalidKey { key: key.to_owned(), reason }
     }
 
     pub(crate) fn io(op: &'static str, path: &Path, source: io::Error) -> Self {
-        Self::Io {
-            op,
-            path: path.to_owned(),
-            source,
-        }
+        Self::Io { op, path: path.to_owned(), source }
     }
 
     pub(crate) fn remote(
@@ -201,12 +194,7 @@ impl Error {
         code: &str,
         message: impl Into<String>,
     ) -> Self {
-        Self::Remote {
-            op,
-            status,
-            code: code.to_owned(),
-            message: message.into(),
-        }
+        Self::Remote { op, status, code: code.to_owned(), message: message.into() }
     }
 }
 
@@ -219,12 +207,7 @@ impl fmt::Display for Error {
                 write!(f, "key {key:?} conflicts with the path of another object")
             }
             Self::Io { op, path, source } => write!(f, "{op} {}: {source}", path.display()),
-            Self::Remote {
-                op,
-                status,
-                code,
-                message,
-            } => {
+            Self::Remote { op, status, code, message } => {
                 write!(f, "s3 {op}")?;
                 if let Some(status) = status {
                     write!(f, " {status}")?;
@@ -418,7 +401,6 @@ impl Archive for AnyArchive {
     }
 }
 
-/// The bytes a key or prefix may hold.
 fn key_byte_ok(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'=' | b':' | b'/')
 }
@@ -512,15 +494,9 @@ mod tests {
     #[test]
     fn errors_read_as_one_line() {
         let e = Error::invalid("a b", "holds a byte outside the set");
-        assert_eq!(
-            e.to_string(),
-            "invalid archive key \"a b\": holds a byte outside the set"
-        );
+        assert_eq!(e.to_string(), "invalid archive key \"a b\": holds a byte outside the set");
         let e = Error::remote("put", Some(503), "SlowDown", "reduce your request rate");
-        assert_eq!(
-            e.to_string(),
-            "s3 put 503 SlowDown: reduce your request rate"
-        );
+        assert_eq!(e.to_string(), "s3 put 503 SlowDown: reduce your request rate");
         let e = Error::remote("get", None, "Connection", "");
         assert_eq!(e.to_string(), "s3 get Connection");
         assert!(Error::NotFound { key: "k".into() }.is_not_found());

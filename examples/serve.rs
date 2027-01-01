@@ -41,12 +41,9 @@ fn query(rng: &mut Rng, reference: u32, per_ref: usize, hashes: u64) -> (Query, 
         .map(|(h, t)| (h, t - start))
         .collect();
     let noise = rows.len() / 2;
-    rows.extend((0..noise).map(|_| {
-        (
-            rng.below(hashes) as u32,
-            rng.below(u64::from(WINDOW)) as u32,
-        )
-    }));
+    rows.extend(
+        (0..noise).map(|_| (rng.below(hashes) as u32, rng.below(u64::from(WINDOW)) as u32)),
+    );
     let mut options = SearchOptions::default();
     options.min_total_votes = vote_floor(rows.len(), 16, 0.02);
     (Query::from_pairs(rows, Some(64)), options)
@@ -108,10 +105,8 @@ fn phase(
             std::thread::sleep(time);
         }
         stop.store(true, Ordering::Relaxed);
-        let latencies: Vec<f64> = threads
-            .into_iter()
-            .flat_map(|t| t.join().expect("a search thread"))
-            .collect();
+        let latencies: Vec<f64> =
+            threads.into_iter().flat_map(|t| t.join().expect("a search thread")).collect();
         (latencies, written)
     });
     let secs = start.elapsed().as_secs_f64();
@@ -169,9 +164,8 @@ fn write_for(served: &RwLock<Arc<Catalog>>, w: &Writes, time: Duration) -> Writt
         let mut next = Catalog::clone(&served.read().expect("lock"));
         if add {
             let first = next.reference_count() as u32;
-            let batch: Vec<_> = (first..first + w.batch as u32)
-                .map(|r| rows_of(r, w.per_ref, w.hashes))
-                .collect();
+            let batch: Vec<_> =
+                (first..first + w.batch as u32).map(|r| rows_of(r, w.per_ref, w.hashes)).collect();
             out.added += next.add_many(batch).len();
         } else {
             let id = (0..64)
@@ -216,21 +210,16 @@ fn policy_of(arg: &str) -> Option<CompactionPolicy> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--gaps").collect();
     let gaps = std::env::args().any(|a| a == "--gaps");
-    let num = |i: usize, default: u64| {
-        args.get(i)
-            .map_or(default, |a| a.parse().expect("a number"))
-    };
+    let num =
+        |i: usize, default: u64| args.get(i).map_or(default, |a| a.parse().expect("a number"));
     let refs = num(0, 20_000) as u32;
     let per_ref = num(1, 3_000) as usize;
     let hashes = num(2, 3_600_000);
     let readers = num(3, 3) as usize;
     let time = Duration::from_secs(num(4, 15));
     let batch = num(5, 1) as usize;
-    let policies: Vec<String> = if args.len() > 6 {
-        args[6..].to_vec()
-    } else {
-        vec!["0.05:8".into(), "none".into()]
-    };
+    let policies: Vec<String> =
+        if args.len() > 6 { args[6..].to_vec() } else { vec!["0.05:8".into(), "none".into()] };
 
     let t = Instant::now();
     let mut builder = Catalog::builder();
@@ -260,12 +249,7 @@ fn main() {
     phase("no writes", &served, &queries, readers, time, None);
     for arg in &policies {
         *served.write().expect("lock") = Arc::new(catalog.clone());
-        let writes = Writes {
-            policy: policy_of(arg),
-            batch,
-            per_ref,
-            hashes,
-        };
+        let writes = Writes { policy: policy_of(arg), batch, per_ref, hashes };
         phase(arg, &served, &queries, readers, time, Some(&writes));
     }
 }

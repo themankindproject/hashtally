@@ -7,9 +7,8 @@ use std::time::Duration;
 use crate::preset::Presets;
 
 /// Upper bounds of the latency buckets, in seconds.
-const BOUNDS: [f64; 14] = [
-    0.000_25, 0.000_5, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
-];
+const BOUNDS: [f64; 14] =
+    [0.000_25, 0.000_5, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0];
 
 /// A latency histogram. Each starts on a cache line of its own: the threads
 /// of the write path count into neighbours, and a line two of them write is
@@ -25,13 +24,9 @@ pub(crate) struct Histogram {
 impl Histogram {
     pub(crate) fn observe(&self, took: Duration) {
         let secs = took.as_secs_f64();
-        let at = BOUNDS
-            .iter()
-            .position(|&b| secs <= b)
-            .unwrap_or(BOUNDS.len());
+        let at = BOUNDS.iter().position(|&b| secs <= b).unwrap_or(BOUNDS.len());
         self.buckets[at].fetch_add(1, Relaxed);
-        self.sum_micros
-            .fetch_add(u64::try_from(took.as_micros()).unwrap_or(u64::MAX), Relaxed);
+        self.sum_micros.fetch_add(u64::try_from(took.as_micros()).unwrap_or(u64::MAX), Relaxed);
     }
 
     pub(crate) fn render(&self, out: &mut String, name: &str, help: &str) {
@@ -73,10 +68,7 @@ fn total(out: &mut String, name: &str, labels: &str, sum: impl Display, count: u
     if labels.is_empty() {
         let _ = writeln!(out, "{name}_sum {sum}\n{name}_count {count}");
     } else {
-        let _ = writeln!(
-            out,
-            "{name}_sum{{{labels}}} {sum}\n{name}_count{{{labels}}} {count}"
-        );
+        let _ = writeln!(out, "{name}_sum{{{labels}}} {sum}\n{name}_count{{{labels}}} {count}");
     }
 }
 
@@ -103,9 +95,7 @@ impl<const FIRST: u32> Sizes<FIRST> {
         // A bound's exponent is FIRST plus an even number, so the bucket is
         // the distance from FIRST, halved and rounded up.
         let bits = u64::BITS - value.saturating_sub(1).leading_zeros();
-        let at = (bits.saturating_sub(FIRST) as usize)
-            .div_ceil(2)
-            .min(SIZE_BUCKETS);
+        let at = (bits.saturating_sub(FIRST) as usize).div_ceil(2).min(SIZE_BUCKETS);
         self.buckets[at].fetch_add(1, Relaxed);
         self.sum.fetch_add(value, Relaxed);
     }
@@ -243,12 +233,7 @@ impl Default for PresetSet {
 
 impl PresetSet {
     fn new(presets: &Presets) -> Self {
-        Self(
-            presets
-                .iter()
-                .map(|(name, preset)| PresetMetrics::new(name, preset.target))
-                .collect(),
-        )
+        Self(presets.iter().map(|(name, preset)| PresetMetrics::new(name, preset.target)).collect())
     }
 
     /// The counts of the preset at `index` of the configuration's.
@@ -272,10 +257,7 @@ impl PresetSet {
     fn render(&self, out: &mut String) {
         self.histograms(
             out,
-            (
-                "hashtally_request_seconds",
-                "Search requests from arrival to answer, by preset.",
-            ),
+            ("hashtally_request_seconds", "Search requests from arrival to answer, by preset."),
             |p, out, name| p.request.series(out, name, &p.labels),
         );
         self.histograms(
@@ -413,12 +395,8 @@ pub(crate) struct Certificates {
 impl Certificates {
     fn render(&self, out: &mut String) {
         let name = "hashtally_tls_certificate_not_after_timestamp_seconds";
-        let ends = [
-            ("client", &self.client),
-            ("peer", &self.peer),
-            ("peer_ca", &self.peer_ca),
-        ]
-        .map(|(which, at)| (which, at.load(Relaxed)));
+        let ends = [("client", &self.client), ("peer", &self.peer), ("peer_ca", &self.peer_ca)]
+            .map(|(which, at)| (which, at.load(Relaxed)));
         if ends.iter().all(|&(_, at)| at == 0) {
             return;
         }
@@ -511,29 +489,15 @@ impl WriteMetrics {
         }
         out.push_str("# HELP hashtally_operations_total Operations applied, by what they did.\n");
         out.push_str("# TYPE hashtally_operations_total counter\n");
-        for (status, n) in ["added", "replaced", "removed", "ignored"]
-            .iter()
-            .zip(&self.operations)
+        for (status, n) in ["added", "replaced", "removed", "ignored"].iter().zip(&self.operations)
         {
             let n = n.load(Relaxed);
             let _ = writeln!(out, "hashtally_operations_total{{status=\"{status}\"}} {n}");
         }
         let histograms = [
-            (
-                &self.request,
-                "hashtally_write_seconds",
-                "Write requests from arrival to answer.",
-            ),
-            (
-                &self.queue,
-                "hashtally_write_queue_seconds",
-                "Batches waiting for the log thread.",
-            ),
-            (
-                &self.sync,
-                "hashtally_wal_sync_seconds",
-                "Batches from their append to on disk.",
-            ),
+            (&self.request, "hashtally_write_seconds", "Write requests from arrival to answer."),
+            (&self.queue, "hashtally_write_queue_seconds", "Batches waiting for the log thread."),
+            (&self.sync, "hashtally_wal_sync_seconds", "Batches from their append to on disk."),
             (
                 &self.hold,
                 "hashtally_write_hold_seconds",
@@ -549,26 +513,14 @@ impl WriteMetrics {
                 "hashtally_merge_install_seconds",
                 "Putting a merge's result in place.",
             ),
-            (
-                &self.merge,
-                "hashtally_merge_seconds",
-                "Merges on the merge thread.",
-            ),
+            (&self.merge, "hashtally_merge_seconds", "Merges on the merge thread."),
         ];
         for (histogram, name, help) in histograms {
             histogram.render(out, name, help);
         }
         for (name, help, value) in [
-            (
-                "hashtally_merges_total",
-                "Merges run on the merge thread.",
-                &self.merges,
-            ),
-            (
-                "hashtally_merge_errors_total",
-                "Merges that failed.",
-                &self.merge_errors,
-            ),
+            ("hashtally_merges_total", "Merges run on the merge thread.", &self.merges),
+            ("hashtally_merge_errors_total", "Merges that failed.", &self.merge_errors),
             (
                 "hashtally_writes_held_total",
                 "Write batches that waited for a merge to catch up with the segments.",
@@ -576,10 +528,7 @@ impl WriteMetrics {
             ),
         ] {
             let n = value.load(Relaxed);
-            let _ = writeln!(
-                out,
-                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {n}"
-            );
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {n}");
         }
         self.render_log(out);
         self.render_checkpoints(out);
@@ -662,10 +611,7 @@ impl WriteMetrics {
             ),
         ] {
             let n = value.load(Relaxed);
-            let _ = writeln!(
-                out,
-                "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {n}"
-            );
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {n}");
         }
     }
 }
@@ -673,10 +619,7 @@ impl WriteMetrics {
 impl Metrics {
     /// The counts of a node whose searches run with `presets`.
     pub(crate) fn new(presets: &Presets) -> Self {
-        Self {
-            presets: PresetSet::new(presets),
-            ..Self::default()
-        }
+        Self { presets: PresetSet::new(presets), ..Self::default() }
     }
 
     /// What the searches of the preset at `index` of the configuration count.
@@ -739,11 +682,7 @@ impl Metrics {
                 "Searches a thread did not run, or stopped, because their deadline had passed or their caller had gone.",
                 &self.abandoned,
             ),
-            (
-                "hashtally_reloads_total",
-                "Catalogs loaded and swapped in.",
-                &self.reloads,
-            ),
+            ("hashtally_reloads_total", "Catalogs loaded and swapped in.", &self.reloads),
             (
                 "hashtally_reload_errors_total",
                 "Loads that failed; the catalog served stayed.",
@@ -757,10 +696,7 @@ impl Metrics {
         ];
         for (name, help, value) in counters {
             let n = value.load(Relaxed);
-            let _ = writeln!(
-                out,
-                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {n}"
-            );
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {n}");
         }
         self.writes.render(&mut out);
         #[cfg(unix)]
@@ -770,21 +706,14 @@ impl Metrics {
         #[cfg(unix)]
         self.drill.render(&mut out);
         let queued = self.queued.load(Relaxed) as f64;
-        let queue = (
-            "hashtally_queued_searches",
-            "Searches waiting for a thread.",
-            queued,
-        );
+        let queue = ("hashtally_queued_searches", "Searches waiting for a thread.", queued);
         let memory = (
             "hashtally_search_memory_bytes",
             "Bytes the search threads hold of the memory for searches.",
             self.search_memory.load(Relaxed) as f64,
         );
         for (name, help, value) in gauges.iter().copied().chain([queue, memory]) {
-            let _ = writeln!(
-                out,
-                "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}"
-            );
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}");
         }
         self.rendered.store(out.len(), Relaxed);
         out
@@ -805,12 +734,8 @@ mod tests {
             .find_map(|l| l.strip_prefix("x_bucket{le=\"")?.split_once("\"} 1"))
             .map(|(le, _)| le.to_owned())
             .expect("a bucket holds it");
-        let line = |name: &str| {
-            out.lines()
-                .find_map(|l| l.strip_prefix(name))
-                .expect("a line")
-                .to_owned()
-        };
+        let line =
+            |name: &str| out.lines().find_map(|l| l.strip_prefix(name)).expect("a line").to_owned();
         (first, line("x_sum "), line("x_count "))
     }
 
@@ -845,17 +770,14 @@ mod tests {
         Presets::from_settings(&toml::from_str(text).expect("settings")).expect("presets")
     }
 
-    /// Searches are counted for the preset they ran with, each preset with its
-    /// own series of every family, and a request over its preset's target is
-    /// counted beside it: the target is what the alert compares with.
+    /// A request over its preset's target is counted beside it: the target is
+    /// what the alert compares with.
     #[test]
     fn searches_are_counted_by_preset_and_over_their_target() {
         let presets = presets("[strict]\ntarget_ms = 50\n[loose]\ntarget_ms = 250\n");
         let metrics = Metrics::new(&presets);
-        let (strict, loose) = (
-            presets.index_of("strict").unwrap(),
-            presets.index_of("loose").unwrap(),
-        );
+        let (strict, loose) =
+            (presets.index_of("strict").unwrap(), presets.index_of("loose").unwrap());
         let ms = Duration::from_millis;
         for took in [20, 49, 51, 400] {
             metrics.preset(strict).answered(ms(took));
@@ -863,26 +785,18 @@ mod tests {
         for took in [60, 249, 251] {
             metrics.preset(loose).answered(ms(took));
         }
-        metrics
-            .preset(strict)
-            .searched(ms(3), 1_000, 4_096, Some(7));
+        metrics.preset(strict).searched(ms(3), 1_000, 4_096, Some(7));
         metrics.preset(strict).searched(ms(4), 20_000, 0, None);
         let text = metrics.render(&[]);
         let line = |want: &str| {
-            assert!(
-                text.lines().any(|l| l == want),
-                "{want:?} is not in\n{text}"
-            );
+            assert!(text.lines().any(|l| l == want), "{want:?} is not in\n{text}");
         };
         line("hashtally_search_target_seconds{preset=\"strict\"} 0.05");
         line("hashtally_search_target_seconds{preset=\"loose\"} 0.25");
         line("hashtally_search_over_target_total{preset=\"strict\"} 2");
         line("hashtally_search_over_target_total{preset=\"loose\"} 1");
         // The default preset has no target and so no such series.
-        assert!(
-            !text.contains("target_seconds{preset=\"default\"}"),
-            "{text}"
-        );
+        assert!(!text.contains("target_seconds{preset=\"default\"}"), "{text}");
         line("hashtally_request_seconds_bucket{preset=\"strict\",le=\"0.05\"} 2");
         line("hashtally_request_seconds_bucket{preset=\"strict\",le=\"+Inf\"} 4");
         line("hashtally_request_seconds_count{preset=\"strict\"} 4");
@@ -901,8 +815,6 @@ mod tests {
         }
     }
 
-    /// A node with no preset that has a target says nothing of targets, and one
-    /// that has no certificates says nothing of them.
     /// The text of a scrape is made in the room the last one took.
     #[test]
     fn a_scrape_is_made_in_the_room_the_last_one_took() {
@@ -996,10 +908,7 @@ mod tests {
             text.contains("hashtally_tls_certificate_not_after_timestamp_seconds{certificate=\"client\"} 1900000000\n"),
             "{text}"
         );
-        assert!(
-            text.contains("{certificate=\"peer_ca\"} 2000000000\n"),
-            "{text}"
-        );
+        assert!(text.contains("{certificate=\"peer_ca\"} 2000000000\n"), "{text}");
         assert!(!text.contains("certificate=\"peer\""), "{text}");
     }
 

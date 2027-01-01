@@ -1,12 +1,11 @@
-//! A small HTTP/1.1 client over one keep-alive connection: enough to send the
-//! write routes and read what a node answers, with nothing the test crate
-//! would have to add beyond rustls, which the server has (a request is a few
-//! lines of text, an answer has a length or is chunked).
+//! A small HTTP/1.1 client over one keep-alive connection, with nothing beyond
+//! rustls, which the server has: a request is a few lines of text, an answer
+//! has a length or is chunked.
 //!
 //! The connection is TLS 1.3 to the node's client port, which trusts nothing
-//! else: the client trusts the authority of `crate::credentials::credentials()` and
+//! else: the client trusts the authority of `super::credentials::credentials()` and
 //! verifies the node as `localhost`. Each request carries the token of the
-//! role its route takes (`crate::credentials::role_for`), as a caller that holds
+//! role its route takes (`super::credentials::role_for`), as a caller that holds
 //! every role's token would send it, unless the request names an
 //! `authorization` header of its own or the client was made `without_tokens`.
 
@@ -22,7 +21,6 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 /// What a node answered.
 #[derive(Debug)]
 pub struct Response {
-    /// The status code.
     pub status: u16,
     /// The body, whole: a chunked answer is joined.
     pub body: Vec<u8>,
@@ -34,10 +32,7 @@ impl Response {
     /// The value of the header `name` (in lower case), if the answer has it.
     #[allow(dead_code, reason = "the tests that use this client use it or do not")]
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
+        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
 }
 
@@ -64,9 +59,7 @@ pub fn tls_config(ca_pem: &str) -> Arc<ClientConfig> {
 /// The configuration that trusts the test process's authority.
 fn trusting() -> Arc<ClientConfig> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| tls_config(crate::credentials::credentials().ca_pem()))
-        .clone()
+    CONFIG.get_or_init(|| tls_config(super::credentials::credentials().ca_pem())).clone()
 }
 
 /// One connection to a node. A request that fails leaves it unusable.
@@ -117,13 +110,9 @@ impl Client {
         tcp.set_nodelay(true)?;
         tcp.set_read_timeout(Some(timeout))?;
         tcp.set_write_timeout(Some(timeout))?;
-        let name = ServerName::try_from(crate::credentials::CLIENT_NAME).expect("a DNS name");
+        let name = ServerName::try_from(super::credentials::CLIENT_NAME).expect("a DNS name");
         let connection = ClientConnection::new(config, name).map_err(io::Error::other)?;
-        Ok(Self {
-            stream: StreamOwned::new(connection, tcp),
-            buffered: Vec::new(),
-            tokens: true,
-        })
+        Ok(Self { stream: StreamOwned::new(connection, tcp), buffered: Vec::new(), tokens: true })
     }
 
     /// This client without the token of a route's role: what it sends is what
@@ -138,13 +127,9 @@ impl Client {
     /// The version of TLS the handshake settled on, once there has been one.
     #[allow(dead_code, reason = "the tests that use this client use it or do not")]
     pub fn protocol(&self) -> Option<String> {
-        self.stream
-            .conn
-            .protocol_version()
-            .map(|version| format!("{version:?}"))
+        self.stream.conn.protocol_version().map(|version| format!("{version:?}"))
     }
 
-    /// Send a request and read its answer.
     pub fn send(
         &mut self,
         method: &str,
@@ -156,12 +141,10 @@ impl Client {
         for (name, value) in headers {
             let _ = write!(head, "{name}: {value}\r\n");
         }
-        let has_token = headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+        let has_token = headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
         if self.tokens
             && !has_token
-            && let Some(bearer) = crate::credentials::bearer_for(method, path)
+            && let Some(bearer) = super::credentials::bearer_for(method, path)
         {
             let _ = write!(head, "authorization: {bearer}\r\n");
         }
@@ -212,16 +195,8 @@ impl Client {
             }
             headers.push((name, value.to_owned()));
         }
-        let body = if chunked {
-            self.read_chunks()?
-        } else {
-            self.take(length.unwrap_or(0))?
-        };
-        Ok(Response {
-            status,
-            body,
-            headers,
-        })
+        let body = if chunked { self.read_chunks()? } else { self.take(length.unwrap_or(0))? };
+        Ok(Response { status, body, headers })
     }
 
     /// The body of a chunked answer: sizes in hex, each chunk and the end
@@ -257,7 +232,6 @@ impl Client {
         }
     }
 
-    /// The next `n` bytes.
     fn take(&mut self, n: usize) -> io::Result<Vec<u8>> {
         while self.buffered.len() < n {
             self.fill()?;
@@ -278,12 +252,10 @@ impl Client {
     }
 }
 
-/// Where `needle` first occurs in `haystack`.
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// An error for an answer that is not HTTP.
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }

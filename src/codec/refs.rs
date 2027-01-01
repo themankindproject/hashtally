@@ -35,7 +35,6 @@ use crate::codec::simd::{Decoder, LANES, Scalar, WINDOW};
 /// count, half the fields between blocks being read for half as many.
 pub(crate) const BLOCK: usize = 65;
 
-/// Bits of a width field.
 const WIDTH_BITS: u32 = 5;
 
 /// The width a field of value `x` is stored at: the bits of `x`, with 31
@@ -46,13 +45,11 @@ pub(crate) const fn width_of(x: u32) -> u32 {
     if bits == 31 { 32 } else { bits }
 }
 
-/// The five-bit field that names `width`.
 #[inline]
 const fn code_of(width: u32) -> u64 {
     if width == 32 { 31 } else { width as u64 }
 }
 
-/// The width the five-bit field at the bottom of `code` names.
 #[inline(always)]
 const fn width_of_code(code: u64) -> u32 {
     let code = (code & 31) as u32;
@@ -151,7 +148,6 @@ impl Layout {
         }
     }
 
-    /// The coding this layout is a form of.
     pub(crate) const fn coding(self) -> RefCoding {
         match self {
             Self::Packed(_) => RefCoding::Packed,
@@ -171,10 +167,7 @@ impl Layout {
     /// laid out as this without being decoded and coded again: packed
     /// values change width as they are copied, gaps are copied as bits.
     pub(crate) const fn copies(self, from: Layout) -> bool {
-        matches!(
-            (self, from),
-            (Self::Packed(_), Self::Packed(_)) | (Self::Gaps, Self::Gaps)
-        )
+        matches!((self, from), (Self::Packed(_), Self::Packed(_)) | (Self::Gaps, Self::Gaps))
     }
 }
 
@@ -198,20 +191,12 @@ impl Refs {
     pub(crate) fn new(bits: Packed, layout: Layout) -> Self {
         let width = layout.array_width();
         if bits.is_empty() {
-            return Self {
-                bits: PackedBuilder::with_capacity(0, width).finish(),
-                layout,
-            };
+            return Self { bits: PackedBuilder::with_capacity(0, width).finish(), layout };
         }
-        assert_eq!(
-            bits.bits(),
-            width,
-            "the references are an array of their layout's width"
-        );
+        assert_eq!(bits.bits(), width, "the references are an array of their layout's width");
         Self { bits, layout }
     }
 
-    /// How the references lie in the stream.
     #[inline]
     pub(crate) fn layout(&self) -> Layout {
         self.layout
@@ -224,7 +209,6 @@ impl Refs {
         &self.bits
     }
 
-    /// Bits in the stream.
     #[inline]
     pub(crate) fn bit_len(&self) -> u64 {
         self.bits.bit_len()
@@ -246,10 +230,7 @@ impl Refs {
     /// them for every run.
     #[inline]
     pub(crate) fn view(&self) -> RefsView<'_> {
-        RefsView {
-            bits: self.bits.view(),
-            layout: self.layout,
-        }
+        RefsView { bits: self.bits.view(), layout: self.layout }
     }
 
     /// The run of `n` references (at least one) of postings `lo..lo + n`,
@@ -277,16 +258,8 @@ impl<'a> RefsView<'a> {
     pub(crate) fn run(&self, at: u64, lo: usize, n: usize) -> Run<'a> {
         debug_assert!(n > 0, "a run is never empty");
         match self.layout {
-            Layout::Packed(_) => Run::Packed {
-                refs: self.bits,
-                lo,
-                hi: lo + n,
-            },
-            Layout::Gaps => Run::Gaps(Coded {
-                bytes: self.bits.raw(),
-                at,
-                n,
-            }),
+            Layout::Packed(_) => Run::Packed { refs: self.bits, lo, hi: lo + n },
+            Layout::Gaps => Run::Gaps(Coded { bytes: self.bits.raw(), at, n }),
         }
     }
 
@@ -361,7 +334,6 @@ impl PartialEq for Refs {
 
 impl Eq for Refs {}
 
-/// Data bytes of a stream.
 fn data_len(bits: &Packed) -> usize {
     Packed::data_len(bits.len(), bits.bits())
 }
@@ -379,17 +351,12 @@ impl core::fmt::Debug for Refs {
 #[derive(Clone, Copy)]
 pub(crate) enum Run<'a> {
     /// Values `lo..hi` of a packed array.
-    Packed {
-        refs: View<'a>,
-        lo: usize,
-        hi: usize,
-    },
+    Packed { refs: View<'a>, lo: usize, hi: usize },
     /// A run coded as gaps.
     Gaps(Coded<'a>),
 }
 
 impl<'a> Run<'a> {
-    /// The first (smallest) reference.
     #[inline]
     pub(crate) fn first(&self) -> u32 {
         match self {
@@ -402,11 +369,7 @@ impl<'a> Run<'a> {
     #[inline]
     pub(crate) fn cursor(&self) -> Cursor<'a> {
         match *self {
-            Self::Packed { refs, lo, hi } => Cursor::Packed {
-                values: refs,
-                next: lo,
-                end: hi,
-            },
+            Self::Packed { refs, lo, hi } => Cursor::Packed { values: refs, next: lo, end: hi },
             Self::Gaps(run) => Cursor::Gaps(run.cursor()),
         }
     }
@@ -495,11 +458,7 @@ impl<'a> Run<'a> {
 /// The references of a run, one at a time (see [`Run::cursor`]).
 #[derive(Clone)]
 pub(crate) enum Cursor<'a> {
-    Packed {
-        values: View<'a>,
-        next: usize,
-        end: usize,
-    },
+    Packed { values: View<'a>, next: usize, end: usize },
     Gaps(GapCursor<'a>),
 }
 
@@ -539,13 +498,11 @@ pub(crate) struct Coded<'a> {
 /// What a block's first fields say.
 #[derive(Clone, Copy)]
 struct Head {
-    /// Its first reference.
     base: u32,
     /// The width of its gaps (0 for a block of one reference).
     width: u32,
     /// The bit its gaps start at.
     gaps: u64,
-    /// The bit after it.
     end: u64,
 }
 
@@ -561,12 +518,7 @@ fn head(bytes: &[u8], bit: u64, base_width: u32, count: usize) -> Head {
     let more = u32::from(count > 1);
     let width = width_of_code(w >> base_width) * more;
     let gaps = bit + u64::from(base_width + WIDTH_BITS * more);
-    Head {
-        base,
-        width,
-        gaps,
-        end: gaps + (count as u64 - 1) * u64::from(width),
-    }
+    Head { base, width, gaps, end: gaps + (count as u64 - 1) * u64::from(width) }
 }
 
 /// Call `f` with the `count` references after `value` whose gaps are
@@ -622,13 +574,9 @@ impl<'a> Coded<'a> {
     /// The width of the run's bases and the bit its first block starts at.
     #[inline(always)]
     fn base_width(&self) -> (u32, u64) {
-        (
-            width_of_code(window(self.bytes, self.at)),
-            self.at + u64::from(WIDTH_BITS),
-        )
+        (width_of_code(window(self.bytes, self.at)), self.at + u64::from(WIDTH_BITS))
     }
 
-    /// The first (smallest) reference.
     #[inline]
     pub(crate) fn first(&self) -> u32 {
         let (base_width, bit) = self.base_width();
@@ -649,22 +597,12 @@ impl<'a> Coded<'a> {
         bit
     }
 
-    /// The references in order, one at a time.
     #[inline]
     pub(crate) fn cursor(&self) -> GapCursor<'a> {
         let (base_width, bit) = self.base_width();
-        GapCursor {
-            bytes: self.bytes,
-            bit,
-            base_width,
-            left: self.n,
-            block: 0,
-            width: 0,
-            value: 0,
-        }
+        GapCursor { bytes: self.bytes, bit, base_width, left: self.n, block: 0, width: 0, value: 0 }
     }
 
-    /// Call `f` with every reference in order, decoded one at a time.
     #[inline]
     pub(crate) fn for_each(&self, mut f: impl FnMut(u32)) {
         self.for_each_in(Scalar, |_, r| f(r));
@@ -707,15 +645,7 @@ impl<'a> Coded<'a> {
                     i += 1;
                 };
                 each(block.base);
-                gaps(
-                    bytes,
-                    decoder,
-                    block.base,
-                    block.width,
-                    block.gaps,
-                    count - 1,
-                    &mut each,
-                );
+                gaps(bytes, decoder, block.base, block.width, block.gaps, count - 1, &mut each);
             }
             let Some(next) = next else {
                 break;
@@ -761,20 +691,12 @@ impl<'a> Coded<'a> {
             // A sum past the largest id wraps, to below the reference
             // before it.
             let (mut prev, mut widest, mut ascending) = (block.base, 0u32, true);
-            gaps(
-                bytes,
-                decoder,
-                block.base,
-                block.width,
-                block.gaps,
-                count - 1,
-                &mut |r| {
-                    widest |= r.wrapping_sub(prev);
-                    ascending &= r >= prev;
-                    prev = r;
-                    f(r);
-                },
-            );
+            gaps(bytes, decoder, block.base, block.width, block.gaps, count - 1, &mut |r| {
+                widest |= r.wrapping_sub(prev);
+                ascending &= r >= prev;
+                prev = r;
+                f(r);
+            });
             if !ascending {
                 return Err("a run's references pass the largest id");
             }
@@ -866,7 +788,6 @@ pub(crate) fn push_run(out: &mut PackedBuilder, refs: &[u32]) {
     }
 }
 
-/// The bits [`push_run`] codes `refs` in.
 #[cfg(test)]
 pub(crate) fn run_bits(refs: &[u32]) -> u64 {
     let mut out = PackedBuilder::with_capacity(0, 1);
@@ -880,7 +801,6 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    /// The run of `n` references coded from bit `at` of `refs`.
     fn gap_run(refs: &Refs, at: u64, n: usize) -> Coded<'_> {
         match refs.run(at, 0, n) {
             Run::Gaps(run) => run,
@@ -902,18 +822,12 @@ mod tests {
             vec![0, u32::MAX],
             vec![0, 1 << 30, (1 << 31) + 3, u32::MAX],
         ];
-        for n in [
-            2usize, 8, 31, 32, 33, 34, 40, 64, 65, 66, 67, 130, 131, 136, 1000,
-        ] {
+        for n in [2usize, 8, 31, 32, 33, 34, 40, 64, 65, 66, 67, 130, 131, 136, 1000] {
             for spread in [0u64, 1, 3, 1 << 10, 1 << 17, 1 << 26, 1 << 31] {
                 let mut v = 0u64;
                 let mut run = Vec::with_capacity(n);
                 for _ in 0..n {
-                    v += if spread == 0 {
-                        0
-                    } else {
-                        rng.below(spread + 1)
-                    };
+                    v += if spread == 0 { 0 } else { rng.below(spread + 1) };
                     run.push(v.min(u64::from(u32::MAX)) as u32);
                 }
                 out.push(run);
@@ -961,12 +875,7 @@ mod tests {
             run.check(Scalar, starts[k + 1], |r| got.push(r)).unwrap();
             assert_eq!(got, *want, "run {k}, checked");
             got.clear();
-            crate::codec::simd::run(Checked {
-                run,
-                end: starts[k + 1],
-                out: &mut got,
-            })
-            .unwrap();
+            crate::codec::simd::run(Checked { run, end: starts[k + 1], out: &mut got }).unwrap();
             assert_eq!(got, *want, "run {k}, checked in blocks");
         }
         let total: u64 = runs.iter().map(|r| r.len() as u64).sum();
@@ -984,24 +893,13 @@ mod tests {
         let (refs, starts) = coded(&runs);
         for (k, want) in runs.iter().enumerate() {
             let packed = Packed::from_values(want);
-            let as_packed = Run::Packed {
-                refs: packed.view(),
-                lo: 0,
-                hi: want.len(),
-            };
+            let as_packed = Run::Packed { refs: packed.view(), lo: 0, hi: want.len() };
             let as_gaps = Run::Gaps(gap_run(&refs, starts[k], want.len()));
             for (name, run) in [("gaps", as_gaps), ("packed", as_packed)] {
                 let (mut tiny, mut big, mut chosen) = (Vec::new(), Vec::new(), Vec::new());
-                Fill::<8> {
-                    run,
-                    out: &mut tiny,
-                }
-                .run(Scalar);
+                Fill::<8> { run, out: &mut tiny }.run(Scalar);
                 Fill::<512> { run, out: &mut big }.run(Scalar);
-                simd::run(Fill::<24> {
-                    run,
-                    out: &mut chosen,
-                });
+                simd::run(Fill::<24> { run, out: &mut chosen });
                 assert_eq!(tiny, *want, "{name} run {k}, 8");
                 assert_eq!(big, *want, "{name} run {k}, 512");
                 assert_eq!(chosen, *want, "{name} run {k}, 24, picked");
@@ -1018,11 +916,7 @@ mod tests {
         assert_eq!(bound_bits_to(7, 3, u32::MAX), bound_bits(7, 3));
         assert_eq!(bound_bits_to(7, 3, 0), 3 * 10 + 7);
         for bits in 0..=32u32 {
-            let max_ref = if bits == 0 {
-                0
-            } else {
-                u32::MAX >> (32 - bits)
-            };
+            let max_ref = if bits == 0 { 0 } else { u32::MAX >> (32 - bits) };
             let mut runs: Vec<Vec<u32>> = Vec::new();
             for n in [1usize, 2, 3, 64, 65, 66, 67, 130, 131, 200] {
                 // Every reference the largest, the largest after zeros,
@@ -1040,18 +934,11 @@ mod tests {
             let (refs, _) = coded(&runs);
             let total: u64 = runs.iter().map(|r| r.len() as u64).sum();
             let bound = bound_bits_to(total, runs.len() as u64, max_ref);
-            assert!(
-                refs.bit_len() <= bound,
-                "{bits} bits: {} of {bound}",
-                refs.bit_len()
-            );
+            assert!(refs.bit_len() <= bound, "{bits} bits: {} of {bound}", refs.bit_len());
             // One run at a time as well: the bound holds for each alone.
             for run in &runs {
                 let top = *run.last().expect("a run holds a reference");
-                assert!(
-                    run_bits(run) <= bound_bits_to(run.len() as u64, 1, top),
-                    "{run:?}"
-                );
+                assert!(run_bits(run) <= bound_bits_to(run.len() as u64, 1, top), "{run:?}");
             }
         }
     }
@@ -1088,10 +975,9 @@ mod tests {
         fn run<D: Decoder>(self, decoder: D) {
             let mut buf = [0u32; N];
             let mut filled = 0;
-            self.run
-                .fill_chunks(decoder, &mut buf, &mut filled, |held| {
-                    self.out.extend_from_slice(held);
-                });
+            self.run.fill_chunks(decoder, &mut buf, &mut filled, |held| {
+                self.out.extend_from_slice(held);
+            });
             self.out.extend_from_slice(&buf[..filled]);
         }
     }
@@ -1215,21 +1101,13 @@ mod tests {
             let run = gap_run(&refs, starts[k], want.len());
             for keep in [want[0], want[want.len() / 2], want[want.len() - 1]] {
                 let (mut offered, mut out) = (Vec::new(), Vec::new());
-                crate::codec::simd::run(Where {
-                    run,
-                    keep,
-                    offered: &mut offered,
-                    out: &mut out,
-                });
+                crate::codec::simd::run(Where { run, keep, offered: &mut offered, out: &mut out });
                 // One offer per block, each bounding its own references.
                 let blocks: Vec<&[u32]> = want.chunks(BLOCK).collect();
                 assert_eq!(offered.len(), blocks.len(), "run {k}");
                 for (b, (&(lo, hi), block)) in offered.iter().zip(&blocks).enumerate() {
                     assert_eq!(lo, block[0]);
-                    assert!(
-                        block.iter().all(|&r| lo <= r && r <= hi),
-                        "run {k} block {b}"
-                    );
+                    assert!(block.iter().all(|&r| lo <= r && r <= hi), "run {k} block {b}");
                 }
                 // Exactly the references of the accepted blocks, with
                 // their positions.

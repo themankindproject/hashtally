@@ -1,12 +1,10 @@
 //! The compact command: the segments of a single node's store merged into one,
 //! offline.
 //!
-//! A catalog holds, on the heap, the keys and the directory of every segment:
-//! about 24 bytes per distinct hash of each. A catalog loaded in bulk has
-//! several segments that hold largely the same hashes, and pays for them once
-//! each, in the node and again in a restore of its checkpoint. One segment
-//! pays once. The node never asks for this merge itself: it rewrites the whole
-//! catalog.
+//! A catalog loaded in bulk has several segments that hold largely the same
+//! hashes, and each pays about 24 bytes per distinct hash on the heap, in the
+//! node and again in a restore of its checkpoint; one segment pays once. The
+//! node never asks for this merge itself: it rewrites the whole catalog.
 //!
 //! The store is locked while it is open, so a node that runs over it is
 //! refused, and this refuses to make a store where there is none. Every
@@ -73,10 +71,7 @@ impl Config {
             }
         }
         let dir = dir.ok_or("compact needs --dir DIR")?;
-        Ok(Some(Self {
-            dir: dir.into(),
-            log: Log::stdout(),
-        }))
+        Ok(Some(Self { dir: dir.into(), log: Log::stdout() }))
     }
 }
 

@@ -56,10 +56,7 @@ fn warm(dir: &Path, room: Option<u64>, log: &Log) {
         read += read_through(&path, &mut buffer).unwrap_or(0);
     }
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    log.info(
-        "catalog_warmed",
-        &[("bytes", Value::from(read)), ("ms", ms.into())],
-    );
+    log.info("catalog_warmed", &[("bytes", Value::from(read)), ("ms", ms.into())]);
 }
 
 /// The segment files under `dir` and their lengths.
@@ -146,10 +143,7 @@ mod tests {
         fs::write(dir.join("MANIFEST"), [4; 13]).unwrap();
         let said = warmed(&dir, None);
         assert!(said.contains("\"catalog_warmed\""), "{said}");
-        assert!(
-            said.contains(&format!("\"bytes\":{}", CHUNK + 12)),
-            "{said}"
-        );
+        assert!(said.contains(&format!("\"bytes\":{}", CHUNK + 12)), "{said}");
 
         let said = warmed(&dir, Some(CHUNK as u64));
         assert!(said.contains("\"catalog_warm_skipped\""), "{said}");

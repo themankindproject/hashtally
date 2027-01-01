@@ -101,9 +101,7 @@ impl Conn {
         keep_alive(&tcp);
         let tls = net.tls.connector.connect(net.tls.name.clone(), tcp).await?;
         let (mut reader, mut writer) = split(tls);
-        wire::encode_hello_as(net.versions.release, net.node, role)
-            .write(&mut writer)
-            .await?;
+        wire::encode_hello_as(net.versions.release, net.node, role).write(&mut writer).await?;
         writer.flush().await?;
         // A server that refuses this node's certificate says so after the
         // handshake has finished on this end: the first read shows it.
@@ -130,9 +128,7 @@ impl Conn {
                 (node, protocol)
             }
             kind::ERROR => {
-                return Err(io::Error::other(
-                    String::from_utf8_lossy(&reply.body).into_owned(),
-                ));
+                return Err(io::Error::other(String::from_utf8_lossy(&reply.body).into_owned()));
             }
             other => return Err(wire::invalid(format!("a hello answered with kind {other}"))),
         };
@@ -173,14 +169,7 @@ impl Conn {
             }
         });
         tasks.add(reader.abort_handle());
-        Ok(Self {
-            out,
-            frames,
-            broken,
-            used: Instant::now(),
-            peer,
-            _tasks: tasks,
-        })
+        Ok(Self { out, frames, broken, used: Instant::now(), peer, _tasks: tasks })
     }
 
     /// The node on the other end and the release it said it is of: what its
@@ -201,10 +190,7 @@ impl Conn {
 
     /// Queue a frame to be written: waits while the writing task is behind.
     pub(crate) async fn send(&self, frame: Out) -> io::Result<()> {
-        self.out
-            .send(frame)
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+        self.out.send(frame).await.map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
     }
 
     /// The next frame read, within `wait`; an error frame is an error. A
@@ -227,9 +213,7 @@ impl Conn {
         };
         if frame.kind == kind::ERROR {
             self.fail();
-            return Err(io::Error::other(
-                String::from_utf8_lossy(&frame.body).into_owned(),
-            ));
+            return Err(io::Error::other(String::from_utf8_lossy(&frame.body).into_owned()));
         }
         Ok(frame)
     }
@@ -245,10 +229,7 @@ impl Conn {
         let frame = self.recv(wait).await?;
         if frame.kind != reply {
             self.fail();
-            return Err(wire::invalid(format!(
-                "an answer of kind {}, not {reply}",
-                frame.kind
-            )));
+            return Err(wire::invalid(format!("an answer of kind {}, not {reply}", frame.kind)));
         }
         Ok(frame)
     }
@@ -378,10 +359,7 @@ impl Peers {
         match peers.get(&id) {
             Some(peer) if peer.addr == addr => peer.clone(),
             _ => {
-                let peer = Arc::new(Peer {
-                    addr: addr.to_owned(),
-                    idle: Mutex::new(Vec::new()),
-                });
+                let peer = Arc::new(Peer { addr: addr.to_owned(), idle: Mutex::new(Vec::new()) });
                 peers.insert(id, peer.clone());
                 peer
             }
@@ -406,10 +384,7 @@ pub(crate) struct Factory {
 
 impl Factory {
     pub(crate) fn new(net: Arc<Net>) -> Self {
-        Self {
-            net,
-            peers: Arc::default(),
-        }
+        Self { net, peers: Arc::default() }
     }
 
     /// The peers the links are to.
@@ -418,12 +393,7 @@ impl Factory {
     }
 
     fn link(&self, target: u64, node: &BasicNode, role: Role) -> Link {
-        Link {
-            net: self.net.clone(),
-            peer: self.peers.at(target, &node.addr),
-            role,
-            conn: None,
-        }
+        Link { net: self.net.clone(), peer: self.peers.at(target, &node.addr), role, conn: None }
     }
 }
 
@@ -550,15 +520,12 @@ impl Link {
         Err(failed)
     }
 
-    /// A request that is JSON, answered with JSON.
     async fn json<Q, A>(&mut self, request: u8, body: &Q, wait: Duration) -> io::Result<A>
     where
         Q: serde::Serialize,
         A: serde::de::DeserializeOwned,
     {
-        let reply = self
-            .rpc(Out::json(request, body)?, request | kind::REPLY, wait)
-            .await?;
+        let reply = self.rpc(Out::json(request, body)?, request | kind::REPLY, wait).await?;
         serde_json::from_slice(&reply.body).map_err(wire::invalid)
     }
 }
@@ -590,14 +557,9 @@ impl RaftNetworkV2<TypeConfig> for Link {
         let wait = option.soft_ttl().max(self.net.options.timeout);
         let request = wire::encode_append(&rpc).map_err(|e| rpc_error(&e))?;
         self.net.stats.appends_sent.fetch_add(1, Relaxed);
-        self.net
-            .stats
-            .append_bytes_sent
-            .fetch_add(request.len() as u64, Relaxed);
-        let reply = self
-            .rpc(request, kind::APPEND | kind::REPLY, wait)
-            .await
-            .map_err(|e| rpc_error(&e))?;
+        self.net.stats.append_bytes_sent.fetch_add(request.len() as u64, Relaxed);
+        let reply =
+            self.rpc(request, kind::APPEND | kind::REPLY, wait).await.map_err(|e| rpc_error(&e))?;
         wire::decode_append_result(reply.body).map_err(|e| rpc_error(&e))
     }
 
@@ -618,10 +580,8 @@ impl RaftNetworkV2<TypeConfig> for Link {
         Box::pin(async move {
             let conn = self.checkout().await.map_err(|e| rpc_error(&e))?;
             let wait = option.soft_ttl().max(self.net.options.timeout);
-            let window = Arc::new(Window::new(
-                self.net.options.window,
-                self.net.options.window_bytes,
-            ));
+            let window =
+                Arc::new(Window::new(self.net.options.window, self.net.options.window_bytes));
             let net = self.net.clone();
             let feeder = tokio::spawn(append::feed(input, conn.out(), window.clone(), net));
             let responses =
@@ -637,9 +597,7 @@ impl RaftNetworkV2<TypeConfig> for Link {
         option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
         let wait = option.soft_ttl().max(AT_LEAST);
-        self.ask(kind::VOTE, &rpc, wait)
-            .await
-            .map_err(|e| rpc_error(&e))
+        self.ask(kind::VOTE, &rpc, wait).await.map_err(|e| rpc_error(&e))
     }
 
     async fn pre_vote(
@@ -648,9 +606,7 @@ impl RaftNetworkV2<TypeConfig> for Link {
         option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
         let wait = option.soft_ttl().max(AT_LEAST);
-        self.ask(kind::PRE_VOTE, &rpc, wait)
-            .await
-            .map_err(|e| rpc_error(&e))
+        self.ask(kind::PRE_VOTE, &rpc, wait).await.map_err(|e| rpc_error(&e))
     }
 
     async fn full_snapshot(
@@ -674,8 +630,6 @@ impl RaftNetworkV2<TypeConfig> for Link {
         option: RPCOption,
     ) -> Result<TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>> {
         let wait = option.soft_ttl().max(AT_LEAST);
-        self.json(kind::TRANSFER_LEADER, &req, wait)
-            .await
-            .map_err(|e| rpc_error(&e))
+        self.json(kind::TRANSFER_LEADER, &req, wait).await.map_err(|e| rpc_error(&e))
     }
 }

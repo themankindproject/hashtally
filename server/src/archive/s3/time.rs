@@ -36,22 +36,13 @@ pub(super) fn amz_date(at: SystemTime) -> String {
     let secs = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let (year, month, day) = civil_from_days(i64::try_from(secs / DAY).unwrap_or(0));
     let rem = secs % DAY;
-    format!(
-        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
+    format!("{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
 /// `len` ASCII digits of `s` from `from`, as a number.
 fn digits(s: &str, from: usize, len: usize) -> Option<u32> {
     let part = s.get(from..from + len)?;
-    if part.bytes().all(|b| b.is_ascii_digit()) {
-        part.parse().ok()
-    } else {
-        None
-    }
+    if part.bytes().all(|b| b.is_ascii_digit()) { part.parse().ok() } else { None }
 }
 
 fn moment(year: i64, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> Option<SystemTime> {
@@ -94,9 +85,8 @@ pub(super) fn parse_iso8601(s: &str) -> Option<SystemTime> {
 
 /// `Sun, 06 Nov 1994 08:49:37 GMT`: an HTTP date, as `Last-Modified` gives it.
 pub(super) fn parse_http_date(s: &str) -> Option<SystemTime> {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
+    const MONTHS: [&str; 12] =
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let b = s.as_bytes();
     if b.len() != 29
         || b[3] != b','
@@ -149,26 +139,11 @@ mod tests {
 
     #[test]
     fn parses_what_s3_sends() {
-        assert_eq!(
-            parse_iso8601("2013-05-24T00:00:00.000Z"),
-            Some(at(1_369_353_600))
-        );
-        assert_eq!(
-            parse_iso8601("2013-05-24T00:00:00Z"),
-            Some(at(1_369_353_600))
-        );
-        assert_eq!(
-            parse_iso8601("2024-02-29T12:34:56.789Z"),
-            Some(at(1_709_210_096))
-        );
-        assert_eq!(
-            parse_http_date("Fri, 24 May 2013 00:00:00 GMT"),
-            Some(at(1_369_353_600))
-        );
-        assert_eq!(
-            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
-            Some(at(784_111_777))
-        );
+        assert_eq!(parse_iso8601("2013-05-24T00:00:00.000Z"), Some(at(1_369_353_600)));
+        assert_eq!(parse_iso8601("2013-05-24T00:00:00Z"), Some(at(1_369_353_600)));
+        assert_eq!(parse_iso8601("2024-02-29T12:34:56.789Z"), Some(at(1_709_210_096)));
+        assert_eq!(parse_http_date("Fri, 24 May 2013 00:00:00 GMT"), Some(at(1_369_353_600)));
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Some(at(784_111_777)));
     }
 
     #[test]

@@ -50,12 +50,7 @@ struct Route {
 /// built from this list, and `tests/openapi.rs` holds it to `openapi.json`. A
 /// path that takes several methods has a row for each.
 const ROUTES: &[Route] = &[
-    Route {
-        method: "POST",
-        path: "/v1/search",
-        role: Some(Role::Search),
-        mount: |_| post(search),
-    },
+    Route { method: "POST", path: "/v1/search", role: Some(Role::Search), mount: |_| post(search) },
     Route {
         method: "GET",
         path: "/v1/refs/{key}",
@@ -135,30 +130,10 @@ const ROUTES: &[Route] = &[
         role: Some(Role::Admin),
         mount: |_| post(admin_api::finalize),
     },
-    Route {
-        method: "GET",
-        path: "/healthz",
-        role: None,
-        mount: |_| get(healthz),
-    },
-    Route {
-        method: "GET",
-        path: "/readyz",
-        role: None,
-        mount: |_| get(readyz),
-    },
-    Route {
-        method: "GET",
-        path: "/status",
-        role: None,
-        mount: |_| get(status),
-    },
-    Route {
-        method: "GET",
-        path: "/metrics",
-        role: Some(Role::Metrics),
-        mount: |_| get(metrics),
-    },
+    Route { method: "GET", path: "/healthz", role: None, mount: |_| get(healthz) },
+    Route { method: "GET", path: "/readyz", role: None, mount: |_| get(readyz) },
+    Route { method: "GET", path: "/status", role: None, mount: |_| get(status) },
+    Route { method: "GET", path: "/metrics", role: Some(Role::Metrics), mount: |_| get(metrics) },
 ];
 
 /// The method and path of every route the server serves, as
@@ -172,8 +147,7 @@ const ADMIN: &str = "/v1/admin";
 
 /// Whether `path` is `/v1/admin` or under it.
 pub(crate) fn is_admin_path(path: &str) -> bool {
-    path.strip_prefix(ADMIN)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    path.strip_prefix(ADMIN).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// The role a route takes. Whatever its row says, a route under `/v1/admin`
@@ -181,22 +155,14 @@ pub(crate) fn is_admin_path(path: &str) -> bool {
 /// that forgot its role does not open it (`tests/auth.rs` and the tests below
 /// hold the rows to it as well).
 fn role_of(route: &Route) -> Option<Role> {
-    if is_admin_path(route.path) {
-        Some(Role::Admin)
-    } else {
-        route.role
-    }
+    if is_admin_path(route.path) { Some(Role::Admin) } else { route.role }
 }
 
 /// What to answer a request for a path or a method the routes do not have,
 /// when it is for `/v1/admin`: nothing is said of that namespace, not even that
 /// a path is not in it, to a caller that has no admin token.
 fn admin_refusal(app: &App, uri: &Uri, headers: &HeaderMap) -> Option<Response> {
-    if is_admin_path(uri.path()) {
-        app.auth.authorize(Role::Admin, headers).err()
-    } else {
-        None
-    }
+    if is_admin_path(uri.path()) { app.auth.authorize(Role::Admin, headers).err() } else { None }
 }
 
 /// The routes, to be driven in a process: the whole of [`app_routes`], with the clock
@@ -231,10 +197,7 @@ pub(crate) fn app_routes(app: Arc<App>) -> Router {
                     mounted =
                         mounted.route_layer(from_fn_with_state(inflight.for_route(each), admit));
                 }
-                let guarded = Guard {
-                    auth: app.auth.clone(),
-                    role,
-                };
+                let guarded = Guard { auth: app.auth.clone(), role };
                 mounted = mounted.route_layer(from_fn_with_state(guarded, guard));
             }
             router.route(route.path, mounted)
@@ -309,11 +272,7 @@ struct Candidates<'a> {
 
 impl Serialize for Candidates<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(
-            self.list
-                .iter()
-                .map(|c| Hit::new(c, &self.keys, self.second_peak)),
-        )
+        serializer.collect_seq(self.list.iter().map(|c| Hit::new(c, &self.keys, self.second_peak)))
     }
 }
 
@@ -393,21 +352,13 @@ pub(crate) fn error(status: StatusCode, message: impl Into<String>) -> Response 
     struct Error {
         error: String,
     }
-    (
-        status,
-        Json(Error {
-            error: message.into(),
-        }),
-    )
-        .into_response()
+    (status, Json(Error { error: message.into() })).into_response()
 }
 
 /// A 503 that tells the caller to try again, here or on another node.
 pub(crate) fn unavailable(message: &'static str) -> Response {
     let mut response = error(StatusCode::SERVICE_UNAVAILABLE, message);
-    response
-        .headers_mut()
-        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    response.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
     response
 }
 
@@ -415,9 +366,7 @@ pub(crate) fn unavailable(message: &'static str) -> Response {
 #[cfg(unix)]
 pub(crate) fn unavailable_with(message: String) -> Response {
     let mut response = error(StatusCode::SERVICE_UNAVAILABLE, message);
-    response
-        .headers_mut()
-        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    response.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
     response
 }
 
@@ -431,10 +380,7 @@ async fn no_such_path(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap)
 
 async fn wrong_method(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Response {
     admin_refusal(&app, &uri, &headers).unwrap_or_else(|| {
-        error(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "the path does not take this method",
-        )
+        error(StatusCode::METHOD_NOT_ALLOWED, "the path does not take this method")
     })
 }
 
@@ -461,10 +407,9 @@ pub(crate) struct Accepted<'a> {
 /// extractor says for the rest.
 pub(crate) fn unread_body(e: &BytesRejection, max: usize) -> (StatusCode, String) {
     match e.status() {
-        StatusCode::PAYLOAD_TOO_LARGE => (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("the body is over {max} bytes"),
-        ),
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            (StatusCode::PAYLOAD_TOO_LARGE, format!("the body is over {max} bytes"))
+        }
         _ if is_body_timeout(e) => (StatusCode::REQUEST_TIMEOUT, e.body_text()),
         status => (status, e.body_text()),
     }
@@ -531,14 +476,7 @@ pub(crate) fn accept<'a>(
     };
     let mut preset = *preset;
     preset.apply(&params.settings());
-    Ok(Accepted {
-        body,
-        budget,
-        preset,
-        name,
-        index,
-        min_lsn,
-    })
+    Ok(Accepted { body, budget, preset, name, index, min_lsn })
 }
 
 /// Wait, until `deadline`, for the catalog searches read to have applied log
@@ -571,12 +509,10 @@ async fn applied_to(app: &App, min: u64, deadline: Instant) -> Result<(), (Outco
     app.metrics.lsn_waits.fetch_add(1, Relaxed);
     let mut progress = progress.clone();
     let waited = Instant::now();
-    let reached = tokio::time::timeout_at(
-        deadline.into(),
-        progress.wait_for(|applied| *applied >= min),
-    )
-    .await
-    .map(|reached| reached.map(|_| ()));
+    let reached =
+        tokio::time::timeout_at(deadline.into(), progress.wait_for(|applied| *applied >= min))
+            .await
+            .map(|reached| reached.map(|_| ()));
     app.metrics.lsn_wait.observe(waited.elapsed());
     match reached {
         Ok(Ok(())) => Ok(()),
@@ -608,17 +544,10 @@ struct Answered {
 }
 
 fn answered(answer: Result<Result<Reply, RecvError>, Elapsed>, second_peak: bool) -> Answered {
-    let ended = |outcome, response| Answered {
-        outcome,
-        response,
-        search: Duration::ZERO,
-        candidates: 0,
-    };
+    let ended =
+        |outcome, response| Answered { outcome, response, search: Duration::ZERO, candidates: 0 };
     match answer {
-        Ok(Ok(Reply {
-            answer: Answer::Done { candidates, loaded },
-            took,
-        })) => {
+        Ok(Ok(Reply { answer: Answer::Done { candidates, loaded }, took })) => {
             let found = Found {
                 lsn: loaded.lsn,
                 generation: loaded.generation,
@@ -635,30 +564,15 @@ fn answered(answer: Result<Result<Reply, RecvError>, Elapsed>, second_peak: bool
                 ..ended(Outcome::Ok, Json(found).into_response())
             }
         }
-        Ok(Ok(Reply {
-            answer: Answer::Failed(e),
-            took,
-        })) => Answered {
+        Ok(Ok(Reply { answer: Answer::Failed(e), took })) => Answered {
             search: took,
-            ..ended(
-                Outcome::Failed,
-                error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
-            )
+            ..ended(Outcome::Failed, error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))
         },
-        Ok(Ok(Reply {
-            answer: Answer::Busy,
-            took,
-        })) => Answered {
+        Ok(Ok(Reply { answer: Answer::Busy, took })) => Answered {
             search: took,
-            ..ended(
-                Outcome::Rejected,
-                unavailable("the memory for searches is in use"),
-            )
+            ..ended(Outcome::Rejected, unavailable("the memory for searches is in use"))
         },
-        Ok(Ok(Reply {
-            answer: Answer::TooLarge { bytes, most },
-            took,
-        })) => Answered {
+        Ok(Ok(Reply { answer: Answer::TooLarge { bytes, most }, took })) => Answered {
             search: took,
             ..ended(
                 Outcome::Failed,
@@ -671,28 +585,19 @@ fn answered(answer: Result<Result<Reply, RecvError>, Elapsed>, second_peak: bool
                 ),
             )
         },
-        Ok(Ok(Reply {
-            answer: Answer::Expired,
-            ..
-        }))
-        | Err(_) => ended(
-            Outcome::Expired,
-            error(StatusCode::GATEWAY_TIMEOUT, "the deadline passed"),
-        ),
-        Ok(Ok(Reply {
-            answer: Answer::Panicked,
-            took,
-        })) => Answered {
+        Ok(Ok(Reply { answer: Answer::Expired, .. })) | Err(_) => {
+            ended(Outcome::Expired, error(StatusCode::GATEWAY_TIMEOUT, "the deadline passed"))
+        }
+        Ok(Ok(Reply { answer: Answer::Panicked, took })) => Answered {
             search: took,
             ..ended(
                 Outcome::Panicked,
                 error(StatusCode::INTERNAL_SERVER_ERROR, "the search failed"),
             )
         },
-        Ok(Err(_)) => ended(
-            Outcome::Panicked,
-            error(StatusCode::INTERNAL_SERVER_ERROR, "the search failed"),
-        ),
+        Ok(Err(_)) => {
+            ended(Outcome::Panicked, error(StatusCode::INTERNAL_SERVER_ERROR, "the search failed"))
+        }
     }
 }
 
@@ -726,10 +631,7 @@ fn note(app: &App, name: &str, rows: usize, done: &Answered, took: Duration) {
 
 /// `POST /v1/search`: the body is the clip's `(hash, time)` rows, each two
 /// little-endian `u32`s; the answer is the candidates as JSON.
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "extractors are taken by value"
-)]
+#[allow(clippy::needless_pass_by_value, reason = "extractors are taken by value")]
 async fn search(
     State(app): State<Arc<App>>,
     params: Result<UrlQuery<Params>, QueryRejection>,
@@ -737,20 +639,14 @@ async fn search(
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let arrived = Instant::now();
-    let Accepted {
-        body,
-        budget,
-        preset,
-        name,
-        index,
-        min_lsn,
-    } = match accept(&app.config, params, &headers, body) {
-        Ok(accepted) => accepted,
-        Err((status, message)) => {
-            app.metrics.count(Outcome::BadRequest);
-            return error(status, message);
-        }
-    };
+    let Accepted { body, budget, preset, name, index, min_lsn } =
+        match accept(&app.config, params, &headers, body) {
+            Ok(accepted) => accepted,
+            Err((status, message)) => {
+                app.metrics.count(Outcome::BadRequest);
+                return error(status, message);
+            }
+        };
     if !app.ready.load(Relaxed) {
         app.metrics.count(Outcome::Rejected);
         return unavailable("not ready");
@@ -769,22 +665,12 @@ async fn search(
         return response;
     }
     let (reply, answer) = oneshot::channel();
-    let job = Job {
-        body,
-        max_times: preset.max_times,
-        options,
-        deadline,
-        preset: index,
-        reply,
-    };
+    let job = Job { body, max_times: preset.max_times, options, deadline, preset: index, reply };
     if !app.pool.submit(job) {
         app.metrics.count(Outcome::Rejected);
         return unavailable("every search thread is busy");
     }
-    let done = answered(
-        tokio::time::timeout_at(deadline.into(), answer).await,
-        preset.second_peak,
-    );
+    let done = answered(tokio::time::timeout_at(deadline.into(), answer).await, preset.second_peak);
     let took = arrived.elapsed();
     app.metrics.count(done.outcome);
     app.metrics.preset(index).answered(took);
@@ -818,11 +704,8 @@ async fn reference(State(app): State<Arc<App>>, Path(key): Path<String>) -> Resp
     }
     let loaded = app.current.load_full();
     let Some(known) = loaded.keys.find(&key.0) else {
-        let message = if loaded.keys.known() == 0 {
-            "the catalog served has no keys"
-        } else {
-            "no such key"
-        };
+        let message =
+            if loaded.keys.known() == 0 { "the catalog served has no keys" } else { "no such key" };
         return error(StatusCode::NOT_FOUND, message);
     };
     let version = known.version;
@@ -833,14 +716,7 @@ async fn reference(State(app): State<Arc<App>>, Path(key): Path<String>) -> Resp
             None => return error(StatusCode::INTERNAL_SERVER_ERROR, "the count failed"),
         },
     };
-    Json(Reference {
-        key,
-        live: rows.is_some(),
-        version,
-        rows,
-        lsn: loaded.lsn,
-    })
-    .into_response()
+    Json(Reference { key, live: rows.is_some(), version, rows, lsn: loaded.lsn }).into_response()
 }
 
 /// The rows of reference `id`. The first call after a load counts every
@@ -851,9 +727,7 @@ async fn rows_of(loaded: &Arc<Loaded>, id: u32) -> Option<u32> {
         return Some(loaded.rows_of(id));
     }
     let counting = loaded.clone();
-    tokio::task::spawn_blocking(move || counting.rows_of(id))
-        .await
-        .ok()
+    tokio::task::spawn_blocking(move || counting.rows_of(id)).await.ok()
 }
 
 /// The parameters of `GET /v1/admin/digests`.
@@ -867,10 +741,7 @@ struct DigestParams {
 /// `GET /v1/admin/digests`: the reference digests of the catalog as loaded,
 /// one JSON line per live keyed reference, sorted by key, streamed. The
 /// pass over the postings runs on a thread of its own, one at a time.
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "extractors are taken by value"
-)]
+#[allow(clippy::needless_pass_by_value, reason = "extractors are taken by value")]
 async fn digests(
     State(app): State<Arc<App>>,
     params: Result<UrlQuery<DigestParams>, QueryRejection>,
@@ -881,10 +752,7 @@ async fn digests(
     };
     let threads = params.threads.unwrap_or(1);
     if !(1..=digests::MAX_THREADS).contains(&threads) {
-        return error(
-            StatusCode::BAD_REQUEST,
-            format!("threads is 1 to {}", digests::MAX_THREADS),
-        );
+        return error(StatusCode::BAD_REQUEST, format!("threads is 1 to {}", digests::MAX_THREADS));
     }
     if !app.ready.load(Relaxed) {
         return unavailable("not ready");
@@ -913,10 +781,7 @@ async fn digests(
     };
     let mut response = Response::new(digests::stream(&app, subject, threads, running));
     let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("application/x-ndjson"),
-    );
+    headers.insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/x-ndjson"));
     headers.insert("x-catalog-version", loaded.version.into());
     if let Some(generation) = loaded.generation {
         headers.insert("x-catalog-generation", generation.into());
@@ -1005,11 +870,7 @@ fn release_status(app: &App) -> ReleaseStatus {
         finalized: app.config.level.finalized(),
         formats: FormatsStatus {
             wal_segment: formats.wal_segment,
-            checkpoint: if app.config.group.is_some() {
-                formats.checkpoint
-            } else {
-                1
-            },
+            checkpoint: if app.config.group.is_some() { formats.checkpoint } else { 1 },
             reads_wal_segment: [*WAL_SEGMENT_READS.start(), *WAL_SEGMENT_READS.end()],
             reads_checkpoint: [*CHECKPOINT_READS.start(), *CHECKPOINT_READS.end()],
         },
@@ -1019,9 +880,7 @@ fn release_status(app: &App) -> ReleaseStatus {
 
 #[cfg(unix)]
 fn release_peers(app: &App) -> Vec<crate::release::PeerRelease> {
-    app.group
-        .as_ref()
-        .map_or_else(Vec::new, crate::raft::Group::peer_releases)
+    app.group.as_ref().map_or_else(Vec::new, crate::raft::Group::peer_releases)
 }
 
 #[cfg(not(unix))]
@@ -1054,10 +913,7 @@ async fn status(State(app): State<Arc<App>>) -> Json<Status> {
         ready: app.ready.load(Relaxed),
         version: loaded.version,
         generation: loaded.generation,
-        loaded_at_unix_ms: loaded
-            .at
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis()),
+        loaded_at_unix_ms: loaded.at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()),
         references: catalog.reference_count(),
         live_references: catalog.live_count(),
         postings: catalog.posting_count(),
@@ -1103,11 +959,7 @@ fn write_gauges(app: &App, applied: Option<u64>) -> Vec<Gauge> {
                 "The first log position the log still holds; one past the last when it holds none.",
                 extent.first() as f64,
             ),
-            (
-                "hashtally_wal_bytes",
-                "Bytes of the log's segment files.",
-                extent.bytes() as f64,
-            ),
+            ("hashtally_wal_bytes", "Bytes of the log's segment files.", extent.bytes() as f64),
         ];
     }
     #[cfg(unix)]
@@ -1129,21 +981,14 @@ fn write_gauges(app: &App, applied: Option<u64>) -> Vec<Gauge> {
 async fn metrics(State(app): State<Arc<App>>) -> Response {
     let loaded = app.current.load();
     let catalog = &loaded.catalog;
-    let loaded_at = loaded
-        .at
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64());
+    let loaded_at = loaded.at.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     let mut gauges = vec![
         (
             "hashtally_ready",
             "1 when a catalog is loaded and the server is not draining.",
             f64::from(u8::from(app.ready.load(Relaxed))),
         ),
-        (
-            "hashtally_catalog_version",
-            "Loads since the server started.",
-            loaded.version as f64,
-        ),
+        ("hashtally_catalog_version", "Loads since the server started.", loaded.version as f64),
         (
             "hashtally_catalog_generation",
             "Manifest generation served, -1 for a snapshot.",
@@ -1174,11 +1019,7 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
             "Postings across all segments.",
             catalog.posting_count() as f64,
         ),
-        (
-            "hashtally_catalog_segments",
-            "Segments of the catalog.",
-            catalog.segment_count() as f64,
-        ),
+        ("hashtally_catalog_segments", "Segments of the catalog.", catalog.segment_count() as f64),
         (
             "hashtally_catalog_heap_bytes",
             "Heap bytes of the catalog; mapped postings are not counted.",
@@ -1222,8 +1063,6 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
 mod tests {
     use super::*;
 
-    /// A search refused for the memory others hold is one to send again; one
-    /// that needs more than a search may have is not.
     #[test]
     fn a_search_without_memory_is_a_503_or_a_422_by_whether_to_try_again() {
         let answer = |answer| {
@@ -1291,21 +1130,13 @@ mod tests {
             mount: |_| get(healthz),
         };
         assert_eq!(role_of(&row), Some(Role::Admin));
-        let row = Route {
-            role: Some(Role::Search),
-            ..row
-        };
+        let row = Route { role: Some(Role::Search), ..row };
         assert_eq!(role_of(&row), Some(Role::Admin));
     }
 
     #[test]
     fn a_path_is_under_admin_at_a_slash_and_nowhere_else() {
-        for yes in [
-            "/v1/admin",
-            "/v1/admin/",
-            "/v1/admin/x",
-            "/v1/admin/members/7/promote",
-        ] {
+        for yes in ["/v1/admin", "/v1/admin/", "/v1/admin/x", "/v1/admin/members/7/promote"] {
             assert!(is_admin_path(yes), "{yes}");
         }
         for no in [

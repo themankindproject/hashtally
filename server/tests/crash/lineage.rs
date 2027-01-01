@@ -41,14 +41,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::client::Client;
 use crate::model::{Known, Model, Op, digest_line, distinct, key_of, rows_of, uuid};
 use crate::node::{Launch, Node, Opened, Pressure, has_temporary};
 use crate::power::{Class, Cut, Durable, Shim};
-use crate::rng::Rng;
+use crate::support::client::Client;
+use crate::support::rng::Rng;
 use crate::workload::{Outcome, Pace, Worker};
 
-/// How long a verification waits for an answer.
 const ANSWER_LIMIT: Duration = Duration::from_secs(60);
 
 /// How much longer than a round's delay a node may take to answer its first
@@ -69,14 +68,11 @@ pub enum Mode {
     Power,
 }
 
-/// What a run does.
 #[derive(Debug)]
 pub struct Settings {
-    /// The server binary.
     pub binary: PathBuf,
     /// The shim that journals syncs, where there is one.
     pub shim: Option<Shim>,
-    /// How nodes end.
     pub mode: Mode,
     /// The seed of every choice: the writes, and the faults.
     pub seed: u64,
@@ -86,9 +82,7 @@ pub struct Settings {
     pub rounds_per_store: u64,
     /// Where the stores are made; each is removed when its rounds pass.
     pub dir: PathBuf,
-    /// Writers a round runs.
     pub workers: usize,
-    /// Keys each owns.
     pub keys: usize,
     /// How a power cut loses the unsynced tail of a file: one way, or by
     /// a draw for each round.
@@ -100,11 +94,8 @@ pub struct Settings {
 /// What a run did, for the line it ends with.
 #[derive(Debug, Default)]
 pub struct Summary {
-    /// Rounds run.
     pub rounds: u64,
-    /// Stores made.
     pub stores: u64,
-    /// Operations answered.
     pub acked: u64,
     /// Operations of requests that were cut off.
     pub unanswered: u64,
@@ -126,7 +117,6 @@ pub struct Summary {
     pub from_checkpoint: u64,
     /// See [`Summary::from_checkpoint`].
     pub replays: u64,
-    /// Operations replayed in all.
     pub replayed: u64,
     /// Power cuts that took files back, and what they took.
     pub files_cut: u64,
@@ -134,9 +124,7 @@ pub struct Summary {
     pub files_removed: u64,
     /// See [`Summary::files_cut`].
     pub bytes_lost: u64,
-    /// Syncs the shim saw.
     pub syncs: u64,
-    /// How long it took.
     pub elapsed: Duration,
 }
 
@@ -150,7 +138,6 @@ pub struct Failure {
     /// no kill explains, a node that will not start), as against the
     /// harness not being able to do what it set out to.
     pub finding: bool,
-    /// What was wrong, with what is needed to look at it.
     pub message: String,
 }
 
@@ -184,11 +171,7 @@ impl Stop {
             Self::Wrong(message) => (true, message),
             Self::Harness(message) => (false, message),
         };
-        Failure {
-            round,
-            finding,
-            message: format!("round {round} ({kept}): {message}"),
-        }
+        Failure { round, finding, message: format!("round {round} ({kept}): {message}") }
     }
 }
 
@@ -204,9 +187,7 @@ struct Plan {
     crash: Option<(u64, Class)>,
     /// How the node is made to checkpoint, merge and roll its log.
     pressure: Pressure,
-    /// How a power cut loses a file's unsynced tail.
     cut: Cut,
-    /// How the writers pace themselves.
     pace: Pace,
 }
 
@@ -221,15 +202,9 @@ pub fn run(settings: &Settings) -> Result<Summary, Failure> {
         let dir = settings.dir.join(format!("store-{store}"));
         let here = settings.rounds_per_store.min(settings.rounds - round);
         let mut lineage = Lineage::new(settings, dir.clone(), store);
-        let kept = format!(
-            "seed {}, store {store}, kept in {}",
-            settings.seed,
-            dir.display()
-        );
+        let kept = format!("seed {}, store {store}, kept in {}", settings.seed, dir.display());
         for _ in 0..here {
-            lineage
-                .round(&mut summary)
-                .map_err(|stop| stop.failure(round, &kept))?;
+            lineage.round(&mut summary).map_err(|stop| stop.failure(round, &kept))?;
             round += 1;
             summary.rounds = round;
             if settings.progress > 0 && round % settings.progress == 0 {
@@ -259,7 +234,6 @@ pub fn run(settings: &Settings) -> Result<Summary, Failure> {
 
 /// The rounds over one store.
 struct Lineage<'a> {
-    /// What the run does.
     settings: &'a Settings,
     /// Where the store, the log and the journal are.
     dir: PathBuf,
@@ -274,12 +248,10 @@ struct Lineage<'a> {
     answered: u64,
     /// The highest log position among them.
     highest: u64,
-    /// The stream the rounds' choices come from.
     rng: Rng,
 }
 
 impl<'a> Lineage<'a> {
-    /// The rounds over store number `store` of the run, in `dir`.
     fn new(settings: &'a Settings, dir: PathBuf, store: u64) -> Self {
         let seed = settings.seed ^ store.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         // The shim opens its journal when the node loads, before the node
@@ -288,9 +260,7 @@ impl<'a> Lineage<'a> {
         Self {
             settings,
             dir,
-            workers: (0..settings.workers)
-                .map(|id| Worker::new(id, settings.keys, seed))
-                .collect(),
+            workers: (0..settings.workers).map(|id| Worker::new(id, settings.keys, seed)).collect(),
             in_flight: vec![Vec::new(); settings.workers],
             base: 0,
             answered: 0,
@@ -299,12 +269,10 @@ impl<'a> Lineage<'a> {
         }
     }
 
-    /// The node's `--store`.
     fn store(&self) -> PathBuf {
         self.dir.join("store")
     }
 
-    /// The node's `--wal`.
     fn wal(&self) -> PathBuf {
         self.dir.join("wal")
     }
@@ -313,29 +281,15 @@ impl<'a> Lineage<'a> {
     fn plan(&mut self) -> Plan {
         let r = &mut self.rng;
         let startup_kill = r.chance(6).then(|| Duration::from_millis(r.below(30)));
-        let delay = Duration::from_millis(if r.chance(20) {
-            r.between(5, 40)
-        } else {
-            r.between(40, 400)
-        });
-        let class = if r.chance(50) {
-            Class::Meta
-        } else {
-            Class::All
-        };
+        let delay =
+            Duration::from_millis(if r.chance(20) { r.between(5, 40) } else { r.between(40, 400) });
+        let class = if r.chance(50) { Class::Meta } else { Class::All };
         // A power cut matters most where the node has written and not synced:
         // a crash point before an fdatasync is that moment exactly.
-        let crash_chance = if self.settings.mode == Mode::Power {
-            75
-        } else {
-            40
-        };
-        let crash = r.chance(crash_chance).then(|| {
-            (
-                r.between(1, if class == Class::All { 300 } else { 100 }),
-                class,
-            )
-        });
+        let crash_chance = if self.settings.mode == Mode::Power { 75 } else { 40 };
+        let crash = r
+            .chance(crash_chance)
+            .then(|| (r.between(1, if class == Class::All { 300 } else { 100 }), class));
         let pressure = Pressure {
             checkpoint_entries: *r.pick(&[3, 8, 25, 80]),
             checkpoint_ms: *r.pick(&[0, 20, 100, 400]),
@@ -344,17 +298,8 @@ impl<'a> Lineage<'a> {
             wal_segment_bytes: *r.pick(&[1 << 10, 4 << 10, 32 << 10, 64 << 20]),
         };
         let cut = self.settings.cut.unwrap_or_else(|| Cut::pick(r));
-        let pace = Pace {
-            think_us: *r.pick(&[0, 0, 500, 3000]),
-        };
-        Plan {
-            delay,
-            startup_kill,
-            crash,
-            pressure,
-            cut,
-            pace,
-        }
+        let pace = Pace { think_us: *r.pick(&[0, 0, 500, 3000]) };
+        Plan { delay, startup_kill, crash, pressure, cut, pace }
     }
 
     /// One round: start the node, check it, write to it, kill it.
@@ -468,11 +413,7 @@ impl<'a> Lineage<'a> {
                 })
         };
         if let Err(e) = node.wait() {
-            return if killed(node) {
-                Ok(false)
-            } else {
-                Err(Stop::Wrong(e))
-            };
+            return if killed(node) { Ok(false) } else { Err(Stop::Wrong(e)) };
         }
         match self.verify(node, summary) {
             Ok(()) => Ok(true),
@@ -481,27 +422,21 @@ impl<'a> Lineage<'a> {
         }
     }
 
-    /// Start a node for `plan`.
     fn start(&self, plan: &Plan, journal: &Path, power: bool) -> Result<Node, String> {
         let settings = self.settings;
-        let shim = settings
-            .shim
-            .as_ref()
-            .filter(|_| power || plan.crash.is_some());
+        let shim = settings.shim.as_ref().filter(|_| power || plan.crash.is_some());
         let env = shim.map_or_else(Vec::new, |shim| {
             // A kill round has no use for the journal.
-            let journal = if power {
-                journal
-            } else {
-                Path::new("/dev/null")
-            };
+            let journal = if power { journal } else { Path::new("/dev/null") };
             shim.env(journal, plan.crash)
         });
         // The client port is TLS and takes tokens: the node is given the
         // certificate and tokens of this process's credentials, kept beside
         // the stores, which are the only things a power cut reverts.
         let mut flags = plan.pressure.flags();
-        flags.extend(crate::credentials::credentials().flags(&self.dir.join("credentials")));
+        flags.extend(
+            crate::support::credentials::credentials().flags(&self.dir.join("credentials")),
+        );
         Node::spawn(&Launch {
             binary: settings.binary.clone(),
             store: self.store(),
@@ -589,15 +524,12 @@ impl<'a> Lineage<'a> {
         Ok(())
     }
 
-    /// Check the node, which has just started, against the model: the
-    /// writes answered before the kill are there, along with a prefix of
-    /// each unanswered request (see the module's notes), and every digest is
-    /// the model's. What the node kept of the unanswered requests becomes
-    /// the model.
+    /// Check the node, which has just started, against the model: the writes
+    /// answered before the kill are there, along with a prefix of each
+    /// unanswered request (see the module's notes), and every digest is the
+    /// model's.
     fn verify(&mut self, node: &Node, summary: &mut Summary) -> Result<(), Fault> {
-        let opened = node
-            .opened
-            .ok_or("the node listened without logging that it opened")?;
+        let opened = node.opened.ok_or("the node listened without logging that it opened")?;
         let addr = node.addr.expect("the node listens");
         let keys = self.settings.workers * self.settings.keys;
         let observed = observe(addr, keys)?;
@@ -617,9 +549,7 @@ impl<'a> Lineage<'a> {
         let lsn = opened.lsn;
         let seen = &observed.seen;
         if let Some(at) = observed.lsn.filter(|&at| at != lsn) {
-            return Err(format!(
-                "a lookup says lsn {at}, and the node opened at {lsn}"
-            ));
+            return Err(format!("a lookup says lsn {at}, and the node opened at {lsn}"));
         }
 
         // The state each writer's keys may be in: its acknowledged writes,
@@ -696,10 +626,7 @@ impl<'a> Lineage<'a> {
             .iter()
             .flat_map(|w| {
                 (w.model.base..w.model.base + w.model.keys.len()).filter_map(|key| {
-                    w.model
-                        .get(key)
-                        .filter(|k| k.live)
-                        .map(|known| digest_line(key, known))
+                    w.model.get(key).filter(|k| k.live).map(|known| digest_line(key, known))
                 })
             })
             .collect();
@@ -758,7 +685,6 @@ enum Fault {
 }
 
 impl Fault {
-    /// What went wrong, whichever kind it was.
     fn into_message(self) -> String {
         match self {
             Self::Io(message) | Self::Wrong(message) => message,
@@ -784,11 +710,9 @@ struct Observed {
     seen: Vec<Option<Seen>>,
     /// The log position the lookups carried, if they did.
     lsn: Option<u64>,
-    /// The lines of the digests, parsed.
     digests: Vec<Value>,
 }
 
-/// Look up every key of the node at `addr`, and ask for its digests.
 fn observe(addr: SocketAddr, keys: usize) -> Result<Observed, Fault> {
     let io = |e: std::io::Error| Fault::Io(e.to_string());
     let mut client = Client::connect(addr, ANSWER_LIMIT).map_err(io)?;
@@ -826,7 +750,6 @@ fn observe(addr: SocketAddr, keys: usize) -> Result<Observed, Fault> {
 /// What a lookup answered.
 #[derive(Clone, Copy, Debug)]
 struct Seen {
-    /// Whether the key has a live reference.
     live: bool,
     /// The version of the key's last change.
     version: u64,
@@ -844,19 +767,14 @@ fn mismatch(state: &Model, seen: &[Option<Seen>]) -> Option<String> {
             _ => false,
         };
         if !same {
-            return Some(format!(
-                "key {index}: the model has {want:?}, the node has {got:?}"
-            ));
+            return Some(format!("key {index}: the model has {want:?}, the node has {got:?}"));
         }
     }
     None
 }
 
-/// Whether a lookup of key `index` answered what the model holds of it.
 fn same_key(index: usize, want: Known, got: Seen) -> bool {
-    let rows = want
-        .live
-        .then(|| distinct(&rows_of(index, want.version, want.variant)).0);
+    let rows = want.live.then(|| distinct(&rows_of(index, want.version, want.variant)).0);
     want.live == got.live && want.version == got.version && rows == got.rows
 }
 
@@ -889,9 +807,7 @@ fn assign(lists: &[Vec<usize>], lens: &[usize], total: u64) -> Option<Vec<usize>
 /// another pass says 503 for a moment.
 fn digests(client: &mut Client) -> Result<Vec<Value>, Fault> {
     for _ in 0..50 {
-        let answer = client
-            .get("/v1/admin/digests")
-            .map_err(|e| Fault::Io(e.to_string()))?;
+        let answer = client.get("/v1/admin/digests").map_err(|e| Fault::Io(e.to_string()))?;
         match answer.status {
             200 => {
                 return String::from_utf8_lossy(&answer.body)
@@ -920,11 +836,7 @@ mod tests {
         assert_eq!(assign(&lists, &lens, 0), Some(vec![0, 0, 0]));
         assert_eq!(assign(&lists, &lens, 2), Some(vec![2, 0, 0]));
         assert_eq!(assign(&lists, &lens, 5), Some(vec![2, 0, 3]));
-        assert_eq!(
-            assign(&lists, &lens, 7),
-            None,
-            "no writer can have kept that many"
-        );
+        assert_eq!(assign(&lists, &lens, 7), None, "no writer can have kept that many");
         assert_eq!(assign(&[], &[], 0), Some(vec![]));
         assert_eq!(assign(&[], &[], 1), None);
         // Two requests cut in the middle cannot both be prefixes of one log.
@@ -937,48 +849,19 @@ mod tests {
         let late = vec![vec![1], vec![1], vec![4, 5, 6], vec![0, 1]];
         assert_eq!(assign(&late, &[1, 2, 6, 1], 8), Some(vec![1, 1, 6, 0]));
         assert_eq!(assign(&late, &[1, 2, 6, 1], 9), Some(vec![1, 1, 6, 1]));
-        assert_eq!(
-            assign(&late, &[1, 2, 6, 1], 7),
-            None,
-            "two requests in part"
-        );
+        assert_eq!(assign(&late, &[1, 2, 6, 1], 7), None, "two requests in part");
     }
 
     #[test]
     fn a_state_that_differs_from_the_lookups_is_named() {
         let mut model = Model::new(2, 2);
-        let up = Op::Upsert {
-            key: 2,
-            version: 4,
-            variant: 1,
-        };
+        let up = Op::Upsert { key: 2, version: 4, variant: 1 };
         model.apply(up);
         let rows = distinct(&rows_of(2, 4, 1)).0;
-        let seen = [
-            None,
-            None,
-            Some(Seen {
-                live: true,
-                version: 4,
-                rows: Some(rows),
-            }),
-            None,
-        ];
+        let seen = [None, None, Some(Seen { live: true, version: 4, rows: Some(rows) }), None];
         assert_eq!(mismatch(&model, &seen), None);
-        let stale = [
-            None,
-            None,
-            Some(Seen {
-                live: true,
-                version: 3,
-                rows: Some(rows),
-            }),
-            None,
-        ];
+        let stale = [None, None, Some(Seen { live: true, version: 3, rows: Some(rows) }), None];
         assert!(mismatch(&model, &stale).is_some_and(|m| m.contains("key 2")));
-        assert!(
-            mismatch(&model, &[None; 4]).is_some(),
-            "an answered write is gone"
-        );
+        assert!(mismatch(&model, &[None; 4]).is_some(), "an answered write is gone");
     }
 }

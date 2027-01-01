@@ -5,8 +5,7 @@
 #![cfg(unix)]
 
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,88 +20,21 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-#[path = "group/certs.rs"]
-mod certs;
-#[path = "group/credentials.rs"]
-mod credentials;
+mod support;
 
-/// A directory removed at the end of the test.
-struct TempDir(PathBuf);
+use support::calls::{self, metric_of};
+use support::credentials;
+use support::dir::TempDir;
+use support::refs::{self, body, clip, rows, uuid};
 
-impl TempDir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("hashtally-write-{name}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a fresh directory");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// The rows of reference `r`: 300 hashes over 20,000, times from 100.
-fn rows(r: u32) -> Vec<(u32, u32)> {
-    let mut state = u64::from(r).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    (0..300)
-        .map(|i| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            ((state % 20_000) as u32, 100 + i * 30)
-        })
-        .collect()
-}
-
-/// A clip of reference `r` heard 40 frames into it, with noise.
-fn clip(r: u32) -> Vec<(u32, u32)> {
-    let mut out: Vec<(u32, u32)> = rows(r).into_iter().map(|(h, t)| (h, t - 40)).collect();
-    out.extend((0..100u32).map(|i| (20_000 + i, i)));
-    out
-}
-
-/// The key of reference `r`.
 fn key_of(r: u32) -> Key {
-    let mut key = [0xA5; 16];
-    key[12..].copy_from_slice(&r.to_be_bytes());
-    key
-}
-
-/// A key as a UUID string, written independently of the server.
-fn uuid(key: &Key) -> String {
-    let mut hex = String::new();
-    for byte in key {
-        write!(hex, "{byte:02x}").expect("a string takes text");
-    }
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
-}
-
-fn body(pairs: &[(u32, u32)]) -> Vec<u8> {
-    pairs
-        .iter()
-        .flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
-        .collect()
+    refs::key_of(0xA5, r)
 }
 
 /// A node that writes the store `scratch/store`, logging to `scratch/wal`.
 fn writer(scratch: &Path) -> Config {
-    let mut config = Config::new(Source::Store {
-        path: scratch.join("store"),
-        wal: scratch.join("wal"),
-    });
+    let mut config =
+        Config::new(Source::Store { path: scratch.join("store"), wal: scratch.join("wal") });
     config.search_threads = 2;
     config.log = Log::off();
     config.tokens = Some(credentials::credentials().token_source());
@@ -110,22 +42,14 @@ fn writer(scratch: &Path) -> Config {
 }
 
 async fn send(router: &Router, request: Request<Body>) -> (StatusCode, Value) {
-    let request = credentials::authorized(request);
-    let response = router.clone().oneshot(request).await.expect("an answer");
-    let status = response.status();
-    let bytes = response
-        .into_body()
-        .collect()
-        .await
-        .expect("the body")
-        .to_bytes();
-    let value = if bytes.is_empty() {
+    let answer = calls::send(router, request).await;
+    let value = if answer.body.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+        serde_json::from_slice(&answer.body)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&answer.body).into_owned()))
     };
-    (status, value)
+    (answer.status, value)
 }
 
 /// `PUT` the rows at `version`; the status word and the log position.
@@ -164,8 +88,7 @@ impl BatchBody {
         self.0.push(tag);
         self.0.extend_from_slice(&key_of(r));
         self.0.extend_from_slice(&version.to_le_bytes());
-        self.0
-            .extend_from_slice(&u32::try_from(pairs.len()).unwrap().to_le_bytes());
+        self.0.extend_from_slice(&u32::try_from(pairs.len()).unwrap().to_le_bytes());
         self.0.extend(body(pairs));
         self
     }
@@ -180,16 +103,13 @@ impl BatchBody {
 }
 
 async fn batch(router: &Router, batch: BatchBody) -> (StatusCode, Value) {
-    let request = Request::post("/v1/refs:batch")
-        .body(Body::from(batch.0))
-        .unwrap();
+    let request = Request::post("/v1/refs:batch").body(Body::from(batch.0)).unwrap();
     send(router, request).await
 }
 
 async fn lookup(router: &Router, r: u32) -> (StatusCode, Value) {
-    let request = Request::get(format!("/v1/refs/{}", uuid(&key_of(r))))
-        .body(Body::empty())
-        .unwrap();
+    let request =
+        Request::get(format!("/v1/refs/{}", uuid(&key_of(r)))).body(Body::empty()).unwrap();
     send(router, request).await
 }
 
@@ -199,9 +119,7 @@ const NONE: [&str; 0] = [];
 /// The keys of the candidates of a search for `pairs` that have at least
 /// 100 votes: the references the clip is truly from.
 async fn found(router: &Router, pairs: &[(u32, u32)]) -> (Vec<String>, Value) {
-    let request = Request::post("/v1/search")
-        .body(Body::from(body(pairs)))
-        .unwrap();
+    let request = Request::post("/v1/search").body(Body::from(body(pairs))).unwrap();
     let (status, answer) = send(router, request).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     let keys = answer["candidates"]
@@ -235,10 +153,7 @@ async fn each_write_is_answered_by_its_version() {
     assert_eq!(put(&router, 0, 11, &rows(1)).await, ("replaced".into(), 4));
     let (status, reference) = lookup(&router, 0).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        reference,
-        json!({"key": key, "live": true, "version": 11, "rows": 300, "lsn": 4})
-    );
+    assert_eq!(reference, json!({"key": key, "live": true, "version": 11, "rows": 300, "lsn": 4}));
     assert_eq!(found(&router, &clip(1)).await.0, std::slice::from_ref(&key));
     assert_eq!(found(&router, &clip(0)).await.0, NONE);
 
@@ -299,19 +214,11 @@ async fn a_batch_answers_each_operation_in_order() {
         .as_array()
         .expect("results")
         .iter()
-        .map(|r| {
-            (
-                r["status"].as_str().unwrap().to_owned(),
-                r["lsn"].as_u64().unwrap(),
-            )
-        })
+        .map(|r| (r["status"].as_str().unwrap().to_owned(), r["lsn"].as_u64().unwrap()))
         .collect();
     let words = ["added", "added", "ignored", "removed", "removed", "added"];
-    let want: Vec<(String, u64)> = words
-        .iter()
-        .zip(1..)
-        .map(|(w, l)| ((*w).to_owned(), l))
-        .collect();
+    let want: Vec<(String, u64)> =
+        words.iter().zip(1..).map(|(w, l)| ((*w).to_owned(), l)).collect();
     assert_eq!(results, want);
     assert_eq!(found(&router, &clip(1)).await.0, [uuid(&key_of(1))]);
     assert_eq!(found(&router, &clip(2)).await.0, [uuid(&key_of(2))]);
@@ -327,25 +234,15 @@ async fn a_batch_that_is_wrong_applies_nothing() {
     let node = Node::start(writer(&scratch.0)).await.expect("a node");
     let router = node.router();
     assert_eq!(put(&router, 0, 1, &rows(0)).await, ("added".into(), 1));
-    let mut cut = BatchBody::default()
-        .upsert(1, 1, &rows(1))
-        .upsert(2, 1, &rows(2));
+    let mut cut = BatchBody::default().upsert(1, 1, &rows(1)).upsert(2, 1, &rows(2));
     cut.0.truncate(cut.0.len() - 3);
-    let empty_upsert = BatchBody::default()
-        .upsert(1, 1, &rows(1))
-        .upsert(2, 1, &[]);
+    let empty_upsert = BatchBody::default().upsert(1, 1, &rows(1)).upsert(2, 1, &[]);
     let rows_on_removal = BatchBody::default().remove(1, 1).op(2, 2, 1, &rows(2)[..1]);
     let unknown = BatchBody::default().remove(1, 1).op(9, 2, 1, &[]);
     for (wrong, what) in [
         (cut, "operation 1 (at byte 2429) is cut short"),
-        (
-            empty_upsert,
-            "operation 1 (at byte 2429) is an upsert without rows",
-        ),
-        (
-            rows_on_removal,
-            "operation 1 (at byte 29) is a removal with 1 rows",
-        ),
+        (empty_upsert, "operation 1 (at byte 2429) is an upsert without rows"),
+        (rows_on_removal, "operation 1 (at byte 29) is a removal with 1 rows"),
         (unknown, "operation 1 (at byte 29) has tag 9"),
     ] {
         let (status, answer) = batch(&router, wrong).await;
@@ -399,11 +296,8 @@ async fn a_restarted_node_serves_what_it_was_written() {
     }
     put(&router, 2, 2, &rows(7)).await;
     remove(&router, 4, 2).await;
-    let (status, _) = batch(
-        &router,
-        BatchBody::default().upsert(8, 1, &rows(8)).remove(0, 5),
-    )
-    .await;
+    let (status, _) =
+        batch(&router, BatchBody::default().upsert(8, 1, &rows(8)).remove(0, 5)).await;
     assert_eq!(status, StatusCode::OK);
     let before = state(&router).await;
     node.stop().await;
@@ -423,9 +317,7 @@ async fn state(router: &Router) -> Vec<Value> {
         seen.push(lookup(router, r).await.1);
         seen.push(json!(found(router, &clip(r)).await));
     }
-    let request = Request::get("/v1/admin/digests")
-        .body(Body::empty())
-        .unwrap();
+    let request = Request::get("/v1/admin/digests").body(Body::empty()).unwrap();
     seen.push(send(router, request).await.1);
     seen
 }
@@ -442,9 +334,7 @@ async fn the_digests_follow_the_writes() {
     put(&router, 1, 2, &rows(2)).await;
     put(&router, 2, 1, &rows(2)).await;
     remove(&router, 2, 2).await;
-    let request = Request::get("/v1/admin/digests")
-        .body(Body::empty())
-        .unwrap();
+    let request = Request::get("/v1/admin/digests").body(Body::empty()).unwrap();
     let request = credentials::authorized(request);
     let response = router.clone().oneshot(request).await.expect("an answer");
     assert_eq!(response.status(), StatusCode::OK);
@@ -456,9 +346,9 @@ async fn the_digests_follow_the_writes() {
         .collect();
     let digest = |r: u32, version: u64, from: u32| {
         let distinct: BTreeSet<(u32, u32)> = rows(from).into_iter().collect();
-        let checksum = distinct.iter().fold(0u64, |sum, &(h, t)| {
-            sum.wrapping_add(ReferenceDigest::row_checksum(h, t))
-        });
+        let checksum = distinct
+            .iter()
+            .fold(0u64, |sum, &(h, t)| sum.wrapping_add(ReferenceDigest::row_checksum(h, t)));
         json!({"key": uuid(&key_of(r)), "version": version, "rows": distinct.len(), "checksum": checksum.to_string()})
     };
     assert_eq!(lines, [digest(0, 1, 0), digest(1, 2, 2)]);
@@ -508,10 +398,7 @@ async fn a_node_that_reads_refuses_writes() {
     let mut store = CatalogStore::create(scratch.0.join("catalog")).expect("a store");
     store.upsert(key_of(0), 1, rows(0)).expect("an upsert");
     store.save().expect("a save");
-    let mut config = Config::new(Source::Dir {
-        path: scratch.0.join("catalog"),
-        sync_from: None,
-    });
+    let mut config = Config::new(Source::Dir { path: scratch.0.join("catalog"), sync_from: None });
     config.log = Log::off();
     config.tokens = Some(credentials::credentials().token_source());
     let node = Node::start(config).await.expect("a node");
@@ -521,10 +408,7 @@ async fn a_node_that_reads_refuses_writes() {
         .unwrap();
     let (status, answer) = send(&node.router(), request).await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert!(
-        answer["error"].as_str().unwrap().contains("--store"),
-        "{answer}"
-    );
+    assert!(answer["error"].as_str().unwrap().contains("--store"), "{answer}");
     node.stop().await;
 }
 
@@ -565,20 +449,14 @@ async fn merges_on_their_own_thread_change_nothing_a_reader_sees() {
         }
     }
     let digests = |router: Router| async move {
-        let request = Request::get("/v1/admin/digests")
-            .body(Body::empty())
-            .unwrap();
+        let request = Request::get("/v1/admin/digests").body(Body::empty()).unwrap();
         send(&router, request).await
     };
     let inline = nodes[0].router();
     for (node, name) in nodes[1..].iter().zip(["deferred", "held", "buffered"]) {
         let other = node.router();
         for r in 0..120 {
-            assert_eq!(
-                lookup(&inline, r).await,
-                lookup(&other, r).await,
-                "{name}: reference {r}"
-            );
+            assert_eq!(lookup(&inline, r).await, lookup(&other, r).await, "{name}: reference {r}");
         }
         for r in (0..120).chain(500..620) {
             let pairs = &rows(r)[..40];
@@ -588,11 +466,7 @@ async fn merges_on_their_own_thread_change_nothing_a_reader_sees() {
                 "{name}: clip {r}"
             );
         }
-        assert_eq!(
-            digests(inline.clone()).await,
-            digests(other).await,
-            "{name}"
-        );
+        assert_eq!(digests(inline.clone()).await, digests(other).await, "{name}");
     }
     for node in nodes {
         node.stop().await;
@@ -625,20 +499,6 @@ impl Captured {
     }
 }
 
-/// The value of the metric `name` (without labels) the node reports: a
-/// count or a log position.
-async fn metric(router: &Router, name: &str) -> u64 {
-    let request = credentials::authorized(Request::get("/metrics").body(Body::empty()).unwrap());
-    let response = router.clone().oneshot(request).await.unwrap();
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    let text = String::from_utf8(body.to_vec()).unwrap();
-    text.lines()
-        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
-        .unwrap_or_else(|| panic!("no metric {name}"))
-        .parse()
-        .expect("a number")
-}
-
 /// After some writes the node reports the batches it took and the syncs that
 /// made them durable, and where its log stands: every figure here follows from
 /// the writes made, so that a count that drifted would show.
@@ -665,10 +525,10 @@ async fn the_metrics_report_the_batches_the_syncs_and_the_log() {
         "hashtally_wal_sync_bytes_count",
         "hashtally_wal_fdatasync_seconds_count",
     ] {
-        assert_eq!(metric(&router, name).await, 0, "{name} before any write");
+        assert_eq!(metric_of(&router, name).await, 0, "{name} before any write");
     }
     // The log holds nothing and starts at 1.
-    assert_eq!(metric(&router, "hashtally_wal_first_lsn").await, 1);
+    assert_eq!(metric_of(&router, "hashtally_wal_first_lsn").await, 1);
 
     // Six batches of eight operations: four upserts of one reference each,
     // a batch of two upserts and a removal, and a removal.
@@ -677,10 +537,7 @@ async fn the_metrics_report_the_batches_the_syncs_and_the_log() {
     }
     let (status, answer) = batch(
         &router,
-        BatchBody::default()
-            .upsert(4, 1, &rows(4))
-            .upsert(5, 1, &rows(5))
-            .remove(0, 2),
+        BatchBody::default().upsert(4, 1, &rows(4)).upsert(5, 1, &rows(5)).remove(0, 2),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{answer}");
@@ -694,68 +551,35 @@ async fn the_metrics_report_the_batches_the_syncs_and_the_log() {
     let removal = (1 + HEAD_LEN) as u64;
     let sent = upserts * upsert + (operations - upserts) * removal;
     let logged = sent + operations * (RECORD_HEAD - 1);
-    assert_eq!(
-        metric(&router, "hashtally_write_batch_bytes_sum").await,
-        sent
-    );
-    assert_eq!(
-        metric(&router, "hashtally_write_batch_bytes_count").await,
-        batches
-    );
-    assert_eq!(
-        metric(&router, "hashtally_write_batch_operations_sum").await,
-        operations
-    );
-    assert_eq!(
-        metric(&router, "hashtally_write_batch_operations_count").await,
-        batches
-    );
+    assert_eq!(metric_of(&router, "hashtally_write_batch_bytes_sum").await, sent);
+    assert_eq!(metric_of(&router, "hashtally_write_batch_bytes_count").await, batches);
+    assert_eq!(metric_of(&router, "hashtally_write_batch_operations_sum").await, operations);
+    assert_eq!(metric_of(&router, "hashtally_write_batch_operations_count").await, batches);
     // Five batches of one operation, one of three; the buckets are cumulative.
     let operations_le =
         |le: &str| format!("hashtally_write_batch_operations_bucket{{le=\"{le}\"}}");
-    assert_eq!(metric(&router, &operations_le("1")).await, 5);
-    assert_eq!(metric(&router, &operations_le("4")).await, 6);
-    assert_eq!(metric(&router, &operations_le("+Inf")).await, 6);
+    assert_eq!(metric_of(&router, &operations_le("1")).await, 5);
+    assert_eq!(metric_of(&router, &operations_le("4")).await, 6);
+    assert_eq!(metric_of(&router, &operations_le("+Inf")).await, 6);
     // Every record of the six batches went through a sync, however they
     // were grouped: the sums are what was written, the counts are the syncs.
-    assert_eq!(
-        metric(&router, "hashtally_wal_sync_batches_sum").await,
-        batches
-    );
-    assert_eq!(
-        metric(&router, "hashtally_wal_sync_bytes_sum").await,
-        logged
-    );
-    let syncs = metric(&router, "hashtally_wal_sync_batches_count").await;
+    assert_eq!(metric_of(&router, "hashtally_wal_sync_batches_sum").await, batches);
+    assert_eq!(metric_of(&router, "hashtally_wal_sync_bytes_sum").await, logged);
+    let syncs = metric_of(&router, "hashtally_wal_sync_batches_count").await;
     assert!((1..=batches).contains(&syncs), "{syncs} syncs");
-    assert_eq!(
-        metric(&router, "hashtally_wal_sync_bytes_count").await,
-        syncs
-    );
-    assert_eq!(
-        metric(&router, "hashtally_wal_fdatasync_seconds_count").await,
-        syncs
-    );
+    assert_eq!(metric_of(&router, "hashtally_wal_sync_bytes_count").await, syncs);
+    assert_eq!(metric_of(&router, "hashtally_wal_fdatasync_seconds_count").await, syncs);
     // The batches as the apply thread waited for them: one each.
-    assert_eq!(
-        metric(&router, "hashtally_wal_sync_seconds_count").await,
-        batches
-    );
+    assert_eq!(metric_of(&router, "hashtally_wal_sync_seconds_count").await, batches);
 
     // Everything is appended, durable and applied at the last position the
     // writes were answered with, and the log is one segment.
-    for name in [
-        "hashtally_applied_lsn",
-        "hashtally_wal_appended_lsn",
-        "hashtally_wal_durable_lsn",
-    ] {
-        assert_eq!(metric(&router, name).await, last, "{name}");
+    for name in ["hashtally_applied_lsn", "hashtally_wal_appended_lsn", "hashtally_wal_durable_lsn"]
+    {
+        assert_eq!(metric_of(&router, name).await, last, "{name}");
     }
-    assert_eq!(metric(&router, "hashtally_wal_first_lsn").await, 1);
-    assert_eq!(
-        metric(&router, "hashtally_wal_bytes").await,
-        SEGMENT_HEADER + logged
-    );
+    assert_eq!(metric_of(&router, "hashtally_wal_first_lsn").await, 1);
+    assert_eq!(metric_of(&router, "hashtally_wal_bytes").await, SEGMENT_HEADER + logged);
     node.stop().await;
 }
 
@@ -768,10 +592,7 @@ async fn a_node_without_a_log_reports_none() {
     store.set_spill_postings(0);
     store.upsert(key_of(0), 1, rows(0)).expect("an upsert");
     store.save().expect("a save");
-    let mut config = Config::new(Source::Dir {
-        path: dir,
-        sync_from: None,
-    });
+    let mut config = Config::new(Source::Dir { path: dir, sync_from: None });
     config.search_threads = 1;
     config.log = Log::off();
     config.tokens = Some(credentials::credentials().token_source());
@@ -821,7 +642,7 @@ async fn a_node_that_stops_checkpoints_and_starts_again_without_a_replay() {
     remove(&router, 3, 2).await;
     put(&router, 1, 2, &rows(8)).await;
     let before = state(&router).await;
-    assert_eq!(metric(&router, "hashtally_checkpoints_total").await, 0);
+    assert_eq!(metric_of(&router, "hashtally_checkpoints_total").await, 0);
     node.stop().await;
 
     let log = Wal::open(scratch.0.join("wal"), wal::Options::default()).expect("the log");
@@ -867,26 +688,20 @@ async fn checkpoints_drop_the_log_and_a_crash_replays_only_what_follows() {
     // and none is in flight then, since each began EVERY after the last.
     let started = Instant::now();
     let checkpointed = loop {
-        let lsn = metric(&router, "hashtally_checkpoint_lsn").await;
-        let finished = metric(&router, "hashtally_checkpoints_total").await;
-        let purged = metric(&router, "hashtally_wal_purge_seconds_count").await;
+        let lsn = metric_of(&router, "hashtally_checkpoint_lsn").await;
+        let finished = metric_of(&router, "hashtally_checkpoints_total").await;
+        let purged = metric_of(&router, "hashtally_wal_purge_seconds_count").await;
         if last - lsn < EVERY && finished == purged {
             break lsn;
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "checkpoints are slow"
-        );
+        assert!(started.elapsed() < Duration::from_secs(20), "checkpoints are slow");
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
     assert!(checkpointed >= EVERY);
     // The log's first position follows the purge, and what is left of it is
     // the log after the checkpoint.
-    assert_eq!(
-        metric(&router, "hashtally_wal_first_lsn").await,
-        checkpointed + 1
-    );
-    assert_eq!(metric(&router, "hashtally_wal_appended_lsn").await, last);
+    assert_eq!(metric_of(&router, "hashtally_wal_first_lsn").await, checkpointed + 1);
+    assert_eq!(metric_of(&router, "hashtally_wal_appended_lsn").await, last);
     if checkpointed == last {
         // So that the copy has log after its checkpoint to replay.
         last = put(&router, 30, 1, &rows(30)).await.1;
@@ -898,11 +713,7 @@ async fn checkpoints_drop_the_log_and_a_crash_replays_only_what_follows() {
     node.stop().await;
 
     let log = Wal::open(crashed.join("wal"), wal::Options::default()).expect("the log");
-    assert_eq!(
-        log.first_index(),
-        Some(checkpointed + 1),
-        "the covered log is dropped"
-    );
+    assert_eq!(log.first_index(), Some(checkpointed + 1), "the covered log is dropped");
     assert_eq!(log.last_index(), Some(last));
     drop(log);
     let captured = Captured::default();
@@ -931,7 +742,7 @@ async fn large_references_written_without_a_pause_are_checkpointed() {
     let node = Node::start(config).await.expect("a node");
     let router = node.router();
     let mut written = 0;
-    while metric(&router, "hashtally_checkpoints_total").await == 0 {
+    while metric_of(&router, "hashtally_checkpoints_total").await == 0 {
         assert!(written < 1_000, "no checkpoint after {written} writes");
         let large: Vec<(u32, u32)> = (0..8_000).map(|i| (written * 97 + i, i)).collect();
         put(&router, written, 1, &large).await;
@@ -954,20 +765,11 @@ async fn a_log_that_does_not_go_on_from_the_checkpoint_is_refused() {
     let wal_dir = scratch.0.join("wal");
 
     std::fs::remove_dir_all(&wal_dir).unwrap();
-    let refused = Node::start(writer(&scratch.0))
-        .await
-        .expect_err("a lost log");
-    assert!(
-        refused.contains("before the store's checkpoint at 6"),
-        "{refused}"
-    );
+    let refused = Node::start(writer(&scratch.0)).await.expect_err("a lost log");
+    assert!(refused.contains("before the store's checkpoint at 6"), "{refused}");
 
     std::fs::remove_dir_all(&wal_dir).unwrap();
-    let purged = LogId {
-        term: 1,
-        node: 1,
-        index: 9,
-    };
+    let purged = LogId { term: 1, node: 1, index: 9 };
     Wal::seed(&wal_dir, purged).expect("a log that starts at 10");
     let refused = Node::start(writer(&scratch.0)).await.expect_err("a gap");
     assert!(
@@ -1028,7 +830,7 @@ async fn a_search_that_names_a_position_waits_for_the_node_to_reach_it() {
         assert_eq!(answer["lsn"], 1);
         assert_eq!(keys_of(&answer), std::slice::from_ref(&key0));
     }
-    assert_eq!(metric(&router, "hashtally_min_lsn_waits_total").await, 0);
+    assert_eq!(metric_of(&router, "hashtally_min_lsn_waits_total").await, 0);
 
     // Not a position: a 400, and nothing waits.
     for value in ["soon", "-1", "1.5", "", "18446744073709551616"] {
@@ -1041,12 +843,8 @@ async fn a_search_that_names_a_position_waits_for_the_node_to_reach_it() {
     // A position the node does not reach: 504 at the deadline, not before and
     // not long after, and the answer says where the node was.
     let started = Instant::now();
-    let (status, answer) = search_with(
-        &router,
-        &clip(0),
-        &[("x-min-lsn", "2"), ("x-deadline-ms", "200")],
-    )
-    .await;
+    let (status, answer) =
+        search_with(&router, &clip(0), &[("x-min-lsn", "2"), ("x-deadline-ms", "200")]).await;
     let took = started.elapsed();
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{answer}");
     assert!(took >= Duration::from_millis(190), "{took:?}");
@@ -1054,12 +852,9 @@ async fn a_search_that_names_a_position_waits_for_the_node_to_reach_it() {
     let message = answer["error"].as_str().expect("a message");
     assert!(message.contains("log position 2"), "{message}");
     assert!(message.contains("applied 1"), "{message}");
-    assert_eq!(metric(&router, "hashtally_min_lsn_waits_total").await, 1);
-    assert_eq!(metric(&router, "hashtally_min_lsn_timeouts_total").await, 1);
-    assert_eq!(
-        metric(&router, "hashtally_min_lsn_wait_seconds_count").await,
-        1
-    );
+    assert_eq!(metric_of(&router, "hashtally_min_lsn_waits_total").await, 1);
+    assert_eq!(metric_of(&router, "hashtally_min_lsn_timeouts_total").await, 1);
+    assert_eq!(metric_of(&router, "hashtally_min_lsn_wait_seconds_count").await, 1);
 
     // A search that waits is woken by the write that gets the node there, and
     // finds it.
@@ -1067,12 +862,9 @@ async fn a_search_that_names_a_position_waits_for_the_node_to_reach_it() {
         let router = router.clone();
         tokio::spawn(async move {
             let started = Instant::now();
-            let answer = search_with(
-                &router,
-                &clip(1),
-                &[("x-min-lsn", "2"), ("x-deadline-ms", "5000")],
-            )
-            .await;
+            let answer =
+                search_with(&router, &clip(1), &[("x-min-lsn", "2"), ("x-deadline-ms", "5000")])
+                    .await;
             (answer, started.elapsed())
         })
     };
@@ -1085,24 +877,18 @@ async fn a_search_that_names_a_position_waits_for_the_node_to_reach_it() {
     assert_eq!(keys_of(&answer), [key1]);
     assert!(took >= Duration::from_millis(140), "{took:?}");
     assert!(took < Duration::from_secs(3), "{took:?}");
-    assert_eq!(metric(&router, "hashtally_min_lsn_waits_total").await, 2);
-    assert_eq!(metric(&router, "hashtally_min_lsn_timeouts_total").await, 1);
+    assert_eq!(metric_of(&router, "hashtally_min_lsn_waits_total").await, 2);
+    assert_eq!(metric_of(&router, "hashtally_min_lsn_timeouts_total").await, 1);
 
     // After a restart the node has applied what its log holds, and is where
     // it was.
     node.stop().await;
-    let node = Node::start(patient(&scratch.0))
-        .await
-        .expect("a node again");
+    let node = Node::start(patient(&scratch.0)).await.expect("a node again");
     let router = node.router();
     let (status, answer) = search_with(&router, &clip(1), &[("x-min-lsn", "2")]).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
-    let (status, _) = search_with(
-        &router,
-        &clip(1),
-        &[("x-min-lsn", "3"), ("x-deadline-ms", "100")],
-    )
-    .await;
+    let (status, _) =
+        search_with(&router, &clip(1), &[("x-min-lsn", "3"), ("x-deadline-ms", "100")]).await;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
     node.stop().await;
 }
@@ -1149,17 +935,10 @@ async fn many_searches_wait_each_for_its_own_position() {
         assert_eq!(status, StatusCode::OK, "search {i}: {answer}");
         assert!(begun > i, "search {i} was answered before its write began");
         assert!(answer["lsn"].as_u64() >= Some(2 + i as u64), "{answer}");
-        assert_eq!(
-            keys_of(&answer),
-            [uuid(&key_of(100 + i as u32))],
-            "search {i} finds its write"
-        );
+        assert_eq!(keys_of(&answer), [uuid(&key_of(100 + i as u32))], "search {i} finds its write");
     }
-    assert_eq!(
-        metric(&router, "hashtally_min_lsn_waits_total").await,
-        u64::from(WAITING)
-    );
-    assert_eq!(metric(&router, "hashtally_min_lsn_timeouts_total").await, 0);
+    assert_eq!(metric_of(&router, "hashtally_min_lsn_waits_total").await, u64::from(WAITING));
+    assert_eq!(metric_of(&router, "hashtally_min_lsn_timeouts_total").await, 0);
     node.stop().await;
 }
 
@@ -1173,10 +952,7 @@ async fn a_node_without_a_log_answers_a_position_it_cannot_reach_with_400() {
     store.set_spill_postings(0);
     store.upsert(key_of(0), 1, rows(0)).expect("an upsert");
     store.save().expect("a save");
-    let mut config = Config::new(Source::Dir {
-        path: dir,
-        sync_from: None,
-    });
+    let mut config = Config::new(Source::Dir { path: dir, sync_from: None });
     config.search_threads = 1;
     config.log = Log::off();
     config.tokens = Some(credentials::credentials().token_source());
@@ -1189,12 +965,6 @@ async fn a_node_without_a_log_answers_a_position_it_cannot_reach_with_400() {
     let (status, answer) = search_with(&router, &clip(0), &[("x-min-lsn", "1")]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
     assert!(started.elapsed() < Duration::from_millis(500), "no wait");
-    assert!(
-        answer["error"]
-            .as_str()
-            .expect("a message")
-            .contains("no log position"),
-        "{answer}"
-    );
+    assert!(answer["error"].as_str().expect("a message").contains("no log position"), "{answer}");
     node.stop().await;
 }

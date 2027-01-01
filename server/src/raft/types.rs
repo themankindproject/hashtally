@@ -85,10 +85,7 @@ impl Operation {
     /// The log refuses to append one whose tag is not an
     /// [operation tag](is_operation_tag) or [`FINALIZE`].
     pub fn new(tag: u8, payload: impl Into<Bytes>) -> Self {
-        Self {
-            tag,
-            payload: payload.into(),
-        }
+        Self { tag, payload: payload.into() }
     }
 
     /// The tag: the `kind` of its record.
@@ -99,11 +96,6 @@ impl Operation {
     /// The payload.
     pub fn payload(&self) -> &[u8] {
         &self.payload
-    }
-
-    /// The payload, shared.
-    pub fn into_payload(self) -> Bytes {
-        self.payload
     }
 
     /// The payload as the shared bytes it is held in: a handle to write or
@@ -117,12 +109,7 @@ impl Operation {
 /// openraft prints its entries in its traces.
 impl fmt::Debug for Operation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Operation(tag {}, {} bytes)",
-            self.tag,
-            self.payload.len()
-        )
+        write!(f, "Operation(tag {}, {} bytes)", self.tag, self.payload.len())
     }
 }
 
@@ -201,11 +188,10 @@ openraft::declare_raft_types!(
     /// an [`Applied`]; it is not on disk, so it may change with the state
     /// machine.
     ///
-    /// The leader id is openraft's advanced one (a term and a node id: several
-    /// candidates may lead in one term, and the total order on the pair keeps
-    /// it safe); the WAL's records carry both. Every other type is openraft's
-    /// default too, named here so that the on-disk format does not move with a
-    /// default.
+    /// The leader id is openraft's advanced one (a term and a node id: see the
+    /// [module](super)); the WAL's records carry both. Every other type is
+    /// openraft's default too, named here so that the on-disk format does not
+    /// move with a default.
     pub TypeConfig:
         D = Operation,
         R = Applied,

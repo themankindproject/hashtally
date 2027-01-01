@@ -81,14 +81,10 @@ const INSTALL_WAIT: Duration = Duration::from_secs(600);
 /// writes, so that a peer cannot name a path.
 pub(crate) fn is_catalog_file(name: &str) -> bool {
     let hex8 = |s: &str| {
-        s.len() == 8
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     };
     let inner = |prefix: &str, suffix: &str| {
-        name.strip_prefix(prefix)
-            .and_then(|rest| rest.strip_suffix(suffix))
-            .is_some_and(hex8)
+        name.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(suffix)).is_some_and(hex8)
     };
     inner("seg-", ".afs") || inner("keys-", ".afk")
 }
@@ -109,7 +105,6 @@ fn read_tail(path: &Path, len: u64) -> io::Result<Vec<u8>> {
     Ok(tail)
 }
 
-/// The manifest and the files of the pinned directory `dir`.
 fn list(dir: &Path) -> io::Result<(Vec<u8>, Vec<Entry>)> {
     let manifest = fs::read(dir.join(Manifest::FILE_NAME))?;
     let mut files = Vec::new();
@@ -126,11 +121,7 @@ fn list(dir: &Path) -> io::Result<(Vec<u8>, Vec<Entry>)> {
             continue;
         }
         let tail = read_tail(&entry.path(), meta.len())?;
-        files.push(Entry {
-            name,
-            len: meta.len(),
-            tail,
-        });
+        files.push(Entry { name, len: meta.len(), tail });
     }
     files.sort_by(|a, b| a.name.cmp(&b.name));
     Ok((manifest, files))
@@ -144,10 +135,8 @@ pub(crate) struct Offer {
 
 fn encode_offer(meta: &SnapshotMeta, manifest: &[u8], files: &[Entry]) -> io::Result<Out> {
     let meta = serde_json::to_vec(meta).map_err(invalid)?;
-    let mut out = Out::new(
-        kind::SNAPSHOT_OFFER,
-        12 + meta.len() + manifest.len() + files.len() * 120,
-    );
+    let mut out =
+        Out::new(kind::SNAPSHOT_OFFER, 12 + meta.len() + manifest.len() + files.len() * 120);
     out.put_u32(u32::try_from(meta.len()).map_err(invalid)?);
     out.put_slice(&meta);
     out.put_u32(u32::try_from(manifest.len()).map_err(invalid)?);
@@ -177,9 +166,7 @@ pub(crate) fn decode_offer(body: Bytes) -> io::Result<Offer> {
     let mut files = Vec::with_capacity(count);
     for _ in 0..count {
         let n = reader.u8()? as usize;
-        let name = std::str::from_utf8(reader.slice(n)?)
-            .map_err(invalid)?
-            .to_owned();
+        let name = std::str::from_utf8(reader.slice(n)?).map_err(invalid)?.to_owned();
         if !is_catalog_file(&name) {
             return Err(invalid(format!("an offer of a file named {name:?}")));
         }
@@ -192,11 +179,7 @@ pub(crate) fn decode_offer(body: Bytes) -> io::Result<Offer> {
         files.push(Entry { name, len, tail });
     }
     reader.finish()?;
-    Ok(Offer {
-        meta,
-        manifest,
-        files,
-    })
+    Ok(Offer { meta, manifest, files })
 }
 
 /// Paces the sender: at most `rate` bytes a second over the copy.
@@ -208,11 +191,7 @@ struct Pacer {
 
 impl Pacer {
     fn new(rate: u64) -> Self {
-        Self {
-            rate,
-            started: Instant::now(),
-            sent: 0,
-        }
+        Self { rate, started: Instant::now(), sent: 0 }
     }
 
     async fn pace(&mut self, bytes: usize) {
@@ -225,7 +204,6 @@ impl Pacer {
     }
 }
 
-/// Read the piece of `file` at `offset` as a frame, on the blocking pool.
 fn read_piece(
     file: Arc<File>,
     index: u32,
@@ -262,26 +240,17 @@ pub(crate) async fn send(
     snapshot: Snapshot,
 ) -> io::Result<SnapshotResponse<TypeConfig>> {
     let started = std::time::Instant::now();
-    let Snapshot {
-        meta,
-        snapshot: pinned,
-    } = snapshot;
+    let Snapshot { meta, snapshot: pinned } = snapshot;
     let dir = pinned.path().to_path_buf();
     let (manifest, files) = {
         let dir = dir.clone();
-        spawn_blocking(move || list(&dir))
-            .await
-            .map_err(io::Error::other)??
+        spawn_blocking(move || list(&dir)).await.map_err(io::Error::other)??
     };
     let offer = encode_offer(&meta, &manifest, &files)?;
-    let plan = conn
-        .call(offer, kind::SNAPSHOT_OFFER | kind::REPLY, FRAME_WAIT)
-        .await?;
+    let plan = conn.call(offer, kind::SNAPSHOT_OFFER | kind::REPLY, FRAME_WAIT).await?;
     let mut reader = Reader::new(plan.body);
     if reader.u32()? as usize != files.len() {
-        return Err(invalid(
-            "a plan for another number of files than were offered",
-        ));
+        return Err(invalid("a plan for another number of files than were offered"));
     }
     let mut have = Vec::with_capacity(files.len());
     for _ in &files {
@@ -319,9 +288,7 @@ pub(crate) async fn send(
     }
     let transferred = started.elapsed();
     let commit = Out::json(kind::SNAPSHOT_COMMIT, &vote)?;
-    let reply = conn
-        .call(commit, kind::SNAPSHOT_COMMIT | kind::REPLY, INSTALL_WAIT)
-        .await?;
+    let reply = conn.call(commit, kind::SNAPSHOT_COMMIT | kind::REPLY, INSTALL_WAIT).await?;
     let response: SnapshotResponse<TypeConfig> =
         serde_json::from_slice(&reply.body).map_err(invalid)?;
     net.stats.snapshots_sent.fetch_add(1, Relaxed);
@@ -332,18 +299,8 @@ pub(crate) async fn send(
             ("files", sent_files.into()),
             ("skipped", skipped.into()),
             ("bytes", sent_bytes.into()),
-            (
-                "transfer_ms",
-                u64::try_from(transferred.as_millis())
-                    .unwrap_or(u64::MAX)
-                    .into(),
-            ),
-            (
-                "ms",
-                u64::try_from(started.elapsed().as_millis())
-                    .unwrap_or(u64::MAX)
-                    .into(),
-            ),
+            ("transfer_ms", u64::try_from(transferred.as_millis()).unwrap_or(u64::MAX).into()),
+            ("ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX).into()),
         ],
     );
     // The pin is held until the receiver has the whole of it.
@@ -384,11 +341,7 @@ fn plan(dir: &Path, files: &[Entry]) -> io::Result<Vec<bool>> {
     let offered: HashSet<&str> = files.iter().map(|f| f.name.as_str()).collect();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if !entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| offered.contains(name))
-        {
+        if !entry.file_name().to_str().is_some_and(|name| offered.contains(name)) {
             let path = entry.path();
             if path.is_dir() {
                 fs::remove_dir_all(path)?;
@@ -468,9 +421,8 @@ impl Receiving {
             }
             self.settle().await?;
             let path = self.part(index);
-            let handle = spawn_blocking(move || File::create(path))
-                .await
-                .map_err(io::Error::other)??;
+            let handle =
+                spawn_blocking(move || File::create(path)).await.map_err(io::Error::other)??;
             self.current = Some((index, Arc::new(handle), 0));
         }
         if offset + data.len() as u64 > len {
@@ -549,16 +501,11 @@ pub(crate) async fn receive<R: AsyncRead + Unpin>(
     offer: Frame,
 ) -> io::Result<()> {
     let Ok(_receiving) = shared.receiving.try_acquire() else {
-        let _ = out
-            .send(Out::error("another checkpoint is being received"))
-            .await;
+        let _ = out.send(Out::error("another checkpoint is being received")).await;
         return Ok(());
     };
     match receive_inner(shared, reader, out, offer).await {
-        Ok(reply) => out
-            .send(reply)
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe)),
+        Ok(reply) => out.send(reply).await.map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe)),
         Err(e) => {
             let _ = out.send(Out::error(&e.to_string())).await;
             Err(e)
@@ -574,11 +521,7 @@ async fn receive_inner<R: AsyncRead + Unpin>(
 ) -> io::Result<Out> {
     let net = &shared.net;
     let started = std::time::Instant::now();
-    let Offer {
-        meta,
-        manifest,
-        files,
-    } = decode_offer(offer.body)?;
+    let Offer { meta, manifest, files } = decode_offer(offer.body)?;
     Manifest::from_bytes(&manifest)
         .map_err(|e| invalid(format!("the offered manifest does not read: {e}")))?;
     let index = meta.last_log_id.map_or(0, |id| id.index);
@@ -600,9 +543,7 @@ async fn receive_inner<R: AsyncRead + Unpin>(
     for &whole in &have {
         reply.put_u8(u8::from(whole));
     }
-    out.send(reply)
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+    out.send(reply).await.map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
     let skipped = have.iter().filter(|&&whole| whole).count();
     let mut receiving = Receiving {
         net: net.clone(),
@@ -631,19 +572,11 @@ async fn receive_inner<R: AsyncRead + Unpin>(
         return Err(invalid(format!(
             "the copy failed verification ({} faults, the files removed to be sent again): {}",
             faults.len(),
-            faults
-                .iter()
-                .take(3)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("; ")
+            faults.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
         )));
     }
     let copied = started.elapsed();
-    let snapshot = Snapshot {
-        meta,
-        snapshot: Pinned::received(dir),
-    };
+    let snapshot = Snapshot { meta, snapshot: Pinned::received(dir) };
     let response = shared
         .raft
         .install_full_snapshot(vote, snapshot)
@@ -655,16 +588,8 @@ async fn receive_inner<R: AsyncRead + Unpin>(
         &[
             ("lsn", index.into()),
             ("skipped", skipped.into()),
-            (
-                "copy_ms",
-                u64::try_from(copied.as_millis()).unwrap_or(u64::MAX).into(),
-            ),
-            (
-                "ms",
-                u64::try_from(started.elapsed().as_millis())
-                    .unwrap_or(u64::MAX)
-                    .into(),
-            ),
+            ("copy_ms", u64::try_from(copied.as_millis()).unwrap_or(u64::MAX).into()),
+            ("ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX).into()),
         ],
     );
     Out::json(kind::SNAPSHOT_COMMIT | kind::REPLY, &response)

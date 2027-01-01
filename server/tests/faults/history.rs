@@ -48,7 +48,6 @@ impl History {
         self.ids.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Append a line.
     pub fn push(&self, line: &Value) {
         let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
         serde_json::to_writer(&mut *out, line).expect("JSON is written to a file");
@@ -56,11 +55,7 @@ impl History {
     }
 
     pub fn flush(&self) {
-        let _ = self
-            .out
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .flush();
+        let _ = self.out.lock().unwrap_or_else(PoisonError::into_inner).flush();
     }
 
     /// Something that is not an operation, that the checker must report.
@@ -91,7 +86,6 @@ impl History {
     }
 }
 
-/// The history's first line.
 pub fn meta(seed: u64, hash_base: u32, vmax: u64, nodes: &[u64], variant: &str) -> Value {
     json!({
         "e": "meta", "version": 1, "seed": seed, "hash_base": hash_base,
@@ -118,10 +112,8 @@ mod tests {
         history.fault("isolate", a, b, &[2], "the leader");
         history.flush();
         let text = std::fs::read_to_string(&path).expect("the file");
-        let lines: Vec<Value> = text
-            .lines()
-            .map(|l| serde_json::from_str(l).expect("a JSON line"))
-            .collect();
+        let lines: Vec<Value> =
+            text.lines().map(|l| serde_json::from_str(l).expect("a JSON line")).collect();
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0]["e"], "meta");
         assert_eq!(lines[1]["what"], "kill");

@@ -13,14 +13,8 @@ use super::Error;
 /// A name no other temporary file has had: the process, a counter, the clock.
 pub(super) fn unique_name() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    format!(
-        "{}-{}-{nanos:x}",
-        std::process::id(),
-        NEXT.fetch_add(1, Relaxed)
-    )
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("{}-{}-{nanos:x}", std::process::id(), NEXT.fetch_add(1, Relaxed))
 }
 
 /// The path of the temporary file a download to `dest` is written to: beside

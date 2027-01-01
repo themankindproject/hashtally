@@ -11,14 +11,9 @@
 //! only two releases run together, and only while a rolling upgrade is under
 //! way.
 //!
-//! Release 1 is the tree at commit `a5c7b2c` (phases 0 to 3, the audit fixes, the
-//! id limits and the failover rounds), before there was anything to upgrade from:
-//! nothing outside the tests ever ran it, so the first build that is deployed is
-//! release 2 (this one), and the upgrade test builds release 1 from that commit
-//! to run it beside this one. Release 2 added what the upgrade needs: the
-//! **finalize** entry of the log, a group's **level** in its checkpoints, and
-//! these rules. Nothing else of release 1 changed: the one frame that came late to it
-//! (the forwarded-write reply of kind 6, for a full disk) is release 1's, and
+//! Release 1 is the tree at commit `a5c7b2c` (see *Upgrades* in
+//! `server/README.md`); release 2 (this one) added the **finalize** entry of the
+//! log, a group's **level** in its checkpoints, and these rules.
 //! `the_frames_roles_entries_and_answers_of_a_release_are_the_ones_it_was_frozen_with`
 //! (`raft/net/tests.rs`) fails when a frame, a role, an entry kind or a reply of
 //! a release is added or changed without the number going up.
@@ -57,12 +52,10 @@
 //! | Archive: a checkpoint's description | `archive/checkpoints.rs`, JSON | 1 | 1 | 1 |
 //! | Archive: the last drill's record | `drill/record.rs`, JSON | 1 | 1 | 1 |
 //!
-//! The archive has no formats of its own beyond these: a chunk of the log is a
-//! WAL segment with the header of the level it was staged at, and the description of
-//! a checkpoint (and the checkpoint's metadata inside it) is the checkpoint's. A group
-//! that is not finalized archives only what release *N*−1 reads, so that a restore
-//! by either release of what was archived works. The drill's record is new in
-//! release 2, which writes it at either level: release 1 never looks at its key.
+//! The archive has no formats of its own: a chunk of the log is a WAL segment
+//! with the header of the level it was staged at, and a checkpoint's description
+//! holds the checkpoint's metadata. The drill's record is new in release 2, which
+//! writes it at either level: release 1 never looks at its key.
 //!
 //! The `next-formats` feature is for the upgrade test (`tests/faults/upgrade.rs`)
 //! and for nothing else: it stands in for a release that changes the WAL's
@@ -103,11 +96,7 @@ const EARLY: bool = cfg!(feature = "mutant-early-format");
 /// The format of a WAL segment a node at `level` writes.
 #[must_use]
 pub const fn wal_segment_at(level: u16) -> u16 {
-    if cfg!(feature = "next-formats") && (level >= RELEASE || EARLY) {
-        2
-    } else {
-        1
-    }
+    if cfg!(feature = "next-formats") && (level >= RELEASE || EARLY) { 2 } else { 1 }
 }
 
 /// The format of the metadata of a group's checkpoint a node at `level`
@@ -130,10 +119,7 @@ pub struct Formats {
 /// The formats a node at `level` writes.
 #[must_use]
 pub const fn formats_at(level: u16) -> Formats {
-    Formats {
-        wal_segment: wal_segment_at(level),
-        checkpoint: checkpoint_at(level),
-    }
+    Formats { wal_segment: wal_segment_at(level), checkpoint: checkpoint_at(level) }
 }
 
 /// The level a node writes at, shared by everything on the node that writes
@@ -300,15 +286,9 @@ mod tests {
     fn a_finalized_group_takes_no_release_below_its_level() {
         assert_eq!(admits(RELEASE, RELEASE, RELEASE), Ok(()));
         assert_eq!(admits(RELEASE, RELEASE, RELEASE + 1), Ok(()));
-        assert_eq!(
-            admits(RELEASE, RELEASE, RELEASE - 1),
-            Err(Refusal::BelowLevel(RELEASE))
-        );
+        assert_eq!(admits(RELEASE, RELEASE, RELEASE - 1), Err(Refusal::BelowLevel(RELEASE)));
         let said = Refusal::BelowLevel(RELEASE).describe(RELEASE, RELEASE - 1);
-        assert!(
-            said.contains("finalized") && said.contains("restore"),
-            "{said}"
-        );
+        assert!(said.contains("finalized") && said.contains("restore"), "{said}");
         assert!(Refusal::Gap.describe(RELEASE, 9).contains("more than one"));
     }
 
@@ -329,10 +309,7 @@ mod tests {
         let after = formats_at(RELEASE);
         assert_eq!((before.wal_segment, before.checkpoint), (1, 2));
         assert_eq!(after.checkpoint, 3);
-        assert_eq!(
-            after.wal_segment,
-            if cfg!(feature = "next-formats") { 2 } else { 1 }
-        );
+        assert_eq!(after.wal_segment, if cfg!(feature = "next-formats") { 2 } else { 1 });
         // A release reads what the release before it writes, and what it
         // writes itself, at either level.
         for level in [OLDEST, RELEASE] {
@@ -350,11 +327,7 @@ mod tests {
         // A build two releases on would refuse level 1; this one cannot say so
         // with its own numbers, so the rule is held by its message.
         if OLDEST > 1 {
-            assert!(
-                check(OLDEST - 1)
-                    .unwrap_err()
-                    .contains("Upgrade one release")
-            );
+            assert!(check(OLDEST - 1).unwrap_err().contains("Upgrade one release"));
         }
     }
 }

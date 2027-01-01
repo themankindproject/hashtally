@@ -29,10 +29,9 @@ use serde_json::{Value, json};
 
 use crate::cluster::{Cluster, Netem, NodeView};
 use crate::failover::{How, Lost};
-use crate::rng::Rng;
+use crate::support::rng::Rng;
 use crate::workload::Shared;
 
-/// How the faults of a run are chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Script {
     /// One of each, in a fixed order.
@@ -82,7 +81,6 @@ impl Fault {
     }
 }
 
-/// A fault drawn by weight.
 pub fn draw(rng: &mut Rng) -> Fault {
     match rng.below(100) {
         0..22 => Fault::IsolateLeader,
@@ -98,7 +96,6 @@ pub fn draw(rng: &mut Rng) -> Fault {
     }
 }
 
-/// How the netem of a run is chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Weather {
     /// None, for a run that measures the group without it.
@@ -134,17 +131,8 @@ impl Weather {
 fn profile(drawn: u64) -> Netem {
     match drawn {
         0..30 => Netem::none(),
-        30..55 => Netem {
-            delay_ms: 5,
-            jitter_ms: 3,
-            ..Netem::none()
-        },
-        55..80 => Netem {
-            delay_ms: 40,
-            jitter_ms: 20,
-            loss_pct: 1.0,
-            ..Netem::none()
-        },
+        30..55 => Netem { delay_ms: 5, jitter_ms: 3, ..Netem::none() },
+        55..80 => Netem { delay_ms: 40, jitter_ms: 20, loss_pct: 1.0, ..Netem::none() },
         _ => Netem {
             delay_ms: 100,
             jitter_ms: 60,
@@ -159,7 +147,6 @@ fn profile(drawn: u64) -> Netem {
 /// has been replaced, before the cut is lifted.
 const WRITE_AFTER_TAKEOVER: Duration = Duration::from_secs(4);
 
-/// What a run of the schedule did.
 #[derive(Debug, Default)]
 pub struct Done {
     pub rounds: u32,
@@ -168,7 +155,6 @@ pub struct Done {
     /// was isolated, killed or paused, with which it was.
     pub takeovers_ms: Vec<(String, u64)>,
     pub replaced: u32,
-    /// The leaders lost in failover rounds.
     pub lost: Vec<Lost>,
     /// Bytes the power cuts took: what was written and not synced.
     pub bytes_lost: u64,
@@ -176,7 +162,6 @@ pub struct Done {
 
 /// The driver's view of the group while it makes faults in it.
 pub struct Scenario<'a> {
-    /// The netem on the peer traffic.
     pub weather: Weather,
     pub cluster: &'a Cluster,
     pub shared: &'a Shared,
@@ -193,10 +178,7 @@ pub struct Scenario<'a> {
 
 impl Scenario<'_> {
     pub(crate) fn log(&self, message: &str) {
-        eprintln!(
-            "[{:7.1}s] {message}",
-            self.shared.history.now() as f64 / 1e9
-        );
+        eprintln!("[{:7.1}s] {message}", self.shared.history.now() as f64 / 1e9);
     }
 
     /// `base`, as long as the machine's speed says it takes.
@@ -205,22 +187,14 @@ impl Scenario<'_> {
     }
 
     fn up_members(&self) -> Vec<u64> {
-        self.members
-            .iter()
-            .copied()
-            .filter(|&id| self.cluster.up(id))
-            .collect()
+        self.members.iter().copied().filter(|&id| self.cluster.up(id)).collect()
     }
 
-    /// Wait for a leader that the other nodes agree on.
     pub(crate) fn wait_leader(&self, limit: Duration) -> Option<NodeView> {
         self.cluster.wait(limit, |_| {
             let ids = self.up_members();
             let views = self.cluster.views(&ids);
-            let leader = views
-                .iter()
-                .filter(|v| v.state == "leader")
-                .max_by_key(|v| v.term)?;
+            let leader = views.iter().filter(|v| v.state == "leader").max_by_key(|v| v.term)?;
             let agree = views.iter().filter(|v| v.leader == Some(leader.id)).count();
             (agree * 2 > ids.len()).then(|| leader.clone())
         })
@@ -267,9 +241,7 @@ impl Scenario<'_> {
         for id in self.members.clone() {
             if !self.cluster.up(id) && self.cluster.is_running(id) {
                 if let Err(e) = self.cluster.unpause(id) {
-                    self.shared
-                        .history
-                        .problem(&format!("unpausing node {id}: {e}"));
+                    self.shared.history.problem(&format!("unpausing node {id}: {e}"));
                 } else {
                     self.shared.history.node(id, "resume");
                 }
@@ -278,9 +250,7 @@ impl Scenario<'_> {
             }
         }
         if let Err(e) = self.cluster.heal() {
-            self.shared
-                .history
-                .problem(&format!("lifting the cuts: {e}"));
+            self.shared.history.problem(&format!("lifting the cuts: {e}"));
         }
     }
 
@@ -288,15 +258,13 @@ impl Scenario<'_> {
         // The time of the start is taken before the node can answer anything.
         self.shared.history.node(id, "start");
         if let Err(e) = self.cluster.restart(id) {
-            self.shared
-                .history
-                .problem(&format!("starting node {id}: {e}"));
+            self.shared.history.problem(&format!("starting node {id}: {e}"));
             return;
         }
         let limit = self.patience(Duration::from_secs(120));
-        let ready = self.cluster.wait(limit, |c| {
-            c.get(id, "/readyz").filter(|a| a.status == 200).map(|_| ())
-        });
+        let ready = self
+            .cluster
+            .wait(limit, |c| c.get(id, "/readyz").filter(|a| a.status == 200).map(|_| ()));
         if ready.is_none() {
             self.shared.history.problem(&format!(
                 "node {id} was not ready {:.0} s after it was started",
@@ -305,7 +273,6 @@ impl Scenario<'_> {
         }
     }
 
-    /// A netem for each node that is up.
     pub(crate) fn netem_round(&mut self) -> String {
         let mut said = Vec::new();
         for id in self.up_members() {
@@ -324,15 +291,9 @@ impl Scenario<'_> {
     /// Wait for a node other than `gone` to lead in a term above `term`, as the
     /// time it took; a problem for the history if none does in time.
     fn takeover(&mut self, gone: u64, term: u64, began: Instant, what: &str) -> String {
-        let others: Vec<u64> = self
-            .up_members()
-            .into_iter()
-            .filter(|&id| id != gone)
-            .collect();
+        let others: Vec<u64> = self.up_members().into_iter().filter(|&id| id != gone).collect();
         let new = self.cluster.wait(self.patience(self.takeover_limit), |c| {
-            c.views(&others)
-                .into_iter()
-                .find(|v| v.state == "leader" && v.term > term)
+            c.views(&others).into_iter().find(|v| v.state == "leader" && v.term > term)
         });
         if let Some(new) = new {
             let ms = began.elapsed().as_millis() as u64;
@@ -348,35 +309,22 @@ impl Scenario<'_> {
     }
 
     fn pick_follower(&mut self, leader: u64) -> Option<u64> {
-        let followers: Vec<u64> = self
-            .up_members()
-            .into_iter()
-            .filter(|&id| id != leader)
-            .collect();
+        let followers: Vec<u64> =
+            self.up_members().into_iter().filter(|&id| id != leader).collect();
         (!followers.is_empty()).then(|| *self.rng.pick(&followers))
     }
 
     /// The node a fault is made against: the leader, or one that is not.
     fn victim(&mut self, leading: bool, leader: u64) -> Option<u64> {
-        if leading {
-            Some(leader)
-        } else {
-            self.pick_follower(leader)
-        }
+        if leading { Some(leader) } else { self.pick_follower(leader) }
     }
 
     /// Make a fault, hold it for `hold`, lift it.
     pub fn round(&mut self, fault: Fault, hold: Duration) {
         let netem = self.netem_round();
-        self.log(&format!(
-            "{} for {:.0}s; netem {netem}",
-            fault.name(),
-            hold.as_secs_f64()
-        ));
+        self.log(&format!("{} for {:.0}s; netem {netem}", fault.name(), hold.as_secs_f64()));
         let Some(leader) = self.wait_leader(self.patience(Duration::from_secs(60))) else {
-            self.shared
-                .history
-                .problem("no leader to make a fault against within 60 s");
+            self.shared.history.problem("no leader to make a fault against within 60 s");
             return;
         };
         let made = match fault {
@@ -403,19 +351,13 @@ impl Scenario<'_> {
         if made.is_none() {
             return;
         }
-        match self
-            .done
-            .by_fault
-            .iter_mut()
-            .find(|(n, _)| n == fault.name())
-        {
+        match self.done.by_fault.iter_mut().find(|(n, _)| n == fault.name()) {
             Some((_, n)) => *n += 1,
             None => self.done.by_fault.push((fault.name().to_owned(), 1)),
         }
         self.done.rounds += 1;
     }
 
-    /// Wait out what is left of `hold` since `began`.
     fn hold_until(hold: Duration, began: Instant) {
         if let Some(left) = hold.checked_sub(began.elapsed()) {
             std::thread::sleep(left);
@@ -446,11 +388,7 @@ impl Scenario<'_> {
             }
             // The old leader, as it sees itself in the cut.
             if let Some(old) = self.cluster.views(&[victim]).first() {
-                let _ = write!(
-                    detail,
-                    "; the old leader says {} (term {})",
-                    old.state, old.term
-                );
+                let _ = write!(detail, "; the old leader says {} (term {})", old.state, old.term);
             }
         }
         Self::hold_until(hold, began);
@@ -470,15 +408,9 @@ impl Scenario<'_> {
             return None;
         }
         let a = *self.rng.pick(&up);
-        let b = *self
-            .rng
-            .pick(&up.iter().copied().filter(|&x| x != a).collect::<Vec<_>>());
+        let b = *self.rng.pick(&up.iter().copied().filter(|&x| x != a).collect::<Vec<_>>());
         let history = &self.shared.history;
-        let made = if both {
-            self.cluster.cut_both(a, b)
-        } else {
-            self.cluster.cut(a, b)
-        };
+        let made = if both { self.cluster.cut_both(a, b) } else { self.cluster.cut(a, b) };
         if let Err(e) = made {
             history.problem(&format!("cutting {a} and {b}: {e}"));
         }
@@ -616,7 +548,6 @@ impl Scenario<'_> {
         std::thread::sleep(Duration::from_secs(rest));
     }
 
-    /// Run the schedule: `script` for `seconds`.
     pub fn run(&mut self, script: Script, seconds: u64, replace: bool) {
         match script {
             Script::Smoke | Script::Random => {}
@@ -685,12 +616,10 @@ impl Scenario<'_> {
     }
 }
 
-/// A `serde_json` object's string field.
 pub fn text<'v>(value: &'v Value, field: &str) -> &'v str {
     value[field].as_str().unwrap_or("")
 }
 
-/// The body of a membership request.
 pub fn addr_body(addr: &str) -> Vec<u8> {
     json!({"addr": addr}).to_string().into_bytes()
 }
@@ -703,9 +632,7 @@ mod tests {
     fn the_same_seed_draws_the_same_faults() {
         let faults = |seed| {
             let mut rng = Rng::stream(seed, 7);
-            (0..50)
-                .map(|_| (draw(&mut rng), Weather::Drawn.netem(&mut rng)))
-                .collect::<Vec<_>>()
+            (0..50).map(|_| (draw(&mut rng), Weather::Drawn.netem(&mut rng))).collect::<Vec<_>>()
         };
         assert_eq!(faults(3), faults(3));
         assert_ne!(faults(3), faults(4));

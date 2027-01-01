@@ -70,10 +70,7 @@ fn token(flag: &str, path: &PathBuf) -> Result<Secret, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{flag} {}: {e}", path.display()))?;
     match text.split_whitespace().next() {
         Some(word) => Ok(Secret(word.to_owned())),
-        None => Err(format!(
-            "{flag} {}: the file holds no token",
-            path.display()
-        )),
+        None => Err(format!("{flag} {}: the file holds no token", path.display())),
     }
 }
 
@@ -138,9 +135,7 @@ impl Config {
                 "--preset" => {
                     let name = value()?;
                     if name.is_empty()
-                        || !name
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+                        || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
                     {
                         return Err(format!(
                             "--preset {name:?}: a preset's name is letters, digits and - _ . only"
@@ -151,9 +146,8 @@ impl Config {
                 other => return Err(format!("unknown option {other:?}")),
             }
         }
-        let archive = archive
-            .finish()?
-            .ok_or("drill needs --archive-dir or --archive-s3-bucket")?;
+        let archive =
+            archive.finish()?.ok_or("drill needs --archive-dir or --archive-s3-bucket")?;
         let follower = FollowerConfig {
             url: url.ok_or("drill needs --follower URL")?,
             ca,
@@ -181,7 +175,6 @@ impl Config {
     }
 }
 
-/// A count that is at least one.
 fn at_least_one<T: std::str::FromStr + PartialEq + Default>(
     flag: &str,
     value: &str,
@@ -249,17 +242,11 @@ mod tests {
         assert_eq!(config.archive, ArchiveBackend::Dir("/a".into()));
         assert_eq!(config.follower.url, "https://10.0.0.1:8080");
         assert_eq!(config.follower.ca, Some("/ca.pem".into()));
-        assert_eq!(
-            config.follower.search_token.0,
-            "search-token-of-more-than-thirty-two-chars"
-        );
+        assert_eq!(config.follower.search_token.0, "search-token-of-more-than-thirty-two-chars");
         assert_eq!(config.scratch, PathBuf::from("/s"));
         assert!(config.edges && config.keep);
         assert_eq!((config.seed, config.position), (7, Some(99)));
-        assert_eq!(
-            (config.searches, config.attempts, config.threads),
-            (20, 2, 3)
-        );
+        assert_eq!((config.searches, config.attempts, config.threads), (20, 2, 3));
         assert_eq!(config.max_restore, Duration::from_secs(60));
         assert_eq!(config.patience, Duration::from_secs(5));
         assert_eq!(config.node_config, Some("/n.toml".into()));
@@ -270,13 +257,8 @@ mod tests {
         assert_eq!((config.searches, config.attempts), (50, 3));
         assert_eq!(config.max_restore, Duration::from_mins(30));
         assert!(!config.edges && !config.keep && config.position.is_none());
-        assert!(
-            config.record,
-            "the verdict is recorded unless it is told not"
-        );
-        let config = args(&files, &format!("{BASE} --no-record"))
-            .unwrap()
-            .unwrap();
+        assert!(config.record, "the verdict is recorded unless it is told not");
+        let config = args(&files, &format!("{BASE} --no-record")).unwrap().unwrap();
         assert!(!config.record);
         assert!(args(&files, "--help").unwrap().is_none());
     }
@@ -319,10 +301,7 @@ mod tests {
         ] {
             let e = args(&files, line).expect_err(line);
             assert!(e.contains(wanted), "{line}: {e}");
-            assert!(
-                !e.contains("token-of-more-than"),
-                "a token in an error: {e}"
-            );
+            assert!(!e.contains("token-of-more-than"), "a token in an error: {e}");
         }
         let e = Config::from_args(
             "--archive-dir /a --admin-token-file /no/such/file"

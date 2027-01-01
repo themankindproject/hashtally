@@ -33,7 +33,6 @@ pub(super) struct Flight {
     told: Mutex<Told>,
 }
 
-/// What writes told their store.
 #[derive(Debug, Default)]
 struct Told {
     /// The error of a sync that failed, which the store reports from then
@@ -45,7 +44,6 @@ struct Told {
 }
 
 impl Flight {
-    /// Whether a checkpoint is in flight.
     pub(super) fn busy(&self) -> bool {
         self.busy.load(Ordering::Acquire)
     }
@@ -68,7 +66,6 @@ impl Flight {
         })
     }
 
-    /// Tell the store that the sync of segment file `file` went through.
     fn note_synced(&self, file: u32) {
         self.told.lock().expect("lock poisoned").synced.push(file);
     }
@@ -87,14 +84,8 @@ struct Lease {
 impl Lease {
     /// The slot of `flight`, or `None` while a checkpoint holds it.
     fn take(flight: &Arc<Flight>, lock: Option<Arc<File>>) -> Option<Self> {
-        flight
-            .busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()?;
-        Some(Self {
-            flight: Arc::clone(flight),
-            lock,
-        })
+        flight.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        Some(Self { flight: Arc::clone(flight), lock })
     }
 }
 
@@ -134,7 +125,6 @@ struct Frozen {
     new_keys: Vec<NewKeyFile>,
     /// The files of the catalog that merges wrote and no save has synced.
     unsynced: Vec<u32>,
-    /// The files the manifest on disk names.
     named: Vec<u32>,
     /// The directories made for the store, for its first save.
     made: usize,
@@ -200,9 +190,7 @@ struct Done {
     generation: u64,
     /// The ids below this one have their key records saved.
     keys_saved: u32,
-    /// The key files the manifest names.
     key_files: Vec<KeyFile>,
-    /// The files the manifest names.
     named: Vec<u32>,
     /// The parts written to files: the store's catalog may still hold the
     /// part that was written, and then holds the file's mapping from
@@ -318,11 +306,7 @@ impl CatalogStore {
             Lease::take(&self.flight, self.lock.clone()).ok_or(StorageError::CheckpointInFlight)?;
         let catalog = self.catalog.clone();
         let first_file = self.next_file;
-        let without_file = catalog
-            .parts()
-            .iter()
-            .filter(|part| part.file().is_none())
-            .count();
+        let without_file = catalog.parts().iter().filter(|part| part.file().is_none()).count();
         let mut next_file = u32::try_from(without_file)
             .ok()
             .and_then(|n| first_file.checked_add(n))
@@ -375,11 +359,9 @@ impl CatalogStore {
     /// stands names (one that cannot be removed, because Windows refuses
     /// while a mapping holds it, is tried again by the next save). It reads
     /// the generation of the manifest on disk before it renames, and writes
-    /// no segment. What it costs besides a rename and a directory sync is
-    /// in proportion to what the checkpoint made unneeded: unlinking the
-    /// files the new manifest replaces, and freeing the heap segments it
-    /// wrote to files; [`CatalogStore::finish_deferred`] leaves those to
-    /// another thread.
+    /// no segment. Besides a rename and a directory sync it costs in
+    /// proportion to what the checkpoint made unneeded, which
+    /// [`CatalogStore::finish_deferred`] leaves to another thread.
     ///
     /// A heap segment the checkpoint wrote becomes a mapping of its file
     /// in the store's catalog if the catalog still holds it; one that a
@@ -454,11 +436,7 @@ impl CatalogStore {
         self.pinned = Vec::new();
         self.absorb_flight();
         for Moved { frozen, written } in &done.moved {
-            let held = self
-                .catalog
-                .parts_mut()
-                .iter_mut()
-                .find(|part| part.shares(frozen));
+            let held = self.catalog.parts_mut().iter_mut().find(|part| part.shares(frozen));
             if let Some(part) = held {
                 part.adopt_file(written);
             }
@@ -578,11 +556,7 @@ impl Frozen {
         let new = entries
             .iter()
             .map(|entry| (entry.file, entry.bytes))
-            .chain(
-                self.key_files
-                    .iter()
-                    .map(|key_file| (key_file.file, key_file.bytes)),
-            )
+            .chain(self.key_files.iter().map(|key_file| (key_file.file, key_file.bytes)))
             .filter(|(file, _)| !self.named.contains(file));
         let (files_written, bytes_written) =
             new.fold((0, 0), |(files, bytes), (_, len)| (files + 1, bytes + len));
@@ -645,16 +619,12 @@ impl Frozen {
             let (mapped, ids) =
                 write_segment(&self.dir, &mut self.faults, &part.segment, file, created)?;
             part.move_to_file(mapped, ids, file);
-            moved.push(Moved {
-                frozen,
-                written: part.clone(),
-            });
+            moved.push(Moved { frozen, written: part.clone() });
             file += 1;
         }
         Ok((parts, moved))
     }
 
-    /// Write the key files this checkpoint adds.
     fn write_keys(&mut self, created: &mut Vec<PathBuf>) -> Result<(), StorageError> {
         for NewKeyFile { key_file, records } in core::mem::take(&mut self.new_keys) {
             let name = self.dir.join(key_file.file_name());
@@ -703,15 +673,11 @@ fn plan_keys(
             files.pop();
         }
         let file = *next_file;
-        *next_file = file
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("the file ids are used up"))?;
+        *next_file =
+            file.checked_add(1).ok_or_else(|| io::Error::other("the file ids are used up"))?;
         let key_file = KeyFile::new(file, first, id - first);
         files.push(key_file);
-        added.push(NewKeyFile {
-            key_file,
-            records: keys.records(first, id),
-        });
+        added.push(NewKeyFile { key_file, records: keys.records(first, id) });
     }
     Ok((files, added))
 }
@@ -738,7 +704,6 @@ pub(super) fn write_segment(
     })
 }
 
-/// The manifest entries of `parts`, whose removals are `removals`.
 fn entries(
     dir: &Path,
     parts: &[Part],

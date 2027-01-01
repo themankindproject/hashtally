@@ -19,20 +19,18 @@ use openraft::type_config::async_runtime::WatchReceiver as _;
 
 use super::cluster::*;
 use super::log::to_wal;
-use super::tests::TempDir;
 use super::*;
 use crate::apply::Applier;
 use crate::config::Config;
 use crate::recover;
+use crate::test_dir::TempDir;
 use crate::wal;
 
 /// A seed from the clock, printed so that a failure can be run again with
 /// `HASHTALLY_SEED`.
 pub(super) fn seed() -> u64 {
-    let seed = std::env::var("HASHTALLY_SEED")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| {
+    let seed =
+        std::env::var("HASHTALLY_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(1, |d| d.as_nanos() as u64)
@@ -84,10 +82,7 @@ pub(super) async fn write_all(
     let mut answers = HashMap::new();
     for task in tasks {
         for (lsn, applied) in task.await.expect("a client") {
-            assert!(
-                answers.insert(lsn, applied).is_none(),
-                "{lsn} was answered twice"
-            );
+            assert!(answers.insert(lsn, applied).is_none(), "{lsn} was answered twice");
         }
     }
     answers
@@ -123,10 +118,8 @@ pub(super) fn clips(rng: &mut Rng, rows: &[Vec<(u32, u32)>]) -> Vec<Vec<(u32, u3
     (0..24)
         .map(|_| {
             let rows = written[rng.below(written.len() as u64) as usize];
-            let mut clip: Vec<(u32, u32)> = rows
-                .iter()
-                .map(|&(h, t)| (h, t.saturating_sub(30)))
-                .collect();
+            let mut clip: Vec<(u32, u32)> =
+                rows.iter().map(|&(h, t)| (h, t.saturating_sub(30))).collect();
             clip.extend((0..10).map(|i| (1000 + i, i)));
             clip
         })
@@ -135,11 +128,7 @@ pub(super) fn clips(rng: &mut Rng, rows: &[Vec<(u32, u32)>]) -> Vec<Vec<(u32, u3
 
 /// The entries of a log, in order.
 async fn committed(node: &Node) -> Vec<Entry> {
-    node.reader
-        .clone()
-        .try_get_log_entries(..)
-        .await
-        .expect("the log reads")
+    node.reader.clone().try_get_log_entries(..).await.expect("the log reads")
 }
 
 /// What a node that leads its own log would have answered for each position:
@@ -155,9 +144,7 @@ fn replay(dir: &std::path::Path, entries: &[Entry]) -> (HashMap<u64, Applied>, A
     for entry in entries {
         let id = to_wal(entry.log_id);
         let answer = if let EntryPayload::Normal(op) = &entry.payload {
-            let status = applier
-                .apply(id, op.tag(), op.payload())
-                .expect("the entry applies");
+            let status = applier.apply(id, op.tag(), op.payload()).expect("the entry applies");
             Applied::of(status)
         } else {
             applier.advance(id).expect("the entry passes");
@@ -172,16 +159,15 @@ fn replay(dir: &std::path::Path, entries: &[Entry]) -> (HashMap<u64, Applied>, A
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_nodes_fed_random_operations_end_equal() {
     let mut rng = Rng(seed());
-    let dir = TempDir::new("three-nodes");
+    let dir = TempDir::absent("three-nodes");
     // A snapshot every 60 entries, and no purge: the whole log is there to
     // replay at the end.
     let (net, nodes) = group(dir.path(), &[1, 2, 3], &raft_config(60, u64::MAX / 2)).await;
     let nodes = Arc::new(nodes);
 
     let mut versions = HashMap::new();
-    let (ops, rows): (Vec<_>, Vec<_>) = (0..600)
-        .map(|_| random_operation(&mut rng, 40, &mut versions))
-        .unzip();
+    let (ops, rows): (Vec<_>, Vec<_>) =
+        (0..600).map(|_| random_operation(&mut rng, 40, &mut versions)).unzip();
     let answers = write_all(&nodes, ops, 4).await;
     let last = *answers.keys().max().expect("answers");
     applied_everywhere(&nodes, last).await;
@@ -204,12 +190,7 @@ async fn three_nodes_fed_random_operations_end_equal() {
     // What readers see is the same: each node published what it applied.
     for node in nodes.iter() {
         let loaded = node.machine.current().load_full();
-        assert_eq!(
-            loaded.lsn,
-            Some(last),
-            "node {} published its last entry",
-            node.id
-        );
+        assert_eq!(loaded.lsn, Some(last), "node {} published its last entry", node.id);
         read_side(&loaded, &first.1, &queries);
     }
 
@@ -222,11 +203,7 @@ async fn three_nodes_fed_random_operations_end_equal() {
     for (lsn, applied) in &answers {
         assert_eq!(model_answers[lsn], *applied, "the answer at {lsn}");
     }
-    assert_eq!(
-        held(&model.snapshot(), &queries),
-        first.1,
-        "the model's state"
-    );
+    assert_eq!(held(&model.snapshot(), &queries), first.1, "the model's state");
     let kinds: std::collections::BTreeSet<_> = answers.values().map(|a| a.word()).collect();
     assert_eq!(kinds.len(), 4, "every answer came up: {kinds:?}");
     eprintln!(
@@ -239,17 +216,10 @@ async fn three_nodes_fed_random_operations_end_equal() {
     // Each node checkpointed on the way, merged off the apply thread, and its
     // snapshot is a whole catalog.
     for node in nodes.iter() {
-        assert!(
-            node.machine.merges() > 0,
-            "node {} ran merges on its merge thread",
-            node.id
-        );
+        assert!(node.machine.merges() > 0, "node {} ran merges on its merge thread", node.id);
         let mut machine = node.machine.clone();
-        let snapshot = machine
-            .get_current_snapshot()
-            .await
-            .expect("asked")
-            .expect("a snapshot was built");
+        let snapshot =
+            machine.get_current_snapshot().await.expect("asked").expect("a snapshot was built");
         assert!(snapshot.meta.last_log_id.is_some_and(|id| id.index >= 60));
         let report = verify::dir(snapshot.snapshot.path());
         assert!(report.is_clean(), "{:?}", report.faults);
@@ -265,20 +235,11 @@ async fn three_nodes_fed_random_operations_end_equal() {
 
 /// The log id of the entry at `index`, written by the leader of term 1.
 fn at(index: u64) -> LogId {
-    LogId::new(
-        LeaderId {
-            term: 1,
-            node_id: 1,
-        },
-        index,
-    )
+    LogId::new(LeaderId { term: 1, node_id: 1 }, index)
 }
 
 fn membership_entry(index: u64, nodes: &[u64]) -> Entry {
-    Entry::new(
-        at(index),
-        EntryPayload::Membership(Membership::from(members(nodes))),
-    )
+    Entry::new(at(index), EntryPayload::Membership(Membership::from(members(nodes))))
 }
 
 fn entry(index: u64, op: Operation) -> Entry {
@@ -287,9 +248,7 @@ fn entry(index: u64, op: Operation) -> Entry {
 
 async fn apply(machine: &mut StateMachine, entries: Vec<Entry>) -> io::Result<()> {
     machine
-        .apply(futures_util::stream::iter(
-            entries.into_iter().map(|entry| Ok((entry, None))),
-        ))
+        .apply(futures_util::stream::iter(entries.into_iter().map(|entry| Ok((entry, None)))))
         .await
 }
 
@@ -301,9 +260,7 @@ fn random_entries(
     keys: u64,
     versions: &mut HashMap<u64, u64>,
 ) -> Vec<Entry> {
-    (first..first + n)
-        .map(|index| entry(index, random_operation(rng, keys, versions).0))
-        .collect()
+    (first..first + n).map(|index| entry(index, random_operation(rng, keys, versions).0)).collect()
 }
 
 /// A state machine in `dir`, with the node's flag and what it reports to.
@@ -324,13 +281,7 @@ fn open_with(config: &Config, dir: &Path) -> (StateMachine, Arc<AtomicBool>) {
 }
 
 async fn held_by(machine: &StateMachine) -> Held {
-    held(
-        &machine
-            .inspect(Applier::snapshot)
-            .await
-            .expect("the state machine runs"),
-        &[],
-    )
+    held(&machine.inspect(Applier::snapshot).await.expect("the state machine runs"), &[])
 }
 
 /// What a pinned checkpoint holds, read from its files.
@@ -351,12 +302,9 @@ async fn snapshot_of(machine: &mut StateMachine) -> Snapshot {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn entries_are_applied_in_order_and_the_position_and_membership_follow() {
-    let dir = TempDir::new("apply");
+    let dir = TempDir::absent("apply");
     let (mut machine, _) = open(dir.path());
-    assert_eq!(
-        machine.applied_state().await.unwrap(),
-        (None, StoredMembership::default())
-    );
+    assert_eq!(machine.applied_state().await.unwrap(), (None, StoredMembership::default()));
     assert!(machine.get_current_snapshot().await.unwrap().is_none());
 
     let (a, b) = (key_of(1), key_of(2));
@@ -382,19 +330,9 @@ async fn entries_are_applied_in_order_and_the_position_and_membership_follow() {
     let state = held_by(&machine).await;
     // a: replaced at version 9, three rows; b: added, ignored at 4, removed at 6.
     assert_eq!(state.digests.len(), 1);
-    assert_eq!(
-        (
-            state.digests[0].key,
-            state.digests[0].version,
-            state.digests[0].rows
-        ),
-        (a, 9, 3)
-    );
-    let versions: Vec<_> = state
-        .references
-        .iter()
-        .map(|(key, version, live)| (*key, *version, *live))
-        .collect();
+    assert_eq!((state.digests[0].key, state.digests[0].version, state.digests[0].rows), (a, 9, 3));
+    let versions: Vec<_> =
+        state.references.iter().map(|(key, version, live)| (*key, *version, *live)).collect();
     assert_eq!(
         versions,
         vec![
@@ -412,10 +350,7 @@ async fn an_entry_that_cannot_be_applied_stops_the_state_machine_for_good() {
     for (name, entries) in [
         (
             "out of order",
-            vec![
-                membership_entry(0, &[1]),
-                entry(2, operation(&key_of(1), 1, Some(&[(1, 1)]))),
-            ],
+            vec![membership_entry(0, &[1]), entry(2, operation(&key_of(1), 1, Some(&[(1, 1)])))],
         ),
         (
             "not an operation",
@@ -425,15 +360,13 @@ async fn an_entry_that_cannot_be_applied_stops_the_state_machine_for_good() {
             ],
         ),
     ] {
-        let dir = TempDir::new("stops");
+        let dir = TempDir::absent("stops");
         let (mut machine, ready) = open(dir.path());
         let error = apply(&mut machine, entries).await.unwrap_err();
         eprintln!("{name}: {error}");
         assert!(!ready.load(Relaxed), "{name}: the node is not ready");
         assert!(
-            apply(&mut machine, vec![membership_entry(9, &[1])])
-                .await
-                .is_err(),
+            apply(&mut machine, vec![membership_entry(9, &[1])]).await.is_err(),
             "{name}: nothing is applied after"
         );
         assert!(
@@ -452,7 +385,7 @@ async fn an_entry_that_cannot_be_applied_stops_the_state_machine_for_good() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_snapshot_is_a_pinned_checkpoint_that_stays_as_it_was() {
     let mut rng = Rng(seed());
-    let dir = TempDir::new("pin");
+    let dir = TempDir::absent("pin");
     let (mut machine, _) = open(dir.path());
     let mut versions = HashMap::new();
     let mut first = vec![membership_entry(0, &[1, 2, 3])];
@@ -466,10 +399,7 @@ async fn a_snapshot_is_a_pinned_checkpoint_that_stays_as_it_was() {
     let pin = one.snapshot.path().to_path_buf();
     assert!(verify::dir(&pin).is_clean());
     assert_eq!(held_in(&pin), before, "the pin holds what the store held");
-    assert_eq!(
-        machine.get_current_snapshot().await.unwrap().unwrap().meta,
-        one.meta
-    );
+    assert_eq!(machine.get_current_snapshot().await.unwrap().unwrap().meta, one.meta);
     let again = snapshot_of(&mut machine).await;
     assert_eq!(
         again.snapshot.path(),
@@ -480,12 +410,7 @@ async fn a_snapshot_is_a_pinned_checkpoint_that_stays_as_it_was() {
 
     // The store goes on: more writes, merges, a newer checkpoint that replaces
     // the files of the old one in the store's directory.
-    apply(
-        &mut machine,
-        random_entries(&mut rng, 61, 80, 30, &mut versions),
-    )
-    .await
-    .unwrap();
+    apply(&mut machine, random_entries(&mut rng, 61, 80, 30, &mut versions)).await.unwrap();
     let after = held_by(&machine).await;
     assert_ne!(after, before);
     let two = snapshot_of(&mut machine).await;
@@ -498,17 +423,14 @@ async fn a_snapshot_is_a_pinned_checkpoint_that_stays_as_it_was() {
     assert!(verify::dir(&pin).is_clean());
     assert_eq!(held_in(&pin), before);
     drop(one);
-    assert!(
-        !pin.exists(),
-        "a pin that nothing holds and is not current goes"
-    );
+    assert!(!pin.exists(), "a pin that nothing holds and is not current goes");
     assert!(two.snapshot.path().exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_checkpoint_is_copied_out_of_band_and_installed_and_the_node_goes_on_from_there() {
     let mut rng = Rng(seed());
-    let (dir_a, dir_b) = (TempDir::new("install-a"), TempDir::new("install-b"));
+    let (dir_a, dir_b) = (TempDir::absent("install-a"), TempDir::absent("install-b"));
     let (mut a, _) = open(dir_a.path());
     let (mut b, _) = open(dir_b.path());
     let mut versions = HashMap::new();
@@ -521,15 +443,10 @@ async fn a_checkpoint_is_copied_out_of_band_and_installed_and_the_node_goes_on_f
     let received = b.receive_dir();
     let synced = replica::sync(snapshot.snapshot.path(), &received).unwrap();
     assert!(synced.files_copied > 0);
-    b.install_snapshot(&snapshot.meta, Pinned::received(&received))
-        .await
-        .unwrap();
+    b.install_snapshot(&snapshot.meta, Pinned::received(&received)).await.unwrap();
     assert_eq!(
         b.applied_state().await.unwrap(),
-        (
-            snapshot.meta.last_log_id,
-            snapshot.meta.last_membership.clone()
-        )
+        (snapshot.meta.last_log_id, snapshot.meta.last_membership.clone())
     );
     assert_eq!(held_by(&b).await, held_by(&a).await);
     assert_eq!(
@@ -561,7 +478,7 @@ async fn a_checkpoint_is_copied_out_of_band_and_installed_and_the_node_goes_on_f
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_snapshot_that_is_not_what_it_says_or_is_damaged_is_refused() {
     let mut rng = Rng(seed());
-    let (dir_a, dir_b) = (TempDir::new("refuse-a"), TempDir::new("refuse-b"));
+    let (dir_a, dir_b) = (TempDir::absent("refuse-a"), TempDir::absent("refuse-b"));
     let (mut a, _) = open(dir_a.path());
     let (mut b, _) = open(dir_b.path());
     let mut versions = HashMap::new();
@@ -579,10 +496,7 @@ async fn a_snapshot_that_is_not_what_it_says_or_is_damaged_is_refused() {
     let dir = copy(&b);
     let mut meta = snapshot.meta.clone();
     meta.last_log_id = Some(at(51));
-    let error = b
-        .install_snapshot(&meta, Pinned::received(&dir))
-        .await
-        .unwrap_err();
+    let error = b.install_snapshot(&meta, Pinned::received(&dir)).await.unwrap_err();
     assert!(error.to_string().contains("manifest"), "{error}");
     assert!(!dir.exists(), "a copy that was refused is removed");
 
@@ -600,18 +514,13 @@ async fn a_snapshot_that_is_not_what_it_says_or_is_damaged_is_refused() {
     // a file of its own.
     std::fs::remove_file(&segment).unwrap();
     std::fs::write(&segment, bytes).unwrap();
-    let error = b
-        .install_snapshot(&snapshot.meta, Pinned::received(&dir))
-        .await
-        .unwrap_err();
+    let error = b.install_snapshot(&snapshot.meta, Pinned::received(&dir)).await.unwrap_err();
     assert!(error.to_string().contains("damaged"), "{error}");
 
     // Nothing was disturbed: the node is as it was, and takes the good one.
     assert_eq!(b.applied_state().await.unwrap().0, None);
     let dir = copy(&b);
-    b.install_snapshot(&snapshot.meta, Pinned::received(&dir))
-        .await
-        .unwrap();
+    b.install_snapshot(&snapshot.meta, Pinned::received(&dir)).await.unwrap();
     assert_eq!(held_by(&b).await, held_by(&a).await);
     let _ = (a.stop(), b.stop());
 }
@@ -619,7 +528,7 @@ async fn a_snapshot_that_is_not_what_it_says_or_is_damaged_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_starts_from_a_seeded_checkpoint() {
     let mut rng = Rng(seed());
-    let (dir_a, dir_b) = (TempDir::new("seed-a"), TempDir::new("seed-b"));
+    let (dir_a, dir_b) = (TempDir::absent("seed-a"), TempDir::absent("seed-b"));
     let (mut a, _) = open(dir_a.path());
     let mut versions = HashMap::new();
     let mut first = vec![membership_entry(0, &[1, 2, 3])];
@@ -638,10 +547,7 @@ async fn a_node_starts_from_a_seeded_checkpoint() {
     let (mut b, _) = open(dir_b.path());
     assert_eq!(
         b.applied_state().await.unwrap(),
-        (
-            snapshot.meta.last_log_id,
-            snapshot.meta.last_membership.clone()
-        )
+        (snapshot.meta.last_log_id, snapshot.meta.last_membership.clone())
     );
     assert_eq!(held_by(&b).await, held_by(&a).await);
     let next = random_entries(&mut rng, 71, 30, 20, &mut versions);
@@ -662,7 +568,7 @@ async fn a_node_starts_from_a_seeded_checkpoint() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_leaves_a_last_checkpoint_and_a_crash_does_not() {
     let mut rng = Rng(seed());
-    let dir = TempDir::new("restart");
+    let dir = TempDir::absent("restart");
     let mut versions = HashMap::new();
     let (mut machine, _) = open(dir.path());
     let mut first = vec![membership_entry(0, &[1])];
@@ -677,34 +583,19 @@ async fn a_stop_leaves_a_last_checkpoint_and_a_crash_does_not() {
     assert_eq!(applied, Some(at(40)), "a stop checkpoints what was applied");
     assert_eq!(held_by(&machine).await, held_40);
     assert_eq!(
-        machine
-            .get_current_snapshot()
-            .await
-            .unwrap()
-            .unwrap()
-            .meta
-            .last_log_id,
+        machine.get_current_snapshot().await.unwrap().unwrap().meta.last_log_id,
         Some(at(40)),
         "and pins it"
     );
 
-    apply(
-        &mut machine,
-        random_entries(&mut rng, 41, 25, 20, &mut versions),
-    )
-    .await
-    .unwrap();
+    apply(&mut machine, random_entries(&mut rng, 41, 25, 20, &mut versions)).await.unwrap();
     assert_ne!(held_by(&machine).await, held_40);
     machine.crash();
     drop(machine);
 
     let (mut machine, _) = open(dir.path());
     let (applied, membership) = machine.applied_state().await.unwrap();
-    assert_eq!(
-        applied,
-        Some(at(40)),
-        "a crash leaves the checkpoint before it"
-    );
+    assert_eq!(applied, Some(at(40)), "a crash leaves the checkpoint before it");
     assert_eq!(membership.log_id(), &Some(at(0)));
     assert_eq!(held_by(&machine).await, held_40);
     machine.stop();
@@ -713,7 +604,7 @@ async fn a_stop_leaves_a_last_checkpoint_and_a_crash_does_not() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn merges_run_off_the_apply_thread_and_leave_what_one_node_applying_the_log_holds() {
     let mut rng = Rng(seed());
-    let dir = TempDir::new("merges");
+    let dir = TempDir::absent("merges");
     let (mut machine, _) = open(dir.path());
     let mut versions = HashMap::new();
     let mut entries = vec![membership_entry(0, &[1])];
@@ -738,23 +629,18 @@ async fn merges_run_off_the_apply_thread_and_leave_what_one_node_applying_the_lo
 /// pause between the entries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_checkpoint_asked_for_begins_between_large_references_that_never_pause() {
-    let dir = TempDir::new("large-references");
+    let dir = TempDir::absent("large-references");
     let mut config = server_config(&dir.path().join("store"), &dir.path().join("log"));
     config.buffer_postings = 30_000;
     let (mut machine, _) = open_with(&config, dir.path());
-    apply(&mut machine, vec![membership_entry(0, &[1])])
-        .await
-        .unwrap();
+    apply(&mut machine, vec![membership_entry(0, &[1])]).await.unwrap();
     let large = |index: u64| {
         let rows: Vec<(u32, u32)> = (0..8_000).map(|i| (index as u32 * 97 + i, i)).collect();
         entry(index, operation(&key_of(index), 1, Some(&rows)))
     };
     let mut index = 1;
     apply(&mut machine, vec![large(index)]).await.unwrap();
-    let mut builder = machine
-        .try_create_snapshot_builder(false)
-        .await
-        .expect("a builder");
+    let mut builder = machine.try_create_snapshot_builder(false).await.expect("a builder");
     let asked = tokio::spawn(async move { builder.build_snapshot().await });
     let since = std::time::Instant::now();
     while !asked.is_finished() {
@@ -781,9 +667,7 @@ pub(super) fn random_ops(
     keys: u64,
     versions: &mut HashMap<u64, u64>,
 ) -> (Vec<Operation>, Vec<Vec<(u32, u32)>>) {
-    (0..n)
-        .map(|_| random_operation(rng, keys, versions))
-        .unzip()
+    (0..n).map(|_| random_operation(rng, keys, versions)).unzip()
 }
 
 /// Every node of `nodes` holds what the first does, searched with `clips`.
@@ -802,7 +686,7 @@ pub(super) async fn assert_equal(nodes: &[Node], clips: &[Vec<(u32, u32)>]) -> H
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_that_fell_behind_is_sent_a_checkpoint_and_installs_it() {
     let mut rng = Rng(seed());
-    let dir = TempDir::new("behind");
+    let dir = TempDir::absent("behind");
     // A snapshot every 25 entries, the log kept 5 entries behind it.
     let (net, nodes) = group(dir.path(), &[1, 2, 3], &raft_config(25, 5)).await;
     let nodes = Arc::new(nodes);
@@ -817,21 +701,14 @@ async fn a_node_that_fell_behind_is_sent_a_checkpoint_and_installs_it() {
     // One follower is cut off while the leader and the other write far past
     // what the leader keeps of its log.
     let leader = nodes.iter().find(|n| n.raft.is_leader()).expect("a leader");
-    let victim = nodes
-        .iter()
-        .find(|n| n.id != leader.id)
-        .expect("a follower");
+    let victim = nodes.iter().find(|n| n.id != leader.id).expect("a follower");
     let behind = *answers.keys().max().expect("answers");
     net.cut(victim.id);
     let (ops, r) = random_ops(&mut rng, 200, 40, &mut versions);
     rows.extend(r);
     let mut last = 0;
     for op in &ops {
-        let response = leader
-            .raft
-            .client_write(op.clone())
-            .await
-            .expect("a write with a quorum");
+        let response = leader.raft.client_write(op.clone()).await.expect("a write with a quorum");
         last = response.log_id.index;
     }
     leader
@@ -854,8 +731,7 @@ async fn a_node_that_fell_behind_is_sent_a_checkpoint_and_installs_it() {
         .expect("it catches up");
     let sent = net.sent.lock().unwrap().clone();
     assert!(
-        sent.iter()
-            .any(|&(_, to, files, bytes)| to == victim.id && files > 0 && bytes > 0),
+        sent.iter().any(|&(_, to, files, bytes)| to == victim.id && files > 0 && bytes > 0),
         "a checkpoint was copied to it: {sent:?}"
     );
     assert_eq!(victim.machine.generation(), 2, "and installed");
@@ -878,7 +754,7 @@ async fn a_node_that_fell_behind_is_sent_a_checkpoint_and_installs_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarted_node_takes_up_from_its_last_checkpoint_and_the_log() {
     let mut rng = Rng(seed());
-    let dir = TempDir::new("restart-group");
+    let dir = TempDir::absent("restart-group");
     let config = raft_config(40, u64::MAX / 2);
     let (net, nodes) = group(dir.path(), &[1, 2, 3], &config).await;
     let mut nodes = nodes;
@@ -895,10 +771,7 @@ async fn a_restarted_node_takes_up_from_its_last_checkpoint_and_the_log() {
 
     // A follower is stopped; the others go on; it is started again and takes
     // up from its checkpoint, then the log.
-    let at = nodes
-        .iter()
-        .position(|n| !n.raft.is_leader())
-        .expect("a follower");
+    let at = nodes.iter().position(|n| !n.raft.is_leader()).expect("a follower");
     let stopped = nodes.remove(at);
     let id = stopped.id;
     stopped.stop(&net).await;
@@ -922,10 +795,7 @@ async fn a_restarted_node_takes_up_from_its_last_checkpoint_and_the_log() {
     let last = *answers.keys().max().unwrap();
     applied_everywhere(&shared, last).await;
     nodes = Arc::into_inner(shared).expect("no client is left");
-    let at = nodes
-        .iter()
-        .position(|n| !n.raft.is_leader())
-        .expect("a follower");
+    let at = nodes.iter().position(|n| !n.raft.is_leader()).expect("a follower");
     let crashed = nodes.remove(at);
     let id = crashed.id;
     crashed.crash(&net).await;
@@ -935,10 +805,7 @@ async fn a_restarted_node_takes_up_from_its_last_checkpoint_and_the_log() {
     assert_equal(&nodes, &queries).await;
 
     // The leader is stopped: another is elected, and the group goes on.
-    let at = nodes
-        .iter()
-        .position(|n| n.raft.is_leader())
-        .expect("a leader");
+    let at = nodes.iter().position(|n| n.raft.is_leader()).expect("a leader");
     let old = nodes.remove(at);
     let id = old.id;
     old.stop(&net).await;
@@ -964,7 +831,7 @@ async fn write_all_ids(nodes: Arc<Vec<Node>>, ops: Vec<Operation>) -> HashMap<u6
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_learner_seeded_from_a_checkpoint_joins_with_no_snapshot_sent() {
     let mut rng = Rng(seed());
-    let dir = TempDir::new("learner");
+    let dir = TempDir::absent("learner");
     // The leader keeps its log, so that the seeded node can take up from the
     // checkpoint.
     let (net, nodes) = group(dir.path(), &[1, 2, 3], &raft_config(40, u64::MAX / 2)).await;
@@ -980,13 +847,7 @@ async fn a_learner_seeded_from_a_checkpoint_joins_with_no_snapshot_sent() {
     // Asked for until it is there: openraft drops the request while it still makes
     // the snapshot before.
     let started = std::time::Instant::now();
-    while leader
-        .raft
-        .metrics()
-        .borrow_watched()
-        .snapshot
-        .is_none_or(|s| s.index < applied)
-    {
+    while leader.raft.metrics().borrow_watched().snapshot.is_none_or(|s| s.index < applied) {
         assert!(
             started.elapsed() < super::cluster::patience(Duration::from_secs(60)),
             "the leader snapshots what it applied"
@@ -994,12 +855,7 @@ async fn a_learner_seeded_from_a_checkpoint_joins_with_no_snapshot_sent() {
         leader.raft.trigger().snapshot().await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let snapshot = leader
-        .raft
-        .get_snapshot()
-        .await
-        .unwrap()
-        .expect("a snapshot");
+    let snapshot = leader.raft.get_snapshot().await.unwrap().expect("a snapshot");
     let position = snapshot.meta.last_log_id.expect("a position");
     assert!(position.index >= 40);
     let staging = dir.path().join("staging");
@@ -1078,7 +934,7 @@ fn storage<E: std::error::Error + 'static>(e: E) -> StorageError<TypeConfig> {
 impl StoreBuilder<TypeConfig, LogStore, StateMachine, TempDir> for Builder {
     async fn build(&self) -> Result<(TempDir, LogStore, StateMachine), StorageError<TypeConfig>> {
         self.built.fetch_add(1, Relaxed);
-        let dir = TempDir::new("suite");
+        let dir = TempDir::absent("suite");
         let logs = LogStore::open(dir.path().join("log"), self.options.clone()).map_err(storage)?;
         let (machine, _) = open(dir.path());
         machine.allow_gaps().await;
@@ -1091,16 +947,10 @@ fn run_suite(options: wal::Options) {
     TypeConfig::run({
         let built = built.clone();
         async move {
-            Suite::test_all(Builder { options, built })
-                .await
-                .expect("the suite passes");
+            Suite::test_all(Builder { options, built }).await.expect("the suite passes");
         }
     });
-    assert_eq!(
-        built.load(Relaxed),
-        CASES + EXTRA_STORES,
-        "the suite ran every case"
-    );
+    assert_eq!(built.load(Relaxed), CASES + EXTRA_STORES, "the suite ran every case");
 }
 
 #[test]
@@ -1111,20 +961,12 @@ fn the_suite_passes_with_the_wals_own_settings() {
 #[test]
 fn the_suite_passes_with_segments_and_batches_of_a_few_records() {
     // A record of a blank entry is 33 bytes: five to a segment, two to a batch.
-    run_suite(wal::Options {
-        segment_bytes: 200,
-        max_batch_bytes: 80,
-        ..wal::Options::default()
-    });
+    run_suite(wal::Options { segment_bytes: 200, max_batch_bytes: 80, ..wal::Options::default() });
 }
 
 #[test]
 fn the_suite_passes_with_a_segment_that_holds_one_record() {
-    run_suite(wal::Options {
-        segment_bytes: 53,
-        max_batch_bytes: 1,
-        ..wal::Options::default()
-    });
+    run_suite(wal::Options { segment_bytes: 53, max_batch_bytes: 1, ..wal::Options::default() });
 }
 
 // What the group's apply costs over the apply of a node that leads its own log,
@@ -1136,10 +978,7 @@ fn the_suite_passes_with_a_segment_that_holds_one_record() {
 // directory; the median of the rounds.
 
 fn dir_bytes(dir: &Path) -> u64 {
-    std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().metadata().unwrap().len())
-        .sum()
+    std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum()
 }
 
 fn median(mut xs: Vec<Duration>) -> Duration {
@@ -1154,9 +993,8 @@ fn bench_entries(rng: &mut Rng, n: u64, rows: u64, keys: u64) -> Vec<Entry> {
             let key = rng.below(keys);
             let version = versions.entry(key).or_insert(0);
             *version += 1;
-            let mut r: Vec<(u32, u32)> = (0..rows)
-                .map(|_| (rng.below(1 << 20) as u32, rng.below(1 << 20) as u32))
-                .collect();
+            let mut r: Vec<(u32, u32)> =
+                (0..rows).map(|_| (rng.below(1 << 20) as u32, rng.below(1 << 20) as u32)).collect();
             r.sort_unstable();
             let payload = crate::ops::upsert_payload(&key_of(key), *version, &r);
             entry(index, Operation::new(crate::ops::UPSERT, payload))
@@ -1169,10 +1007,8 @@ fn bench_config(dir: &Path, tiny: bool) -> Config {
     if tiny {
         return server_config(&dir.join("store"), &dir.join("log"));
     }
-    let mut config = Config::new(crate::config::Source::Store {
-        path: dir.join("store"),
-        wal: dir.join("log"),
-    });
+    let mut config =
+        Config::new(crate::config::Source::Store { path: dir.join("store"), wal: dir.join("log") });
     config.log = crate::log::Log::off();
     config
 }
@@ -1182,30 +1018,23 @@ fn bench_config(dir: &Path, tiny: bool) -> Config {
 async fn costs() {
     let base =
         std::env::var("HASHTALLY_BENCH_DIR").map_or_else(|_| std::env::temp_dir(), Into::into);
-    let rounds: usize = std::env::var("HASHTALLY_BENCH_ROUNDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(7);
+    let rounds: usize =
+        std::env::var("HASHTALLY_BENCH_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(7);
     let mut rng = Rng(seed());
     apply_costs(&base, rounds, &mut rng).await;
     snapshot_costs(&base, rounds, &mut rng).await;
 }
 
 async fn apply_costs(base: &Path, rounds: usize, rng: &mut Rng) {
-    for (tiny, entries, rows, keys) in [
-        (false, 20_000, 40, 5_000),
-        (true, 20_000, 40, 5_000),
-        (false, 600, 4_150, 300),
-    ] {
+    for (tiny, entries, rows, keys) in
+        [(false, 20_000, 40, 5_000), (true, 20_000, 40, 5_000), (false, 600, 4_150, 300)]
+    {
         let ops = bench_entries(rng, entries, rows, keys);
         let (mut applier_times, mut one, mut chunks) = (Vec::new(), Vec::new(), Vec::new());
         for round in 0..rounds {
             // The apply path of a node that leads its own log, as it runs a
             // batch: apply each, publish once in 64.
-            let dir = base.join(format!(
-                "hashtally-costs-{}-applier-{round}",
-                std::process::id()
-            ));
+            let dir = base.join(format!("hashtally-costs-{}-applier-{round}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let config = bench_config(&dir, tiny);
             let (store, _) = recover::open_store(&dir.join("store"), false).unwrap();
@@ -1236,10 +1065,8 @@ async fn apply_costs(base: &Path, rounds: usize, rng: &mut Rng) {
             let _ = std::fs::remove_dir_all(&dir);
 
             for (size, times) in [(1usize, &mut one), (64, &mut chunks)] {
-                let dir = base.join(format!(
-                    "hashtally-costs-{}-machine-{round}",
-                    std::process::id()
-                ));
+                let dir =
+                    base.join(format!("hashtally-costs-{}-machine-{round}", std::process::id()));
                 let _ = std::fs::remove_dir_all(&dir);
                 let (mut machine, _) = open_with(&bench_config(&dir, tiny), &dir);
                 let mut rest = ops.clone();
@@ -1288,9 +1115,7 @@ async fn snapshot_costs(base: &Path, rounds: usize, rng: &mut Rng) {
         replica::sync(snapshot.snapshot.path(), &received).unwrap();
         copy.push(started.elapsed());
         let started = std::time::Instant::now();
-        b.install_snapshot(&snapshot.meta, Pinned::received(&received))
-            .await
-            .unwrap();
+        b.install_snapshot(&snapshot.meta, Pinned::received(&received)).await.unwrap();
         install.push(started.elapsed());
         // A new checkpoint is only made after something was applied.
         let next = entry(

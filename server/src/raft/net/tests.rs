@@ -46,16 +46,17 @@ use crate::raft::contact::Contact;
 use crate::raft::machine_tests::{
     applied_everywhere, assert_equal, clips, random_ops, seed, write, write_all,
 };
-use crate::raft::tests::TempDir;
 use crate::raft::{
     Answer, Applied, Done, Entry, LogId, LogStore, Membership, Operation, Raft, Refusal,
     StateMachine, TypeConfig, Vote, Writes,
 };
 use crate::release::{self, Level};
 use crate::room::Room;
+use crate::test_dir::TempDir;
 use crate::wal;
 
-#[path = "../../../tests/group/certs.rs"]
+#[allow(dead_code, reason = "the integration tests use the rest of it")]
+#[path = "../../../tests/support/certs.rs"]
 mod certs;
 
 // The wire.
@@ -65,23 +66,12 @@ fn at(term: u64, index: u64) -> LogId {
 }
 
 fn vote(term: u64, node: u64, committed: bool) -> Vote {
-    Vote {
-        leader_id: LeaderId {
-            term,
-            node_id: node,
-        },
-        committed,
-    }
+    Vote { leader_id: LeaderId { term, node_id: node }, committed }
 }
 
 fn operation_entry(index: u64, tag: u8, len: usize) -> Entry {
-    let payload: Vec<u8> = (0..len)
-        .map(|j| (index as u8).wrapping_add(j as u8))
-        .collect();
-    Entry::new(
-        at(2, index),
-        EntryPayload::Normal(Operation::new(tag, Bytes::from(payload))),
-    )
+    let payload: Vec<u8> = (0..len).map(|j| (index as u8).wrapping_add(j as u8)).collect();
+    Entry::new(at(2, index), EntryPayload::Normal(Operation::new(tag, Bytes::from(payload))))
 }
 
 /// Whether two entries are the same, which entries do not say for themselves.
@@ -111,26 +101,19 @@ async fn through(mut out: Out) -> Frame {
     let mut bytes = Vec::new();
     out.write(&mut bytes).await.expect("the frame is written");
     assert_eq!(bytes.len(), out.len(), "the frame is as long as it says");
-    read_frame(&mut bytes.as_slice())
-        .await
-        .expect("the frame is read")
-        .expect("a frame")
+    read_frame(&mut bytes.as_slice()).await.expect("the frame is read").expect("a frame")
 }
 
 #[tokio::test]
 async fn an_append_request_is_the_same_after_the_wire_and_its_payloads_are_slices_of_the_frame() {
-    let members: BTreeMap<u64, BasicNode> = (1..=3)
-        .map(|id| (id, BasicNode::new(format!("10.0.0.{id}:7000"))))
-        .collect();
+    let members: BTreeMap<u64, BasicNode> =
+        (1..=3).map(|id| (id, BasicNode::new(format!("10.0.0.{id}:7000")))).collect();
     let entries = vec![
         Entry::new(at(2, 10), EntryPayload::Blank),
         operation_entry(11, 1, 28),
         operation_entry(12, 2, 4_150 * 8 + 28),
         operation_entry(13, 16, 0),
-        Entry::new(
-            at(2, 14),
-            EntryPayload::Membership(Membership::from(members)),
-        ),
+        Entry::new(at(2, 14), EntryPayload::Membership(Membership::from(members))),
         operation_entry(15, 1, 1_024),
         operation_entry(16, 1, 1_025),
     ];
@@ -153,18 +136,12 @@ async fn an_append_request_is_the_same_after_the_wire_and_its_payloads_are_slice
     };
     let range = body.as_ptr_range();
     let at = big.payload().as_ptr();
-    assert!(
-        range.contains(&at),
-        "the payload lies in the frame's buffer"
-    );
+    assert!(range.contains(&at), "the payload lies in the frame's buffer");
 }
 
 #[tokio::test]
 async fn an_append_request_that_is_cut_short_or_lies_is_refused_not_followed() {
-    let sent = request(vec![
-        operation_entry(11, 1, 28),
-        operation_entry(12, 2, 3_000),
-    ]);
+    let sent = request(vec![operation_entry(11, 1, 28), operation_entry(12, 2, 3_000)]);
     let frame = through(wire::encode_append(&sent).expect("encoded")).await;
     let whole = frame.body;
     for cut in 0..whole.len() {
@@ -176,28 +153,19 @@ async fn an_append_request_that_is_cut_short_or_lies_is_refused_not_followed() {
     }
     let mut longer = whole.to_vec();
     longer.push(0);
-    assert!(
-        wire::decode_append(Bytes::from(longer)).is_err(),
-        "trailing bytes"
-    );
+    assert!(wire::decode_append(Bytes::from(longer)).is_err(), "trailing bytes");
 
     // A count of entries that the body cannot hold costs nothing to refuse.
     let mut lying = whole.to_vec();
     let count_at = 17 + 25 + 25;
     lying[count_at..count_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert!(
-        wire::decode_append(Bytes::from(lying)).is_err(),
-        "a count too big"
-    );
+    assert!(wire::decode_append(Bytes::from(lying)).is_err(), "a count too big");
 
     // A payload longer than the body.
     let mut long_payload = whole.to_vec();
     let first_len = count_at + 4 + 24 + 1;
     long_payload[first_len..first_len + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert!(
-        wire::decode_append(Bytes::from(long_payload)).is_err(),
-        "a payload too long"
-    );
+    assert!(wire::decode_append(Bytes::from(long_payload)).is_err(), "a payload too long");
 }
 
 #[tokio::test]
@@ -205,10 +173,7 @@ async fn append_answers_are_the_same_after_the_wire() {
     let answers = [
         Ok(None),
         Ok(Some(at(2, 40))),
-        Err(AppendError::Conflict {
-            log_id: at(2, 41),
-            hint: None,
-        }),
+        Err(AppendError::Conflict { log_id: at(2, 41), hint: None }),
         Err(AppendError::Conflict {
             log_id: at(2, 41),
             hint: Some(ConflictHint::new(vec![at(1, 10), at(2, 20), at(2, 30)])),
@@ -226,10 +191,7 @@ async fn append_answers_are_the_same_after_the_wire() {
                 Err(AppendError::Conflict { log_id: b, hint: y }),
             ) => {
                 assert_eq!(a, b);
-                assert_eq!(
-                    x.as_ref().map(|h| &h.log_ids),
-                    y.as_ref().map(|h| &h.log_ids)
-                );
+                assert_eq!(x.as_ref().map(|h| &h.log_ids), y.as_ref().map(|h| &h.log_ids));
             }
             (Err(AppendError::HigherVote(a)), Err(AppendError::HigherVote(b))) => assert_eq!(a, b),
             _ => panic!("{answer:?} came back as {got:?}"),
@@ -270,14 +232,8 @@ async fn the_frames_roles_entries_and_answers_of_a_release_are_the_ones_it_was_f
         [1, 2, 3, 4, 5, 6, 7, 8, 9, 0x80, 0xFF],
         "a frame kind that is added is a release of its own"
     );
-    let roles: Vec<u8> = (0..=u8::MAX)
-        .filter(|&byte| Role::from_byte(byte).is_some())
-        .collect();
-    assert_eq!(
-        roles,
-        [1, 2, 3, 4],
-        "a role that is added is a release of its own"
-    );
+    let roles: Vec<u8> = (0..=u8::MAX).filter(|&byte| Role::from_byte(byte).is_some()).collect();
+    assert_eq!(roles, [1, 2, 3, 4], "a role that is added is a release of its own");
 
     // The answers to a forwarded write, 0 to 6 and no more: the bodies that are
     // whole for each, and an answer of any other kind refused.
@@ -299,16 +255,10 @@ async fn the_frames_roles_entries_and_answers_of_a_release_are_the_ones_it_was_f
         (6, b"the disk is full".to_vec()),
     ];
     for (answer, rest) in &whole {
-        assert!(
-            wire::decode_forward_reply(reply(*answer, rest)).is_ok(),
-            "answer {answer}"
-        );
+        assert!(wire::decode_forward_reply(reply(*answer, rest)).is_ok(), "answer {answer}");
     }
     for answer in 7..=u8::MAX {
-        assert!(
-            wire::decode_forward_reply(reply(answer, &[0; 16])).is_err(),
-            "answer {answer}"
-        );
+        assert!(wire::decode_forward_reply(reply(answer, &[0; 16])).is_err(), "answer {answer}");
     }
     // The kinds of an entry of the log: operations, and 3 to 5 for the group's
     // own; 6 to 15 are not given, and 0 is a record that was never written.
@@ -456,7 +406,7 @@ impl Harness {
             spare.insert(id, listener);
         }
         Self {
-            dir: TempDir::new(name),
+            dir: TempDir::absent(name),
             authority: certs::Authority::new("hashtally test authority"),
             config,
             options,
@@ -512,9 +462,7 @@ impl Harness {
     async fn start(&mut self, id: u64) {
         let listener = match self.spare.remove(&id) {
             Some(listener) => listener,
-            None => TcpListener::bind(self.listen[&id])
-                .await
-                .expect("the port binds again"),
+            None => TcpListener::bind(self.listen[&id]).await.expect("the port binds again"),
         };
         // One level for everything on the node that writes a format.
         let level = Level::default();
@@ -522,15 +470,8 @@ impl Harness {
         let root = self.dir.path().join(format!("node{id}"));
         let (log_dir, store_dir) = (root.join("log"), root.join("store"));
         let failing = self.failing.entry(id).or_default().clone();
-        let disk = self
-            .disks
-            .entry(id)
-            .or_insert_with(|| Disk::fixed(95, &["store"]))
-            .clone();
-        let space = Room {
-            disk,
-            ids: Arc::default(),
-        };
+        let disk = self.disks.entry(id).or_insert_with(|| Disk::fixed(95, &["store"])).clone();
+        let space = Room { disk, ids: Arc::default() };
         let mut store = LogStore::open(
             &log_dir,
             wal::Options {
@@ -553,15 +494,9 @@ impl Harness {
         let machine =
             StateMachine::open(&node_config, &store_dir).expect("the state machine opens");
         let factory = Factory::new(net.clone());
-        let raft = Raft::new(
-            id,
-            self.config.clone(),
-            factory.clone(),
-            store,
-            machine.clone(),
-        )
-        .await
-        .expect("the node starts");
+        let raft = Raft::new(id, self.config.clone(), factory.clone(), store, machine.clone())
+            .await
+            .expect("the node starts");
         let shared = Arc::new(Shared {
             net: net.clone(),
             raft: raft.clone(),
@@ -582,29 +517,10 @@ impl Harness {
         let writes = Arc::new(
             Writes::new(id, &raft, net.clone(), Contact::new(max * 3)).with_room(space.clone()),
         );
-        let admin = Arc::new(
-            Admin::new(id, &raft, Log::off())
-                .timed(min, max * 3)
-                .asking(net.clone()),
-        );
-        let node = Node {
-            id,
-            raft,
-            machine,
-            reader,
-        };
-        self.running.insert(
-            id,
-            Running {
-                node,
-                net,
-                factory,
-                server,
-                room: space,
-                writes,
-                admin,
-            },
-        );
+        let admin =
+            Arc::new(Admin::new(id, &raft, Log::off()).timed(min, max * 3).asking(net.clone()));
+        let node = Node { id, raft, machine, reader };
+        self.running.insert(id, Running { node, net, factory, server, room: space, writes, admin });
     }
 
     async fn start_all(&mut self) {
@@ -618,16 +534,9 @@ impl Harness {
     async fn stop(&mut self, id: u64) {
         let running = self.running.remove(&id).expect("a running node");
         running.server.stop().await;
-        running
-            .node
-            .raft
-            .shutdown()
-            .await
-            .expect("the node shuts down");
+        running.node.raft.shutdown().await.expect("the node shuts down");
         let machine = running.node.machine.clone();
-        tokio::task::spawn_blocking(move || machine.stop())
-            .await
-            .expect("the state machine stops");
+        tokio::task::spawn_blocking(move || machine.stop()).await.expect("the state machine stops");
     }
 
     /// Stop node `id` as a crash would: what it applied last is only in its log,
@@ -635,12 +544,7 @@ impl Harness {
     async fn crash(&mut self, id: u64) {
         let running = self.running.remove(&id).expect("a running node");
         running.server.stop().await;
-        running
-            .node
-            .raft
-            .shutdown()
-            .await
-            .expect("the node shuts down");
+        running.node.raft.shutdown().await.expect("the node shuts down");
         let machine = running.node.machine.clone();
         tokio::task::spawn_blocking(move || machine.crash())
             .await
@@ -665,12 +569,7 @@ impl Harness {
     /// Initialize the group at its first node and wait for a leader.
     async fn initialize(&self) {
         let first = self.running.values().next().expect("a node");
-        first
-            .node
-            .raft
-            .initialize(self.members())
-            .await
-            .expect("the group is initialized");
+        first.node.raft.initialize(self.members()).await.expect("the group is initialized");
         first
             .node
             .raft
@@ -694,10 +593,7 @@ impl Harness {
     }
 
     fn leader(&self) -> &Running {
-        self.running
-            .values()
-            .find(|r| r.node.raft.is_leader())
-            .expect("a leader")
+        self.running.values().find(|r| r.node.raft.is_leader()).expect("a leader")
     }
 
     fn stats(&self, id: u64) -> &Stats {
@@ -724,13 +620,9 @@ async fn reaches(c: &AtomicU64, n: u64, what: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_nodes_over_mutual_tls_elect_replicate_and_end_equal() {
     let mut rng = Rng(seed());
-    let mut h = Harness::new(
-        "equal",
-        &[1, 2, 3],
-        cluster::raft_config(1_000, 100),
-        Options::default(),
-    )
-    .await;
+    let mut h =
+        Harness::new("equal", &[1, 2, 3], cluster::raft_config(1_000, 100), Options::default())
+            .await;
     h.start_all().await;
     h.initialize().await;
     let nodes = Arc::new(h.nodes());
@@ -740,11 +632,7 @@ async fn three_nodes_over_mutual_tls_elect_replicate_and_end_equal() {
     // The largest write the service takes, and a few: 4150 rows.
     for n in 0..3u64 {
         let big: Vec<(u32, u32)> = (0..4_150).map(|i| (rng.below(300) as u32, i)).collect();
-        ops.push(cluster::operation(
-            &cluster::key_of(1_000 + n),
-            1,
-            Some(&big),
-        ));
+        ops.push(cluster::operation(&cluster::key_of(1_000 + n), 1, Some(&big)));
         rows.push(big);
     }
     let answers = write_all(&nodes, ops, 4).await;
@@ -754,64 +642,38 @@ async fn three_nodes_over_mutual_tls_elect_replicate_and_end_equal() {
 
     let leader = h.leader();
     let lead = leader.node.id;
-    assert!(
-        counter(&leader.net.stats.appends_sent) > 0,
-        "the leader sent appends"
-    );
+    assert!(counter(&leader.net.stats.appends_sent) > 0, "the leader sent appends");
     assert!(counter(&leader.net.stats.append_bytes_sent) > 3 * 4_150 * 8);
     for id in [1, 2, 3].into_iter().filter(|&id| id != lead) {
-        assert!(
-            counter(&h.stats(id).appends_received) > 0,
-            "node {id} took appends"
-        );
+        assert!(counter(&h.stats(id).appends_received) > 0, "node {id} took appends");
         assert!(counter(&h.stats(id).accepted) > 0);
     }
     for id in [1, 2, 3] {
-        assert_eq!(
-            counter(&h.stats(id).snapshots_sent),
-            0,
-            "no checkpoint was needed"
-        );
+        assert_eq!(counter(&h.stats(id).snapshots_sent), 0, "no checkpoint was needed");
     }
     h.stop_all().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_hands_leadership_to_a_peer_that_takes_it_at_once() {
-    let mut h = Harness::new(
-        "transfer",
-        &[1, 2, 3],
-        cluster::raft_config(1_000, 100),
-        Options::default(),
-    )
-    .await;
+    let mut h =
+        Harness::new("transfer", &[1, 2, 3], cluster::raft_config(1_000, 100), Options::default())
+            .await;
     h.start_all().await;
     h.initialize().await;
     let nodes = h.nodes();
     let first = h.leader().node.clone();
-    let to = nodes
-        .iter()
-        .find(|n| n.id != first.id)
-        .expect("a peer")
-        .clone();
+    let to = nodes.iter().find(|n| n.id != first.id).expect("a peer").clone();
     // Writes have been made, as a group in service has.
     let mut rng = Rng(seed());
     let (ops, _) = random_ops(&mut rng, 10, 5, &mut HashMap::new());
     for op in &ops {
         write(&nodes, op).await;
     }
-    first
-        .raft
-        .trigger()
-        .transfer_leader(to.id)
-        .await
-        .expect("the request is taken");
+    first.raft.trigger().transfer_leader(to.id).await.expect("the request is taken");
     to.raft
         .wait(Some(cluster::patience(Duration::from_secs(30))))
-        .metrics(
-            |m| m.current_leader == Some(to.id) && m.state.is_leader(),
-            "the peer leads",
-        )
+        .metrics(|m| m.current_leader == Some(to.id) && m.state.is_leader(), "the peer leads")
         .await
         .expect("the peer takes leadership");
     // The group takes writes under the new leader.
@@ -830,9 +692,7 @@ async fn write_big(leader: &Node, rng: &mut Rng, from: u64, n: u64) -> (u64, Vec
     let mut last = 0;
     let mut all = Vec::new();
     for key in from..from + n {
-        let rows: Vec<(u32, u32)> = (0..4_150)
-            .map(|i| (rng.below(5_000) as u32, i * 3))
-            .collect();
+        let rows: Vec<(u32, u32)> = (0..4_150).map(|i| (rng.below(5_000) as u32, i * 3)).collect();
         let response = leader
             .raft
             .client_write(cluster::operation(&cluster::key_of(key), 1, Some(&rows)))
@@ -847,13 +707,8 @@ async fn write_big(leader: &Node, rng: &mut Rng, from: u64, n: u64) -> (u64, Vec
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_that_fell_behind_is_sent_a_checkpoint_over_tls_and_installs_it() {
     let mut rng = Rng(seed());
-    let mut h = Harness::new(
-        "behind",
-        &[1, 2, 3],
-        cluster::raft_config(25, 5),
-        Options::default(),
-    )
-    .await;
+    let mut h =
+        Harness::new("behind", &[1, 2, 3], cluster::raft_config(25, 5), Options::default()).await;
     h.start_all().await;
     h.initialize().await;
     let nodes = Arc::new(h.nodes());
@@ -865,13 +720,7 @@ async fn a_node_that_fell_behind_is_sent_a_checkpoint_over_tls_and_installs_it()
 
     // One follower is stopped while the leader and the other write far past
     // what the leader keeps of its log.
-    let victim = h
-        .running
-        .values()
-        .find(|r| !r.node.raft.is_leader())
-        .expect("a follower")
-        .node
-        .id;
+    let victim = h.running.values().find(|r| !r.node.raft.is_leader()).expect("a follower").node.id;
     h.stop(victim).await;
     let leader = h.leader().node.clone();
     let (ops, r) = random_ops(&mut rng, 200, 40, &mut versions);
@@ -882,17 +731,9 @@ async fn a_node_that_fell_behind_is_sent_a_checkpoint_over_tls_and_installs_it()
         // its place: the write is sent again (its version decides), to whoever leads.
         let started = std::time::Instant::now();
         last = loop {
-            let node = h
-                .running
-                .values()
-                .find(|r| r.node.raft.is_leader())
-                .map(|r| r.node.clone());
+            let node = h.running.values().find(|r| r.node.raft.is_leader()).map(|r| r.node.clone());
             let answer = match node {
-                Some(node) => node
-                    .raft
-                    .client_write(op.clone())
-                    .await
-                    .map_err(|e| e.to_string()),
+                Some(node) => node.raft.client_write(op.clone()).await.map_err(|e| e.to_string()),
                 None => Err("no node leads".to_owned()),
             };
             match answer {
@@ -928,12 +769,7 @@ async fn a_node_that_fell_behind_is_sent_a_checkpoint_over_tls_and_installs_it()
     reaches(&h.stats(lead).snapshots_sent, 1, "checkpoints sent").await;
     assert!(counter(&h.stats(lead).snapshot_files_sent) >= 1);
     assert!(counter(&h.stats(lead).snapshot_bytes_sent) > 0);
-    reaches(
-        &h.stats(victim).snapshots_installed,
-        1,
-        "checkpoints installed",
-    )
-    .await;
+    reaches(&h.stats(victim).snapshots_installed, 1, "checkpoints installed").await;
     assert_eq!(counter(&h.stats(victim).snapshots_installed), 1);
     assert!(counter(&h.stats(victim).snapshot_files_received) >= 1);
     assert_eq!(counter(&h.stats(victim).snapshot_faults), 0);
@@ -983,14 +819,7 @@ impl Proxy {
                 tokio::spawn(pipe(client, server, l.clone(), hd.clone(), c.clone()));
             }
         });
-        Self {
-            addr,
-            limit,
-            held,
-            cuts,
-            accepted,
-            task,
-        }
+        Self { addr, limit, held, cuts, accepted, task }
     }
 }
 
@@ -1046,27 +875,17 @@ fn newest_pin(pins: &std::path::Path) -> (Vec<(String, u64)>, usize) {
     let mut best: Option<(u64, PathBuf)> = None;
     for entry in std::fs::read_dir(pins).expect("the pins") {
         let path = entry.expect("an entry").path();
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_owned();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned();
         if name.starts_with("recv-") || !path.join("MANIFEST").exists() {
             continue;
         }
-        let index: u64 = name
-            .split('-')
-            .next()
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(0);
+        let index: u64 = name.split('-').next().and_then(|n| n.parse().ok()).unwrap_or(0);
         if best.as_ref().is_none_or(|(i, _)| index > *i) {
             best = Some((index, path));
         }
     }
     let (_, dir) = best.expect("a pinned checkpoint");
-    let manifest = std::fs::metadata(dir.join("MANIFEST"))
-        .expect("a manifest")
-        .len() as usize;
+    let manifest = std::fs::metadata(dir.join("MANIFEST")).expect("a manifest").len() as usize;
     let mut files: Vec<(String, u64)> = std::fs::read_dir(&dir)
         .expect("the pin")
         .filter_map(Result::ok)
@@ -1086,11 +905,7 @@ fn received_files(pins: &std::path::Path) -> Vec<(PathBuf, u64)> {
     let mut arrived = Vec::new();
     for entry in std::fs::read_dir(pins).expect("the pins") {
         let path = entry.expect("an entry").path();
-        if !path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("recv-"))
-        {
+        if !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("recv-")) {
             continue;
         }
         for file in std::fs::read_dir(&path).expect("the copy") {
@@ -1124,11 +939,7 @@ async fn settled_files(pins: &std::path::Path) -> Vec<(PathBuf, u64)> {
 /// Flip a byte of the file at `path`.
 fn damage(path: &std::path::Path, at: u64) {
     use std::os::unix::fs::FileExt;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .expect("the file");
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(path).expect("the file");
     let mut byte = [0u8; 1];
     file.read_exact_at(&mut byte, at).expect("a byte");
     byte[0] ^= 0x5a;
@@ -1140,13 +951,8 @@ fn damage(path: &std::path::Path, at: u64) {
 async fn a_checkpoint_copy_that_is_cut_goes_on_with_the_files_that_arrived_and_resends_a_damaged_one()
  {
     let mut rng = Rng(seed());
-    let mut h = Harness::new(
-        "resume",
-        &[1, 2, 3],
-        cluster::raft_config(10, 5),
-        Options::default(),
-    )
-    .await;
+    let mut h =
+        Harness::new("resume", &[1, 2, 3], cluster::raft_config(10, 5), Options::default()).await;
     // Node 3 is reached through a proxy that will cut the copy.
     let proxy = Proxy::start(h.listen[&3]).await;
     h.dial.insert(3, proxy.addr);
@@ -1164,20 +970,14 @@ async fn a_checkpoint_copy_that_is_cut_goes_on_with_the_files_that_arrived_and_r
     leader
         .raft
         .wait(Some(cluster::patience(Duration::from_secs(120))))
-        .metrics(
-            |m| m.purged.is_some_and(|p| p.index > behind),
-            "the log node 3 needs is purged",
-        )
+        .metrics(|m| m.purged.is_some_and(|p| p.index > behind), "the log node 3 needs is purged")
         .await
         .expect("the log is purged");
     // Let the leader's last checkpoint settle: it is the one that is copied.
     leader
         .raft
         .wait(Some(cluster::patience(Duration::from_secs(120))))
-        .metrics(
-            |m| m.snapshot.is_some_and(|s| s.index + 10 > last),
-            "a recent checkpoint",
-        )
+        .metrics(|m| m.snapshot.is_some_and(|s| s.index + 10 > last), "a recent checkpoint")
         .await
         .expect("a checkpoint");
 
@@ -1214,15 +1014,8 @@ async fn a_checkpoint_copy_that_is_cut_goes_on_with_the_files_that_arrived_and_r
     // checkpoint since they were listed (a busy machine holds an election
     // now and then, and each takes an entry), so it is the longer list that counts.
     let (sent, _) = newest_pin(leader.machine.pins_dir());
-    assert!(
-        arrived.len() < files.len().max(sent.len()),
-        "and not all of them"
-    );
-    let (path, len) = arrived
-        .iter()
-        .max_by_key(|(_, len)| *len)
-        .expect("a file")
-        .clone();
+    assert!(arrived.len() < files.len().max(sent.len()), "and not all of them");
+    let (path, len) = arrived.iter().max_by_key(|(_, len)| *len).expect("a file").clone();
     damage(&path, len / 2);
 
     // The copy may go on.
@@ -1261,13 +1054,8 @@ async fn a_checkpoint_copy_that_is_cut_goes_on_with_the_files_that_arrived_and_r
 
 /// A node's peer port alone, nothing initialized: what the handshakes meet.
 async fn lone_port() -> (Harness, SocketAddr) {
-    let mut h = Harness::new(
-        "port",
-        &[1],
-        cluster::raft_config(1_000, 100),
-        Options::default(),
-    )
-    .await;
+    let mut h =
+        Harness::new("port", &[1], cluster::raft_config(1_000, 100), Options::default()).await;
     h.start_all().await;
     let addr = h.listen[&1];
     (h, addr)
@@ -1338,15 +1126,11 @@ async fn the_last_frame_arrives_whole_over_a_connection_that_was_full() {
         assert!(writing.await.expect("the writer"), "it ends with its queue");
     }
 
-    let dir = TempDir::new("fullpipe");
+    let dir = TempDir::absent("fullpipe");
     let name = "hashtally-peer";
     let files = certs::Authority::new("authority").write(dir.path(), "a", &[name]);
     let tls = Tls::load(&files.ca, &files.cert, &files.key, name).expect("TLS");
-    for frames in [
-        &[1 << 20][..],
-        &[100_000],
-        &[1 << 20, 1 << 20, 300_000, 100],
-    ] {
+    for frames in [&[1 << 20][..], &[100_000], &[1 << 20, 1 << 20, 300_000, 100]] {
         for dialer_writes in [true, false] {
             // Room for less than one TLS record: full after every write.
             let (near, far) = tokio::io::duplex(4 << 10);
@@ -1369,8 +1153,7 @@ async fn the_last_frame_arrives_whole_over_a_connection_that_was_full() {
 async fn answer<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Option<Frame> {
     let read = tokio::time::timeout(Duration::from_secs(10), read_frame(stream)).await;
     // An error is a connection closed in a way that is not an end of stream.
-    read.expect("the connection was neither answered nor closed")
-        .unwrap_or(None)
+    read.expect("the connection was neither answered nor closed").unwrap_or(None)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1390,17 +1173,11 @@ async fn only_a_peer_with_a_certificate_of_the_groups_authority_gets_a_connectio
     let stranger = certs::Authority::new("another authority");
     let theirs = stranger.write(&dir, "stranger", &[name]);
     let net = dialer(&files.ca, &theirs.cert, &theirs.key, name);
-    assert!(
-        opens(&net, addr).await.is_err(),
-        "a certificate of another authority is refused"
-    );
+    assert!(opens(&net, addr).await.is_err(), "a certificate of another authority is refused");
 
     // A member that trusts another authority does not trust this node.
     let net = dialer(&theirs.ca, &member.cert, &member.key, name);
-    assert!(
-        opens(&net, addr).await.is_err(),
-        "a node that is not of the group is not trusted"
-    );
+    assert!(opens(&net, addr).await.is_err(), "a node that is not of the group is not trusted");
 
     // A node whose certificate is for another name than the group's is not
     // taken for one of the group.
@@ -1428,37 +1205,23 @@ async fn only_a_peer_with_a_certificate_of_the_groups_authority_gets_a_connectio
         .with_no_client_auth();
     let tcp = TcpStream::connect(addr).await.expect("a connection");
     let connector = tokio_rustls::TlsConnector::from(Arc::new(bare));
-    if let Ok(mut stream) = connector
-        .connect(
-            rustls_pki_types::ServerName::try_from(name).expect("a name"),
-            tcp,
-        )
-        .await
+    if let Ok(mut stream) =
+        connector.connect(rustls_pki_types::ServerName::try_from(name).expect("a name"), tcp).await
     {
-        let _ = wire::encode_hello(9, Role::Replication)
-            .write(&mut stream)
-            .await;
-        assert!(
-            answer(&mut stream).await.is_none(),
-            "no certificate, no answer"
-        );
+        let _ = wire::encode_hello(9, Role::Replication).write(&mut stream).await;
+        assert!(answer(&mut stream).await.is_none(), "no certificate, no answer");
     }
 
     // Not TLS at all: closed, with nothing made of it.
     let mut plain = TcpStream::connect(addr).await.expect("a connection");
-    plain
-        .write_all(b"GET / HTTP/1.1\r\nhost: peer\r\n\r\n")
-        .await
-        .expect("written");
+    plain.write_all(b"GET / HTTP/1.1\r\nhost: peer\r\n\r\n").await.expect("written");
     let mut rest = Vec::new();
     let read = tokio::time::timeout(Duration::from_secs(10), plain.read_to_end(&mut rest)).await;
     assert!(read.is_ok(), "the connection is closed");
     assert!(!rest.starts_with(b"HTTP/"), "nothing of HTTP is answered");
 
     // And the port is as it was for the members.
-    opens(&good, addr)
-        .await
-        .expect("a member connects after all of it");
+    opens(&good, addr).await.expect("a member connects after all of it");
     h.stop_all().await;
 }
 
@@ -1468,10 +1231,7 @@ struct Written(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for Written {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend_from_slice(bytes);
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
@@ -1482,13 +1242,8 @@ impl std::io::Write for Written {
 
 impl Written {
     fn text(&self) -> String {
-        String::from_utf8_lossy(
-            &self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-        .into_owned()
+        String::from_utf8_lossy(&self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+            .into_owned()
     }
 }
 
@@ -1497,13 +1252,8 @@ impl Written {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_peer_connection_is_logged_without_an_address() {
     let written = Written::default();
-    let mut h = Harness::new(
-        "port-log",
-        &[1],
-        cluster::raft_config(1_000, 100),
-        Options::default(),
-    )
-    .await;
+    let mut h =
+        Harness::new("port-log", &[1], cluster::raft_config(1_000, 100), Options::default()).await;
     h.log = Log::to(written.clone());
     h.start_all().await;
     let addr = h.listen[&1];
@@ -1525,10 +1275,7 @@ host: peer
     let member = h.authority.write(&dir, "member", &["hashtally-peer"]);
     let dialing = dialer(&member.ca, &member.cert, &member.key, "hashtally-peer");
     let mut stream = raw(&dialing, addr).await.expect("a member's handshake");
-    wire::Out::with_body(wire::kind::VOTE, b"{}")
-        .write(&mut stream)
-        .await
-        .expect("written");
+    wire::Out::with_body(wire::kind::VOTE, b"{}").write(&mut stream).await.expect("written");
     let _ = answer(&mut stream).await;
 
     let by = std::time::Instant::now() + Duration::from_secs(10);
@@ -1571,20 +1318,14 @@ async fn a_hello_of_a_protocol_two_away_or_a_frame_out_of_turn_is_refused() {
         assert_eq!(frame.kind, kind::HELLO | kind::REPLY, "protocol {protocol}");
     }
     let mut stream = raw(&net, addr).await.expect("a TLS connection");
-    hello(PROTOCOL + 2)
-        .write(&mut stream)
-        .await
-        .expect("written");
+    hello(PROTOCOL + 2).write(&mut stream).await.expect("written");
     match answer(&mut stream).await {
         None => {}
         Some(frame) => assert_eq!(frame.kind, kind::ERROR, "a refusal"),
     }
     // A request before the hello.
     let mut stream = raw(&net, addr).await.expect("a TLS connection");
-    wire::encode_append_result(&Ok(None))
-        .write(&mut stream)
-        .await
-        .expect("written");
+    wire::encode_append_result(&Ok(None)).write(&mut stream).await.expect("written");
     match answer(&mut stream).await {
         None => {}
         Some(frame) => assert_eq!(frame.kind, kind::ERROR),
@@ -1593,10 +1334,7 @@ async fn a_hello_of_a_protocol_two_away_or_a_frame_out_of_turn_is_refused() {
     let mut stream = raw(&net, addr).await.expect("a TLS connection");
     hello(PROTOCOL).write(&mut stream).await.expect("written");
     assert!(answer(&mut stream).await.is_some());
-    Out::with_body(0x2f, b"x")
-        .write(&mut stream)
-        .await
-        .expect("written");
+    Out::with_body(0x2f, b"x").write(&mut stream).await.expect("written");
     match answer(&mut stream).await {
         None => {}
         Some(frame) => assert_eq!(frame.kind, kind::ERROR),
@@ -1608,7 +1346,7 @@ async fn a_hello_of_a_protocol_two_away_or_a_frame_out_of_turn_is_refused() {
 
 #[test]
 fn certificates_and_keys_that_cannot_be_used_are_refused_with_the_name_of_the_file() {
-    let dir = TempDir::new("tlsfiles");
+    let dir = TempDir::absent("tlsfiles");
     let authority = certs::Authority::new("authority");
     let a = authority.write(dir.path(), "a", &["hashtally-peer"]);
     let b = authority.write(dir.path(), "b", &["hashtally-peer"]);
@@ -1639,9 +1377,7 @@ fn certificates_and_keys_that_cannot_be_used_are_refused_with_the_name_of_the_fi
 } // Forwarded writes.
 
 fn row_bytes(rows: &[(u32, u32)]) -> Vec<u8> {
-    rows.iter()
-        .flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes()))
-        .collect()
+    rows.iter().flat_map(|&(h, t)| h.to_le_bytes().into_iter().chain(t.to_le_bytes())).collect()
 }
 
 /// A batch of one upsert of reference `n`.
@@ -1708,22 +1444,10 @@ async fn a_forwarded_write_and_its_answers_are_the_same_after_the_wire() {
     }
 
     let done = vec![
-        Done {
-            applied: Applied::Added,
-            lsn: 9,
-        },
-        Done {
-            applied: Applied::Replaced,
-            lsn: 10,
-        },
-        Done {
-            applied: Applied::Removed,
-            lsn: 11,
-        },
-        Done {
-            applied: Applied::Ignored,
-            lsn: u64::MAX,
-        },
+        Done { applied: Applied::Added, lsn: 9 },
+        Done { applied: Applied::Replaced, lsn: 10 },
+        Done { applied: Applied::Removed, lsn: 11 },
+        Done { applied: Applied::Ignored, lsn: u64::MAX },
     ];
     let same = |answer: Answer| async move {
         let frame = through(encode_forward_reply(5, &answer)).await;
@@ -1733,18 +1457,12 @@ async fn a_forwarded_write_and_its_answers_are_the_same_after_the_wire() {
         decoded
     };
     assert_eq!(same(Ok(done.clone())).await.expect("done"), done);
-    assert_eq!(
-        same(Ok(Vec::new())).await.expect("done"),
-        Vec::<Done>::new()
-    );
+    assert_eq!(same(Ok(Vec::new())).await.expect("done"), Vec::<Done>::new());
     assert!(matches!(
         same(Err(Refusal::NotLeader(Some(3)))).await,
         Err(Refusal::NotLeader(Some(3)))
     ));
-    assert!(matches!(
-        same(Err(Refusal::NotLeader(None))).await,
-        Err(Refusal::NotLeader(None))
-    ));
+    assert!(matches!(same(Err(Refusal::NotLeader(None))).await, Err(Refusal::NotLeader(None))));
     assert!(matches!(
         same(Err(Refusal::Discarded(Some(2)))).await,
         Err(Refusal::Discarded(Some(2)))
@@ -1762,25 +1480,12 @@ async fn a_forwarded_write_and_its_answers_are_the_same_after_the_wire() {
         Err(Refusal::Invalid { too_large: true, message }) if message == "big"
     ));
     assert!(matches!(
-        same(Err(Refusal::Invalid {
-            too_large: false,
-            message: "odd".into()
-        }))
-        .await,
-        Err(Refusal::Invalid {
-            too_large: false,
-            ..
-        })
+        same(Err(Refusal::Invalid { too_large: false, message: "odd".into() })).await,
+        Err(Refusal::Invalid { too_large: false, .. })
     ));
     // What only a forwarding node can say is a failure on the wire.
-    assert!(matches!(
-        same(Err(Refusal::NoLeader)).await,
-        Err(Refusal::Failed(_))
-    ));
-    assert!(matches!(
-        same(Err(Refusal::Unreachable("x".into()))).await,
-        Err(Refusal::Failed(_))
-    ));
+    assert!(matches!(same(Err(Refusal::NoLeader)).await, Err(Refusal::Failed(_))));
+    assert!(matches!(same(Err(Refusal::Unreachable("x".into()))).await, Err(Refusal::Failed(_))));
 }
 
 #[tokio::test]
@@ -1788,22 +1493,10 @@ async fn a_forwarded_answer_that_is_cut_short_or_lies_is_refused_not_followed() 
     use super::wire::{decode_forward, decode_forward_reply, encode_forward_reply};
 
     let done = vec![
-        Done {
-            applied: Applied::Added,
-            lsn: 9,
-        },
-        Done {
-            applied: Applied::Replaced,
-            lsn: 10,
-        },
-        Done {
-            applied: Applied::Removed,
-            lsn: 11,
-        },
-        Done {
-            applied: Applied::Ignored,
-            lsn: u64::MAX,
-        },
+        Done { applied: Applied::Added, lsn: 9 },
+        Done { applied: Applied::Replaced, lsn: 10 },
+        Done { applied: Applied::Removed, lsn: 11 },
+        Done { applied: Applied::Ignored, lsn: u64::MAX },
     ];
     let whole = through(encode_forward_reply(5, &Ok(done))).await.body;
     for len in 0..whole.len() {
@@ -1818,16 +1511,10 @@ async fn a_forwarded_answer_that_is_cut_short_or_lies_is_refused_not_followed() 
     assert!(decode_forward_reply(Bytes::from(lying)).is_err());
     let mut odd = whole.to_vec();
     odd[13] = 9;
-    assert!(
-        decode_forward_reply(Bytes::from(odd)).is_err(),
-        "a status that is none"
-    );
+    assert!(decode_forward_reply(Bytes::from(odd)).is_err(), "a status that is none");
     let mut odd = whole.to_vec();
     odd[8] = 77;
-    assert!(
-        decode_forward_reply(Bytes::from(odd)).is_err(),
-        "an answer of no kind"
-    );
+    assert!(decode_forward_reply(Bytes::from(odd)).is_err(), "an answer of no kind");
     assert!(decode_forward(Bytes::from_static(&[1, 2, 3])).is_err());
 }
 
@@ -1903,15 +1590,7 @@ async fn a_follower_forwards_writes_to_the_leader_and_answers_as_the_leader_does
     let batch = Batch::parse(Bytes::from(builder.finish()), MAX_ROWS).expect("a batch");
     let done = made(h.running[&followers[0]].writes.write(&batch).await);
     let statuses: Vec<Applied> = done.iter().map(|d| d.applied).collect();
-    assert_eq!(
-        statuses,
-        [
-            Applied::Added,
-            Applied::Added,
-            Applied::Removed,
-            Applied::Removed
-        ]
-    );
+    assert_eq!(statuses, [Applied::Added, Applied::Added, Applied::Removed, Applied::Removed]);
     for pair in done.windows(2) {
         assert_eq!(pair[1].lsn, pair[0].lsn + 1, "consecutive positions");
     }
@@ -1924,18 +1603,13 @@ async fn a_follower_forwards_writes_to_the_leader_and_answers_as_the_leader_does
     for n in 0..100u64 {
         let writes = writes.clone();
         let batch = upsert(100 + n, 1, &rows_of(25, &mut rng));
-        tasks.push(tokio::spawn(
-            async move { made(writes.write(&batch).await) },
-        ));
+        tasks.push(tokio::spawn(async move { made(writes.write(&batch).await) }));
     }
     let mut positions = std::collections::BTreeSet::new();
     for task in tasks {
         let done = task.await.expect("a write");
         assert_eq!(done[0].applied, Applied::Added);
-        assert!(
-            positions.insert(done[0].lsn),
-            "every write has a position of its own"
-        );
+        assert!(positions.insert(done[0].lsn), "every write has a position of its own");
         last = last.max(done[0].lsn);
     }
     assert_eq!(positions.len(), 100);
@@ -1985,18 +1659,9 @@ async fn the_leader_appends_nothing_it_has_not_decoded() {
     h.start_all().await;
     h.initialize().await;
     let leader = agree_on_the_leader(&h).await;
-    let follower = [1, 2, 3]
-        .into_iter()
-        .find(|&id| id != leader)
-        .expect("a follower");
-    let last_log = |h: &Harness| {
-        h.running[&leader]
-            .node
-            .raft
-            .metrics()
-            .borrow_watched()
-            .last_log_index
-    };
+    let follower = [1, 2, 3].into_iter().find(|&id| id != leader).expect("a follower");
+    let last_log =
+        |h: &Harness| h.running[&leader].node.raft.metrics().borrow_watched().last_log_index;
     // A peer's connection, as a follower makes it.
     let mut conn = super::client::Conn::open(
         &h.running[&follower].net,
@@ -2022,11 +1687,7 @@ async fn the_leader_appends_nothing_it_has_not_decoded() {
     let bad: [(&str, Vec<u8>, bool); 7] = [
         ("an empty batch", Vec::new(), false),
         ("cut short", good[..good.len() - 1].to_vec(), false),
-        (
-            "an operation that is none",
-            [vec![9u8], good[1..].to_vec()].concat(),
-            false,
-        ),
+        ("an operation that is none", [vec![9u8], good[1..].to_vec()].concat(), false),
         ("a removal with rows", removal_with_rows, false),
         ("an upsert with no rows", no_rows, false),
         ("a tag and nothing after it", after, false),
@@ -2053,9 +1714,7 @@ async fn the_leader_appends_nothing_it_has_not_decoded() {
 
     // A frame that is not even a forward of an id is no write, and ends the
     // connection with a reason.
-    conn.send(Out::with_body(kind::FORWARD, &[1, 2, 3]))
-        .await
-        .expect("sent");
+    conn.send(Out::with_body(kind::FORWARD, &[1, 2, 3])).await.expect("sent");
     assert!(conn.recv(Duration::from_secs(10)).await.is_err());
     // And a forwarded write on a connection that is not for writes ends it.
     let mut replication = super::client::Conn::open(
@@ -2074,25 +1733,15 @@ async fn the_leader_appends_nothing_it_has_not_decoded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_that_knows_no_leader_refuses_a_write_at_once_and_one_whose_leader_is_gone_does_not_dial_again_and_again()
  {
-    let mut h = Harness::new(
-        "no-leader",
-        &[1, 2, 3],
-        cluster::raft_config(1_000, 100),
-        Options::default(),
-    )
-    .await;
+    let mut h =
+        Harness::new("no-leader", &[1, 2, 3], cluster::raft_config(1_000, 100), Options::default())
+            .await;
     // Started, not initialized: nobody leads and nobody will.
     h.start_all().await;
     let batch = upsert(1, 1, &[(1, 1)]);
     let started = std::time::Instant::now();
-    assert!(matches!(
-        h.running[&1].writes.write(&batch).await,
-        Err(Refusal::NoLeader)
-    ));
-    assert!(
-        started.elapsed() < cluster::patience(Duration::from_millis(200)),
-        "refused at once"
-    );
+    assert!(matches!(h.running[&1].writes.write(&batch).await, Err(Refusal::NoLeader)));
+    assert!(started.elapsed() < cluster::patience(Duration::from_millis(200)), "refused at once");
     h.stop_all().await;
 
     // A leader that nobody answers for: the first write dials and fails; the
@@ -2107,18 +1756,11 @@ async fn a_node_that_knows_no_leader_refuses_a_write_at_once_and_one_whose_leade
             Err(Refusal::Unreachable(_))
         ));
     }
-    assert_eq!(
-        counter(&net.stats.dial_failures),
-        1,
-        "one dial for three writes"
-    );
+    assert_eq!(counter(&net.stats.dial_failures), 1, "one dial for three writes");
     assert_eq!(counter(&net.stats.forwards_sent), 3);
     assert_eq!(counter(&net.stats.forward_failures), 3);
     // Another leader is another matter, and so is a leader that is not a member.
-    assert!(matches!(
-        forwarder.forward(3, &nowhere, &body).await,
-        Err(Refusal::Unreachable(_))
-    ));
+    assert!(matches!(forwarder.forward(3, &nowhere, &body).await, Err(Refusal::Unreachable(_))));
     assert_eq!(counter(&net.stats.dial_failures), 2);
     assert!(matches!(
         forwarder.forward(4, &|_: u64| None, &body).await,
@@ -2126,23 +1768,16 @@ async fn a_node_that_knows_no_leader_refuses_a_write_at_once_and_one_whose_leade
     ));
     // After the moment, the dial is tried again.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(matches!(
-        forwarder.forward(2, &nowhere, &body).await,
-        Err(Refusal::Unreachable(_))
-    ));
+    assert!(matches!(forwarder.forward(2, &nowhere, &body).await, Err(Refusal::Unreachable(_))));
     assert_eq!(counter(&net.stats.dial_failures), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writes_to_a_follower_while_the_leader_is_replaced_are_refused_to_be_tried_again_and_then_succeed()
  {
-    let mut h = Harness::new(
-        "election",
-        &[1, 2, 3],
-        cluster::raft_config(1_000, 100),
-        Options::default(),
-    )
-    .await;
+    let mut h =
+        Harness::new("election", &[1, 2, 3], cluster::raft_config(1_000, 100), Options::default())
+            .await;
     h.start_all().await;
     h.initialize().await;
     let leader = agree_on_the_leader(&h).await;
@@ -2157,10 +1792,7 @@ async fn writes_to_a_follower_while_the_leader_is_replaced_are_refused_to_be_tri
     // has been answered, so that "some were written before" holds on a busy
     // machine too.
     let writes = h.running[&survivors[0]].writes.clone();
-    let (over, answered) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicU64::new(0)),
-    );
+    let (over, answered) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
     let pending = tokio::spawn({
         let (over, answered) = (over.clone(), answered.clone());
         async move {
@@ -2189,11 +1821,7 @@ async fn writes_to_a_follower_while_the_leader_is_replaced_are_refused_to_be_tri
     let started = std::time::Instant::now();
     let mut refusals = 0;
     let done = loop {
-        match h.running[&survivors[1]]
-            .writes
-            .write(&upsert(2, 1, &[(2, 2)]))
-            .await
-        {
+        match h.running[&survivors[1]].writes.write(&upsert(2, 1, &[(2, 2)])).await {
             Ok(done) => break done,
             Err(
                 Refusal::NoLeader
@@ -2236,10 +1864,7 @@ async fn writes_to_a_follower_while_the_leader_is_replaced_are_refused_to_be_tri
             .write(&upsert(1_000 + n as u64, 1, &[(n as u32, 1)]))
             .await;
         let again = made(again);
-        assert!(matches!(
-            again[0].applied,
-            Applied::Added | Applied::Ignored
-        ));
+        assert!(matches!(again[0].applied, Applied::Added | Applied::Ignored));
         if answer.is_ok() {
             assert_eq!(again[0].applied, Applied::Ignored, "write {n} had landed");
         }
@@ -2267,9 +1892,7 @@ async fn leader_of(h: &Harness, ids: &[u64]) -> u64 {
         let seen: Vec<Option<u64>> = ids.iter().map(|id| h.running[id].writes.leader()).collect();
         let leader = seen.first().copied().flatten()?;
         (seen.iter().all(|&s| s == Some(leader))
-            && h.running
-                .get(&leader)
-                .is_some_and(|r| r.node.raft.is_leader()))
+            && h.running.get(&leader).is_some_and(|r| r.node.raft.is_leader()))
         .then_some(leader)
     })
     .await
@@ -2286,20 +1909,13 @@ fn counted(proxy: &Proxy) -> u64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_dials_a_leader_that_the_membership_moves_and_lets_go_of_the_old_address() {
-    let mut h = Harness::new(
-        "moved",
-        &[1, 2, 3],
-        cluster::raft_config(1_000, 100),
-        Options::default(),
-    )
-    .await;
+    let mut h =
+        Harness::new("moved", &[1, 2, 3], cluster::raft_config(1_000, 100), Options::default())
+            .await;
     h.start_all().await;
     h.initialize().await;
     let leader = agree_on_the_leader(&h).await;
-    let follower = [1, 2, 3]
-        .into_iter()
-        .find(|&id| id != leader)
-        .expect("a follower");
+    let follower = [1, 2, 3].into_iter().find(|&id| id != leader).expect("a follower");
     warmed_up(&h, leader, &[follower]).await;
     let writes = h.running[&follower].writes.clone();
     let dialed = |h: &Harness| counter(&h.stats(follower).dialed);
@@ -2309,12 +1925,7 @@ async fn a_follower_dials_a_leader_that_the_membership_moves_and_lets_go_of_the_
     // goes to the new one, though the leader is the same node.
     let proxy = Proxy::start(h.listen[&leader]).await;
     let admin = h.running[&leader].admin.clone();
-    assert!(
-        admin
-            .put(leader, &proxy.addr.to_string())
-            .await
-            .expect("a change")
-    );
+    assert!(admin.put(leader, &proxy.addr.to_string()).await.expect("a change"));
     eventually("the follower to learn of the move", || {
         writes.is_at(leader, &proxy.addr.to_string()).then_some(())
     })
@@ -2325,12 +1936,7 @@ async fn a_follower_dials_a_leader_that_the_membership_moves_and_lets_go_of_the_
 
     // And back. The task that looks every half second is what lets go of
     // the connection to the proxy, before any write needs another.
-    assert!(
-        admin
-            .put(leader, &addr(&h, leader))
-            .await
-            .expect("a change")
-    );
+    assert!(admin.put(leader, &addr(&h, leader)).await.expect("a change"));
     eventually("the follower to learn of the move back", || {
         writes.is_at(leader, &addr(&h, leader)).then_some(())
     })
@@ -2338,11 +1944,7 @@ async fn a_follower_dials_a_leader_that_the_membership_moves_and_lets_go_of_the_
     writes.follow();
     let before = dialed(&h);
     made(writes.write(&upsert(2, 1, &[(2, 2)])).await);
-    assert_eq!(
-        dialed(&h),
-        before + 1,
-        "a connection to the old address was dialed"
-    );
+    assert_eq!(dialed(&h), before + 1, "a connection to the old address was dialed");
     assert_eq!(counted(&proxy), 1, "and the proxy was not used again");
     // The same address held is not dialed again.
     made(writes.write(&upsert(3, 1, &[(3, 3)])).await);
@@ -2370,18 +1972,11 @@ async fn a_node_is_added_as_a_learner_promoted_and_removed_one_change_at_a_time(
     }
     h.initialize().await;
     let leader = leader_of(&h, &[1, 2, 3]).await;
-    let follower = [1, 2, 3]
-        .into_iter()
-        .find(|&id| id != leader)
-        .expect("a follower");
+    let follower = [1, 2, 3].into_iter().find(|&id| id != leader).expect("a follower");
     let mut versions = HashMap::new();
     let (ops, mut rows) = random_ops(&mut rng, 60, 20, &mut versions);
     let answers = write_all(&Arc::new(h.members_running()), ops, 3).await;
-    applied_everywhere(
-        &h.members_running(),
-        *answers.keys().max().expect("answers"),
-    )
-    .await;
+    applied_everywhere(&h.members_running(), *answers.keys().max().expect("answers")).await;
 
     // Only the leader changes the membership, and says who does.
     let admin = h.running[&leader].admin.clone();
@@ -2393,22 +1988,8 @@ async fn a_node_is_added_as_a_learner_promoted_and_removed_one_change_at_a_time(
     assert!(view.settled);
     assert_eq!(view.members.len(), 3);
     assert!(view.members.iter().all(|m| m.role == "voter"));
-    assert_eq!(
-        view.members
-            .iter()
-            .find(|m| m.id == leader)
-            .expect("the leader")
-            .lag,
-        Some(0)
-    );
-    assert!(
-        h.running[&follower]
-            .admin
-            .members()
-            .members
-            .iter()
-            .all(|m| m.lag.is_none())
-    );
+    assert_eq!(view.members.iter().find(|m| m.id == leader).expect("the leader").lag, Some(0));
+    assert!(h.running[&follower].admin.members().members.iter().all(|m| m.lag.is_none()));
 
     // A node that is not in the group is added as a learner, and asked again it
     // is added already.
@@ -2428,82 +2009,39 @@ async fn a_node_is_added_as_a_learner_promoted_and_removed_one_change_at_a_time(
     .await;
     assert!(caught_up.matched >= answers.keys().max().copied());
     assert_eq!(counter(&h.stats(leader).snapshots_sent), 0);
-    let status = h.running[&leader]
-        .node
-        .raft
-        .metrics()
-        .borrow_watched()
-        .clone();
+    let status = h.running[&leader].node.raft.metrics().borrow_watched().clone();
     let replicas = crate::raft::admin::replicas(&status).expect("the leader reports");
-    assert!(
-        replicas
-            .iter()
-            .any(|r| r.node == 4 && r.role == "learner" && r.lag == 0)
-    );
+    assert!(replicas.iter().any(|r| r.node == 4 && r.role == "learner" && r.lag == 0));
 
     // An address is one member's.
-    assert!(matches!(
-        admin.put(5, &addr(&h, 4)).await,
-        Err(Refused::AddressTaken(4))
-    ));
-    assert!(matches!(
-        admin.put(4, &addr(&h, 1)).await,
-        Err(Refused::AddressTaken(1))
-    ));
+    assert!(matches!(admin.put(5, &addr(&h, 4)).await, Err(Refused::AddressTaken(4))));
+    assert!(matches!(admin.put(4, &addr(&h, 1)).await, Err(Refused::AddressTaken(1))));
 
     // Promotion needs a member that is caught up; a voter is one already.
-    assert!(matches!(
-        admin.promote(9, 1_000).await,
-        Err(Refused::NotAMember)
-    ));
-    assert!(matches!(
-        admin.promote(9, 1_000).await,
-        Err(Refused::NotAMember)
-    ));
+    assert!(matches!(admin.promote(9, 1_000).await, Err(Refused::NotAMember)));
+    assert!(matches!(admin.promote(9, 1_000).await, Err(Refused::NotAMember)));
     assert!(!admin.promote(leader, 0).await.expect("a voter already"));
-    assert!(
-        admin
-            .put(5, "127.0.0.1:1")
-            .await
-            .expect("a learner that is not there")
-    );
+    assert!(admin.put(5, "127.0.0.1:1").await.expect("a learner that is not there"));
     assert!(matches!(
         admin.promote(5, 1_000).await,
-        Err(Refused::NotCaughtUp {
-            lag: None,
-            max_lag: 1_000
-        })
+        Err(Refused::NotCaughtUp { lag: None, max_lag: 1_000 })
     ));
     assert!(admin.remove(5).await.expect("removed"));
     assert!(!admin.remove(5).await.expect("removed already"));
     // Those changes were committed without waiting for the learner.
-    eventually("the learner to catch up again", || {
-        learner(&h).filter(|m| m.lag == Some(0))
-    })
-    .await;
+    eventually("the learner to catch up again", || learner(&h).filter(|m| m.lag == Some(0))).await;
     assert!(admin.promote(4, 0).await.expect("promoted"));
     assert!(!admin.promote(4, 0).await.expect("promoted already"));
     let view = admin.members();
     assert!(view.settled);
     assert_eq!(
-        view.members
-            .iter()
-            .filter(|m| m.role == "voter")
-            .map(|m| m.id)
-            .collect::<Vec<_>>(),
+        view.members.iter().filter(|m| m.role == "voter").map(|m| m.id).collect::<Vec<_>>(),
         [1, 2, 3, 4]
     );
-    assert_eq!(
-        counter(&h.stats(leader).snapshots_sent),
-        0,
-        "no checkpoint was sent to anyone"
-    );
+    assert_eq!(counter(&h.stats(leader).snapshots_sent), 0, "no checkpoint was sent to anyone");
 
     // A voter leaves: the group of the others goes on and takes writes.
-    let gone = [1, 2, 3]
-        .into_iter()
-        .find(|&id| id != leader && id != follower)
-        .unwrap_or(follower);
+    let gone = [1, 2, 3].into_iter().find(|&id| id != leader && id != follower).unwrap_or(follower);
     assert!(admin.remove(gone).await.expect("removed"));
     assert!(!admin.remove(gone).await.expect("removed already"));
     h.stop(gone).await;
@@ -2531,13 +2069,7 @@ async fn a_node_is_added_as_a_learner_promoted_and_removed_one_change_at_a_time(
         panic!("the leader is handed off first: {handed:?}");
     };
     assert_ne!(next, leader);
-    assert!(
-        h.running[&next]
-            .admin
-            .remove(leader)
-            .await
-            .expect("the new leader removes it")
-    );
+    assert!(h.running[&next].admin.remove(leader).await.expect("the new leader removes it"));
     h.stop(leader).await;
     let rest: Vec<u64> = others.iter().copied().filter(|&id| id != leader).collect();
     let next = leader_of(&h, &rest).await;
@@ -2548,11 +2080,7 @@ async fn a_node_is_added_as_a_learner_promoted_and_removed_one_change_at_a_time(
     })
     .await;
     assert_eq!(view.members.len(), rest.len());
-    assert!(
-        view.members
-            .iter()
-            .all(|m| m.role == "voter" && m.id != leader && m.id != gone)
-    );
+    assert!(view.members.iter().all(|m| m.role == "voter" && m.id != leader && m.id != gone));
     made_eventually(&h.running[&next].writes, &upsert(777, 1, &[(7, 7)])).await;
     h.stop_all().await;
 }
@@ -2601,28 +2129,13 @@ async fn a_second_change_is_refused_while_one_is_in_progress_and_a_change_that_c
     for &id in &followers {
         h.stop(id).await;
     }
-    assert!(matches!(
-        impatient.put(12, "127.0.0.1:3").await,
-        Err(Refused::Timeout)
-    ));
+    assert!(matches!(impatient.put(12, "127.0.0.1:3").await, Err(Refused::Timeout)));
     assert!(!impatient.members().settled);
-    assert!(matches!(
-        impatient.put(13, "127.0.0.1:4").await,
-        Err(Refused::InProgress)
-    ));
-    assert!(matches!(
-        impatient.remove(10).await,
-        Err(Refused::InProgress)
-    ));
-    assert!(matches!(
-        impatient.promote(11, 10).await,
-        Err(Refused::InProgress)
-    ));
+    assert!(matches!(impatient.put(13, "127.0.0.1:4").await, Err(Refused::InProgress)));
+    assert!(matches!(impatient.remove(10).await, Err(Refused::InProgress)));
+    assert!(matches!(impatient.promote(11, 10).await, Err(Refused::InProgress)));
     // Not even the one in the log: it is not known to have landed.
-    assert!(matches!(
-        impatient.put(12, "127.0.0.1:3").await,
-        Err(Refused::InProgress)
-    ));
+    assert!(matches!(impatient.put(12, "127.0.0.1:3").await, Err(Refused::InProgress)));
     for &id in &followers {
         h.start(id).await;
     }
@@ -2636,33 +2149,23 @@ async fn a_second_change_is_refused_while_one_is_in_progress_and_a_change_that_c
     let admin = h.running[&leader].admin.clone();
     // The one that timed out is there, and asking for it again says so.
     let view = admin.members();
-    assert!(
-        view.members.iter().any(|m| m.id == 12),
-        "it landed: {view:?}"
-    );
+    assert!(view.members.iter().any(|m| m.id == 12), "it landed: {view:?}");
     assert!(!admin.put(12, "127.0.0.1:3").await.expect("there already"));
     h.stop_all().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_last_voter_stays_and_a_membership_that_is_joint_is_not_added_to() {
-    let mut h = Harness::new(
-        "last-voter",
-        &[1],
-        cluster::raft_config(1_000, 100),
-        Options::default(),
-    )
-    .await;
+    let mut h =
+        Harness::new("last-voter", &[1], cluster::raft_config(1_000, 100), Options::default())
+            .await;
     h.start_all().await;
     h.initialize().await;
     let leader = leader_of(&h, &[1]).await;
     let admin = h.running[&leader].admin.clone();
     // A leader that was elected a moment ago has committed nothing of its own
     // yet: the membership it has is not settled.
-    eventually("the leader to settle", || {
-        admin.members().settled.then_some(())
-    })
-    .await;
+    eventually("the leader to settle", || admin.members().settled.then_some(())).await;
     let removed = admin.remove(1).await;
     assert!(matches!(removed, Err(Refused::LastVoter)), "{removed:?}");
     assert!(admin.put(2, "127.0.0.1:1").await.expect("made"));
@@ -2674,11 +2177,8 @@ async fn the_last_voter_stays_and_a_membership_that_is_joint_is_not_added_to() {
     // added to it.
     let raft = h.running[&leader].node.raft.clone();
     let observed = raft.metrics().borrow_watched().membership_config.clone();
-    let nodes: BTreeMap<u64, BasicNode> = observed
-        .membership()
-        .nodes()
-        .map(|(&id, node)| (id, node.clone()))
-        .collect();
+    let nodes: BTreeMap<u64, BasicNode> =
+        observed.membership().nodes().map(|(&id, node)| (id, node.clone())).collect();
     // The voters are the same in both, so that the one voter there is commits it.
     let joint = Membership::new(vec![[1].into(), [1].into()], nodes).expect("a membership");
     raft.append_membership(
@@ -2698,10 +2198,7 @@ async fn the_last_voter_stays_and_a_membership_that_is_joint_is_not_added_to() {
         .then_some(())
     })
     .await;
-    assert!(matches!(
-        admin.put(4, "127.0.0.1:3").await,
-        Err(Refused::Joint)
-    ));
+    assert!(matches!(admin.put(4, "127.0.0.1:3").await, Err(Refused::Joint)));
     assert!(matches!(admin.remove(3).await, Err(Refused::Joint)));
     assert!(matches!(admin.promote(3, 1).await, Err(Refused::Joint)));
     let status = raft.metrics().borrow_watched().clone();
@@ -2726,10 +2223,7 @@ async fn what_the_address_check_costs_a_write_through_a_follower() {
     h.start_all().await;
     h.initialize().await;
     let leader = agree_on_the_leader(&h).await;
-    let follower = [1, 2, 3]
-        .into_iter()
-        .find(|&id| id != leader)
-        .expect("a follower");
+    let follower = [1, 2, 3].into_iter().find(|&id| id != leader).expect("a follower");
     let writes = h.running[&follower].writes.clone();
     let at = addr(&h, leader);
     let mut found = 0_u32;
@@ -2842,14 +2336,10 @@ impl Harness {
 
     /// The disk of node `id` is `percent` full.
     fn fill(&self, id: u64, percent: u64) {
-        self.running[&id].room.disk.observe(
-            0,
-            Usage {
-                total: 1_000,
-                used: percent * 10,
-                avail: 1_000 - percent * 10,
-            },
-        );
+        self.running[&id]
+            .room
+            .disk
+            .observe(0, Usage { total: 1_000, used: percent * 10, avail: 1_000 - percent * 10 });
     }
 
     /// Let go of a node that failed, which cannot be stopped as one that
@@ -2859,9 +2349,7 @@ impl Harness {
         running.server.stop().await;
         let _ = running.node.raft.shutdown().await;
         let machine = running.node.machine.clone();
-        tokio::task::spawn_blocking(move || machine.stop())
-            .await
-            .expect("the state machine stops");
+        tokio::task::spawn_blocking(move || machine.stop()).await.expect("the state machine stops");
     }
 }
 
@@ -2890,21 +2378,12 @@ async fn a_transfer_hands_leadership_to_the_voter_asked_for_and_asked_again_chan
 
     // A node that does not lead names the leader that does.
     let refused = h.running[&other].admin.transfer(Some(to)).await;
-    assert!(
-        matches!(refused, Err(Refused::NotLeader(Some(l))) if l == first),
-        "{refused:?}"
-    );
+    assert!(matches!(refused, Err(Refused::NotLeader(Some(l))) if l == first), "{refused:?}");
     // Not a member, and not a voter.
     let refused = h.running[&first].admin.transfer(Some(9)).await;
     assert!(matches!(refused, Err(Refused::NotAMember)), "{refused:?}");
     h.start(4).await;
-    assert!(
-        h.running[&first]
-            .admin
-            .put(4, &addr(&h, 4))
-            .await
-            .expect("added")
-    );
+    assert!(h.running[&first].admin.put(4, &addr(&h, 4)).await.expect("added"));
     let refused = h.running[&first].admin.transfer(Some(4)).await;
     assert!(matches!(refused, Err(Refused::NotAVoter)), "{refused:?}");
     // While another change is being served, the one at a time rule holds.
@@ -2914,11 +2393,7 @@ async fn a_transfer_hands_leadership_to_the_voter_asked_for_and_asked_again_chan
         assert!(matches!(refused, Err(Refused::InProgress)), "{refused:?}");
     }
 
-    let done = h.running[&first]
-        .admin
-        .transfer(Some(to))
-        .await
-        .expect("handed over");
+    let done = h.running[&first].admin.transfer(Some(to)).await.expect("handed over");
     assert_eq!(done, Handoff { to, moved: true });
     assert!(h.running[&to].node.raft.is_leader());
     assert!(!h.running[&first].node.raft.is_leader());
@@ -2932,10 +2407,7 @@ async fn a_transfer_hands_leadership_to_the_voter_asked_for_and_asked_again_chan
     }
     // Another voter asked of the old leader: it names the one that leads.
     let refused = h.running[&first].admin.transfer(Some(other)).await;
-    assert!(
-        matches!(refused, Err(Refused::NotLeader(Some(l))) if l == to),
-        "{refused:?}"
-    );
+    assert!(matches!(refused, Err(Refused::NotLeader(Some(l))) if l == to), "{refused:?}");
     assert_eq!(h.running[&first].admin.transfers(), 1);
     assert_eq!(h.running[&to].admin.transfers(), 0);
     // The group takes writes under the new leader, through any node.
@@ -2947,13 +2419,9 @@ async fn a_transfer_hands_leadership_to_the_voter_asked_for_and_asked_again_chan
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_transfer_without_a_name_picks_a_voter_that_answers_and_one_that_is_down_is_not_asked() {
-    let mut h = Harness::new(
-        "successor",
-        &[1, 2, 3],
-        cluster::raft_config(1_000, 100),
-        Options::default(),
-    )
-    .await;
+    let mut h =
+        Harness::new("successor", &[1, 2, 3], cluster::raft_config(1_000, 100), Options::default())
+            .await;
     h.start_all().await;
     h.initialize().await;
     let first = leader_of(&h, &[1, 2, 3]).await;
@@ -2972,18 +2440,9 @@ async fn a_transfer_without_a_name_picks_a_voter_that_answers_and_one_that_is_do
     })
     .await;
     let refused = admin.transfer(Some(down)).await;
-    assert!(
-        matches!(refused, Err(Refused::Silent { silent: Some(_) })),
-        "{refused:?}"
-    );
+    assert!(matches!(refused, Err(Refused::Silent { silent: Some(_) })), "{refused:?}");
     let done = admin.transfer(None).await.expect("handed over");
-    assert_eq!(
-        done,
-        Handoff {
-            to: up,
-            moved: true
-        }
-    );
+    assert_eq!(done, Handoff { to: up, moved: true });
     assert!(h.running[&up].node.raft.is_leader());
     // With the other voter down and no one left to take over, nothing moves.
     h.stop(first).await;
@@ -3003,13 +2462,9 @@ async fn a_transfer_without_a_name_picks_a_voter_that_answers_and_one_that_is_do
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_steps_down_to_a_voter_that_can_lead_and_does_not_wait_long_for_one() {
-    let mut h = Harness::new(
-        "step-down",
-        &[1, 2, 3],
-        cluster::raft_config(1_000, 100),
-        Options::default(),
-    )
-    .await;
+    let mut h =
+        Harness::new("step-down", &[1, 2, 3], cluster::raft_config(1_000, 100), Options::default())
+            .await;
     h.start_all().await;
     h.initialize().await;
     let first = leader_of(&h, &[1, 2, 3]).await;
@@ -3073,9 +2528,8 @@ async fn a_transfer_under_write_load_loses_no_acknowledged_write_and_the_writes_
             let mut n = 0u64;
             while !stop.load(SeqCst) {
                 n += 1;
-                let rows: Vec<(u32, u32)> = (0..20)
-                    .map(|i| (client as u32 * 1000 + i, n as u32))
-                    .collect();
+                let rows: Vec<(u32, u32)> =
+                    (0..20).map(|i| (client as u32 * 1000 + i, n as u32)).collect();
                 let batch = upsert(1_000 + client * 100_000 + n, 1, &rows);
                 let answered = made_eventually(&writes, &batch).await;
                 done.push((std::time::Instant::now(), answered[0].lsn));
@@ -3088,11 +2542,7 @@ async fn a_transfer_under_write_load_loses_no_acknowledged_write_and_the_writes_
     let began = std::time::Instant::now();
     for _ in 0..3 {
         let leader = leader_of(&h, &[1, 2, 3]).await;
-        h.running[&leader]
-            .admin
-            .transfer(None)
-            .await
-            .expect("handed over");
+        h.running[&leader].admin.transfer(None).await.expect("handed over");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     stop.store(true, SeqCst);
@@ -3109,26 +2559,15 @@ async fn a_transfer_under_write_load_loses_no_acknowledged_write_and_the_writes_
         .map(|w| w[1].0.duration_since(w[0].0))
         .max()
         .expect("writes");
-    eprintln!(
-        "{} writes, the longest quiet through 3 hand-offs: {gap:?}",
-        all.len()
-    );
-    assert!(
-        gap < cluster::patience(Duration::from_secs(2)),
-        "writes were held {gap:?}"
-    );
+    eprintln!("{} writes, the longest quiet through 3 hand-offs: {gap:?}", all.len());
+    assert!(gap < cluster::patience(Duration::from_secs(2)), "writes were held {gap:?}");
     // Every acknowledged write is on every node, and the nodes end equal.
     let last = all.iter().map(|&(_, lsn)| lsn).max().expect("writes");
     applied_everywhere(&nodes, last).await;
-    let rows: Vec<Vec<(u32, u32)>> = (0..30)
-        .map(|n| (0..20).map(|i| (n * 31 + i, n)).collect())
-        .collect();
+    let rows: Vec<Vec<(u32, u32)>> =
+        (0..30).map(|n| (0..20).map(|i| (n * 31 + i, n)).collect()).collect();
     for (n, rows) in rows.iter().enumerate() {
-        made_eventually(
-            &h.running[&first].writes,
-            &upsert(900_000 + n as u64, 1, rows),
-        )
-        .await;
+        made_eventually(&h.running[&first].writes, &upsert(900_000 + n as u64, 1, rows)).await;
     }
     applied_everywhere(&nodes, last + 30).await;
     let queries = clips(&mut rng, &rows);
@@ -3151,10 +2590,8 @@ async fn removing_the_leader_hands_leadership_off_first_and_the_new_leader_remov
     h.initialize().await;
     let first = leader_of(&h, &[1, 2, 3]).await;
     made_eventually(&h.running[&first].writes, &upsert(1, 1, &[(1, 1), (2, 2)])).await;
-    eventually("the leader to settle", || {
-        h.running[&first].admin.members().settled.then_some(())
-    })
-    .await;
+    eventually("the leader to settle", || h.running[&first].admin.members().settled.then_some(()))
+        .await;
 
     let handed = h.running[&first].admin.remove(first).await;
     let Err(Refused::HandedOff(to)) = handed else {
@@ -3167,23 +2604,12 @@ async fn removing_the_leader_hands_leadership_off_first_and_the_new_leader_remov
     assert_eq!(h.running[&to].admin.members().members.len(), 3);
     // The same request sent to the old leader names the one that leads now.
     let again = h.running[&first].admin.remove(first).await;
-    assert!(
-        matches!(again, Err(Refused::NotLeader(Some(l))) if l == to),
-        "{again:?}"
-    );
+    assert!(matches!(again, Err(Refused::NotLeader(Some(l))) if l == to), "{again:?}");
     // The new leader removes it, once; asked again, it is gone already.
-    eventually("the new leader to settle", || {
-        h.running[&to].admin.members().settled.then_some(())
-    })
-    .await;
+    eventually("the new leader to settle", || h.running[&to].admin.members().settled.then_some(()))
+        .await;
     assert!(h.running[&to].admin.remove(first).await.expect("removed"));
-    assert!(
-        !h.running[&to]
-            .admin
-            .remove(first)
-            .await
-            .expect("removed already")
-    );
+    assert!(!h.running[&to].admin.remove(first).await.expect("removed already"));
     let view = h.running[&to].admin.members();
     assert_eq!(view.members.len(), 2);
     assert!(view.members.iter().all(|m| m.id != first));
@@ -3196,22 +2622,16 @@ async fn removing_the_leader_hands_leadership_off_first_and_the_new_leader_remov
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_voter_is_not_removed_while_the_voters_that_would_remain_do_not_answer_by_a_majority() {
-    let mut h = Harness::new(
-        "quorum",
-        &[1, 2, 3],
-        cluster::raft_config(1_000, 100),
-        Options::default(),
-    )
-    .await;
+    let mut h =
+        Harness::new("quorum", &[1, 2, 3], cluster::raft_config(1_000, 100), Options::default())
+            .await;
     h.start_all().await;
     h.initialize().await;
     let leader = leader_of(&h, &[1, 2, 3]).await;
     let (down, up) = (others(leader)[0], others(leader)[1]);
     made_eventually(&h.running[&leader].writes, &upsert(1, 1, &[(1, 1), (2, 2)])).await;
-    eventually("the leader to settle", || {
-        h.running[&leader].admin.members().settled.then_some(())
-    })
-    .await;
+    eventually("the leader to settle", || h.running[&leader].admin.members().settled.then_some(()))
+        .await;
     // All three answer: one may go.
     h.stop(down).await;
     eventually("the leader to find the node silent", || {
@@ -3226,23 +2646,11 @@ async fn a_voter_is_not_removed_while_the_voters_that_would_remain_do_not_answer
     // leader and the one that is down: one of two answers, and two are needed.
     let refused = h.running[&leader].admin.remove(up).await;
     assert!(
-        matches!(
-            refused,
-            Err(Refused::QuorumUnreachable {
-                reachable: 1,
-                needed: 2
-            })
-        ),
+        matches!(refused, Err(Refused::QuorumUnreachable { reachable: 1, needed: 2 })),
         "{refused:?}"
     );
     // Taking out the one that is down leaves two that answer.
-    assert!(
-        h.running[&leader]
-            .admin
-            .remove(down)
-            .await
-            .expect("removed")
-    );
+    assert!(h.running[&leader].admin.remove(down).await.expect("removed"));
     // And the leader cannot leave to a group of one that answers and none to
     // take over besides: it leaves as the last voter but one, to the one that
     // answers.
@@ -3270,11 +2678,9 @@ async fn a_leader_whose_sync_fails_is_never_acknowledged_stops_taking_anything_a
     // What is acknowledged before the failure.
     let mut last = 0;
     for n in 0..20u64 {
-        let done = made_eventually(
-            &h.running[&leader].writes,
-            &upsert(n, 1, &[(n as u32, 1), (2, 2)]),
-        )
-        .await;
+        let done =
+            made_eventually(&h.running[&leader].writes, &upsert(n, 1, &[(n as u32, 1), (2, 2)]))
+                .await;
         last = last.max(done[0].lsn);
     }
     applied_everywhere(&h.nodes(), last).await;
@@ -3289,60 +2695,36 @@ async fn a_leader_whose_sync_fails_is_never_acknowledged_stops_taking_anything_a
     let refused = h.running[&leader]
         .node
         .raft
-        .client_write(cluster::operation(
-            &cluster::key_of(500),
-            1,
-            Some(&[(9, 9)]),
-        ))
+        .client_write(cluster::operation(&cluster::key_of(500), 1, Some(&[(9, 9)])))
         .await;
-    assert!(
-        refused.is_err(),
-        "a write whose sync failed was acknowledged"
-    );
+    assert!(refused.is_err(), "a write whose sync failed was acknowledged");
     let why = eventually("the node to say why it stopped", || {
         super::super::failure::cause(&h.running[&leader].node.raft.metrics().borrow_watched())
     })
     .await;
     assert!(why.contains("the disk went away"), "{why}");
     assert_eq!(
-        h.running[&leader]
-            .node
-            .raft
-            .metrics()
-            .borrow_watched()
-            .state,
+        h.running[&leader].node.raft.metrics().borrow_watched().state,
         openraft::ServerState::Shutdown
     );
-    eventually("the node to report itself not ready", || {
-        (!ready.load(SeqCst)).then_some(())
-    })
-    .await;
+    eventually("the node to report itself not ready", || (!ready.load(SeqCst)).then_some(())).await;
     // What goes to it is refused, not lost.
-    let refused = h.running[&leader]
-        .writes
-        .write(&upsert(501, 1, &[(1, 1)]))
-        .await;
+    let refused = h.running[&leader].writes.write(&upsert(501, 1, &[(1, 1)])).await;
     assert!(matches!(refused, Err(Refusal::NoLeader)), "{refused:?}");
     // The others elect, take writes, and have everything that was acknowledged.
     let next = leader_of(&h, &survivors).await;
     assert!(survivors.contains(&next));
     for n in 100..110u64 {
-        let done = made_eventually(
-            &h.running[&next].writes,
-            &upsert(n, 1, &[(n as u32, 1), (2, 2)]),
-        )
-        .await;
+        let done =
+            made_eventually(&h.running[&next].writes, &upsert(n, 1, &[(n as u32, 1), (2, 2)]))
+                .await;
         last = last.max(done[0].lsn);
     }
-    let alive: Vec<Node> = survivors
-        .iter()
-        .map(|id| h.running[id].node.clone())
-        .collect();
+    let alive: Vec<Node> = survivors.iter().map(|id| h.running[id].node.clone()).collect();
     applied_everywhere(&alive, last).await;
     let mut rng = Rng(seed());
-    let rows: Vec<Vec<(u32, u32)>> = (0..20u32)
-        .map(|n| (0..20).map(|i| (n * 31 + i, n)).collect())
-        .collect();
+    let rows: Vec<Vec<(u32, u32)>> =
+        (0..20u32).map(|n| (0..20).map(|i| (n * 31 + i, n)).collect()).collect();
     assert_equal(&alive, &clips(&mut rng, &rows)).await;
     h.abandon(leader).await;
     h.stop_all().await;
@@ -3350,13 +2732,9 @@ async fn a_leader_whose_sync_fails_is_never_acknowledged_stops_taking_anything_a
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_whose_disk_is_at_the_line_refuses_writes_its_own_and_its_followers() {
-    let mut h = Harness::new(
-        "disk-line",
-        &[1, 2, 3],
-        cluster::raft_config(1_000, 100),
-        Options::default(),
-    )
-    .await;
+    let mut h =
+        Harness::new("disk-line", &[1, 2, 3], cluster::raft_config(1_000, 100), Options::default())
+            .await;
     h.start_all().await;
     h.initialize().await;
     let leader = leader_of(&h, &[1, 2, 3]).await;
@@ -3370,20 +2748,13 @@ async fn a_leader_whose_disk_is_at_the_line_refuses_writes_its_own_and_its_follo
 
     h.fill(leader, 97);
     for through in [leader, follower] {
-        let refused = h.running[&through]
-            .writes
-            .write(&upsert(2, 1, &[(3, 3)]))
-            .await;
+        let refused = h.running[&through].writes.write(&upsert(2, 1, &[(3, 3)])).await;
         assert!(
             matches!(&refused, Err(Refusal::NoRoom(why)) if why.contains("97 percent")),
             "through node {through}: {refused:?}"
         );
     }
-    assert_eq!(
-        h.running[&leader].room.disk.refused(),
-        2,
-        "both counted where the leader refused"
-    );
+    assert_eq!(h.running[&leader].room.disk.refused(), 2, "both counted where the leader refused");
     // The line is the leader's: a follower over it takes what it is sent.
     h.fill(leader, 50);
     h.fill(follower, 99);
@@ -3393,15 +2764,8 @@ async fn a_leader_whose_disk_is_at_the_line_refuses_writes_its_own_and_its_follo
     assert!(h.running[&follower].room.disk.refusing());
     assert_eq!(h.running[&follower].room.disk.refused(), 0);
     // Leadership that moves to a node at the line brings the refusal with it.
-    h.running[&leader]
-        .admin
-        .transfer(Some(follower))
-        .await
-        .expect("handed over");
-    let refused = h.running[&leader]
-        .writes
-        .write(&upsert(4, 1, &[(3, 3)]))
-        .await;
+    h.running[&leader].admin.transfer(Some(follower)).await.expect("handed over");
+    let refused = h.running[&leader].writes.write(&upsert(4, 1, &[(3, 3)])).await;
     assert!(matches!(refused, Err(Refusal::NoRoom(_))), "{refused:?}");
     h.fill(follower, 80);
     made_eventually(&h.running[&leader].writes, &upsert(4, 1, &[(3, 3)])).await;
@@ -3410,24 +2774,17 @@ async fn a_leader_whose_disk_is_at_the_line_refuses_writes_its_own_and_its_follo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_that_runs_out_of_ids_refuses_writes_and_goes_on() {
-    let mut h = Harness::new(
-        "ids-line",
-        &[1, 2, 3],
-        cluster::raft_config(1_000, 100),
-        Options::default(),
-    )
-    .await;
+    let mut h =
+        Harness::new("ids-line", &[1, 2, 3], cluster::raft_config(1_000, 100), Options::default())
+            .await;
     h.start_all().await;
     h.initialize().await;
     let leader = leader_of(&h, &[1, 2, 3]).await;
     let follower = others(leader)[0];
     let mut last = 0;
     for through in [leader, follower] {
-        let done = made_eventually(
-            &h.running[&through].writes,
-            &upsert(1, 1, &[(1, 1), (2, 2)]),
-        )
-        .await;
+        let done =
+            made_eventually(&h.running[&through].writes, &upsert(1, 1, &[(1, 1), (2, 2)])).await;
         last = last.max(done[0].lsn);
     }
     applied_everywhere(&h.nodes(), last).await;
@@ -3454,18 +2811,10 @@ async fn a_leader_that_runs_out_of_ids_refuses_writes_and_goes_on() {
             );
         }
     }
-    assert_eq!(
-        h.running[&leader].room.ids.refused(),
-        4,
-        "all counted where the leader refused"
-    );
+    assert_eq!(h.running[&leader].room.ids.refused(), 4, "all counted where the leader refused");
     // Nothing refused is in the log, and nothing has stopped: the group writes
     // on through a leader that has ids to give.
-    h.running[&leader]
-        .admin
-        .transfer(Some(follower))
-        .await
-        .expect("handed over");
+    h.running[&leader].admin.transfer(Some(follower)).await.expect("handed over");
     let done = made_eventually(&h.running[&leader].writes, &upsert(4, 1, &[(3, 3)])).await;
     assert_eq!(done[0].applied, Applied::Added, "the first to be logged");
     applied_everywhere(&h.nodes(), done[0].lsn).await;
@@ -3486,42 +2835,28 @@ async fn a_checkpoint_asked_for_is_made_once_and_asked_again_changes_nothing() {
     let leader = leader_of(&h, &[1, 2, 3]).await;
     let mut last = 0;
     for n in 0..30u64 {
-        let done = made_eventually(
-            &h.running[&leader].writes,
-            &upsert(n, 1, &[(n as u32, 1), (2, 2)]),
-        )
-        .await;
+        let done =
+            made_eventually(&h.running[&leader].writes, &upsert(n, 1, &[(n as u32, 1), (2, 2)]))
+                .await;
         last = last.max(done[0].lsn);
     }
     applied_everywhere(&h.nodes(), last).await;
     // On a follower, as on the leader: the node's own.
     for id in [others(leader)[0], leader] {
         let admin = &h.running[&id].admin;
-        let made = admin
-            .checkpoint(Duration::from_secs(30))
-            .await
-            .expect("a checkpoint");
+        let made = admin.checkpoint(Duration::from_secs(30)).await.expect("a checkpoint");
         assert!(made.changed && made.node == id, "{made:?}");
         assert!(made.snapshot >= made.applied, "{made:?}");
-        let again = admin
-            .checkpoint(Duration::from_secs(30))
-            .await
-            .expect("a checkpoint");
+        let again = admin.checkpoint(Duration::from_secs(30)).await.expect("a checkpoint");
         assert!(!again.changed, "{again:?}");
         assert_eq!(again.snapshot, made.snapshot);
     }
     // More is applied: it makes another.
     let done = made_eventually(&h.running[&leader].writes, &upsert(99, 1, &[(1, 1)])).await;
     applied_everywhere(&h.nodes(), done[0].lsn).await;
-    let made = h.running[&leader]
-        .admin
-        .checkpoint(Duration::from_secs(30))
-        .await
-        .expect("a checkpoint");
-    assert!(
-        made.changed && made.snapshot >= Some(done[0].lsn),
-        "{made:?}"
-    );
+    let made =
+        h.running[&leader].admin.checkpoint(Duration::from_secs(30)).await.expect("a checkpoint");
+    assert!(made.changed && made.snapshot >= Some(done[0].lsn), "{made:?}");
     h.stop_all().await;
 }
 
@@ -3542,11 +2877,7 @@ async fn a_refusal_for_a_full_disk_is_the_same_after_the_wire() {
 
 /// A request for a vote in `term` by node 1.
 fn vote_request(term: u64) -> VoteRequest<TypeConfig> {
-    VoteRequest {
-        vote: vote(term, 1, false),
-        last_log_id: None,
-        leadership_transfer_from: None,
-    }
+    VoteRequest { vote: vote(term, 1, false), last_log_id: None, leadership_transfer_from: None }
 }
 
 /// A peer that grants every vote asked for on a connection, but on the first
@@ -3590,13 +2921,9 @@ async fn hard_of_hearing(net: Arc<Net>, mute: u64) -> (SocketAddr, Arc<AtomicU64
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_vote_that_is_not_answered_is_asked_for_again_on_another_connection() {
-    let mut h = Harness::new(
-        "ask-again",
-        &[1, 2],
-        cluster::raft_config(1_000, 100),
-        Options::default(),
-    )
-    .await;
+    let mut h =
+        Harness::new("ask-again", &[1, 2], cluster::raft_config(1_000, 100), Options::default())
+            .await;
     let (net, peer) = (h.net(1), h.net(2));
     let option = || RPCOption::new(Duration::from_millis(750));
 
@@ -3672,10 +2999,8 @@ async fn voters_keep_connections_ready_to_one_another_and_a_vote_dials_nothing()
     let idle = |h: &Harness, from: u64, to: u64| h.running[&from].factory.peers().idle(to);
     let all_ready =
         |h: &Harness| (1..=3).all(|from| others(from).into_iter().all(|to| idle(h, from, to) >= 2));
-    eventually("every voter to have connections to every other", || {
-        all_ready(&h).then_some(())
-    })
-    .await;
+    eventually("every voter to have connections to every other", || all_ready(&h).then_some(()))
+        .await;
     for id in 1..=3 {
         assert_eq!((idle(&h, id, 4), idle(&h, 4, id)), (0, 0), "4 is no voter");
     }
@@ -3701,13 +3026,8 @@ async fn voters_keep_connections_ready_to_one_another_and_a_vote_dials_nothing()
     assert!(idle(&h, asks, asked) >= 2);
 
     // Connections that were quiet are tried and kept.
-    let (net, peer) = (
-        h.running[&asks].net.clone(),
-        factory.peers().at(asked, &node.addr),
-    );
-    peer.keep_ready(&net, 2, Duration::ZERO)
-        .await
-        .expect("connections");
+    let (net, peer) = (h.running[&asks].net.clone(), factory.peers().at(asked, &node.addr));
+    peer.keep_ready(&net, 2, Duration::ZERO).await.expect("connections");
     assert_eq!(counter(&net.stats.dialed), dialed, "they were good");
 
     // Those to a node that starts again are dead: they are found out and
@@ -3718,10 +3038,8 @@ async fn voters_keep_connections_ready_to_one_another_and_a_vote_dials_nothing()
     assert!(peer.keep_ready(&net, 2, Duration::ZERO).await.is_err());
     assert_eq!(idle(&h, asks, asked), 0);
     h.start(asked).await;
-    eventually("the connections to be made again", || {
-        (idle(&h, asks, asked) >= 2).then_some(())
-    })
-    .await;
+    eventually("the connections to be made again", || (idle(&h, asks, asked) >= 2).then_some(()))
+        .await;
     h.stop_all().await;
     for task in tasks.into_values() {
         task.await.expect("the task ends with its node");
@@ -3748,69 +3066,41 @@ fn segment_formats(dir: &std::path::Path) -> Vec<(u64, u16)> {
 /// The format of the metadata of the checkpoint a node holds as its snapshot,
 /// and the level it records.
 fn newest_checkpoint(h: &Harness, id: u64) -> (u16, u16) {
-    let (_, pinned) = h.running[&id]
-        .node
-        .machine
-        .newest_pin()
-        .expect("the node has a checkpoint");
+    let (_, pinned) = h.running[&id].node.machine.newest_pin().expect("the node has a checkpoint");
     let manifest = hashtally::Manifest::read(pinned.path()).expect("a manifest");
     let metadata = manifest.metadata();
-    let recorded = crate::checkpoint::read(metadata)
-        .expect("readable")
-        .expect("a checkpoint's");
-    (
-        u16::from_le_bytes([metadata[4], metadata[5]]),
-        recorded.level,
-    )
+    let recorded = crate::checkpoint::read(metadata).expect("readable").expect("a checkpoint's");
+    (u16::from_le_bytes([metadata[4], metadata[5]]), recorded.level)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(
-    clippy::too_many_lines,
-    reason = "one group walked through a finalize, start to end"
-)]
+#[allow(clippy::too_many_lines, reason = "one group walked through a finalize, start to end")]
 async fn a_group_is_finalized_when_every_member_runs_the_release_and_then_writes_the_new_formats() {
-    let mut h = Harness::new(
-        "finalize",
-        &[1, 2, 3],
-        cluster::raft_config(1_000, 100),
-        Options::default(),
-    )
-    .await;
+    let mut h =
+        Harness::new("finalize", &[1, 2, 3], cluster::raft_config(1_000, 100), Options::default())
+            .await;
     // Node 3 is of the release before: a rolling upgrade that is not done.
     h.run_as_release(3, release::OLDEST);
     h.start_all().await;
     h.initialize().await;
     let mut leader = leader_of(&h, &[1, 2, 3]).await;
     if leader == 3 {
-        h.running[&3]
-            .admin
-            .transfer(Some(1))
-            .await
-            .expect("handed over");
+        h.running[&3].admin.transfer(Some(1)).await.expect("handed over");
         leader = leader_of(&h, &[1, 2, 3]).await;
     }
     let mut last = 0;
     for n in 0..20u64 {
-        let done = made_eventually(
-            &h.running[&leader].writes,
-            &upsert(n, 1, &[(n as u32, 1), (2, 2)]),
-        )
-        .await;
+        let done =
+            made_eventually(&h.running[&leader].writes, &upsert(n, 1, &[(n as u32, 1), (2, 2)]))
+                .await;
         last = last.max(done[0].lsn);
     }
     applied_everywhere(&h.nodes(), last).await;
 
     // Not the leader: it names the one that is.
-    let follower = others(leader)
-        .into_iter()
-        .find(|&n| n != 3)
-        .expect("a follower");
+    let follower = others(leader).into_iter().find(|&n| n != 3).expect("a follower");
     let refused = h.running[&follower].admin.finalize().await;
-    assert!(
-        matches!(refused, Err(Refused::NotLeader(Some(l))) if l == leader),
-        "{refused:?}"
-    );
+    assert!(matches!(refused, Err(Refused::NotLeader(Some(l))) if l == leader), "{refused:?}");
     // The leader asks the members now, and names the one that says release 1.
     let refused = h.running[&leader].admin.finalize().await;
     assert!(
@@ -3820,12 +3110,7 @@ async fn a_group_is_finalized_when_every_member_runs_the_release_and_then_writes
     );
     // What the leader saw is in its status.
     let peers = h.running[&leader].net.versions.peers();
-    assert!(
-        peers
-            .iter()
-            .any(|p| p.node == 3 && p.release == release::OLDEST),
-        "{peers:?}"
-    );
+    assert!(peers.iter().any(|p| p.node == 3 && p.release == release::OLDEST), "{peers:?}");
     // Nothing was written in the new formats: every node is at the level before.
     for id in [1, 2, 3] {
         assert_eq!(h.running[&id].net.versions.level.get(), release::OLDEST);
@@ -3868,19 +3153,10 @@ async fn a_group_is_finalized_when_every_member_runs_the_release_and_then_writes
         .await;
     }
     // Asked again, at any node that leads, it is an answer and changes nothing.
-    let again = h.running[&leader]
-        .admin
-        .finalize()
-        .await
-        .expect("an answer");
+    let again = h.running[&leader].admin.finalize().await.expect("an answer");
     assert_eq!(
         again,
-        Finalized {
-            changed: false,
-            release: release::RELEASE,
-            index: None,
-            node: leader
-        }
+        Finalized { changed: false, release: release::RELEASE, index: None, node: leader }
     );
 
     // From the entry on, every node writes this release's formats: its
@@ -3888,30 +3164,19 @@ async fn a_group_is_finalized_when_every_member_runs_the_release_and_then_writes
     // format of the level, while the ones it has stay as they were.
     let before: BTreeMap<u64, Vec<(u64, u16)>> = [1, 2, 3]
         .into_iter()
-        .map(|id| {
-            (
-                id,
-                segment_formats(&h.dir.path().join(format!("node{id}/log"))),
-            )
-        })
+        .map(|id| (id, segment_formats(&h.dir.path().join(format!("node{id}/log")))))
         .collect();
     for n in 100..500u64 {
-        let done = made_eventually(
-            &h.running[&leader].writes,
-            &upsert(n, 1, &[(n as u32, 1), (2, 2)]),
-        )
-        .await;
+        let done =
+            made_eventually(&h.running[&leader].writes, &upsert(n, 1, &[(n as u32, 1), (2, 2)]))
+                .await;
         last = last.max(done[0].lsn);
     }
     assert!(last > at);
     applied_everywhere(&h.nodes(), last).await;
     let wrote = release::formats_at(release::RELEASE);
     for id in [1, 2, 3] {
-        h.running[&id]
-            .admin
-            .checkpoint(Duration::from_secs(30))
-            .await
-            .expect("a checkpoint");
+        h.running[&id].admin.checkpoint(Duration::from_secs(30)).await.expect("a checkpoint");
         assert_eq!(
             newest_checkpoint(&h, id),
             (wrote.checkpoint, release::RELEASE),
@@ -3987,10 +3252,7 @@ async fn a_node_of_the_release_before_is_refused_once_the_group_is_finalized_and
         assert_eq!(frame.kind, kind::HELLO | kind::REPLY, "release {protocol}");
     }
     let mut stream = raw(&net, addr).await.expect("a TLS connection");
-    hello(release::RELEASE + 2)
-        .write(&mut stream)
-        .await
-        .expect("written");
+    hello(release::RELEASE + 2).write(&mut stream).await.expect("written");
     let frame = answer(&mut stream).await.expect("a refusal");
     assert_eq!(frame.kind, kind::ERROR);
     assert!(String::from_utf8_lossy(&frame.body).contains("more than one"));
@@ -4015,13 +3277,7 @@ async fn a_finalize_entry_is_the_same_after_the_wire_and_in_the_log() {
         )
     };
     let request = |entries| AppendEntriesRequest {
-        vote: Vote {
-            leader_id: LeaderId {
-                term: 3,
-                node_id: 1,
-            },
-            committed: true,
-        },
+        vote: Vote { leader_id: LeaderId { term: 3, node_id: 1 }, committed: true },
         prev_log_id: Some(at(3, 8)),
         entries,
         leader_commit: Some(at(3, 8)),
@@ -4052,18 +3308,9 @@ async fn a_finalize_entry_is_the_same_after_the_wire_and_in_the_log() {
 async fn finalize_in_log(h: &Harness, id: u64) -> Option<u64> {
     use openraft::storage::RaftLogReader as _;
     let node = &h.running[&id].node;
-    let last = node
-        .raft
-        .metrics()
-        .borrow_watched()
-        .last_log_index
-        .unwrap_or(0);
-    let entries = node
-        .reader
-        .clone()
-        .try_get_log_entries(0..=last)
-        .await
-        .expect("the entries of the log");
+    let last = node.raft.metrics().borrow_watched().last_log_index.unwrap_or(0);
+    let entries =
+        node.reader.clone().try_get_log_entries(0..=last).await.expect("the entries of the log");
     entries
         .iter()
         .find(|e| matches!(&e.payload, openraft::impls::EntryPayload::Normal(op) if op.tag() == crate::raft::FINALIZE))
@@ -4074,11 +3321,9 @@ async fn finalize_in_log(h: &Harness, id: u64) -> Option<u64> {
 async fn written(h: &Harness, leader: u64, from: u64, n: u64) -> u64 {
     let mut last = 0;
     for k in from..from + n {
-        let done = made_eventually(
-            &h.running[&leader].writes,
-            &upsert(k, 1, &[(k as u32, 1), (2, 2)]),
-        )
-        .await;
+        let done =
+            made_eventually(&h.running[&leader].writes, &upsert(k, 1, &[(k as u32, 1), (2, 2)]))
+                .await;
         last = last.max(done[0].lsn);
     }
     applied_everywhere(&h.nodes(), last).await;
@@ -4100,18 +3345,10 @@ async fn a_node_that_crashes_after_the_finalize_reads_the_level_back_from_its_lo
     let mut last = written(&h, leader, 0, 20).await;
     // Every node has a checkpoint of the group as it is not yet finalized.
     for id in [1, 2, 3] {
-        h.running[&id]
-            .admin
-            .checkpoint(Duration::from_secs(30))
-            .await
-            .expect("a checkpoint");
+        h.running[&id].admin.checkpoint(Duration::from_secs(30)).await.expect("a checkpoint");
         assert_eq!(newest_checkpoint(&h, id), (2, release::OLDEST), "node {id}");
     }
-    let finalized = h.running[&leader]
-        .admin
-        .finalize()
-        .await
-        .expect("finalized");
+    let finalized = h.running[&leader].admin.finalize().await.expect("finalized");
     assert!(finalized.changed);
     for id in [1, 2, 3] {
         let level = h.running[&id].net.versions.level.clone();
@@ -4163,11 +3400,9 @@ async fn a_node_that_crashes_after_the_finalize_reads_the_level_back_from_its_lo
 async fn written_by(h: &Harness, leader: u64, from: u64, n: u64) -> u64 {
     let mut last = 0;
     for k in from..from + n {
-        let done = made_eventually(
-            &h.running[&leader].writes,
-            &upsert(k, 1, &[(k as u32, 1), (2, 2)]),
-        )
-        .await;
+        let done =
+            made_eventually(&h.running[&leader].writes, &upsert(k, 1, &[(k as u32, 1), (2, 2)]))
+                .await;
         last = last.max(done[0].lsn);
     }
     applied_everywhere(&h.nodes(), last).await;
@@ -4197,17 +3432,11 @@ async fn a_finalize_entry_raises_no_level_until_it_is_committed_and_the_group_ag
     }
     let asked = tokio::time::timeout(
         Duration::from_millis(600),
-        h.running[&leader]
-            .node
-            .raft
-            .client_write(Operation::finalize(release::RELEASE)),
+        h.running[&leader].node.raft.client_write(Operation::finalize(release::RELEASE)),
     )
     .await;
     assert!(asked.is_err(), "no quorum, so no answer: {asked:?}");
-    assert!(
-        finalize_in_log(&h, leader).await.is_some(),
-        "it is in the log"
-    );
+    assert!(finalize_in_log(&h, leader).await.is_some(), "it is in the log");
     assert_eq!(
         h.running[&leader].net.versions.level.get(),
         release::OLDEST,
@@ -4237,15 +3466,8 @@ async fn a_finalize_entry_raises_no_level_until_it_is_committed_and_the_group_ag
     for id in [1, 2, 3] {
         assert_eq!(finalize_in_log(&h, id).await, finalized, "node {id}'s log");
         let level = h.running[&id].net.versions.level.clone();
-        let want = if finalized.is_some() {
-            release::RELEASE
-        } else {
-            release::OLDEST
-        };
-        eventually("the level to be the log's", || {
-            (level.get() == want).then_some(())
-        })
-        .await;
+        let want = if finalized.is_some() { release::RELEASE } else { release::OLDEST };
+        eventually("the level to be the log's", || (level.get() == want).then_some(())).await;
     }
     h.stop_all().await;
 }
@@ -4273,20 +3495,13 @@ async fn a_learner_seeded_in_the_middle_of_an_upgrade_or_after_the_finalize_has_
     h.initialize().await;
     let mut leader = leader_of(&h, &[1, 2, 3]).await;
     if leader == 3 {
-        h.running[&3]
-            .admin
-            .transfer(Some(1))
-            .await
-            .expect("handed over");
+        h.running[&3].admin.transfer(Some(1)).await.expect("handed over");
         leader = leader_of(&h, &[1, 2, 3]).await;
     }
     written(&h, leader, 0, 30).await;
     let seed_from = |h: &Harness, donor: u64, node: u64| {
-        let (_, pinned) = h.running[&donor]
-            .node
-            .machine
-            .newest_pin()
-            .expect("the donor has a checkpoint");
+        let (_, pinned) =
+            h.running[&donor].node.machine.newest_pin().expect("the donor has a checkpoint");
         crate::raft::seed::run(&crate::raft::seed::Config {
             checkpoint: pinned.path().to_owned(),
             store: h.dir.path().join(format!("node{node}/store")),
@@ -4301,11 +3516,7 @@ async fn a_learner_seeded_in_the_middle_of_an_upgrade_or_after_the_finalize_has_
     // this release seeded from it. It writes what the release before reads, and
     // the finalize names the node that is still on the release before, and not it.
     let donor = 1;
-    h.running[&donor]
-        .admin
-        .checkpoint(Duration::from_secs(30))
-        .await
-        .expect("a checkpoint");
+    h.running[&donor].admin.checkpoint(Duration::from_secs(30)).await.expect("a checkpoint");
     assert_eq!(newest_checkpoint(&h, donor), (2, release::OLDEST));
     seed_from(&h, donor, 4);
     h.start(4).await;
@@ -4342,11 +3553,7 @@ async fn a_learner_seeded_in_the_middle_of_an_upgrade_or_after_the_finalize_has_
     // After the finalize: a checkpoint that records the level, and a learner
     // seeded from it is at that level before it has heard from anyone.
     written(&h, leader, 200, 10).await;
-    h.running[&donor]
-        .admin
-        .checkpoint(Duration::from_secs(30))
-        .await
-        .expect("a checkpoint");
+    h.running[&donor].admin.checkpoint(Duration::from_secs(30)).await.expect("a checkpoint");
     assert_eq!(newest_checkpoint(&h, donor), (3, release::RELEASE));
     seed_from(&h, donor, 5);
     h.start(5).await;
@@ -4364,21 +3571,16 @@ async fn a_learner_seeded_in_the_middle_of_an_upgrade_or_after_the_finalize_has_
     h.start(6).await;
     assert!(admin.put(6, &addr(&h, 6)).await.expect("added"));
     let net = h.running[&leader].net.clone();
-    eventually(
-        "the leader to refuse the learner of the release before",
-        || {
-            let mut text = String::new();
-            net.versions.render(&mut text);
-            text.lines()
-                .find_map(|line| {
-                    line.strip_prefix(
-                        "hashtally_peer_hellos_refused_total{reason=\"below_level\"} ",
-                    )
-                })
-                .and_then(|count| count.parse::<u64>().ok())
-                .filter(|&count| count > 0)
-        },
-    )
+    eventually("the leader to refuse the learner of the release before", || {
+        let mut text = String::new();
+        net.versions.render(&mut text);
+        text.lines()
+            .find_map(|line| {
+                line.strip_prefix("hashtally_peer_hellos_refused_total{reason=\"below_level\"} ")
+            })
+            .and_then(|count| count.parse::<u64>().ok())
+            .filter(|&count| count > 0)
+    })
     .await;
     let view = h.running[&leader].admin.members();
     let sixth = view.members.iter().find(|m| m.id == 6).expect("a member");

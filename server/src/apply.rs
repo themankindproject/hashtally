@@ -21,10 +21,8 @@
 //! # Cost
 //!
 //! The store's own work (a one-reference segment and the merges that follow:
-//! about 1.2 ms for 4,150 rows at the size of a laptop test), then the row
-//! count, which reads the rows once more when they arrive in order, and sorts
-//! them when they do not; and a published catalog, which clones the segment
-//! list and the liveness table (a byte an id).
+//! about 1.2 ms for 4,150 rows at the size of a laptop test), the row count
+//! (see `distinct_rows`) and the published catalog (see `Applier::publish`).
 
 use std::fmt;
 use std::sync::Arc;
@@ -98,10 +96,9 @@ impl fmt::Display for ApplyError {
             Self::Diverged(Recorded(id)) => {
                 write!(f, "reference id {id} was given twice")
             }
-            Self::Outcome(what) => write!(
-                f,
-                "an outcome of an upsert this build does not know: {what}"
-            ),
+            Self::Outcome(what) => {
+                write!(f, "an outcome of an upsert this build does not know: {what}")
+            }
             Self::Release(what) => write!(f, "a finalize entry this build cannot take: {what}"),
         }
     }
@@ -254,10 +251,7 @@ impl Applier {
     /// between the operations, and the applied position must pass them.
     pub(crate) fn advance(&mut self, id: LogId) -> Result<(), ApplyError> {
         if id.index != self.next && !self.skips(id.index, self.next) {
-            return Err(ApplyError::Order {
-                expected: self.next,
-                got: id.index,
-            });
+            return Err(ApplyError::Order { expected: self.next, got: id.index });
         }
         self.next = id.index + 1;
         self.position = Some(id);
@@ -277,10 +271,7 @@ impl Applier {
     ) -> Result<Status, ApplyError> {
         let index = id.index;
         if index != self.next && !self.skips(index, self.next) {
-            return Err(ApplyError::Order {
-                expected: self.next,
-                got: index,
-            });
+            return Err(ApplyError::Order { expected: self.next, got: index });
         }
         let op = Operation::decode(tag, payload)?;
         let status = match op.kind {
@@ -368,11 +359,7 @@ impl Applier {
     fn remove(&mut self, op: &Operation<'_>) -> Result<Status, ApplyError> {
         // What `remove_key` tells (whether the key had a live reference)
         // does not say whether it left a record, which is the version rule.
-        let fresh = self
-            .store
-            .keys()
-            .version(&op.key)
-            .is_none_or(|latest| op.version > latest);
+        let fresh = self.store.keys().version(&op.key).is_none_or(|latest| op.version > latest);
         self.store.remove_key(op.key, op.version)?;
         if !fresh {
             return Ok(Status::Ignored);
@@ -381,11 +368,7 @@ impl Applier {
         let id = u32::try_from(self.store.catalog().reference_count() - 1)
             .expect("reference ids are u32");
         debug_assert_eq!(self.store.keys().key(id), Some(&op.key));
-        let entry = Entry {
-            key: op.key,
-            version: op.version,
-            rows: 0,
-        };
+        let entry = Entry { key: op.key, version: op.version, rows: 0 };
         self.refs.record(id, entry, false)?;
         Ok(Status::Removed)
     }

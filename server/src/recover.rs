@@ -114,10 +114,7 @@ pub(crate) fn prepare(config: &Config, mut store: CatalogStore) -> Result<Catalo
     store
         .set_buffer_limit((config.buffer_postings > 0).then_some(config.buffer_postings))
         .map_err(|e| format!("setting the write buffer: {e}"))?;
-    let keyless = store
-        .catalog()
-        .live_count()
-        .saturating_sub(store.keys().len());
+    let keyless = store.catalog().live_count().saturating_sub(store.keys().len());
     if keyless > 0 && !config.allow_keyless {
         return Err(format!(
             "{keyless} of {} live references have no key, and callers name references by key: \
@@ -154,15 +151,9 @@ pub(crate) fn open_store(path: &Path, verify: bool) -> Result<(CatalogStore, boo
         .try_exists()
         .map_err(|e| format!("{}: {e}", path.display()))?
     {
-        return CatalogStore::create(path)
-            .map(|store| (store, true))
-            .map_err(fail);
+        return CatalogStore::create(path).map(|store| (store, true)).map_err(fail);
     }
-    let store = if verify {
-        CatalogStore::open(path)
-    } else {
-        CatalogStore::open_trusted(path)
-    };
+    let store = if verify { CatalogStore::open(path) } else { CatalogStore::open_trusted(path) };
     store.map(|store| (store, false)).map_err(fail)
 }
 
@@ -190,9 +181,8 @@ fn follows(wal: &Wal, position: Option<LogId>) -> Result<(), String> {
         return Ok(());
     };
     let held = if first <= at {
-        let entries = wal
-            .read(at..at + 1, 1)
-            .map_err(|e| format!("reading the log at {at}: {e}"))?;
+        let entries =
+            wal.read(at..at + 1, 1).map_err(|e| format!("reading the log at {at}: {e}"))?;
         entries.first().map(|entry| entry.id)
     } else {
         wal.purged().filter(|purged| purged.index == at)
@@ -219,9 +209,7 @@ fn replay(wal: &Wal, applier: &mut Applier) -> Result<u64, String> {
             .read(next..last + 1, READ_BYTES)
             .map_err(|e| format!("reading the log from {next}: {e}"))?;
         if entries.is_empty() {
-            return Err(format!(
-                "the log has no record at {next}, and ends at {last}"
-            ));
+            return Err(format!("the log has no record at {next}, and ends at {last}"));
         }
         for entry in entries {
             applier
@@ -237,13 +225,7 @@ fn replay(wal: &Wal, applier: &mut Applier) -> Result<u64, String> {
 pub(crate) fn log_opened(log: &crate::log::Log, opened: &Opened) {
     let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
     let loaded = opened.applier.current().load();
-    let Replayed {
-        created,
-        checkpoint,
-        operations,
-        counting,
-        applying,
-    } = opened.replayed;
+    let Replayed { created, checkpoint, operations, counting, applying } = opened.replayed;
     log.info(
         "store_opened",
         &[

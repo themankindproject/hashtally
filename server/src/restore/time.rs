@@ -26,11 +26,7 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let shifted_month = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    };
+    let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 };
     let year = year_of_era + era * 400 + u64::from(month <= 2);
     (year, month, day)
 }
@@ -83,9 +79,7 @@ pub fn parse(text: &str) -> Result<SystemTime, String> {
         || b[13] != b':'
         || b[16] != b':'
     {
-        return Err(bad(
-            "the date and time are not in the form YYYY-MM-DDTHH:MM:SS",
-        ));
+        return Err(bad("the date and time are not in the form YYYY-MM-DDTHH:MM:SS"));
     }
     let number = |from: usize, to: usize| -> Result<i64, String> {
         // None where the cut is inside a character of more than a byte.
@@ -110,10 +104,7 @@ pub fn parse(text: &str) -> Result<SystemTime, String> {
     let mut at = 19;
     let mut nanos = 0u32;
     if b[at] == b'.' {
-        let digits = b[at + 1..]
-            .iter()
-            .take_while(|c| c.is_ascii_digit())
-            .count();
+        let digits = b[at + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
         if digits == 0 || digits > 9 {
             return Err(bad("the fraction of a second has one to nine digits"));
         }
@@ -135,11 +126,7 @@ pub fn parse(text: &str) -> Result<SystemTime, String> {
                 return Err(bad("no such offset"));
             }
             let seconds = hours * 3600 + minutes * 60;
-            if zone.starts_with('-') {
-                -seconds
-            } else {
-                seconds
-            }
+            if zone.starts_with('-') { -seconds } else { seconds }
         }
         _ => return Err(bad("the zone is neither Z nor an offset such as +05:30")),
     };
@@ -153,8 +140,7 @@ pub fn parse(text: &str) -> Result<SystemTime, String> {
 /// The Unix time in milliseconds, saturating.
 #[must_use]
 pub fn millis(at: SystemTime) -> u64 {
-    at.duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    at.duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
@@ -178,14 +164,8 @@ mod tests {
             assert_eq!(parse(text).unwrap(), at(secs, 0), "{text}");
         }
         assert_eq!(format(at(1_700_000_000, 123)), "2023-11-14T22:13:20.123Z");
-        assert_eq!(
-            parse("2023-11-14T22:13:20.123Z").unwrap(),
-            at(1_700_000_000, 123)
-        );
-        assert_eq!(
-            parse("2023-11-14T22:13:20.5Z").unwrap(),
-            at(1_700_000_000, 500)
-        );
+        assert_eq!(parse("2023-11-14T22:13:20.123Z").unwrap(), at(1_700_000_000, 123));
+        assert_eq!(parse("2023-11-14T22:13:20.5Z").unwrap(), at(1_700_000_000, 500));
         assert_eq!(
             parse("2023-11-15T03:43:20+05:30").unwrap(),
             at(1_700_000_000, 0),

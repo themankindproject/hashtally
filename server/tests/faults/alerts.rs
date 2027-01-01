@@ -3,24 +3,21 @@
 //! Three nodes in containers with an archive they share (a directory on a small
 //! volume), a Prometheus in a container on the same network that scrapes them
 //! over TLS with the metrics token and loads the shipped rules, and a driver on
-//! the host that writes all the while and does to the group what goes wrong:
-//! kills nodes, cuts a node off, makes a disk and the archive full, corrupts the
-//! record of the last drill, takes a file from the archive, drains a node,
-//! starves one of CPU, breaks the tokens file, rotates in a certificate that
-//! ends soon. For each alert it asks Prometheus whether it fired (`ALERTS` over
-//! the run), and before the first fault it asks that none did: a calm group
-//! that is written to is quiet.
+//! the host that writes all the while and does to the group what goes wrong
+//! (`STAGED` lists the faults by alert). For each alert it asks Prometheus
+//! whether it fired (`ALERTS` over the run), and before the first fault it asks
+//! that none did: a calm group that is written to is quiet.
 //!
 //! **What is shortened.** The shipped windows are minutes, hours and days, and
-//! the run is minutes. The rules Prometheus loads are the shipped file with the
-//! numbers of its durations and thresholds replaced by smaller ones (`SHORTER`):
-//! each replacement is of text that must be in the rule exactly once (or as many
-//! times as it says), so that a rule that changes cannot be left out of date
-//! unseen; the expressions are otherwise the shipped ones, and the file is
-//! checked with `promtool` before it is loaded. Prometheus scrapes and evaluates
-//! every second. The alerts that have no staging here are listed (`PROMTOOL_ONLY`)
-//! with why; the unit tests in `alerts.test.yml` and `alerts.days.test.yml` are what
-//! they rest on. The run fails if a rule is in neither list.
+//! the run is minutes: the rules Prometheus loads are the shipped file with the
+//! numbers of its durations and thresholds replaced by smaller ones (`SHORTER`;
+//! each replacement is of text that must be in the rule exactly once, or as
+//! many times as it says, so that a rule that changes cannot be left out of
+//! date unseen), the file is checked with `promtool` before it is loaded, and
+//! Prometheus scrapes and evaluates every second. The alerts that have no
+//! staging here are listed (`PROMTOOL_ONLY`) with why, and `alerts.test.yml`
+//! and `alerts.days.test.yml` are what they rest on. The run fails if a rule is
+//! in neither list.
 //!
 //! ```text
 //! cargo build --release --locked --bin hashtally-server
@@ -42,25 +39,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hashtally_server::Role;
 use serde_json::Value;
 
-use crate::certs::Authority;
-use crate::client::Client;
 use crate::cluster::{Cluster, Plan, docker, docker_for};
-use crate::credentials::{self, credentials};
+use crate::support::certs::Authority;
+use crate::support::client::Client;
+use crate::support::credentials::{self, credentials};
 
 /// The image CI runs promtool from, by its digest: Prometheus 3.16.0.
 const PROMETHEUS: &str = "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06";
 
-/// The rules' numbers, each replaced by a smaller one for the run: the rule, and
-/// the text that stands for it as the shipped file has it, what it is replaced
-/// with, and how many times it is there.
 /// A replacement: the text, what it becomes, and how often it is in the rule.
 type Edit = (&'static str, &'static str, usize);
 
 const SHORTER: &[(&str, &[Edit])] = &[
-    (
-        "HashtallyNodeBehind",
-        &[("> 30", "> 8", 1), ("for: 1m", "for: 3s", 1)],
-    ),
+    ("HashtallyNodeBehind", &[("> 30", "> 8", 1), ("for: 1m", "for: 3s", 1)]),
     ("HashtallyRaftFailed", &[("for: 1m", "for: 3s", 1)]),
     ("HashtallyNodeDown", &[("for: 1m", "for: 3s", 1)]),
     ("HashtallyNoNodes", &[("for: 5m", "for: 3s", 1)]),
@@ -68,46 +59,19 @@ const SHORTER: &[(&str, &[Edit])] = &[
     ("HashtallyDiskFilling", &[("for: 5m", "for: 3s", 1)]),
     ("HashtallyDiskFull", &[("for: 1m", "for: 3s", 1)]),
     ("HashtallySentryFailing", &[("[15m]", "[60s]", 1)]),
-    (
-        "HashtallySearchOverTarget",
-        &[("[5m]", "[30s]", 3), ("for: 1m", "for: 3s", 1)],
-    ),
-    (
-        "HashtallyArchiveLag",
-        &[("> 60", "> 10", 1), ("for: 1m", "for: 3s", 1)],
-    ),
-    (
-        "HashtallyLeaderWithoutQuorum",
-        &[("> 10", "> 4", 1), ("for: 5s", "for: 2s", 1)],
-    ),
-    (
-        "HashtallyNoArchivedCheckpoint",
-        &[("> 1200", "> 20", 1), ("for: 10m", "for: 5s", 1)],
-    ),
+    ("HashtallySearchOverTarget", &[("[5m]", "[30s]", 3), ("for: 1m", "for: 3s", 1)]),
+    ("HashtallyArchiveLag", &[("> 60", "> 10", 1), ("for: 1m", "for: 3s", 1)]),
+    ("HashtallyLeaderWithoutQuorum", &[("> 10", "> 4", 1), ("for: 5s", "for: 2s", 1)]),
+    ("HashtallyNoArchivedCheckpoint", &[("> 1200", "> 20", 1), ("for: 10m", "for: 5s", 1)]),
     ("HashtallyDrillFailed", &[("for: 1m", "for: 3s", 1)]),
-    (
-        "HashtallyDrillMissing",
-        &[("8 * 86400", "120", 1), ("for: 10m", "for: 3s", 1)],
-    ),
-    (
-        "HashtallyDrillRecordUnreadable",
-        &[("> 1800", "> 15", 1), ("for: 10m", "for: 3s", 1)],
-    ),
+    ("HashtallyDrillMissing", &[("8 * 86400", "120", 1), ("for: 10m", "for: 3s", 1)]),
+    ("HashtallyDrillRecordUnreadable", &[("> 1800", "> 15", 1), ("for: 10m", "for: 3s", 1)]),
     ("HashtallyCollectorDangling", &[("for: 1m", "for: 3s", 1)]),
     ("HashtallyCollectorInactive", &[("for: 1h", "for: 8s", 1)]),
     ("HashtallyCredentialsReloadFailed", &[("[15m]", "[60s]", 1)]),
-    (
-        "HashtallyCredentialsStale",
-        &[("100 * 86400", "240", 1), ("for: 1h", "for: 3s", 1)],
-    ),
-    (
-        "HashtallyAuthDeniedClimbing",
-        &[("[5m]", "[15s]", 1), ("for: 5m", "for: 5s", 1)],
-    ),
-    (
-        "HashtallyCertificateExpiresSoon",
-        &[("14 * 86400", "7200", 1), ("for: 10m", "for: 3s", 1)],
-    ),
+    ("HashtallyCredentialsStale", &[("100 * 86400", "240", 1), ("for: 1h", "for: 3s", 1)]),
+    ("HashtallyAuthDeniedClimbing", &[("[5m]", "[15s]", 1), ("for: 5m", "for: 5s", 1)]),
+    ("HashtallyCertificateExpiresSoon", &[("14 * 86400", "7200", 1), ("for: 10m", "for: 3s", 1)]),
     (
         "HashtallyCertificateExpiresVerySoon",
         &[("3 * 86400", "1800", 1), ("for: 10m", "for: 3s", 1)],
@@ -164,22 +128,10 @@ const PROMTOOL_ONLY: &[(&str, &str)] = &[
         "HashtallyCollectorStale",
         "a leader whose passes fail while its archive answers: none of the faults here does that",
     ),
-    (
-        "HashtallyReferenceIdsRunningOut",
-        "the line is 4.28 billion reference ids",
-    ),
-    (
-        "HashtallyReferenceIdsNearlyGone",
-        "the line is 4.28 billion reference ids",
-    ),
-    (
-        "HashtallyReferenceIdsMostlyGarbage",
-        "it takes ten million references given and gone",
-    ),
-    (
-        "HashtallyWritesRefusedForIds",
-        "the line is 4.28 billion reference ids",
-    ),
+    ("HashtallyReferenceIdsRunningOut", "the line is 4.28 billion reference ids"),
+    ("HashtallyReferenceIdsNearlyGone", "the line is 4.28 billion reference ids"),
+    ("HashtallyReferenceIdsMostlyGarbage", "it takes ten million references given and gone"),
+    ("HashtallyWritesRefusedForIds", "the line is 4.28 billion reference ids"),
 ];
 
 /// The metrics token of Prometheus' scrapes and the tokens of the drill, in files.
@@ -189,7 +141,6 @@ fn since(start: Instant) -> String {
     format!("[{:>6.1} s]", start.elapsed().as_secs_f64())
 }
 
-/// A name of a reference by its number: the UUID of it.
 fn uuid(n: u64) -> String {
     format!(
         "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
@@ -289,9 +240,9 @@ fn restarted(cluster: &Cluster, id: u64) -> Result<(), String> {
     );
     match kept.as_deref() {
         Ok("kept") => Ok(()),
-        other => Err(format!(
-            "node {id} came back without its data: {other:?}; its volume was emptied"
-        )),
+        other => {
+            Err(format!("node {id} came back without its data: {other:?}; its volume was emptied"))
+        }
     }
 }
 
@@ -316,7 +267,6 @@ struct Prometheus {
 }
 
 impl Prometheus {
-    /// Start one that scrapes `targets` as the job `job` and loads `rules`.
     fn start(
         cluster: &Cluster,
         dir: &Path,
@@ -395,22 +345,12 @@ impl Prometheus {
 
     fn get(&self, path: &str) -> Option<String> {
         let output = Command::new("curl")
-            .args([
-                "-s",
-                "--fail",
-                "--max-time",
-                "10",
-                &format!("http://{}:9090{path}", self.ip),
-            ])
+            .args(["-s", "--fail", "--max-time", "10", &format!("http://{}:9090{path}", self.ip)])
             .output()
             .ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    /// The result of an instant query: its series.
     fn query(&self, expression: &str) -> Vec<Value> {
         let output = Command::new("curl")
             .args([
@@ -427,18 +367,11 @@ impl Prometheus {
             return Vec::new();
         };
         let body: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
-        body["data"]["result"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
+        body["data"]["result"].as_array().cloned().unwrap_or_default()
     }
 
-    /// A number from a query, if it has one series.
     fn number(&self, expression: &str) -> Option<f64> {
-        self.query(expression).first()?["value"][1]
-            .as_str()?
-            .parse()
-            .ok()
+        self.query(expression).first()?["value"][1].as_str()?.parse().ok()
     }
 
     /// What each of the queries says, one line each, for a failure to be read by.
@@ -502,7 +435,6 @@ impl Prometheus {
         .collect()
     }
 
-    /// The alerts firing now.
     fn firing_now(&self) -> BTreeSet<String> {
         self.query("ALERTS{alertstate=\"firing\"}")
             .iter()
@@ -510,7 +442,6 @@ impl Prometheus {
             .collect()
     }
 
-    /// Wait until each alert of `alerts` has fired (since `since` seconds ago).
     fn await_fired(
         &self,
         start: Instant,
@@ -594,15 +525,11 @@ fn shortened(shipped: &str) -> String {
 fn fill(cluster: &Cluster, id: u64, path: &str, ratio: f64) -> Result<(), String> {
     let df = cluster.exec(id, &format!("df -P -k {path} | tail -1"))?;
     let fields: Vec<&str> = df.split_whitespace().collect();
-    let (total, used): (f64, f64) = (
-        fields[1].parse().map_err(|_| df.clone())?,
-        fields[2].parse().map_err(|_| df.clone())?,
-    );
+    let (total, used): (f64, f64) =
+        (fields[1].parse().map_err(|_| df.clone())?, fields[2].parse().map_err(|_| df.clone())?);
     if ratio >= 1.0 {
-        let _ = cluster.exec(
-            id,
-            &format!("dd if=/dev/zero of={path}/filler-last bs=64k 2>/dev/null; true"),
-        );
+        let _ = cluster
+            .exec(id, &format!("dd if=/dev/zero of={path}/filler-last bs=64k 2>/dev/null; true"));
         return Ok(());
     }
     let more = ((total * ratio - used) / 1024.0).ceil().max(0.0) as u64;
@@ -628,9 +555,7 @@ fn formed(cluster: &Cluster, members: &[u64], limit: Duration) -> Result<(), Str
 }
 
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// The drill, run in a node's container against the group's archive; its exit
@@ -656,25 +581,16 @@ fn staged_alerts() {
     run().unwrap_or_else(|e| panic!("{e}"));
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "one run: the setup, the faults, the teardown"
-)]
+#[allow(clippy::too_many_lines, reason = "one run: the setup, the faults, the teardown")]
 fn run() -> Result<(), String> {
-    // The rules: those shipped, and the ones the run loads.
     let shipped = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("observability/alerts.rules.yml"),
     )
     .map_err(|e| e.to_string())?;
-    let all: BTreeSet<&str> = shipped
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("- alert: "))
-        .collect();
-    let listed: BTreeSet<&str> = STAGED
-        .iter()
-        .copied()
-        .chain(PROMTOOL_ONLY.iter().map(|(a, _)| *a))
-        .collect();
+    let all: BTreeSet<&str> =
+        shipped.lines().filter_map(|l| l.trim().strip_prefix("- alert: ")).collect();
+    let listed: BTreeSet<&str> =
+        STAGED.iter().copied().chain(PROMTOOL_ONLY.iter().map(|(a, _)| *a)).collect();
     if all != listed {
         return Err(format!(
             "the rules and the lists differ: only in the rules {:?}; only in the lists {:?}",
@@ -690,10 +606,8 @@ fn run() -> Result<(), String> {
         .join(format!("faults-alerts-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let binary = std::env::var_os("FAULTS_SERVER").map_or_else(
-        || PathBuf::from(env!("CARGO_BIN_EXE_hashtally-server")),
-        PathBuf::from,
-    );
+    let binary = std::env::var_os("FAULTS_SERVER")
+        .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_hashtally-server")), PathBuf::from);
     let start = Instant::now();
 
     // The archive the nodes share: a volume that can be filled.
@@ -763,11 +677,8 @@ fn run() -> Result<(), String> {
     let certs = dir.join("certs");
     let creds = credentials();
     let rotation = Authority::new("hashtally staged rotation authority");
-    std::fs::write(
-        certs.join("client-ca.pem"),
-        format!("{}\n{}", creds.ca_pem(), rotation.pem()),
-    )
-    .map_err(|e| e.to_string())?;
+    std::fs::write(certs.join("client-ca.pem"), format!("{}\n{}", creds.ca_pem(), rotation.pem()))
+        .map_err(|e| e.to_string())?;
     for (file, role) in [
         (METRICS_TOKEN, Role::Metrics),
         ("admin-token", Role::Admin),
@@ -796,15 +707,10 @@ fn run() -> Result<(), String> {
     let prom = Prometheus::start(&cluster, &dir, "hashtally", 5, &targets, &rules)?;
     eprintln!("{} Prometheus loads the rules", since(start));
 
-    let load = Load {
-        stop: AtomicBool::new(false),
-        paused: AtomicBool::new(false),
-    };
+    let load = Load { stop: AtomicBool::new(false), paused: AtomicBool::new(false) };
     let result = thread::scope(|scope| {
         let writer = scope.spawn(|| load.write(&cluster, &members));
-        let outcome = faults(
-            &cluster, &prom, &load, &dir, &rules, start, &rotation, &targets,
-        );
+        let outcome = faults(&cluster, &prom, &load, &dir, &rules, start, &rotation, &targets);
         load.stop.store(true, SeqCst);
         let _ = writer.join();
         outcome
@@ -846,10 +752,7 @@ fn run() -> Result<(), String> {
         .filter(|_| result.is_ok());
     if let Some(seconds) = hold {
         let _ = std::fs::remove_file(above.join("release"));
-        let _ = std::fs::write(
-            above.join("held"),
-            format!("{} {}\n", prom.ip, cluster.network()),
-        );
+        let _ = std::fs::write(above.join("held"), format!("{} {}\n", prom.ip, cluster.network()));
         eprintln!(
             "held: Prometheus at {} on the network {}; make {} to end it",
             prom.ip,
@@ -889,8 +792,7 @@ fn faults(
     // The archive holds a checkpoint, and the group a drill that passed.
     cluster
         .poll(Duration::from_secs(120), Duration::from_secs(1), |_| {
-            prom.number("max(hashtally_archive_checkpoint_newest_lsn)")
-                .filter(|n| *n > 0.0)
+            prom.number("max(hashtally_archive_checkpoint_newest_lsn)").filter(|n| *n > 0.0)
         })
         .ok_or("no checkpoint reached the archive in 120 s")?;
     step("a checkpoint is in the archive");
@@ -903,8 +805,7 @@ fn faults(
     load.paused.store(false, SeqCst);
     cluster
         .poll(Duration::from_secs(30), Duration::from_secs(1), |_| {
-            prom.number("min(hashtally_drill_last_success_timestamp_seconds)")
-                .filter(|n| *n > 0.0)
+            prom.number("min(hashtally_drill_last_success_timestamp_seconds)").filter(|n| *n > 0.0)
         })
         .ok_or("the nodes do not report the drill that passed")?;
     step("a drill passed and the nodes report it");
@@ -912,9 +813,7 @@ fn faults(
     // Calm: written to, nothing wrong, nothing fires.
     let calm = 30;
     thread::sleep(Duration::from_secs(calm));
-    let noisy = prom.query(&format!(
-        "max_over_time(ALERTS{{alertstate=\"firing\"}}[{calm}s])"
-    ));
+    let noisy = prom.query(&format!("max_over_time(ALERTS{{alertstate=\"firing\"}}[{calm}s])"));
     if !noisy.is_empty() {
         // What the nodes say now, for whoever looks at why.
         let seen = [
@@ -936,15 +835,10 @@ fn faults(
         .join("\n");
         return Err(format!(
             "alerts fired in the calm: {:?}\n{seen}",
-            noisy
-                .iter()
-                .map(|s| s["metric"].to_string())
-                .collect::<Vec<_>>()
+            noisy.iter().map(|s| s["metric"].to_string()).collect::<Vec<_>>()
         ));
     }
-    step(&format!(
-        "{calm} s of calm, written to all the while: nothing fired"
-    ));
+    step(&format!("{calm} s of calm, written to all the while: nothing fired"));
 
     // Tokens that are not the node's.
     let stop_at = Instant::now() + Duration::from_secs(60);
@@ -1038,11 +932,7 @@ fn faults(
 
     // The leader and a follower killed: the third cannot be elected.
     let leader = leader_of(cluster, prom, &members)?;
-    let follower = members
-        .iter()
-        .copied()
-        .find(|&id| id != leader)
-        .ok_or("no follower")?;
+    let follower = members.iter().copied().find(|&id| id != leader).ok_or("no follower")?;
     cluster.kill(leader)?;
     cluster.kill(follower)?;
     let fired = prom.await_fired(
@@ -1058,12 +948,8 @@ fn faults(
 
     // A node told to stop drains: it answers and is not ready.
     cluster.signal(3, "TERM")?;
-    let fired = prom.await_fired(
-        start,
-        "a node draining",
-        &["HashtallyNotReady"],
-        Duration::from_secs(40),
-    );
+    let fired =
+        prom.await_fired(start, "a node draining", &["HashtallyNotReady"], Duration::from_secs(40));
     let stopped = cluster.poll(Duration::from_secs(60), Duration::from_secs(1), |c| {
         (!c.is_running(3)).then_some(())
     });
@@ -1073,18 +959,11 @@ fn faults(
     formed(cluster, &members, Duration::from_secs(120))?;
 
     // The archive full: nothing it is sent is kept.
-    cluster.exec(
-        1,
-        "dd if=/dev/zero of=/archive/filler bs=1M 2>/dev/null; true",
-    )?;
+    cluster.exec(1, "dd if=/dev/zero of=/archive/filler bs=1M 2>/dev/null; true")?;
     let fired = prom.await_fired(
         start,
         "the archive full",
-        &[
-            "HashtallyArchiveLag",
-            "HashtallyNoArchivedCheckpoint",
-            "HashtallySentryFailing",
-        ],
+        &["HashtallyArchiveLag", "HashtallyNoArchivedCheckpoint", "HashtallySentryFailing"],
         Duration::from_secs(120),
     );
     let seen = prom.dump(&[
@@ -1117,10 +996,7 @@ fn faults(
     );
     cluster.exec(
         1,
-        &format!(
-            "printf '%s' '{}' > /archive/drills/last.json",
-            record.replace('\'', "'\\''")
-        ),
+        &format!("printf '%s' '{}' > /archive/drills/last.json", record.replace('\'', "'\\''")),
     )?;
     fired?;
 
@@ -1138,14 +1014,9 @@ fn faults(
         "newest=$(ls /archive/checkpoints/points | sort -V | tail -1); grep -o '\"key\": *\"checkpoints/files/[^\"]*\"' /archive/checkpoints/points/$newest | head -1 | sed 's/.*\"\\(checkpoints[^\"]*\\)\"/\\1/'",
     )?;
     if !key.starts_with("checkpoints/files/") {
-        return Err(format!(
-            "no file of the newest checkpoint was found: {key:?}"
-        ));
+        return Err(format!("no file of the newest checkpoint was found: {key:?}"));
     }
-    cluster.exec(
-        1,
-        &format!("cp /archive/{key} /tmp/kept && rm /archive/{key}"),
-    )?;
+    cluster.exec(1, &format!("cp /archive/{key} /tmp/kept && rm /archive/{key}"))?;
     let (code, verdict) = drill(cluster, 1);
     if code != Some(1) {
         return Err(format!(
@@ -1163,9 +1034,7 @@ fn faults(
     let (code, verdict) = drill(cluster, 1);
     load.paused.store(false, SeqCst);
     if code != Some(0) {
-        return Err(format!(
-            "the drill after the file was put back did not pass: {verdict}"
-        ));
+        return Err(format!("the drill after the file was put back did not pass: {verdict}"));
     }
     cluster
         .poll(Duration::from_secs(60), Duration::from_secs(1), |_| {
@@ -1184,12 +1053,7 @@ fn faults(
         Duration::from_secs(60),
     )?;
     fill(cluster, 3, "/data", 0.97)?;
-    prom.await_fired(
-        start,
-        "a disk 97 % full",
-        &["HashtallyDiskFull"],
-        Duration::from_secs(60),
-    )?;
+    prom.await_fired(start, "a disk 97 % full", &["HashtallyDiskFull"], Duration::from_secs(60))?;
     fill(cluster, 3, "/data", 1.0)?;
     let fired = prom.await_fired(
         start,
@@ -1243,12 +1107,7 @@ fn faults(
     // A certificate that ends in twenty minutes, taken in (the last: the driver trusts the first).
     load.stop.store(true, SeqCst);
     let (cert, key) = rotation.issue_until(
-        &[
-            credentials::CLIENT_NAME,
-            "127.0.0.1",
-            "::1",
-            "hashtally-peer",
-        ],
+        &[credentials::CLIENT_NAME, "127.0.0.1", "::1", "hashtally-peer"],
         Some(i64::try_from(now() + 1200).map_err(|e| e.to_string())?),
     );
     std::fs::write(dir.join("certs/client.pem"), cert).map_err(|e| e.to_string())?;
@@ -1259,20 +1118,13 @@ fn faults(
     prom.await_fired(
         start,
         "a certificate that ends in twenty minutes",
-        &[
-            "HashtallyCertificateExpiresSoon",
-            "HashtallyCertificateExpiresVerySoon",
-        ],
+        &["HashtallyCertificateExpiresSoon", "HashtallyCertificateExpiresVerySoon"],
         Duration::from_secs(60),
     )?;
 
     // What fired, against what was to.
     let within = start.elapsed().as_secs() + 30;
-    let missing: Vec<&str> = STAGED
-        .iter()
-        .copied()
-        .filter(|a| !prom.fired(a, within))
-        .collect();
+    let missing: Vec<&str> = STAGED.iter().copied().filter(|a| !prom.fired(a, within)).collect();
     if !missing.is_empty() {
         return Err(format!("these alerts did not fire in the run: {missing:?}"));
     }
@@ -1302,28 +1154,17 @@ mod tests {
         .unwrap();
         let short = shortened(&shipped);
         assert_eq!(shipped.lines().count(), short.lines().count());
-        let changed = shipped
-            .lines()
-            .zip(short.lines())
-            .filter(|(a, b)| a != b)
-            .count();
-        let edited: usize = SHORTER
-            .iter()
-            .map(|(_, edits)| edits.iter().map(|e| e.2).sum::<usize>())
-            .sum();
-        let intervals = shipped
-            .lines()
-            .filter(|l| l.trim_start().starts_with("interval: "))
-            .count();
+        let changed = shipped.lines().zip(short.lines()).filter(|(a, b)| a != b).count();
+        let edited: usize =
+            SHORTER.iter().map(|(_, edits)| edits.iter().map(|e| e.2).sum::<usize>()).sum();
+        let intervals =
+            shipped.lines().filter(|l| l.trim_start().starts_with("interval: ")).count();
         // Each edit is a line, two edits of one rule may share a line.
         assert!(
             changed >= intervals && changed <= edited + intervals,
             "{changed} lines changed for {edited} edits and {intervals} intervals"
         );
-        assert!(
-            short.contains("for: 10s"),
-            "the rule of the leader keeps its 10 s"
-        );
+        assert!(short.contains("for: 10s"), "the rule of the leader keeps its 10 s");
         assert!(!short.contains("interval: 15s") && !short.contains("interval: 60s"));
     }
 

@@ -43,7 +43,5 @@ pub fn rows_of(reference: u32, per_ref: usize, hashes: u64) -> Vec<(u32, u32)> {
 /// As [`rows_of`], with times below `max_time`.
 pub fn rows_in(reference: u32, per_ref: usize, hashes: u64, max_time: u64) -> Vec<(u32, u32)> {
     let mut rng = Rng::seeded(u64::from(reference) + 1);
-    (0..per_ref)
-        .map(|_| (rng.below(hashes) as u32, rng.below(max_time) as u32))
-        .collect()
+    (0..per_ref).map(|_| (rng.below(hashes) as u32, rng.below(max_time) as u32)).collect()
 }

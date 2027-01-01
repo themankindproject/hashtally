@@ -66,7 +66,6 @@ impl Decoder for Scalar {
 
 /// Work over packed arrays that is the same whichever decoder reads them.
 pub(crate) trait Pass {
-    /// What the pass returns.
     type Out;
 
     /// Do the work. Implementations are `#[inline(always)]`, and so is
@@ -126,11 +125,7 @@ mod avx2 {
     const fn phase(bits: usize, start: usize) -> Phase {
         let high = (start + 4 * bits) >> 3;
         assert!(high + 16 <= WINDOW);
-        let mut words = Phase {
-            shuffle: [0; 4],
-            shift: [0; 4],
-            high,
-        };
+        let mut words = Phase { shuffle: [0; 4], shift: [0; 4], high };
         let mut lane = 0;
         while lane < LANES {
             let bit = start + lane * bits;
@@ -155,11 +150,7 @@ mod avx2 {
     /// Every width from 1 to [`MAX_BITS`] at each of the eight starting
     /// bits; row 0 is unused (width 0 has no bytes to decode).
     static PHASES: [[Phase; 8]; MAX_BITS + 1] = {
-        let mut phases = [[Phase {
-            shuffle: [0; 4],
-            shift: [0; 4],
-            high: 0,
-        }; 8]; MAX_BITS + 1];
+        let mut phases = [[Phase { shuffle: [0; 4], shift: [0; 4], high: 0 }; 8]; MAX_BITS + 1];
         let mut bits = 1;
         while bits <= MAX_BITS {
             let mut start = 0;
@@ -219,7 +210,6 @@ mod avx2 {
         ))
     }
 
-    /// The little-endian word at `at`.
     #[inline(always)]
     fn word(window: &[u8; WINDOW], at: usize) -> i64 {
         i64::from_le_bytes(window[at..at + 8].try_into().expect("8 bytes"))
@@ -276,17 +266,13 @@ mod tests {
             let mut values = Vec::new();
             let mut blocks = 0;
             let done =
-                self.packed
-                    .view()
-                    .for_each_block(self.lo, self.hi, decoder, |at, block, n| {
-                        assert_eq!(at, self.lo + values.len());
-                        values.extend_from_slice(&block[..n]);
-                        blocks += 1;
-                    });
+                self.packed.view().for_each_block(self.lo, self.hi, decoder, |at, block, n| {
+                    assert_eq!(at, self.lo + values.len());
+                    values.extend_from_slice(&block[..n]);
+                    blocks += 1;
+                });
             assert_eq!(done, self.lo + values.len());
-            self.packed
-                .view()
-                .for_each_in(done, self.hi, decoder, |v| values.push(v));
+            self.packed.view().for_each_in(done, self.hi, decoder, |v| values.push(v));
             (values, blocks)
         }
     }
@@ -309,11 +295,7 @@ mod tests {
                 (699, 700),
             ]);
             for (lo, hi) in ranges {
-                let pass = Collect {
-                    packed: &packed,
-                    lo,
-                    hi,
-                };
+                let pass = Collect { packed: &packed, lo, hi };
                 let (got, blocks) = run(pass);
                 assert_eq!(got, values[lo..hi], "{bits} bits, {lo}..{hi}");
                 vector_blocks += blocks;

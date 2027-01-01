@@ -36,17 +36,13 @@ pub(super) struct Local {
 
 impl std::fmt::Debug for Local {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Local")
-            .field("name", &self.name)
-            .finish_non_exhaustive()
+        f.debug_struct("Local").field("name", &self.name).finish_non_exhaustive()
     }
 }
 
 fn token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| "no randomness for a token".to_owned())?;
+    SystemRandom::new().fill(&mut bytes).map_err(|_| "no randomness for a token".to_owned())?;
     Ok(bytes.iter().fold(String::new(), |mut out, b| {
         let _ = write!(out, "{b:02x}");
         out
@@ -84,14 +80,7 @@ impl Local {
         config.poll = Duration::from_secs(3600);
         let node = Node::start(config).await?;
         let router = node.router();
-        Ok(Self {
-            node,
-            router,
-            admin,
-            search,
-            name: name.to_owned(),
-            started_in: began.elapsed(),
-        })
+        Ok(Self { node, router, admin, search, name: name.to_owned(), started_in: began.elapsed() })
     }
 
     /// Stop the node.
@@ -122,10 +111,7 @@ impl Side for Local {
 
     async fn digests(&self, threads: usize) -> Result<Lines, String> {
         let request = Request::builder()
-            .uri(format!(
-                "/v1/admin/digests?threads={}",
-                threads.clamp(1, 64)
-            ))
+            .uri(format!("/v1/admin/digests?threads={}", threads.clamp(1, 64)))
             .header("authorization", format!("Bearer {}", self.admin))
             .body(Body::empty())
             .map_err(|e| e.to_string())?;
@@ -145,12 +131,7 @@ impl Side for Local {
             .map_err(|e| e.to_string())?;
         let response = self.call(request).await;
         let status = response.status().as_u16();
-        let bytes = response
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| e.to_string())?
-            .to_bytes();
+        let bytes = response.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();
         let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         let lsn = body.get("lsn").and_then(Value::as_u64);
         Ok(Answer { status, body, lsn })

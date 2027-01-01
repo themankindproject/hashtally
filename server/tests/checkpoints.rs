@@ -12,7 +12,6 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hashtally::{CatalogStore, ReferenceDigest, ReferenceDigests, verify};
@@ -21,36 +20,9 @@ use hashtally_server::archive::checkpoints::{
 };
 use hashtally_server::archive::{self, Archive, DirArchive, ObjectInfo, Stored};
 
-/// A scratch directory removed at the end.
-struct Dir(PathBuf);
+mod support;
 
-impl Dir {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let base =
-            std::env::var_os("HASHTALLY_TEST_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
-        let dir = base.join(format!(
-            "hashtally-checkpoints-{name}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("a directory");
-        Self(dir)
-    }
-
-    fn sub(&self, name: &str) -> PathBuf {
-        let path = self.0.join(name);
-        fs::create_dir_all(&path).expect("a directory");
-        path
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use support::dir::TempDir;
 
 /// What a checkpoint's manifest records: the log position, as a node writes
 /// it (see `checkpoint.rs`): `HTCP`, the format, two bytes of zeros, then the
@@ -100,17 +72,12 @@ fn grow(store: &mut CatalogStore, refs: Range<u32>, index: u64, group: bool) {
 /// What a checkpoint directory holds: the digest of every live reference.
 fn digests(dir: &Path) -> Vec<ReferenceDigest> {
     let store = CatalogStore::open(dir).expect("a store opens from the directory");
-    ReferenceDigests::compute(store.catalog(), store.keys(), 1)
-        .iter()
-        .collect()
+    ReferenceDigests::compute(store.catalog(), store.keys(), 1).iter().collect()
 }
 
-/// What a store holds, as `digests` reads a directory: the digest of every live
-/// reference.
+/// What a store holds, as `digests` reads a directory.
 fn held(store: &CatalogStore) -> Vec<ReferenceDigest> {
-    ReferenceDigests::compute(store.catalog(), store.keys(), 1)
-        .iter()
-        .collect()
+    ReferenceDigests::compute(store.catalog(), store.keys(), 1).iter().collect()
 }
 
 /// A pin of `store`'s directory, as a node makes one: hard links.
@@ -121,7 +88,6 @@ fn pin(store: &Path, into: &Path) -> PathBuf {
 
 // ----------------------------------------------------------------- the probe
 
-/// What a call of the probe's does.
 #[derive(Clone, Copy, Debug)]
 enum Fault {
     /// A 503 the backend gave up on.
@@ -138,7 +104,6 @@ enum Fault {
 struct State {
     /// Every object put as new: its key and its length.
     puts: Vec<(String, u64)>,
-    /// Calls so far.
     heads: usize,
     put_calls: usize,
     lists: usize,
@@ -286,31 +251,21 @@ impl Archive for Probe {
     }
 }
 
-/// An uploader to `probe` for `node`, with a scratch directory of its own.
 fn uploader(probe: &Probe, node: u64, scratch: &Path) -> Uploader<Probe> {
     Uploader::new(probe.clone(), Some(node), scratch)
 }
 
-/// Every object key in the archive.
 async fn objects(probe: &Probe) -> BTreeSet<String> {
-    probe
-        .inner
-        .list("", None)
-        .await
-        .expect("a listing")
-        .into_iter()
-        .map(|o| o.key)
-        .collect()
+    probe.inner.list("", None).await.expect("a listing").into_iter().map(|o| o.key).collect()
 }
 
-/// The objects under a prefix.
 async fn under(probe: &Probe, prefix: &str) -> Vec<ObjectInfo> {
     probe.inner.list(prefix, None).await.expect("a listing")
 }
 
 /// Restore: fetch the checkpoint `point` names into a new directory, and check
 /// what a restore checks. The directory.
-async fn restore(probe: &Probe, key: &str, dir: &Dir, name: &str) -> (Description, PathBuf) {
+async fn restore(probe: &Probe, key: &str, dir: &TempDir, name: &str) -> (Description, PathBuf) {
     let scratch = dir.sub("scratch");
     let description = describe(probe, key, &scratch).await.expect("a description");
     let dest = dir.sub(name);
@@ -319,11 +274,7 @@ async fn restore(probe: &Probe, key: &str, dir: &Dir, name: &str) -> (Descriptio
     assert_eq!(fetched.bytes, description.total_bytes());
     let report = verify::dir(&dest);
     assert!(report.is_clean(), "{:?}", report.faults);
-    assert_eq!(
-        report.files_verified,
-        description.files.len() + 1,
-        "every file and the manifest"
-    );
+    assert_eq!(report.files_verified, description.files.len() + 1, "every file and the manifest");
     (description, dest)
 }
 
@@ -336,7 +287,7 @@ fn is_remote(e: &Error, status: u16) -> bool {
 #[tokio::test]
 async fn an_archived_checkpoint_restores_into_an_empty_directory() {
     for group in [false, true] {
-        let dir = Dir::new("restores");
+        let dir = TempDir::new("restores");
         let source = dir.sub("source");
         let live = store(&source, 0..40, 500, group);
         let pinned = pin(&source, &dir.0.join("pin"));
@@ -367,38 +318,19 @@ async fn an_archived_checkpoint_restores_into_an_empty_directory() {
 
 #[tokio::test]
 async fn the_description_names_what_a_restore_needs_to_check() {
-    let dir = Dir::new("description");
+    let dir = TempDir::new("description");
     let source = dir.sub("source");
     let _live = store(&source, 0..12, 77, true);
     let probe = Probe::new(&dir.sub("archive"));
     let up = uploader(&probe, 3, &dir.sub("work"));
-    let outcome = up
-        .archive_dir(&pin(&source, &dir.0.join("pin")), None)
-        .await
-        .expect("an upload");
+    let outcome = up.archive_dir(&pin(&source, &dir.0.join("pin")), None).await.expect("an upload");
     let scratch = dir.sub("scratch");
-    let d = describe(&probe, &outcome.key, &scratch)
-        .await
-        .expect("it reads");
+    let d = describe(&probe, &outcome.key, &scratch).await.expect("it reads");
     assert_eq!(d.format, 1);
     assert_eq!(point_key(d.position), outcome.key);
-    assert!(
-        outcome
-            .key
-            .ends_with("00000000000000000077-00000000000000000001.json")
-    );
-    assert_eq!(
-        d.segments as usize,
-        d.files
-            .iter()
-            .filter(|f| f.name.starts_with("seg-"))
-            .count()
-    );
-    assert!(
-        d.files
-            .iter()
-            .all(|f| f.key.starts_with("checkpoints/files/"))
-    );
+    assert!(outcome.key.ends_with("00000000000000000077-00000000000000000001.json"));
+    assert_eq!(d.segments as usize, d.files.iter().filter(|f| f.name.starts_with("seg-")).count());
+    assert!(d.files.iter().all(|f| f.key.starts_with("checkpoints/files/")));
     assert!(d.manifest.key.starts_with("checkpoints/manifests/"));
     assert!(d.manifest.key.ends_with(&d.manifest.sha256));
     assert_eq!(d.manifest.sha256.len(), 64);
@@ -406,25 +338,19 @@ async fn the_description_names_what_a_restore_needs_to_check() {
     for file in &d.files {
         let held = probe.inner.head(&file.key).await.unwrap().expect("there");
         assert_eq!(held.size, file.bytes);
-        assert_eq!(
-            fs::metadata(source.join(&file.name)).unwrap().len(),
-            file.bytes
-        );
+        assert_eq!(fs::metadata(source.join(&file.name)).unwrap().len(), file.bytes);
     }
     assert_eq!(d.keys().count(), d.files.len() + 1);
     // And nothing else is under the prefix but the description.
     let all = objects(&probe).await;
-    let named: BTreeSet<String> = d
-        .keys()
-        .map(str::to_owned)
-        .chain([outcome.key.clone()])
-        .collect();
+    let named: BTreeSet<String> =
+        d.keys().map(str::to_owned).chain([outcome.key.clone()]).collect();
     assert_eq!(all, named);
 }
 
 #[tokio::test]
 async fn checkpoints_list_in_log_order_and_after_a_key() {
-    let dir = Dir::new("order");
+    let dir = TempDir::new("order");
     let probe = Probe::new(&dir.sub("archive"));
     let up = uploader(&probe, 1, &dir.sub("work"));
     // Indices that sort differently as numbers and as text without the padding.
@@ -438,40 +364,30 @@ async fn checkpoints_list_in_log_order_and_after_a_key() {
     let indices: Vec<u64> = points.iter().map(|p| p.index).collect();
     assert_eq!(indices, [9, 10, 100, 1000]);
     let after = list(&probe, Some(&points[1].key)).await.expect("a listing");
-    assert_eq!(
-        after.iter().map(|p| p.index).collect::<Vec<_>>(),
-        [100, 1000]
-    );
+    assert_eq!(after.iter().map(|p| p.index).collect::<Vec<_>>(), [100, 1000]);
     assert_eq!(list(&probe, Some(&points[3].key)).await.unwrap().len(), 0);
 }
 
 #[tokio::test]
 async fn uploads_after_the_first_send_only_what_the_archive_lacks() {
-    let dir = Dir::new("incremental");
+    let dir = TempDir::new("incremental");
     let source = dir.sub("source");
     let mut live = store(&source, 0..120, 1000, false);
     let probe = Probe::new(&dir.sub("archive"));
     let up = uploader(&probe, 1, &dir.sub("work"));
 
-    let first = up
-        .archive_dir(&pin(&source, &dir.0.join("pin1")), None)
-        .await
-        .expect("the first upload");
+    let first =
+        up.archive_dir(&pin(&source, &dir.0.join("pin1")), None).await.expect("the first upload");
     let first_bytes = probe.put_bytes();
-    assert_eq!(
-        first.uploaded_bytes, first_bytes,
-        "every byte the put calls sent is counted"
-    );
+    assert_eq!(first.uploaded_bytes, first_bytes, "every byte the put calls sent is counted");
     assert!(first.files >= 2, "{first:?}");
 
     // A few more references, checkpointed again: the old files are still the
     // catalog's, and the new ones are a small part of it.
     probe.clear();
     grow(&mut live, 120..126, 1100, false);
-    let second = up
-        .archive_dir(&pin(&source, &dir.0.join("pin2")), None)
-        .await
-        .expect("the second upload");
+    let second =
+        up.archive_dir(&pin(&source, &dir.0.join("pin2")), None).await.expect("the second upload");
     let second_bytes = probe.put_bytes();
     assert!(second.committed);
     assert_eq!(second.uploaded_bytes, second_bytes);
@@ -484,23 +400,14 @@ async fn uploads_after_the_first_send_only_what_the_archive_lacks() {
     );
     // What was sent is exactly the objects that are new: the files the
     // second checkpoint has and the first did not, a manifest, a description.
-    let count = |prefix: &str| {
-        probe
-            .puts()
-            .iter()
-            .filter(|(k, _)| k.starts_with(prefix))
-            .count()
-    };
+    let count = |prefix: &str| probe.puts().iter().filter(|(k, _)| k.starts_with(prefix)).count();
     assert_eq!(count("checkpoints/files/"), second.uploaded_files);
     assert_eq!(count("checkpoints/manifests/"), 1);
     assert_eq!(count("checkpoints/points/"), 1);
 
     // A third upload with nothing new sends nothing at all.
     probe.clear();
-    let again = up
-        .archive_dir(&pin(&source, &dir.0.join("pin3")), None)
-        .await
-        .expect("a repeat");
+    let again = up.archive_dir(&pin(&source, &dir.0.join("pin3")), None).await.expect("a repeat");
     assert!(!again.committed, "the archive has the checkpoint");
     assert_eq!(probe.put_calls(), 0);
     assert_eq!(again.uploaded_bytes, 0);
@@ -517,7 +424,7 @@ async fn uploads_after_the_first_send_only_what_the_archive_lacks() {
 
 #[tokio::test]
 async fn a_crash_mid_upload_then_a_resume_sends_the_rest() {
-    let dir = Dir::new("crash");
+    let dir = TempDir::new("crash");
     let source = dir.sub("source");
     let live = store(&source, 0..150, 900, true);
     let pinned = pin(&source, &dir.0.join("pin"));
@@ -525,15 +432,9 @@ async fn a_crash_mid_upload_then_a_resume_sends_the_rest() {
 
     // How much a whole upload is, in a scratch archive of its own.
     let whole = Probe::new(&dir.sub("whole"));
-    let full = uploader(&whole, 1, &dir.sub("w0"))
-        .archive_dir(&pinned, None)
-        .await
-        .unwrap();
+    let full = uploader(&whole, 1, &dir.sub("w0")).archive_dir(&pinned, None).await.unwrap();
     let total_puts = whole.puts().len();
-    assert!(
-        total_puts >= 4,
-        "files, a manifest and a description: {total_puts}"
-    );
+    assert!(total_puts >= 4, "files, a manifest and a description: {total_puts}");
 
     // The process is killed as it begins the put of the third object.
     probe.fail("put", 3, Fault::Hang);
@@ -578,15 +479,12 @@ async fn a_crash_mid_upload_then_a_resume_sends_the_rest() {
 
 #[tokio::test]
 async fn a_backend_error_fails_the_upload_without_a_checkpoint_and_the_next_one_finishes() {
-    let dir = Dir::new("errors");
+    let dir = TempDir::new("errors");
     let source = dir.sub("source");
     let live = store(&source, 0..90, 300, false);
     let pinned = pin(&source, &dir.0.join("pin"));
     let reference = Probe::new(&dir.sub("reference"));
-    let whole = uploader(&reference, 1, &dir.sub("w0"))
-        .archive_dir(&pinned, None)
-        .await
-        .unwrap();
+    let whole = uploader(&reference, 1, &dir.sub("w0")).archive_dir(&pinned, None).await.unwrap();
     let puts = reference.puts().len();
     let heads = reference.state.lock().unwrap().heads;
 
@@ -602,17 +500,11 @@ async fn a_backend_error_fails_the_upload_without_a_checkpoint_and_the_next_one_
         let probe = Probe::new(&dir.sub(&format!("archive{n}")));
         probe.fail(op, nth, fault);
         let up = uploader(&probe, 1, &dir.sub(&format!("w{}", n + 1)));
-        let e = up
-            .archive_dir(&pinned, None)
-            .await
-            .expect_err("the call fails");
+        let e = up.archive_dir(&pinned, None).await.expect_err("the call fails");
         match fault {
             Fault::Busy => assert!(is_remote(&e, 503), "{e}"),
             Fault::Forbidden => assert!(is_remote(&e, 403), "{e}"),
-            Fault::Disk => assert!(
-                matches!(e, Error::Archive(archive::Error::Io { .. })),
-                "{e}"
-            ),
+            Fault::Disk => assert!(matches!(e, Error::Archive(archive::Error::Io { .. })), "{e}"),
             Fault::Hang => unreachable!(),
         }
         assert!(
@@ -637,15 +529,12 @@ async fn a_backend_error_fails_the_upload_without_a_checkpoint_and_the_next_one_
 
 #[tokio::test]
 async fn an_object_of_the_wrong_size_under_a_files_name_is_an_error_and_stays() {
-    let dir = Dir::new("wrong-size");
+    let dir = TempDir::new("wrong-size");
     let source = dir.sub("source");
     let _live = store(&source, 0..30, 40, false);
     let pinned = pin(&source, &dir.0.join("pin"));
     let probe = Probe::new(&dir.sub("archive"));
-    let whole = uploader(&probe, 1, &dir.sub("w0"))
-        .archive_dir(&pinned, None)
-        .await
-        .unwrap();
+    let whole = uploader(&probe, 1, &dir.sub("w0")).archive_dir(&pinned, None).await.unwrap();
     let description = describe(&probe, &whole.key, &dir.sub("s")).await.unwrap();
     // A file's object is replaced by one of another size, as nothing should.
     let victim = description.files[0].clone();
@@ -665,12 +554,9 @@ async fn an_object_of_the_wrong_size_under_a_files_name_is_an_error_and_stays() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(
-    clippy::many_single_char_names,
-    reason = "node a and node b, their pins and uploaders"
-)]
+#[allow(clippy::many_single_char_names, reason = "node a and node b, their pins and uploaders")]
 async fn two_uploaders_of_one_position_leave_one_checkpoint_and_overwrite_nothing() {
-    let dir = Dir::new("two");
+    let dir = TempDir::new("two");
     // Two nodes' catalogs of the same history at the same position: the same
     // references, saved at a different pace, so in different files.
     let a = dir.sub("a");
@@ -697,10 +583,7 @@ async fn two_uploaders_of_one_position_leave_one_checkpoint_and_overwrite_nothin
 
     let probe = Probe::new(&dir.sub("archive"));
     probe.interleave();
-    let (x, y) = (
-        uploader(&probe, 1, &dir.sub("wx")),
-        uploader(&probe, 2, &dir.sub("wy")),
-    );
+    let (x, y) = (uploader(&probe, 1, &dir.sub("wx")), uploader(&probe, 2, &dir.sub("wy")));
     let (ra, rb) = tokio::join!(x.archive_dir(&pa, None), y.archive_dir(&pb, None));
     let (ra, rb): (Outcome, Outcome) = (ra.expect("a"), rb.expect("b"));
     assert_eq!(ra.key, rb.key, "one position");
@@ -748,27 +631,20 @@ async fn two_uploaders_of_one_position_leave_one_checkpoint_and_overwrite_nothin
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_uploaders_of_one_directory_at_once_send_each_object_once() {
-    let dir = Dir::new("same");
+    let dir = TempDir::new("same");
     let source = dir.sub("source");
     let live = store(&source, 0..80, 120, false);
     let pinned = pin(&source, &dir.0.join("pin"));
     let probe = Probe::new(&dir.sub("archive"));
     probe.interleave();
-    let (x, y) = (
-        uploader(&probe, 1, &dir.sub("wx")),
-        uploader(&probe, 2, &dir.sub("wy")),
-    );
+    let (x, y) = (uploader(&probe, 1, &dir.sub("wx")), uploader(&probe, 2, &dir.sub("wy")));
     let (ra, rb) = tokio::join!(x.archive_dir(&pinned, None), y.archive_dir(&pinned, None));
     let (ra, rb) = (ra.unwrap(), rb.unwrap());
     assert_eq!(usize::from(ra.committed) + usize::from(rb.committed), 1);
     let mut sent: Vec<String> = probe.puts().into_iter().map(|(k, _)| k).collect();
     sent.sort();
     let once: BTreeSet<&String> = sent.iter().collect();
-    assert_eq!(
-        once.len(),
-        sent.len(),
-        "an object is created once: {sent:?}"
-    );
+    assert_eq!(once.len(), sent.len(), "an object is created once: {sent:?}");
     let points = list(&probe, None).await.unwrap();
     let (_, restored) = restore(&probe, &points[0].key, &dir, "restored").await;
     assert_eq!(digests(&restored), held(&live));
@@ -776,7 +652,7 @@ async fn two_uploaders_of_one_directory_at_once_send_each_object_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_uploaders_at_two_positions_make_two_checkpoints_that_share_their_files() {
-    let dir = Dir::new("positions");
+    let dir = TempDir::new("positions");
     let source = dir.sub("source");
     let mut live = store(&source, 0..60, 100, false);
     let p1 = pin(&source, &dir.0.join("p1"));
@@ -784,20 +660,13 @@ async fn two_uploaders_at_two_positions_make_two_checkpoints_that_share_their_fi
     let p2 = pin(&source, &dir.0.join("p2"));
     let probe = Probe::new(&dir.sub("archive"));
     probe.interleave();
-    let (x, y) = (
-        uploader(&probe, 1, &dir.sub("wx")),
-        uploader(&probe, 2, &dir.sub("wy")),
-    );
+    let (x, y) = (uploader(&probe, 1, &dir.sub("wx")), uploader(&probe, 2, &dir.sub("wy")));
     let (ra, rb) = tokio::join!(x.archive_dir(&p1, None), y.archive_dir(&p2, None));
     assert!(ra.unwrap().committed && rb.unwrap().committed);
     let mut sent: Vec<String> = probe.puts().into_iter().map(|(k, _)| k).collect();
     sent.sort();
     sent.dedup();
-    assert_eq!(
-        sent.len(),
-        probe.puts().len(),
-        "no object was created twice"
-    );
+    assert_eq!(sent.len(), probe.puts().len(), "no object was created twice");
     let points = list(&probe, None).await.unwrap();
     assert_eq!(points.len(), 2);
     for (i, point) in points.iter().enumerate() {
@@ -808,15 +677,12 @@ async fn two_uploaders_at_two_positions_make_two_checkpoints_that_share_their_fi
 
 #[tokio::test]
 async fn a_fetch_refuses_what_is_not_the_checkpoint_and_leaves_no_catalog() {
-    let dir = Dir::new("tampered");
+    let dir = TempDir::new("tampered");
     let source = dir.sub("source");
     let _live = store(&source, 0..40, 55, true);
     let pinned = pin(&source, &dir.0.join("pin"));
     let probe = Probe::new(&dir.sub("archive"));
-    let outcome = uploader(&probe, 1, &dir.sub("w"))
-        .archive_dir(&pinned, None)
-        .await
-        .unwrap();
+    let outcome = uploader(&probe, 1, &dir.sub("w")).archive_dir(&pinned, None).await.unwrap();
     let scratch = dir.sub("scratch");
     let d = describe(&probe, &outcome.key, &scratch).await.unwrap();
     let garbage = dir.0.join("garbage");
@@ -836,9 +702,7 @@ async fn a_fetch_refuses_what_is_not_the_checkpoint_and_leaves_no_catalog() {
     // A file object that is gone.
     probe.inner.delete(&file.key).await.unwrap();
     let dest = dir.sub("d2");
-    let e = fetch(&probe, &d, &dest, 2)
-        .await
-        .expect_err("a missing file");
+    let e = fetch(&probe, &d, &dest, 2).await.expect_err("a missing file");
     assert!(e.is_not_found(), "{e}");
     assert!(!dest.join("MANIFEST").exists());
     probe.inner.put(&file.key, &good).await.unwrap();
@@ -853,9 +717,7 @@ async fn a_fetch_refuses_what_is_not_the_checkpoint_and_leaves_no_catalog() {
     fs::write(&altered, &bytes).unwrap();
     probe.inner.put(&d.manifest.key, &altered).await.unwrap();
     let dest = dir.sub("d3");
-    let e = fetch(&probe, &d, &dest, 2)
-        .await
-        .expect_err("an altered manifest");
+    let e = fetch(&probe, &d, &dest, 2).await.expect_err("an altered manifest");
     assert!(matches!(e, Error::Corrupt { .. }), "{e}");
     assert!(!dest.join("MANIFEST").exists());
     assert!(
@@ -871,9 +733,7 @@ async fn a_fetch_refuses_what_is_not_the_checkpoint_and_leaves_no_catalog() {
     let mut wrong = d.clone();
     wrong.postings += 1;
     let dest = dir.sub("d4");
-    let e = fetch(&probe, &wrong, &dest, 2)
-        .await
-        .expect_err("a wrong count");
+    let e = fetch(&probe, &wrong, &dest, 2).await.expect_err("a wrong count");
     assert!(matches!(e, Error::Corrupt { .. }), "{e}");
     assert!(!dest.join("MANIFEST").exists());
 
@@ -882,47 +742,30 @@ async fn a_fetch_refuses_what_is_not_the_checkpoint_and_leaves_no_catalog() {
     let dest = dir.sub("d5");
     fetch(&probe, &d, &dest, 2).await.expect("the checkpoint");
     assert!(verify::dir(&dest).is_clean());
-    let e = fetch(&probe, &d, &dest, 2)
-        .await
-        .expect_err("a catalog is there");
+    let e = fetch(&probe, &d, &dest, 2).await.expect_err("a catalog is there");
     assert!(matches!(e, Error::Checkpoint(_)), "{e}");
 }
 
 #[tokio::test]
 async fn a_directory_that_is_not_a_checkpoint_is_not_archived() {
-    let dir = Dir::new("not-a-checkpoint");
+    let dir = TempDir::new("not-a-checkpoint");
     let probe = Probe::new(&dir.sub("archive"));
     let up = uploader(&probe, 1, &dir.sub("w"));
     // No manifest.
     let empty = dir.sub("empty");
-    assert!(matches!(
-        up.archive_dir(&empty, None).await,
-        Err(Error::Io { .. })
-    ));
+    assert!(matches!(up.archive_dir(&empty, None).await, Err(Error::Io { .. })));
     // A store no checkpoint wrote: its manifest records no position.
     let source = dir.sub("source");
     let mut plain = CatalogStore::create(&source).unwrap();
     plain.upsert(key(1), 1, rows(1)).unwrap();
     plain.save().unwrap();
-    let e = up
-        .archive_dir(&source, None)
-        .await
-        .expect_err("no position");
-    assert!(
-        matches!(e, Error::Checkpoint(ref why) if why.contains("no log position")),
-        "{e}"
-    );
+    let e = up.archive_dir(&source, None).await.expect_err("no position");
+    assert!(matches!(e, Error::Checkpoint(ref why) if why.contains("no log position")), "{e}");
     // A stray file.
     let stray = dir.sub("stray");
     let _live = store(&stray, 0..5, 9, false);
     fs::write(stray.join("notes.txt"), b"hello").unwrap();
-    let e = up
-        .archive_dir(&stray, None)
-        .await
-        .expect_err("a stray file");
-    assert!(
-        matches!(e, Error::Checkpoint(ref why) if why.contains("notes.txt")),
-        "{e}"
-    );
+    let e = up.archive_dir(&stray, None).await.expect_err("a stray file");
+    assert!(matches!(e, Error::Checkpoint(ref why) if why.contains("notes.txt")), "{e}");
     assert!(objects(&probe).await.is_empty(), "nothing was sent");
 }

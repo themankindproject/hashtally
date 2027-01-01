@@ -26,14 +26,12 @@ use crate::cluster::{Cluster, Netem, NodeView};
 use crate::power::Cut;
 use crate::schedule::Scenario;
 
-/// How a leader is lost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum How {
     /// SIGKILL, which keeps what the page cache holds.
     Kill,
     /// Cut off from both others.
     Isolate,
-    /// Its power cut.
     PowerCut,
     /// The power of the whole group cut.
     Blackout,
@@ -52,7 +50,7 @@ impl How {
     }
 
     /// One drawn by weight.
-    fn draw(rng: &mut crate::rng::Rng) -> Self {
+    fn draw(rng: &mut crate::support::rng::Rng) -> Self {
         match rng.below(100) {
             0..40 => Self::Kill,
             40..80 => Self::Isolate,
@@ -147,11 +145,7 @@ fn watch(
     until: &OnceLock<Instant>,
     terms: &mut Terms,
 ) -> Watched {
-    let mut watched = Watched {
-        new: None,
-        saw: Vec::new(),
-        wrong: Vec::new(),
-    };
+    let mut watched = Watched { new: None, saw: Vec::new(), wrong: Vec::new() };
     loop {
         let from = Instant::now();
         let views = cluster.views(ids);
@@ -159,10 +153,7 @@ fn watch(
         let said: Vec<String> = views
             .iter()
             .map(|v| {
-                format!(
-                    "node {} {} in term {}, committed {}",
-                    v.id, v.state, v.term, v.committed
-                )
+                format!("node {} {} in term {}, committed {}", v.id, v.state, v.term, v.committed)
             })
             .collect();
         let said = said.join("; ");
@@ -283,11 +274,7 @@ impl Scenario<'_> {
             let ago = u64::try_from(at.elapsed().as_nanos()).unwrap_or(u64::MAX);
             return Ok((self.shared.history.now().saturating_sub(ago), at));
         }
-        let dead = if how == How::Blackout {
-            ids
-        } else {
-            vec![gone]
-        };
+        let dead = if how == How::Blackout { ids } else { vec![gone] };
         let at = (self.shared.history.now(), Instant::now());
         self.cluster.strike(&dead, how != How::Kill)?;
         for &id in &dead {
@@ -399,29 +386,19 @@ impl Scenario<'_> {
             }
             history.fault("isolate", start, end, &[gone], &detail);
         } else {
-            let dead = if how == How::Blackout {
-                &ids[..]
-            } else {
-                &[gone]
-            };
+            let dead = if how == How::Blackout { &ids[..] } else { &[gone] };
             history.fault("kill", start, end, dead, &detail);
         }
         if matches!(how, How::Kill | How::PowerCut)
             && let Err(e) = self.bury(how, &[gone], cut, &told)
         {
-            self.shared
-                .history
-                .problem(&format!("{how:?} of node {gone}: {e}"));
+            self.shared.history.problem(&format!("{how:?} of node {gone}: {e}"));
             return None;
         }
         Some(Lost {
             round,
             how,
-            netem: others
-                .iter()
-                .map(|id| worst[id])
-                .max()
-                .map_or("none", |(_, name)| name),
+            netem: others.iter().map(|id| worst[id]).max().map_or("none", |(_, name)| name),
             leader_ms,
             write_ms,
             terms: new.map_or(0, |v| v.term - leader.term),
@@ -462,10 +439,7 @@ pub fn report(lost: &[Lost]) -> String {
                     .collect()
             )
         ),
-        format!(
-            "a write:  {}",
-            spread(lost.iter().filter_map(|l| l.write_ms).collect())
-        ),
+        format!("a write:  {}", spread(lost.iter().filter_map(|l| l.write_ms).collect())),
     ];
     let mut by: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for l in lost {
@@ -477,10 +451,7 @@ pub fn report(lost: &[Lost]) -> String {
             }
         }
     }
-    lines.extend(
-        by.into_iter()
-            .map(|(k, ms)| format!("  {k}: {}", spread(ms))),
-    );
+    lines.extend(by.into_iter().map(|(k, ms)| format!("  {k}: {}", spread(ms))));
     lines.join("\n")
 }
 
@@ -489,10 +460,7 @@ pub fn report(lost: &[Lost]) -> String {
 pub fn late(lost: &[Lost], limit: Duration) -> Vec<&Lost> {
     lost.iter()
         .filter(|l| l.how != How::Blackout)
-        .filter(|l| {
-            l.leader_ms
-                .is_none_or(|ms| Duration::from_millis(ms) > limit)
-        })
+        .filter(|l| l.leader_ms.is_none_or(|ms| Duration::from_millis(ms) > limit))
         .collect()
 }
 
@@ -527,11 +495,7 @@ mod tests {
         assert_eq!(terms.see(&[view(2, "leader", 6)]), NONE);
         // Node 2 cannot be voted for in term 5 any more: node 3 was.
         let wrong = terms.see(&[view(2, "leader", 5)]);
-        assert_eq!(
-            wrong,
-            ["node 2 began to lead term 5 after node 3 had"],
-            "{terms:?}"
-        );
+        assert_eq!(wrong, ["node 2 began to lead term 5 after node 3 had"], "{terms:?}");
     }
 
     fn lost(how: How, leader_ms: Option<u64>) -> Lost {
@@ -563,10 +527,7 @@ mod tests {
     #[test]
     fn a_spread_is_of_the_times_themselves() {
         assert_eq!(spread(Vec::new()), "none");
-        assert_eq!(
-            spread(vec![7]),
-            "1 rounds, min 7, median 7, p90 7, p99 7, max 7 ms"
-        );
+        assert_eq!(spread(vec![7]), "1 rounds, min 7, median 7, p90 7, p99 7, max 7 ms");
         assert_eq!(
             spread((1..=101).rev().collect()),
             "101 rounds, min 1, median 51, p90 91, p99 100, max 101 ms"

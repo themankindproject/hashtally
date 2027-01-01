@@ -22,9 +22,6 @@
 //! from 3 to 15 are left for the entries of the replication layer that are
 //! not operations: `raft::BLANK` = 3, `raft::MEMBERSHIP` = 4 and `raft::FINALIZE` = 5
 //! are in use.
-//! The count of a payload says how long it is, so a payload that is shorter
-//! or longer than its count is refused, in a batch and when a record of the
-//! log is applied.
 //!
 //! A reference of more than [`MAX_ROWS`] rows, and a request of more than
 //! [`MAX_BODY`] bytes, are refused when a request is read, not here: a log
@@ -118,10 +115,7 @@ impl<'a> Operation<'a> {
         let (version, count) = rest.split_at(8);
         let count = u32::from_le_bytes(count.try_into().expect("4 bytes"));
         if rows.len() as u64 != u64::from(count) * ROW_LEN as u64 {
-            return Err(DecodeError::Length {
-                rows: count,
-                len: payload.len(),
-            });
+            return Err(DecodeError::Length { rows: count, len: payload.len() });
         }
         if kind == Kind::Remove && count != 0 {
             return Err(DecodeError::RemovalWithRows(count));
@@ -151,10 +145,7 @@ impl<'a> Operation<'a> {
     pub fn rows(&self) -> impl ExactSizeIterator<Item = (u32, u32)> + 'a {
         let (rows, _) = self.rows.as_chunks::<ROW_LEN>();
         rows.iter().map(|&[a, b, c, d, e, f, g, h]| {
-            (
-                u32::from_le_bytes([a, b, c, d]),
-                u32::from_le_bytes([e, f, g, h]),
-            )
+            (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))
         })
     }
 }
@@ -192,10 +183,9 @@ impl fmt::Display for DecodeError {
                 f,
                 "a payload of {len} bytes is shorter than the {HEAD_LEN} of an operation's head"
             ),
-            Self::Length { rows, len } => write!(
-                f,
-                "a payload of {len} bytes does not hold the {rows} rows its count names"
-            ),
+            Self::Length { rows, len } => {
+                write!(f, "a payload of {len} bytes does not hold the {rows} rows its count names")
+            }
             Self::RemovalWithRows(rows) => write!(f, "a removal carries no rows, not {rows}"),
         }
     }
@@ -227,11 +217,7 @@ impl Batch {
         let mut at = 0;
         let mut count = 0;
         while at < body.len() {
-            let fail = |kind| BatchError {
-                operation: count,
-                offset: at,
-                kind,
-            };
+            let fail = |kind| BatchError { operation: count, offset: at, kind };
             let tag = body[at];
             let Some(head) = body.get(at + 1..at + 1 + HEAD_LEN) else {
                 return Err(fail(BatchErrorKind::Truncated));
@@ -246,10 +232,7 @@ impl Batch {
                 Some(_) => {}
             }
             if rows as usize > max_rows {
-                return Err(fail(BatchErrorKind::TooManyRows {
-                    rows,
-                    max: max_rows,
-                }));
+                return Err(fail(BatchErrorKind::TooManyRows { rows, max: max_rows }));
             }
             let end = at + 1 + HEAD_LEN + rows as usize * ROW_LEN;
             if end > body.len() {
@@ -259,11 +242,7 @@ impl Batch {
             count += 1;
         }
         if count == 0 {
-            return Err(BatchError {
-                operation: 0,
-                offset: 0,
-                kind: BatchErrorKind::Empty,
-            });
+            return Err(BatchError { operation: 0, offset: 0, kind: BatchErrorKind::Empty });
         }
         Ok(Self { body, count })
     }
@@ -284,10 +263,7 @@ impl Batch {
         let mut body = Vec::with_capacity(1 + HEAD_LEN + rows.len());
         push_head(&mut body, UPSERT, key, version, count);
         body.extend_from_slice(rows);
-        Self {
-            body: Bytes::from(body),
-            count: 1,
-        }
+        Self { body: Bytes::from(body), count: 1 }
     }
 
     /// The batch of one removal.
@@ -295,10 +271,7 @@ impl Batch {
     pub fn removal(key: &Key, version: u64) -> Self {
         let mut body = Vec::with_capacity(1 + HEAD_LEN);
         push_head(&mut body, REMOVE, key, version, 0);
-        Self {
-            body: Bytes::from(body),
-            count: 1,
-        }
+        Self { body: Bytes::from(body), count: 1 }
     }
 
     /// How many operations it holds; at least one.
@@ -393,9 +366,7 @@ impl BatchBuilder {
         for (hash, time) in rows {
             self.body.extend_from_slice(&hash.to_le_bytes());
             self.body.extend_from_slice(&time.to_le_bytes());
-            count = count
-                .checked_add(1)
-                .expect("a row count that fits in 32 bits");
+            count = count.checked_add(1).expect("a row count that fits in 32 bits");
         }
         let at = head + 1 + HEAD_LEN - 4;
         self.body[at..at + 4].copy_from_slice(&count.to_le_bytes());
@@ -420,14 +391,6 @@ impl BatchBuilder {
 pub fn upsert_payload(key: &Key, version: u64, rows: &[(u32, u32)]) -> Vec<u8> {
     let mut batch = BatchBuilder::new();
     batch.upsert(key, version, rows.iter().copied());
-    batch.finish().split_off(1)
-}
-
-/// The payload of a removal, as a log record carries it.
-#[must_use]
-pub fn removal_payload(key: &Key, version: u64) -> Vec<u8> {
-    let mut batch = BatchBuilder::new();
-    batch.remove(key, version);
     batch.finish().split_off(1)
 }
 
@@ -485,9 +448,7 @@ impl BatchError {
 
 impl fmt::Display for BatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            operation, offset, ..
-        } = self;
+        let Self { operation, offset, .. } = self;
         match self.kind {
             BatchErrorKind::Empty => f.write_str("the batch holds no operation"),
             BatchErrorKind::Truncated => write!(

@@ -107,11 +107,7 @@ fn stamp(path: &Path) -> io::Result<Stamp> {
     let inode = std::os::unix::fs::MetadataExt::ino(&meta);
     #[cfg(not(unix))]
     let inode = 0;
-    Ok(Stamp {
-        len: meta.len(),
-        modified: meta.modified().ok(),
-        inode,
-    })
+    Ok(Stamp { len: meta.len(), modified: meta.modified().ok(), inode })
 }
 
 /// The file whose change means a new catalog.
@@ -124,11 +120,7 @@ fn watched(source: &Source) -> PathBuf {
 
 /// Bring the directory served up to the one it copies, if it copies one.
 fn sync(source: &Source) -> Result<(), String> {
-    if let Source::Dir {
-        path,
-        sync_from: Some(from),
-    } = source
-    {
+    if let Source::Dir { path, sync_from: Some(from) } = source {
         replica::sync(from, path).map_err(|e| format!("sync from {}: {e}", from.display()))?;
     }
     Ok(())
@@ -153,25 +145,14 @@ pub(crate) fn load(
         // A store is opened by the write path, not loaded; read as a
         // directory, it is the catalog it last saved.
         Source::Dir { path, .. } | Source::Store { path, .. } => {
-            let mapped = if verify {
-                MappedDir::map(path)
-            } else {
-                MappedDir::map_trusted(path)
-            };
-            let MappedDir {
-                catalog,
-                manifest,
-                keys,
-                ..
-            } = mapped.map_err(|e| format!("{}: {e}", path.display()))?;
+            let mapped = if verify { MappedDir::map(path) } else { MappedDir::map_trusted(path) };
+            let MappedDir { catalog, manifest, keys, .. } =
+                mapped.map_err(|e| format!("{}: {e}", path.display()))?;
             (catalog, keys, Some(manifest.generation()))
         }
         Source::Snapshot(path) => {
-            let catalog = if verify {
-                Catalog::map_from(path)
-            } else {
-                Catalog::map_from_trusted(path)
-            };
+            let catalog =
+                if verify { Catalog::map_from(path) } else { Catalog::map_from_trusted(path) };
             let catalog = catalog.map_err(|e| format!("{}: {e}", path.display()))?;
             (catalog, Keys::default(), None)
         }
@@ -251,8 +232,7 @@ impl Reloader {
             Err(e) => {
                 self.metrics.sync_errors.fetch_add(1, Relaxed);
                 if !self.sync_failing.swap(true, Relaxed) {
-                    self.log
-                        .error("sync_failed", &[("error", e.as_str().into())]);
+                    self.log.error("sync_failed", &[("error", e.as_str().into())]);
                 }
             }
         }
@@ -291,10 +271,7 @@ impl Reloader {
                 self.metrics.reload_errors.fetch_add(1, Relaxed);
                 self.log.error(
                     "reload_failed",
-                    &[
-                        ("kept_version", (version - 1).into()),
-                        ("error", e.as_str().into()),
-                    ],
+                    &[("kept_version", (version - 1).into()), ("error", e.as_str().into())],
                 );
             }
         }
@@ -308,11 +285,7 @@ impl Reloader {
             std::thread::sleep(Duration::from_millis(5));
         }
         drop(old);
-        if let Source::Dir {
-            path,
-            sync_from: Some(_),
-        } = &self.source
-        {
+        if let Source::Dir { path, sync_from: Some(_) } = &self.source {
             match replica::prune(path) {
                 Ok(0) => {}
                 Ok(n) => self.log.info("pruned", &[("files", n.into())]),
@@ -356,14 +329,9 @@ mod tests {
             store.upsert(key, 1, rows(r, 10 + r)).expect("an upsert");
         }
         // A reference with duplicate rows holds each once.
-        store
-            .upsert([9; 16], 1, [(5, 5), (5, 5), (6, 5)])
-            .expect("an upsert");
+        store.upsert([9; 16], 1, [(5, 5), (5, 5), (6, 5)]).expect("an upsert");
         store.save().expect("a save");
-        let source = Source::Dir {
-            path: dir.clone(),
-            sync_from: None,
-        };
+        let source = Source::Dir { path: dir.clone(), sync_from: None };
         let first = load(&source, true, false, 1).expect("a load");
         assert!(!first.rows_counted());
         let counts: Vec<u32> = (0..6).map(|id| first.rows_of(id)).collect();

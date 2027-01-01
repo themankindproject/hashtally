@@ -60,9 +60,7 @@ mod word {
         /// Move from `from` to `to`, unless the value is no longer `from`.
         #[inline]
         pub(super) fn claim(&self, from: u32, to: u32) -> bool {
-            self.0
-                .compare_exchange(from, to, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
+            self.0.compare_exchange(from, to, Ordering::AcqRel, Ordering::Relaxed).is_ok()
         }
     }
 }
@@ -144,12 +142,8 @@ impl Table {
         // rows per hash it looks up, and the heads take 4 bytes a posting.
         let buckets = capacity.next_power_of_two().max(2);
         Self {
-            rows: core::iter::repeat_with(Default::default)
-                .take(capacity)
-                .collect(),
-            heads: core::iter::repeat_with(Word::default)
-                .take(buckets)
-                .collect(),
+            rows: core::iter::repeat_with(Default::default).take(capacity).collect(),
+            heads: core::iter::repeat_with(Word::default).take(buckets).collect(),
             written: Word::default(),
             shift: u32::BITS - buckets.trailing_zeros(),
         }
@@ -210,7 +204,6 @@ impl Buffer {
         self.limit = limit.filter(|&l| l > 0).map(|l| l.min(MAX_BUFFER));
     }
 
-    /// Postings buffered.
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -227,8 +220,7 @@ impl Buffer {
 
     /// Whether `rows` more fit before the limit.
     pub(crate) fn fits(&self, rows: usize) -> bool {
-        self.limit
-            .is_some_and(|limit| self.len.saturating_add(rows) <= limit)
+        self.limit.is_some_and(|limit| self.len.saturating_add(rows) <= limit)
     }
 
     /// Append reference `id`'s `(hash, time)` rows, `n` of them. The
@@ -258,10 +250,7 @@ impl Buffer {
             .as_deref()
             .is_some_and(|table| end <= table.capacity() && table.written.claim(at, to));
         if !owned {
-            let grown = self
-                .table
-                .as_deref()
-                .map_or(0, |table| table.capacity().saturating_mul(2));
+            let grown = self.table.as_deref().map_or(0, |table| table.capacity().saturating_mul(2));
             let limit = self.limit.unwrap_or(end);
             let table = Table::new(grown.max(FIRST_TABLE).min(limit).max(end));
             if let Some(old) = self.table.as_deref() {
@@ -303,12 +292,9 @@ impl Buffer {
 
     /// Every buffered posting, in the order they were added.
     pub(crate) fn postings(&self) -> impl Iterator<Item = Posting> + '_ {
-        self.table
-            .iter()
-            .flat_map(move |table| (0..self.len).map(|at| table.posting(at)))
+        self.table.iter().flat_map(move |table| (0..self.len).map(|at| table.posting(at)))
     }
 
-    /// Heap bytes of the table.
     pub(crate) fn heap_bytes(&self) -> usize {
         self.table.as_deref().map_or(0, |table| {
             table.rows.len() * size_of::<[Word; 4]>() + table.heads.len() * size_of::<Word>()
@@ -346,11 +332,8 @@ mod tests {
         buffer.push(3, rows.len(), rows.iter().copied());
         buffer.push(4, 2, [(5, 100), (99, 101)].into_iter());
         for hash in 0..7 {
-            let mut want: Vec<(u32, u32)> = rows
-                .iter()
-                .filter(|&&(h, _)| h == hash)
-                .map(|&(_, t)| (3, t))
-                .collect();
+            let mut want: Vec<(u32, u32)> =
+                rows.iter().filter(|&&(h, _)| h == hash).map(|&(_, t)| (3, t)).collect();
             if hash == 5 {
                 want.push((4, 100));
             }
@@ -407,11 +390,7 @@ mod tests {
                 s.spawn(move || {
                     for hash in 0..50 {
                         let got = found(&reader, hash);
-                        assert_eq!(
-                            got.len(),
-                            round as usize + 1,
-                            "hash {hash} at round {round}"
-                        );
+                        assert_eq!(got.len(), round as usize + 1, "hash {hash} at round {round}");
                     }
                 });
             }

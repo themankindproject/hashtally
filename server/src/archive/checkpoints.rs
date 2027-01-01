@@ -35,17 +35,14 @@
 //! The nodes of a group hold the same catalog in different files: each merges
 //! and flushes on its own, so file number 42 of one node is not file number 42
 //! of another, and a node that is replaced starts counting again from the
-//! files it was seeded with. A name that held the node and the file number
-//! would still be taken twice by two different files in the cases that
-//! matter (a node seeded from a peer, a group restored from this archive), and
-//! an upload that finds the name taken could not tell whether the object is
-//! its file. So the key says what the file is: its name, its length and its
-//! closing checksums, the identity the library's own copy ([`hashtally::replica::sync`])
-//! uses. An object that is there is the file, and an upload that stops half way
-//! and starts again sends what the archive does not have. Nodes that hold a
-//! file in common (they were seeded from one checkpoint, and none has merged it
-//! away) share its object. Naming costs the last 32 bytes of each file, not a
-//! pass over it.
+//! files it was seeded with. A name made of the node and the file number could
+//! be taken twice by different files, and an upload that finds the name taken
+//! could not tell whether the object is its file. So the key says what the file
+//! is: its name, its length and its closing checksums, the identity the
+//! library's own copy ([`hashtally::replica::sync`]) uses. An object that is
+//! there is the file, an upload that stops half way and starts again sends what
+//! the archive does not have, and nodes that hold a file in common share its
+//! object. Naming costs the last 32 bytes of each file, not a pass over it.
 //!
 //! # An upload, in order
 //!
@@ -79,7 +76,7 @@
 //!   on a server that does not enforce `If-None-Match`, writes the bytes that
 //!   are there;
 //! - files they do not share have different keys, and manifests are named by
-//!   their hash, so two nodes' manifests are two objects;
+//!   their hash;
 //! - the description of one position is first writer wins: the second create
 //!   is refused, its upload reports [`Outcome::committed`] as false, and what
 //!   it sent is unnamed, for the collector. Two uploaders at two positions both
@@ -154,11 +151,7 @@ pub struct Position {
 
 impl From<crate::wal::LogId> for Position {
     fn from(id: crate::wal::LogId) -> Self {
-        Self {
-            term: id.term,
-            node: id.node,
-            index: id.index,
-        }
+        Self { term: id.term, node: id.node, index: id.index }
     }
 }
 
@@ -208,18 +201,11 @@ pub enum Error {
 
 impl Error {
     fn io(op: &'static str, path: &Path, source: io::Error) -> Self {
-        Self::Io {
-            op,
-            path: path.to_owned(),
-            source,
-        }
+        Self::Io { op, path: path.to_owned(), source }
     }
 
     fn corrupt(key: &str, why: impl Into<String>) -> Self {
-        Self::Corrupt {
-            key: key.to_owned(),
-            why: why.into(),
-        }
+        Self::Corrupt { key: key.to_owned(), why: why.into() }
     }
 
     /// Whether the archive reported an object that is not there.
@@ -342,18 +328,13 @@ impl Description {
     /// sum stops at the largest number rather than wrapping or panicking.
     #[must_use]
     pub fn total_bytes(&self) -> u64 {
-        self.files
-            .iter()
-            .fold(self.manifest.bytes, |all, f| all.saturating_add(f.bytes))
+        self.files.iter().fold(self.manifest.bytes, |all, f| all.saturating_add(f.bytes))
     }
 
     /// Every key the description names: its files, then its manifest. What a
     /// collector reads from a description.
     pub fn keys(&self) -> impl Iterator<Item = &str> {
-        self.files
-            .iter()
-            .map(|f| f.key.as_str())
-            .chain([self.manifest.key.as_str()])
+        self.files.iter().map(|f| f.key.as_str()).chain([self.manifest.key.as_str()])
     }
 
     /// Read a description from the object `key`'s `bytes`.
@@ -399,10 +380,7 @@ impl Description {
     pub fn check(&self, manifest: &Manifest) -> Result<(), Error> {
         let key = self.manifest.key.as_str();
         let wrong = |what: &str| -> Result<(), Error> {
-            Err(Error::corrupt(
-                key,
-                format!("the manifest's {what} is not the description's"),
-            ))
+            Err(Error::corrupt(key, format!("the manifest's {what} is not the description's")))
         };
         let recorded = checkpoint::read(manifest.metadata())
             .map_err(|e| Error::corrupt(key, e))?
@@ -434,9 +412,7 @@ impl Description {
                 Some(f) if f.bytes == entry.bytes() => {}
                 Some(_) => return wrong(&format!("length of {name}")),
                 None => {
-                    return wrong(&format!(
-                        "segment files: {name} is not among the description's"
-                    ));
+                    return wrong(&format!("segment files: {name} is not among the description's"));
                 }
             }
         }
@@ -449,9 +425,7 @@ fn file_kind(name: &str) -> Option<&'static str> {
     let id = |prefix: &str, suffix: &str| {
         let digits = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
         (digits.len() == 8
-            && digits
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            && digits.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
         .then_some(())
     };
     if id("seg-", ".afs").is_some() {
@@ -465,17 +439,14 @@ fn file_kind(name: &str) -> Option<&'static str> {
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        })
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
 }
 
 fn millis(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    time.duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// What an upload did.
@@ -547,10 +518,7 @@ fn scan(dir: &Path) -> Result<Scanned, Error> {
                 manifest_path.display()
             ))
         })?;
-    let (position, group) = (
-        Position::from(recorded.position),
-        recorded.membership.is_some(),
-    );
+    let (position, group) = (Position::from(recorded.position), recorded.membership.is_some());
     let membership = match recorded.membership {
         Some(json) if !json.is_empty() => Some(serde_json::from_slice(json).map_err(|e| {
             Error::Checkpoint(format!("{}: the membership: {e}", manifest_path.display()))
@@ -577,10 +545,7 @@ fn scan(dir: &Path) -> Result<Scanned, Error> {
             )));
         }
         let path = entry.path();
-        let bytes = entry
-            .metadata()
-            .map_err(|e| Error::io("stat", &path, e))?
-            .len();
+        let bytes = entry.metadata().map_err(|e| Error::io("stat", &path, e))?.len();
         let end = tail(&path, bytes).map_err(|e| Error::io("read", &path, e))?;
         files.push(Local {
             key: format!("{FILES}{name}.{bytes}.{}", hex(&end)),
@@ -593,17 +558,13 @@ fn scan(dir: &Path) -> Result<Scanned, Error> {
     // The segment files are the ones the manifest names, in the lengths it
     // gives: a directory that is not the checkpoint its manifest says is not
     // archived.
-    let segments: Vec<&Local> = files
-        .iter()
-        .filter(|f| file_kind(&f.name) == Some("segment"))
-        .collect();
+    let segments: Vec<&Local> =
+        files.iter().filter(|f| file_kind(&f.name) == Some("segment")).collect();
     let named = manifest.entries();
     let agree = segments.len() == named.len()
-        && named.iter().all(|e| {
-            segments
-                .iter()
-                .any(|f| f.name == e.file_name() && f.bytes == e.bytes())
-        });
+        && named
+            .iter()
+            .all(|e| segments.iter().any(|f| f.name == e.file_name() && f.bytes == e.bytes()));
     if !agree {
         return Err(Error::Checkpoint(format!(
             "the segment files of {} are not the {} its manifest names, in the lengths it gives",
@@ -611,14 +572,7 @@ fn scan(dir: &Path) -> Result<Scanned, Error> {
             named.len()
         )));
     }
-    Ok(Scanned {
-        manifest,
-        manifest_bytes,
-        position,
-        membership,
-        group,
-        files,
-    })
+    Ok(Scanned { manifest, manifest_bytes, position, membership, group, files })
 }
 
 /// Uploads checkpoints to an archive. Cheap to hold; it keeps nothing between
@@ -635,11 +589,7 @@ impl<A: Archive> Uploader<A> {
     /// own log), which writes the description it uploads into `scratch`, a
     /// directory that exists.
     pub fn new(archive: A, node: Option<u64>, scratch: impl Into<PathBuf>) -> Self {
-        Self {
-            archive,
-            node,
-            scratch: scratch.into(),
-        }
+        Self { archive, node, scratch: scratch.into() }
     }
 
     /// The archive uploaded to.
@@ -730,29 +680,18 @@ impl<A: Archive> Uploader<A> {
             live_references: manifest.live_count() as u64,
             segments: manifest.entries().len() as u64,
             postings: manifest.posting_count(),
-            manifest: ManifestRef {
-                key: manifest_key,
-                bytes: manifest_len,
-                sha256: manifest_sha,
-            },
+            manifest: ManifestRef { key: manifest_key, bytes: manifest_len, sha256: manifest_sha },
             files: scanned
                 .files
                 .iter()
-                .map(|f| FileRef {
-                    name: f.name.clone(),
-                    key: f.key.clone(),
-                    bytes: f.bytes,
-                })
+                .map(|f| FileRef { name: f.name.clone(), key: f.key.clone(), bytes: f.bytes })
                 .collect(),
         };
         let json = serde_json::to_vec_pretty(&description)
             .map_err(|e| Error::corrupt(&key, e.to_string()))?;
         // The description is a file for the put to read: removed when this is
         // dropped, whatever the put came to.
-        let temp = TempFile::new(
-            self.scratch
-                .join(format!("description-{}.json", unique_name())),
-        );
+        let temp = TempFile::new(self.scratch.join(format!("description-{}.json", unique_name())));
         let path = temp.path().to_owned();
         let len = json.len() as u64;
         blocking_io(move || fs::write(&path, &json).map_err(|e| Error::io("write", &path, e)))
@@ -769,18 +708,14 @@ impl<A: Archive> Uploader<A> {
     ///
     /// An object is only ever created: the name says what the file is, so an
     /// object that is there is the file, whoever put it, and two nodes that
-    /// upload the same file at once leave one object. One of another size
-    /// than the file is not a thing that happens to a name made of the file's
-    /// length: it is an error, and nothing is written over it.
+    /// upload the same file at once leave one object. One of another size than
+    /// the length in its name is an error, and nothing is written over it.
     async fn ensure(&self, file: &Local) -> Result<bool, Error> {
         match self.archive.head(&file.key).await? {
             Some(ObjectInfo { size, .. }) if size == file.bytes => Ok(false),
             Some(ObjectInfo { size, .. }) => Err(Error::corrupt(
                 &file.key,
-                format!(
-                    "is {size} bytes, where the file it is named for is {}",
-                    file.bytes
-                ),
+                format!("is {size} bytes, where the file it is named for is {}", file.bytes),
             )),
             None => Ok(self.archive.put_if_absent(&file.key, &file.path).await? == Stored::New),
         }
@@ -833,12 +768,7 @@ pub async fn list<A: Archive>(archive: &A, after: Option<&str>) -> Result<Vec<Po
         .into_iter()
         .filter_map(|o| {
             let (index, term) = parse_point_key(&o.key)?;
-            Some(Point {
-                key: o.key,
-                index,
-                term,
-                modified: o.modified,
-            })
+            Some(Point { key: o.key, index, term, modified: o.modified })
         })
         .collect())
 }
@@ -899,10 +829,7 @@ pub async fn fetch<A: Archive>(
 ) -> Result<Fetched, Error> {
     let manifest_path = dest.join(Manifest::FILE_NAME);
     if manifest_path.exists() {
-        return Err(Error::Checkpoint(format!(
-            "{} holds a catalog already",
-            dest.display()
-        )));
+        return Err(Error::Checkpoint(format!("{} holds a catalog already", dest.display())));
     }
     let results: Vec<Result<u64, Error>> = futures_util::stream::iter(&description.files)
         .map(|file| async move {
@@ -936,18 +863,11 @@ pub async fn fetch<A: Archive>(
         if held.len() as u64 != wanted.bytes {
             return Err(Error::corrupt(
                 &wanted.key,
-                format!(
-                    "is {} bytes, the description says {}",
-                    held.len(),
-                    wanted.bytes
-                ),
+                format!("is {} bytes, the description says {}", held.len(), wanted.bytes),
             ));
         }
         if hex(digest(&SHA256, &held).as_ref()) != wanted.sha256 {
-            return Err(Error::corrupt(
-                &wanted.key,
-                "does not hash to what the description says",
-            ));
+            return Err(Error::corrupt(&wanted.key, "does not hash to what the description says"));
         }
         let manifest = Manifest::from_bytes(&held)
             .map_err(|e| Error::corrupt(&wanted.key, format!("is not a manifest: {e}")))?;
@@ -955,16 +875,11 @@ pub async fn fetch<A: Archive>(
         // The files are in place and synced by the archive; the manifest makes
         // them a catalog, so it goes in last and the directory is synced after.
         sync_dir(&dir).map_err(|e| Error::io("sync", &dir, e))?;
-        whole
-            .publish(&dir.join(Manifest::FILE_NAME))
-            .map_err(Error::from)?;
+        whole.publish(&dir.join(Manifest::FILE_NAME)).map_err(Error::from)?;
         Ok(held.len() as u64)
     })
     .await?;
-    Ok(Fetched {
-        files: description.files.len(),
-        bytes: bytes + manifest_len,
-    })
+    Ok(Fetched { files: description.files.len(), bytes: bytes + manifest_len })
 }
 
 #[cfg(test)]
@@ -987,11 +902,7 @@ mod tests {
     }
 
     fn read(file: &str, manifest: &str) -> Description {
-        let key = point_key(Position {
-            term: 3,
-            node: 1,
-            index: 40,
-        });
+        let key = point_key(Position { term: 3, node: 1, index: 40 });
         Description::from_bytes(&key, text(file, manifest).as_bytes()).expect("a description")
     }
 

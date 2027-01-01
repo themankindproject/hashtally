@@ -16,8 +16,7 @@
 //! - `store`: `LogStore::append` with openraft's `IOFlushed` callback, which
 //!   the log's sync thread calls itself (what the server runs);
 //! - `spawn`: the same append as `wal`, with a task spawned to await the
-//!   `Pending` and pass the news on (what the store did before it used the
-//!   sync thread's callback).
+//!   `Pending` and pass the news on.
 //!
 //! The time printed is from the call to the wake-up of the task that waited,
 //! less the `fdatasync` inside it. Then reads: a record and 31 of them through
@@ -55,13 +54,7 @@ mod bench {
     }
 
     fn log_id(index: u64) -> LogId {
-        LogId::new(
-            LeaderId {
-                term: 1,
-                node_id: 1,
-            },
-            index,
-        )
+        LogId::new(LeaderId { term: 1, node_id: 1 }, index)
     }
 
     fn p50(v: &mut [Duration]) -> Duration {
@@ -123,15 +116,8 @@ mod bench {
                 let started = Instant::now();
                 match self.name {
                     "wal" => {
-                        let records = vec![
-                            Record {
-                                term: 1,
-                                node: 1,
-                                kind: 1,
-                                payload: body,
-                            };
-                            per_call
-                        ];
+                        let records =
+                            vec![Record { term: 1, node: 1, kind: 1, payload: body }; per_call];
                         self.wal
                             .append_at(first, &records)
                             .expect("an append")
@@ -139,15 +125,8 @@ mod bench {
                             .expect("durable");
                     }
                     "spawn" => {
-                        let records = vec![
-                            Record {
-                                term: 1,
-                                node: 1,
-                                kind: 1,
-                                payload: body,
-                            };
-                            per_call
-                        ];
+                        let records =
+                            vec![Record { term: 1, node: 1, kind: 1, payload: body }; per_call];
                         let pending = self.wal.append_at(first, &records).expect("an append");
                         let (tx, rx) = tokio::sync::oneshot::channel();
                         tokio::spawn(async move {
@@ -166,10 +145,7 @@ mod bench {
                             })
                             .collect();
                         let (tx, rx) = TypeConfig::oneshot();
-                        self.store
-                            .append(entries, IOFlushed::signal(tx))
-                            .await
-                            .expect("an append");
+                        self.store.append(entries, IOFlushed::signal(tx)).await.expect("an append");
                         rx.await.expect("told").expect("durable");
                     }
                 }
@@ -177,11 +153,8 @@ mod bench {
             }
             let mut sync = self.syncs.lock().expect("lock").clone();
             assert_eq!(sync.len(), calls, "one sync a call when one caller waits");
-            let mut over: Vec<Duration> = took
-                .iter()
-                .zip(&sync)
-                .map(|(t, s)| t.saturating_sub(*s))
-                .collect();
+            let mut over: Vec<Duration> =
+                took.iter().zip(&sync).map(|(t, s)| t.saturating_sub(*s)).collect();
             self.all_over.extend(over.iter().copied());
             self.call.push(p50(&mut took));
             self.over.push(p50(&mut over));
@@ -207,18 +180,12 @@ mod bench {
     }
 
     async fn appends(root: &Path, rounds: usize) {
-        let body = Bytes::from(
-            (0..RECORD)
-                .map(|i| (i % 251) as u8 | 1)
-                .collect::<Vec<u8>>(),
-        );
+        let body = Bytes::from((0..RECORD).map(|i| (i % 251) as u8 | 1).collect::<Vec<u8>>());
         for (what, per_call, calls) in [("one 33 KiB entry", 1, 300), ("1 MiB batch of 31", 31, 40)]
         {
             println!("{what} a call, {rounds} rounds of {calls}, the three taking turns:");
-            let mut paths: Vec<Way> = ["wal", "store", "spawn"]
-                .iter()
-                .map(|name| Way::new(name, root))
-                .collect();
+            let mut paths: Vec<Way> =
+                ["wal", "store", "spawn"].iter().map(|name| Way::new(name, root)).collect();
             for round in 0..rounds {
                 // The order rotates, so that none always follows the same one.
                 for n in 0..paths.len() {
@@ -256,18 +223,10 @@ mod bench {
         let mut store = LogStore::open(&dir, Options::default()).expect("a store");
         let body = Bytes::from(vec![7u8; RECORD]);
         let entries: Vec<Entry> = (1..=200)
-            .map(|i| {
-                Entry::new(
-                    log_id(i),
-                    EntryPayload::Normal(Operation::new(1, body.clone())),
-                )
-            })
+            .map(|i| Entry::new(log_id(i), EntryPayload::Normal(Operation::new(1, body.clone()))))
             .collect();
         let (tx, rx) = TypeConfig::oneshot();
-        store
-            .append(entries, IOFlushed::signal(tx))
-            .await
-            .expect("an append");
+        store.append(entries, IOFlushed::signal(tx)).await.expect("an append");
         rx.await.expect("told").expect("durable");
         let wal = store.wal().clone();
         let mut reader = store.get_log_reader().await;
@@ -284,10 +243,7 @@ mod bench {
             one.1.push(started.elapsed());
             assert_eq!(got.len(), 1);
             let started = Instant::now();
-            let got = reader
-                .limited_get_log_entries(at, at + 40)
-                .await
-                .expect("a read");
+            let got = reader.limited_get_log_entries(at, at + 40).await.expect("a read");
             many.0.push(started.elapsed());
             assert_eq!(got.len(), 31);
             let started = Instant::now();

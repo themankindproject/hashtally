@@ -6,9 +6,8 @@
 //! specification, and prints **one line of JSON**, the verdict, with the
 //! timings. It exits 0 when every condition held, 1 when one did not (the
 //! verdict names it), 2 for a command line it cannot read. An operator runs it
-//! by hand, and a scheduled job runs it unchanged (`.github/workflows/
-//! restore-drill.yml` runs it on a group of three processes; a job on staging
-//! runs it against the real archive and a follower).
+//! by hand, and a scheduled job runs it unchanged
+//! (`.github/workflows/restore-drill.yml`; server/README.md, "Restore drill").
 //!
 //! # The five conditions
 //!
@@ -189,11 +188,8 @@ impl Config {
     }
 }
 
-/// A seed from the clock and the process.
 fn clock_seed() -> u64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(1, |d| d.as_nanos() as u64);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
     nanos ^ (u64::from(std::process::id()) << 40)
 }
 
@@ -280,10 +276,7 @@ fn sweep(scratch: &Path, log: &Log) {
                 Ok(()) => log.info("drill_swept", &[("path", shown.as_str().into())]),
                 Err(e) => log.error(
                     "drill_sweep_failed",
-                    &[
-                        ("path", shown.as_str().into()),
-                        ("error", e.to_string().as_str().into()),
-                    ],
+                    &[("path", shown.as_str().into()), ("error", e.to_string().as_str().into())],
                 ),
             }
         }
@@ -302,12 +295,7 @@ fn peak_rss_mib() -> Option<u64> {
     status
         .lines()
         .find_map(|l| {
-            l.strip_prefix("VmHWM:")?
-                .trim()
-                .strip_suffix("kB")?
-                .trim()
-                .parse::<u64>()
-                .ok()
+            l.strip_prefix("VmHWM:")?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()
         })
         .map(|kib| kib >> 10)
 }
@@ -395,25 +383,16 @@ pub async fn publish(config: &Config, verdict: &Verdict, at: u64) -> Result<(), 
     let archive = config.archive.open(0)?;
     fs::create_dir_all(&config.scratch)
         .map_err(|e| format!("{}: {e}", config.scratch.display()))?;
-    let scratch = config
-        .scratch
-        .join(format!("record-{at}-{}.json", std::process::id()));
+    let scratch = config.scratch.join(format!("record-{at}-{}.json", std::process::id()));
     // A record that cannot be read is not a reason to leave no record: the
     // drill that was just made is the news.
-    let before = record::read(&archive, &scratch)
-        .await
-        .unwrap_or_else(|why| {
-            config
-                .log
-                .warn("drill_record_unreadable", &[("error", why.as_str().into())]);
-            None
-        });
+    let before = record::read(&archive, &scratch).await.unwrap_or_else(|why| {
+        config.log.warn("drill_record_unreadable", &[("error", why.as_str().into())]);
+        None
+    });
     let record = record::Record::of(verdict, at, before.as_ref());
     record::write(&archive, &scratch, &record).await?;
-    config.log.info(
-        "drill_recorded",
-        &[("at", at.into()), ("pass", record.pass.into())],
-    );
+    config.log.info("drill_recorded", &[("at", at.into()), ("pass", record.pass.into())]);
     Ok(())
 }
 
@@ -427,27 +406,20 @@ async fn drill(config: &Config, began: SystemTime, verdict: &mut Verdict) -> Res
     let stamp = began.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let _held = claim(&config.scratch, &config.log)?;
     let run = Dir::new(
-        config
-            .scratch
-            .join(format!("drill-{stamp}-{}", std::process::id())),
+        config.scratch.join(format!("drill-{stamp}-{}", std::process::id())),
         config.keep,
     )?;
     if config.keep {
         fs::write(run.path.join(KEPT), "").map_err(|e| e.to_string())?;
     }
-    verdict.follower = Some(FollowerFacts {
-        url: follower.url().to_owned(),
-        state: None,
-    });
+    verdict.follower = Some(FollowerFacts { url: follower.url().to_owned(), state: None });
     match follower.state().await {
         Ok(state) => {
             if let Some(facts) = &mut verdict.follower {
                 facts.state = state;
             }
         }
-        Err(e) => verdict
-            .failures
-            .push(format!("follower: cannot reach the live node: {e}")),
+        Err(e) => verdict.failures.push(format!("follower: cannot reach the live node: {e}")),
     }
 
     // The archive as it stands, read once: the moment retention is read at, the
@@ -463,15 +435,10 @@ async fn drill(config: &Config, began: SystemTime, verdict: &mut Verdict) -> Res
     let at = now.max(newest);
     let kept = retention::plan(&points, at, &config.retention, |_| true);
     fs::create_dir_all(run.path.join("plan")).map_err(|e| e.to_string())?;
-    let planned = restore::plan(
-        &archive,
-        Target::Latest,
-        &run.path.join("plan"),
-        &config.retention,
-        at,
-    )
-    .await
-    .map_err(|e| format!("archive: planning the latest point: {e}"))?;
+    let planned =
+        restore::plan(&archive, Target::Latest, &run.path.join("plan"), &config.retention, at)
+            .await
+            .map_err(|e| format!("archive: planning the latest point: {e}"))?;
     let _ = fs::remove_dir_all(run.path.join("plan"));
     verdict.archive = Some(ArchiveFacts {
         end: Some(planned.archive_end),
@@ -554,18 +521,14 @@ fn choose(kept: &Kept, end: u64, config: &Config) -> Result<(u64, Option<u64>), 
     // From the second checkpoint on, an older one is there to start from too.
     let low = usable.get(1).copied().unwrap_or(first);
     if end < low {
-        return Err(format!(
-            "the archive ends at position {end}, below the checkpoint at {low}"
-        ));
+        return Err(format!("the archive ends at position {end}, below the checkpoint at {low}"));
     }
     let position = config.position.unwrap_or_else(|| {
         let mut rng = Rng::new(config.seed);
         low + rng.next() % (end - low + 1)
     });
     let Some(base) = kept.checkpoint_for(position).map(|k| k.index) else {
-        return Err(format!(
-            "position {position} is not one the archive keeps a checkpoint for"
-        ));
+        return Err(format!("position {position} is not one the archive keeps a checkpoint for"));
     };
     let older = usable.iter().rev().copied().find(|&index| index < base);
     Ok((position, older))
@@ -578,9 +541,7 @@ fn choose(kept: &Kept, end: u64, config: &Config) -> Result<(u64, Option<u64>), 
 /// log starts from. A position is named once.
 fn edges(kept: &Kept) -> Vec<(&'static str, u64)> {
     let mut found: Vec<(&'static str, u64)> = Vec::new();
-    let oldest = kept
-        .log_floor()
-        .or_else(|| kept.checkpoints().first().map(|k| k.index));
+    let oldest = kept.log_floor().or_else(|| kept.checkpoints().first().map(|k| k.index));
     if let Some(position) = oldest {
         found.push(("oldest_of_window", position));
     }
@@ -606,12 +567,8 @@ fn edges(kept: &Kept) -> Vec<(&'static str, u64)> {
     found
 }
 
-/// The query string of a search: the preset, if one is named.
 fn preset_query(config: &Config) -> String {
-    config
-        .preset
-        .as_ref()
-        .map_or_else(String::new, |name| format!("?preset={name}"))
+    config.preset.as_ref().map_or_else(String::new, |name| format!("?preset={name}"))
 }
 
 impl<A: Archive> Drill<'_, A> {
@@ -644,10 +601,7 @@ impl<A: Archive> Drill<'_, A> {
         }
         self.config.log.info(
             "drill_restore_started",
-            &[
-                ("name", wanted.name.as_str().into()),
-                ("target", report.target.as_str().into()),
-            ],
+            &[("name", wanted.name.as_str().into()), ("target", report.target.as_str().into())],
         );
         reset_peak();
         let made = restore::restore(self.archive, &restoring).await;
@@ -662,11 +616,7 @@ impl<A: Archive> Drill<'_, A> {
         if !self.fill(wanted, &summary, report) {
             return None;
         }
-        Some(Made {
-            catalog,
-            summary,
-            _dir: dir,
-        })
+        Some(Made { catalog, summary, _dir: dir })
     }
 
     /// What a restore says of itself, in `report`, with the position and the
@@ -745,17 +695,10 @@ impl<A: Archive> Drill<'_, A> {
                 ));
             }
             Ok(verified) => {
-                let first: Vec<String> = verified
-                    .faults
-                    .iter()
-                    .take(3)
-                    .map(ToString::to_string)
-                    .collect();
-                report.checks.verifier = Check::fail(format!(
-                    "{} faults: {}",
-                    verified.faults.len(),
-                    first.join("; ")
-                ));
+                let first: Vec<String> =
+                    verified.faults.iter().take(3).map(ToString::to_string).collect();
+                report.checks.verifier =
+                    Check::fail(format!("{} faults: {}", verified.faults.len(), first.join("; ")));
                 return None;
             }
             Err(e) => {
@@ -786,12 +729,8 @@ impl<A: Archive> Drill<'_, A> {
     /// The fixed searches, cut from the catalog of `made` the first time.
     async fn queries(&mut self, made: &Made) -> Result<Vec<Query>, String> {
         if self.queries.is_none() {
-            let (dir, count, seed, threads) = (
-                made.catalog.clone(),
-                self.config.searches,
-                self.config.seed,
-                self.config.threads,
-            );
+            let (dir, count, seed, threads) =
+                (made.catalog.clone(), self.config.searches, self.config.seed, self.config.threads);
             let derived =
                 tokio::task::spawn_blocking(move || queries::derive(&dir, count, seed, threads))
                     .await
@@ -805,11 +744,8 @@ impl<A: Archive> Drill<'_, A> {
     /// says the live node had gone beyond the restored position, and the
     /// restore can be made again.
     async fn latest(&mut self, attempt: u32) -> (Restore, bool) {
-        let wanted = Wanted {
-            name: format!("latest-{attempt}"),
-            target: Target::Latest,
-            base: None,
-        };
+        let wanted =
+            Wanted { name: format!("latest-{attempt}"), target: Target::Latest, base: None };
         let mut report = Restore::new("latest", Target::Latest.to_string());
         report.compared_with = Some("follower");
         let Some(made) = self.make(&wanted, &mut report).await else {
@@ -826,8 +762,7 @@ impl<A: Archive> Drill<'_, A> {
             }
             Ok(queries) => {
                 let position = made.summary.plan.position;
-                self.against_follower(&local, position, &queries, &mut report)
-                    .await
+                self.against_follower(&local, position, &queries, &mut report).await
             }
         };
         report.compare_ms = Some(millis(began.elapsed()));
@@ -934,16 +869,8 @@ impl<A: Archive> Drill<'_, A> {
         let mut first = Restore::new("random", target.to_string());
         let mut second = Restore::new("random_older_base", target.to_string());
         let mut reports = Vec::new();
-        let made = self
-            .make(
-                &Wanted {
-                    name: "random".into(),
-                    target,
-                    base: None,
-                },
-                &mut first,
-            )
-            .await;
+        let made =
+            self.make(&Wanted { name: "random".into(), target, base: None }, &mut first).await;
         let Some(made_first) = made else {
             reports.push(first);
             return reports;
@@ -972,14 +899,7 @@ impl<A: Archive> Drill<'_, A> {
         };
         let recording = began.elapsed();
         let made = self
-            .make(
-                &Wanted {
-                    name: "random-older".into(),
-                    target,
-                    base: Some(base),
-                },
-                &mut second,
-            )
+            .make(&Wanted { name: "random-older".into(), target, base: Some(base) }, &mut second)
             .await;
         let local_second = match &made {
             Some(made) => self.open(made, "older_base", &mut second).await,
@@ -1052,16 +972,8 @@ impl<A: Archive> Drill<'_, A> {
         let mut report = Restore::new(name, target.to_string());
         let why =
             "nothing to compare a point this old with; its digests' SHA-256 is in the verdict";
-        let made = self
-            .make(
-                &Wanted {
-                    name: name.to_owned(),
-                    target,
-                    base: None,
-                },
-                &mut report,
-            )
-            .await;
+        let made =
+            self.make(&Wanted { name: name.to_owned(), target, base: None }, &mut report).await;
         let Some(made) = made else {
             return report;
         };

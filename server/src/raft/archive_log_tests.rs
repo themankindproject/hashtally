@@ -17,12 +17,12 @@ use openraft::type_config::async_runtime::WatchReceiver;
 
 use super::cluster::*;
 use super::machine_tests::{applied_everywhere, random_ops, seed, write};
-use super::tests::TempDir;
 use crate::archive::DirArchive;
 use crate::archive::log::{self, Chunk};
 use crate::archiver::tests::{Flaky, settings};
 use crate::archiver::{self, Archived, Parts};
 use crate::log::Log;
+use crate::test_dir::TempDir;
 use crate::wal;
 
 /// At most one of these groups runs at a time: three nodes of a group in
@@ -90,12 +90,7 @@ fn ship(node: &Node, root: &Path, every: Duration, bytes: u64) -> Shipper {
         wal: node.reader.wal().clone(),
         applied: {
             let metrics = node.raft.metrics();
-            Arc::new(move || {
-                metrics
-                    .borrow_watched()
-                    .last_applied
-                    .map_or(0, |id| id.index)
-            })
+            Arc::new(move || metrics.borrow_watched().last_applied.map_or(0, |id| id.index))
         },
         lead: Arc::new(move || {
             lead.load(Relaxed) && metrics.borrow_watched().state == ServerState::Leader
@@ -112,14 +107,7 @@ fn ship(node: &Node, root: &Path, every: Duration, bytes: u64) -> Shipper {
         advanced: None,
     })
     .expect("the archiver starts");
-    Shipper {
-        allow,
-        state,
-        handle,
-        archive,
-        stage: staging,
-        node: node.clone(),
-    }
+    Shipper { allow, state, handle, archive, stage: staging, node: node.clone() }
 }
 
 fn metric(state: &Archived, name: &str) -> f64 {
@@ -169,11 +157,7 @@ async fn assert_archive_is_the_log(root: &Path, nodes: &[Node], upto: u64) -> Ve
         assert_eq!(entry.id.index, at as u64, "in order");
     }
     for node in nodes {
-        let held = node
-            .reader
-            .wal()
-            .read(0..upto + 1, usize::MAX)
-            .expect("the log");
+        let held = node.reader.wal().read(0..upto + 1, usize::MAX).expect("the log");
         assert_eq!(held, read, "the archive is what node {} holds", node.id);
     }
     chunks
@@ -183,26 +167,17 @@ async fn assert_archive_is_the_log(root: &Path, nodes: &[Node], upto: u64) -> Ve
 fn overlaps(chunks: &[Chunk]) -> usize {
     let mut sorted = chunks.to_vec();
     sorted.sort_by_key(|c| (c.last, c.first));
-    sorted
-        .windows(2)
-        .filter(|w| w[1].first <= w[0].last)
-        .count()
+    sorted.windows(2).filter(|w| w[1].first <= w[0].last).count()
 }
 
 fn leader<'a>(nodes: &'a [Node], not: &[u64]) -> &'a Node {
-    nodes
-        .iter()
-        .find(|n| !not.contains(&n.id) && n.raft.is_leader())
-        .expect("a leader")
+    nodes.iter().find(|n| !not.contains(&n.id) && n.raft.is_leader()).expect("a leader")
 }
 
 async fn new_leader<'a>(nodes: &'a [Node], not: &[u64]) -> &'a Node {
     let started = Instant::now();
     loop {
-        if let Some(node) = nodes
-            .iter()
-            .find(|n| !not.contains(&n.id) && n.raft.is_leader())
-        {
+        if let Some(node) = nodes.iter().find(|n| !not.contains(&n.id) && n.raft.is_leader()) {
             return node;
         }
         assert!(started.elapsed() < Duration::from_secs(30), "no new leader");
@@ -212,11 +187,7 @@ async fn new_leader<'a>(nodes: &'a [Node], not: &[u64]) -> &'a Node {
 
 /// The log position the node has applied, by the raft metrics.
 fn applied_of(node: &Node) -> u64 {
-    node.raft
-        .metrics()
-        .borrow_watched()
-        .last_applied
-        .map_or(0, |id| id.index)
+    node.raft.metrics().borrow_watched().last_applied.map_or(0, |id| id.index)
 }
 
 /// The position every node has applied, once they are quiet.
@@ -231,14 +202,12 @@ async fn leader_changes_and_partitions_while_the_log_is_archived_leave_no_gap_an
  {
     let _alone = ONE_AT_A_TIME.lock().await;
     let mut rng = Rng(seed());
-    let dir = TempDir::new("archive-changes");
+    let dir = TempDir::absent("archive-changes");
     // No snapshots: the log is all there, as the archive must say.
     let (net, nodes) = group(dir.path(), &[1, 2, 3], &calm_config()).await;
     // Chunks of about 3 KB, and a clock that ships what is left in 60 ms.
-    let shippers: Vec<Shipper> = nodes
-        .iter()
-        .map(|n| ship(n, dir.path(), Duration::from_millis(60), 3000))
-        .collect();
+    let shippers: Vec<Shipper> =
+        nodes.iter().map(|n| ship(n, dir.path(), Duration::from_millis(60), 3000)).collect();
     let mut versions = HashMap::new();
     let mut leaders = std::collections::BTreeSet::new();
     for round in 0..8 {
@@ -270,10 +239,8 @@ async fn leader_changes_and_partitions_while_the_log_is_archived_leave_no_gap_an
 
     archived_to(dir.path(), top).await;
     let chunks = assert_archive_is_the_log(dir.path(), &nodes, top).await;
-    let shipped: Vec<f64> = shippers
-        .iter()
-        .map(|s| metric(&s.state, "hashtally_archive_log_uploads_total"))
-        .collect();
+    let shipped: Vec<f64> =
+        shippers.iter().map(|s| metric(&s.state, "hashtally_archive_log_uploads_total")).collect();
     eprintln!(
         "{} chunks, {} overlapping; uploads by node: {shipped:?}; leaders {leaders:?}",
         chunks.len(),
@@ -325,12 +292,10 @@ async fn leader_changes_and_partitions_while_the_log_is_archived_leave_no_gap_an
 async fn deposed_leader(name: &str, hold_successors: bool) {
     let _alone = ONE_AT_A_TIME.lock().await;
     let mut rng = Rng(seed());
-    let dir = TempDir::new(name);
+    let dir = TempDir::absent(name);
     let (net, nodes) = group(dir.path(), &[1, 2, 3], &calm_config()).await;
-    let shippers: Vec<Shipper> = nodes
-        .iter()
-        .map(|n| ship(n, dir.path(), Duration::from_millis(60), 1 << 20))
-        .collect();
+    let shippers: Vec<Shipper> =
+        nodes.iter().map(|n| ship(n, dir.path(), Duration::from_millis(60), 1 << 20)).collect();
     let mut versions = HashMap::new();
     let (ops, _) = random_ops(&mut rng, 30, 40, &mut versions);
     for op in &ops {
@@ -349,18 +314,11 @@ async fn deposed_leader(name: &str, hold_successors: bool) {
     let mut quiet_since = None;
     loop {
         let level = old_shipper.state.last() == Some(applied_of(&old_shipper.node));
-        quiet_since = if level {
-            quiet_since.or(Some(Instant::now()))
-        } else {
-            None
-        };
+        quiet_since = if level { quiet_since.or(Some(Instant::now())) } else { None };
         if quiet_since.is_some_and(|since| since.elapsed() >= Duration::from_millis(300)) {
             break;
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "the old leader ships"
-        );
+        assert!(started.elapsed() < Duration::from_secs(30), "the old leader ships");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     old_shipper.archive.script().hold_puts = true;
@@ -372,18 +330,11 @@ async fn deposed_leader(name: &str, hold_successors: bool) {
     }
     let started = Instant::now();
     while std::fs::read_dir(&old_shipper.stage).map_or(0, Iterator::count) == 0 {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "the upload did not start"
-        );
+        assert!(started.elapsed() < Duration::from_secs(30), "the upload did not start");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let before = chunks(dir.path()).await;
-    assert_eq!(
-        log::end(&before).unwrap().last,
-        at_hold,
-        "the held chunk is not in the archive"
-    );
+    assert_eq!(log::end(&before).unwrap().last, at_hold, "the held chunk is not in the archive");
     if hold_successors {
         for s in shippers.iter().filter(|s| s.node.id != old) {
             s.allow.store(false, Relaxed);
@@ -399,10 +350,7 @@ async fn deposed_leader(name: &str, hold_successors: bool) {
     }
     new_leader(&rest, &[old]).await;
     let top_rest = settled(&rest).await;
-    assert!(
-        top_rest > old_shipper.state.last().unwrap(),
-        "the group committed more"
-    );
+    assert!(top_rest > old_shipper.state.last().unwrap(), "the group committed more");
     // The new leader continues the archive from where it ends, which does not
     // yet hold what the old leader's upload brings.
     for s in &shippers {
@@ -420,10 +368,7 @@ async fn deposed_leader(name: &str, hold_successors: bool) {
     old_shipper.archive.script().hold_puts = false;
     let started = Instant::now();
     while old_shipper.archive.script().stored.len() == stored_before {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "the late upload did not land"
-        );
+        assert!(started.elapsed() < Duration::from_secs(30), "the late upload did not land");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     net.heal(old);
@@ -437,14 +382,9 @@ async fn deposed_leader(name: &str, hold_successors: bool) {
         .iter()
         .map(|key| Chunk::parse(key).unwrap())
         .collect();
-    assert!(
-        late[0].last <= top_rest,
-        "{late:?} holds committed positions only"
-    );
+    assert!(late[0].last <= top_rest, "{late:?} holds committed positions only");
     let theirs = |c: &Chunk| {
-        after
-            .iter()
-            .any(|o| !late.contains(o) && o.first <= c.first && o.last >= c.last)
+        after.iter().any(|o| !late.contains(o) && o.first <= c.first && o.last >= c.last)
     };
     if hold_successors {
         // The new leader's chunk takes in the staged one, and more: two chunks
@@ -454,10 +394,7 @@ async fn deposed_leader(name: &str, hold_successors: bool) {
             "a chunk of the new leader's covers the late one: {after:?} / {late:?}"
         );
         assert!(overlaps(&after) >= 1, "the chunks overlap: {after:?}");
-        assert!(
-            after.contains(&late[0]),
-            "the late chunk is in the archive: {after:?}"
-        );
+        assert!(after.contains(&late[0]), "the late chunk is in the archive: {after:?}");
     } else {
         // The new leader usually staged the very run the old leader had: one
         // chunk, put twice, stored once. If it staged a longer one, they overlap.
@@ -495,12 +432,10 @@ async fn a_deposed_leaders_late_upload_leaves_the_archive_whole_whether_it_is_th
 async fn the_blank_entry_of_an_election_is_archived_though_no_write_follows_it() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let mut rng = Rng(seed());
-    let dir = TempDir::new("archive-blank");
+    let dir = TempDir::absent("archive-blank");
     let (net, nodes) = group(dir.path(), &[1, 2, 3], &calm_config()).await;
-    let shippers: Vec<Shipper> = nodes
-        .iter()
-        .map(|n| ship(n, dir.path(), Duration::from_millis(60), 1 << 20))
-        .collect();
+    let shippers: Vec<Shipper> =
+        nodes.iter().map(|n| ship(n, dir.path(), Duration::from_millis(60), 1 << 20)).collect();
     let mut versions = HashMap::new();
     let (ops, _) = random_ops(&mut rng, 10, 40, &mut versions);
     for op in &ops {
@@ -543,7 +478,7 @@ async fn the_blank_entry_of_an_election_is_archived_though_no_write_follows_it()
 async fn a_group_of_one_archives_its_log_from_the_first_entry() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let mut rng = Rng(seed());
-    let dir = TempDir::new("archive-one");
+    let dir = TempDir::absent("archive-one");
     let (net, nodes) = group(dir.path(), &[1], &calm_config()).await;
     let shipper = ship(&nodes[0], dir.path(), Duration::from_millis(60), 4000);
     let mut versions = HashMap::new();
@@ -554,12 +489,7 @@ async fn a_group_of_one_archives_its_log_from_the_first_entry() {
     let top = settled(&nodes).await;
     archived_to(dir.path(), top).await;
     let chunks = assert_archive_is_the_log(dir.path(), &nodes, top).await;
-    assert_eq!(
-        chunks[0]
-            .first
-            .min(chunks.iter().map(|c| c.first).min().unwrap()),
-        0
-    );
+    assert_eq!(chunks[0].first.min(chunks.iter().map(|c| c.first).min().unwrap()), 0);
     assert!(chunks.len() >= 2, "{chunks:?}");
     assert_eq!(overlaps(&chunks), 0);
     shipper.handle.stop().await;

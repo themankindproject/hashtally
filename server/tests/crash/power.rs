@@ -1,7 +1,6 @@
-//! The power cut. `kill -9` keeps the page cache, so it cannot lose a byte
-//! that was written and not synced, and a log that answers before its sync
-//! would pass every kill. This module makes the files of a killed node what
-//! a disk that honours `fsync` would hold after a power cut.
+//! The power cut: `kill -9` keeps the page cache, so it cannot lose a byte that
+//! was written and not synced. This module makes the files of a killed node
+//! what a disk that honours `fsync` would hold after a power cut.
 //!
 //! The node runs under an `LD_PRELOAD` shim (`shim.c`, built by
 //! [`Shim::build`]) that appends a 32-byte record to a journal as each
@@ -36,9 +35,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::rng::Rng;
+use crate::support::rng::Rng;
 
-/// The C compiler that builds the shim.
 const CC: &str = "cc";
 
 /// Builds started by this process, to give each its own file name.
@@ -51,7 +49,6 @@ const RECORD: usize = 32;
 /// The shim, built: the library to preload into a node.
 #[derive(Clone, Debug)]
 pub struct Shim {
-    /// The built `libhtshim.so`.
     path: PathBuf,
 }
 
@@ -106,10 +103,8 @@ impl Cut {
 
 impl Shim {
     /// Compile `shim.c` into `dir/libhtshim.so`, unless that file is already
-    /// newer than the source. The source is `tests/crash/shim.c` of this
-    /// crate, or the file named by `HTSHIM_SOURCE` when a copy of this module
-    /// is built elsewhere. The error is the compiler's own output, or says
-    /// that there is no compiler.
+    /// newer than the source (see `source_path`). The error is the compiler's
+    /// own output, or says that there is no compiler.
     pub fn build(dir: &Path) -> Result<Shim, String> {
         Self::build_from(&source_path(), dir)
     }
@@ -137,9 +132,7 @@ impl Shim {
             BUILDS.fetch_add(1, Ordering::Relaxed)
         ));
         let output = Command::new(CC)
-            .args([
-                "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-pthread", "-o",
-            ])
+            .args(["-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-pthread", "-o"])
             .arg(&scratch)
             .arg(source)
             .arg("-ldl")
@@ -174,10 +167,7 @@ impl Shim {
         }
         let mut env = vec![
             ("LD_PRELOAD".to_owned(), preload),
-            (
-                "HTSHIM_JOURNAL".to_owned(),
-                journal.to_string_lossy().into_owned(),
-            ),
+            ("HTSHIM_JOURNAL".to_owned(), journal.to_string_lossy().into_owned()),
         ];
         if let Some((n, class)) = crash {
             env.push(("HTSHIM_CRASH_AT".to_owned(), n.to_string()));
@@ -242,14 +232,8 @@ impl Durable {
     /// anything is applied.
     pub fn replay(&mut self, journal: &[u8]) -> Result<(), String> {
         let (records, _cut_short) = journal.as_chunks::<RECORD>();
-        if let Some(i) = records
-            .iter()
-            .position(|record| !matches!(record[0], b'S'..=b'U'))
-        {
-            return Err(format!(
-                "journal record {i} has the unknown kind {:#04x}",
-                records[i][0]
-            ));
+        if let Some(i) = records.iter().position(|record| !matches!(record[0], b'S'..=b'U')) {
+            return Err(format!("journal record {i} has the unknown kind {:#04x}", records[i][0]));
         }
         for record in records {
             let key = (field(record, 8), field(record, 16));
@@ -271,14 +255,11 @@ impl Durable {
         Ok(())
     }
 
-    /// Lose what a power cut loses. Every regular file below the directories
-    /// that is longer than its synced length (a file with no entry is new,
-    /// and was never synced: its synced length is 0) is cut as `cut` says.
-    /// `Cut::Drop` cuts it to the synced length, and removes a file that was
-    /// never synced half the time, empties it otherwise; `Cut::Torn` keeps the
-    /// synced length and a random part of the rest; `Cut::Zeros` keeps the
-    /// length and zeroes the unsynced bytes. Files at or below their synced
-    /// length are left alone. The files are visited in name order, so that a
+    /// Lose what a power cut loses: every regular file below the directories
+    /// that is longer than its synced length (a file with no entry is new, its
+    /// synced length 0) is cut as `cut` says, and the rest are left alone.
+    /// `Cut::Drop` removes a file that was never synced half the time, and
+    /// empties it otherwise. The files are visited in name order, so that a
     /// stream of `rng` always touches the same files.
     pub fn revert(&self, dirs: &[&Path], cut: Cut, rng: &mut Rng) -> io::Result<Reverted> {
         let mut report = Reverted::default();
@@ -300,11 +281,7 @@ impl Durable {
                     set_len(&path, synced)?;
                     report.files_cut += 1;
                     report.bytes_lost += len - synced;
-                    if entry.is_none() {
-                        "emptied".to_owned()
-                    } else {
-                        format!("cut to {synced}")
-                    }
+                    if entry.is_none() { "emptied".to_owned() } else { format!("cut to {synced}") }
                 }
                 Cut::Torn => {
                     let kept = synced + rng.below(len - synced + 1);
@@ -323,20 +300,16 @@ impl Durable {
                     format!("zeroed from {synced}")
                 }
             };
-            report.details.push(format!(
-                "{}: {len} bytes, {synced} synced, {done}",
-                path.display()
-            ));
+            report
+                .details
+                .push(format!("{}: {len} bytes, {synced} synced, {done}", path.display()));
         }
         Ok(report)
     }
 }
 
-/// The `u64` at byte `at` of a journal record.
 fn field(record: &[u8], at: usize) -> u64 {
-    let bytes: [u8; 8] = record[at..at + 8]
-        .try_into()
-        .expect("a record has 32 bytes");
+    let bytes: [u8; 8] = record[at..at + 8].try_into().expect("a record has 32 bytes");
     u64::from_le_bytes(bytes)
 }
 
@@ -355,7 +328,6 @@ fn files_below(dirs: &[&Path]) -> io::Result<Vec<(PathBuf, fs::Metadata)>> {
     Ok(files)
 }
 
-/// Add the regular files below `dir` to `files`, entries sorted by name.
 fn walk(dir: &Path, files: &mut Vec<(PathBuf, fs::Metadata)>) -> io::Result<()> {
     let mut entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
     entries.sort_by_key(fs::DirEntry::file_name);
@@ -371,20 +343,16 @@ fn walk(dir: &Path, files: &mut Vec<(PathBuf, fs::Metadata)>) -> io::Result<()> 
     Ok(())
 }
 
-/// Cut or extend the file at `path` to `len` bytes.
 fn set_len(path: &Path, len: u64) -> io::Result<()> {
     OpenOptions::new().write(true).open(path)?.set_len(len)
 }
 
-/// Overwrite the bytes `from..to` of the file at `path` with zeros.
 fn zero(path: &Path, from: u64, to: u64) -> io::Result<()> {
     let file = OpenOptions::new().write(true).open(path)?;
     let zeros = vec![0_u8; 1 << 16];
     let mut at = from;
     while at < to {
-        let n = zeros
-            .len()
-            .min(usize::try_from(to - at).unwrap_or(usize::MAX));
+        let n = zeros.len().min(usize::try_from(to - at).unwrap_or(usize::MAX));
         file.write_all_at(&zeros[..n], at)?;
         at += n as u64;
     }
@@ -398,35 +366,7 @@ mod tests {
     use std::process::ExitStatus;
 
     use super::*;
-
-    /// A directory under the temporary directory that is removed when it goes
-    /// out of scope, so that a test that fails part-way still cleans up.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        /// A new empty directory, named for the test and unique to this call.
-        fn new(name: &str) -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir()
-                .join(format!("hashtally-power-{name}-{}-{n}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).expect("a fresh directory");
-            Self(dir)
-        }
-
-        /// The directory.
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for Scratch {
-        /// Remove the directory, whatever is in it.
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::support::dir::TempDir;
 
     /// The device and inode of the file at `path`, as the journal names it.
     fn id(path: &Path) -> (u64, u64) {
@@ -434,13 +374,11 @@ mod tests {
         (meta.dev(), meta.ino())
     }
 
-    /// Write `bytes` to `path`, making its directories.
     fn put(path: &Path, bytes: &[u8]) {
         fs::create_dir_all(path.parent().expect("a parent")).expect("the directories");
         fs::write(path, bytes).expect("the file");
     }
 
-    /// One journal record.
     fn record(kind: u8, (dev, ino): (u64, u64), len: u64) -> Vec<u8> {
         let mut bytes = vec![kind, 0, 0, 0, 0, 0, 0, 0];
         for n in [dev, ino, len] {
@@ -491,11 +429,7 @@ mod tests {
             d.replay(record).unwrap();
             assert_eq!(d.synced.get(&key).copied(), *want, "after step {i}");
         }
-        assert_eq!(
-            d.synced.get(&other),
-            Some(&5),
-            "another file is not touched"
-        );
+        assert_eq!(d.synced.get(&other), Some(&5), "another file is not touched");
     }
 
     /// Two syncs of one file by two threads may be journaled in either order:
@@ -540,7 +474,7 @@ mod tests {
     /// a directory that is not there holds none.
     #[test]
     fn baseline_takes_every_file_below_whole() {
-        let dir = Scratch::new("baseline");
+        let dir = TempDir::new("baseline");
         let root = dir.path();
         put(&root.join("store/a"), &[1; 10]);
         put(&root.join("store/sub/deep/b"), &[1; 20]);
@@ -556,7 +490,7 @@ mod tests {
     /// A cut to the synced length, leaving alone what is not longer.
     #[test]
     fn drop_cuts_a_file_to_its_synced_length() {
-        let dir = Scratch::new("drop");
+        let dir = TempDir::new("drop");
         let root = dir.path();
         let content: Vec<u8> = (0..25).collect();
         put(&root.join("long"), &content);
@@ -583,15 +517,13 @@ mod tests {
     /// generator flips, and both happen.
     #[test]
     fn drop_removes_or_empties_a_file_that_was_never_synced() {
-        let dir = Scratch::new("never");
+        let dir = TempDir::new("never");
         let path = dir.path().join("new");
         let (mut removed, mut emptied) = (0, 0);
         for seed in 0..40 {
             put(&path, &[9; 12]);
             let mut rng = Rng::new(seed);
-            let report = Durable::default()
-                .revert(&[dir.path()], Cut::Drop, &mut rng)
-                .unwrap();
+            let report = Durable::default().revert(&[dir.path()], Cut::Drop, &mut rng).unwrap();
             assert_eq!(report.bytes_lost, 12);
             if path.exists() {
                 assert_eq!(fs::metadata(&path).unwrap().len(), 0);
@@ -602,16 +534,13 @@ mod tests {
                 removed += 1;
             }
         }
-        assert!(
-            removed > 5 && emptied > 5,
-            "removed {removed}, emptied {emptied}"
-        );
+        assert!(removed > 5 && emptied > 5, "removed {removed}, emptied {emptied}");
     }
 
     /// A torn cut keeps the synced bytes and a random prefix of the rest.
     #[test]
     fn torn_keeps_a_random_prefix_of_the_unsynced_tail() {
-        let dir = Scratch::new("torn");
+        let dir = TempDir::new("torn");
         let path = dir.path().join("log");
         let content: Vec<u8> = (0..100).collect();
         put(&path, &content);
@@ -633,13 +562,11 @@ mod tests {
     /// A zeroing keeps the length and blanks only what was not synced.
     #[test]
     fn zeros_keeps_the_length_and_blanks_the_tail() {
-        let dir = Scratch::new("zeros");
+        let dir = TempDir::new("zeros");
         let path = dir.path().join("log");
         put(&path, &vec![0xAA; 200_000]);
         let d = durable(&[(&path, 24)]);
-        let report = d
-            .revert(&[dir.path()], Cut::Zeros, &mut Rng::new(3))
-            .unwrap();
+        let report = d.revert(&[dir.path()], Cut::Zeros, &mut Rng::new(3)).unwrap();
         let after = fs::read(&path).unwrap();
         assert_eq!(after.len(), 200_000);
         assert!(after[..24].iter().all(|&b| b == 0xAA));
@@ -651,7 +578,7 @@ mod tests {
     /// length, and one that is truncated and grows again is cut back to it.
     #[test]
     fn a_truncation_then_a_sync_sets_the_synced_length() {
-        let dir = Scratch::new("truncate");
+        let dir = TempDir::new("truncate");
         let path = dir.path().join("f");
         put(&path, &[5; 70]);
         let key = id(&path);
@@ -659,19 +586,12 @@ mod tests {
         journal.extend(record(b'T', key, 40));
         let mut d = Durable::default();
         d.replay(&journal).unwrap();
-        d.revert(&[dir.path()], Cut::Drop, &mut Rng::new(0))
-            .unwrap();
-        assert_eq!(
-            fs::metadata(&path).unwrap().len(),
-            40,
-            "cut to the truncation"
-        );
+        d.revert(&[dir.path()], Cut::Drop, &mut Rng::new(0)).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 40, "cut to the truncation");
 
         put(&path, &[5; 70]);
         d.replay(&record(b'S', key, 70)).unwrap();
-        let report = d
-            .revert(&[dir.path()], Cut::Drop, &mut Rng::new(0))
-            .unwrap();
+        let report = d.revert(&[dir.path()], Cut::Drop, &mut Rng::new(0)).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), 70, "synced after it");
         assert_eq!(report.details, Vec::<String>::new());
     }
@@ -680,7 +600,7 @@ mod tests {
     /// number is new and not taken for the old one.
     #[test]
     fn a_removal_forgets_the_inode() {
-        let dir = Scratch::new("reuse");
+        let dir = TempDir::new("reuse");
         let path = dir.path().join("f");
         put(&path, &[5; 150]);
         let key = id(&path);
@@ -690,14 +610,11 @@ mod tests {
         forgot.replay(&record(b'U', key, 0)).unwrap();
 
         // Without the removal the inode is the old file, synced at 100.
-        kept.revert(&[dir.path()], Cut::Drop, &mut Rng::new(0))
-            .unwrap();
+        kept.revert(&[dir.path()], Cut::Drop, &mut Rng::new(0)).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), 100);
 
         put(&path, &[5; 150]);
-        forgot
-            .revert(&[dir.path()], Cut::Drop, &mut Rng::new(0))
-            .unwrap();
+        forgot.revert(&[dir.path()], Cut::Drop, &mut Rng::new(0)).unwrap();
         let len = fs::metadata(&path).ok().map(|m| m.len());
         assert!(matches!(len, None | Some(0)), "a new file: {len:?}");
     }
@@ -706,21 +623,15 @@ mod tests {
     /// generator that starts again touches them the same way.
     #[test]
     fn revert_visits_files_in_name_order_and_repeats_from_a_seed() {
-        let dir = Scratch::new("order");
+        let dir = TempDir::new("order");
         let mut outcomes = Vec::new();
         for run in 0..2 {
             let root = dir.path().join(format!("run{run}"));
             for name in ["b", "a", "z/x", "m", "z/a/y"] {
                 put(&root.join(name), &[1; 50]);
             }
-            let report = Durable::default()
-                .revert(&[&root], Cut::Torn, &mut Rng::new(11))
-                .unwrap();
-            outcomes.push((
-                names(&report, &root),
-                report.bytes_lost,
-                report.details.len(),
-            ));
+            let report = Durable::default().revert(&[&root], Cut::Torn, &mut Rng::new(11)).unwrap();
+            outcomes.push((names(&report, &root), report.bytes_lost, report.details.len()));
         }
         assert_eq!(outcomes[0], outcomes[1]);
         let order = &outcomes[0].0;
@@ -743,8 +654,7 @@ mod tests {
         assert!((800..1200).contains(&zeros), "{counts:?}");
     }
 
-    /// Whether a C compiler is there: the tests of the shim need one, and
-    /// say so when they skip.
+    /// Whether a C compiler is there: the tests of the shim need one.
     fn have_cc() -> bool {
         let found = Command::new(CC).arg("--version").output().is_ok();
         if !found {
@@ -757,9 +667,7 @@ mod tests {
     /// `LD_PRELOAD` that was there.
     #[test]
     fn env_names_the_shim_the_journal_and_the_crash() {
-        let shim = Shim {
-            path: PathBuf::from("/x/libhtshim.so"),
-        };
+        let shim = Shim { path: PathBuf::from("/x/libhtshim.so") };
         let plain = shim.env(Path::new("/j"), None);
         let preload = &plain[0].1;
         assert!(preload.starts_with("/x/libhtshim.so"), "{preload}");
@@ -767,10 +675,7 @@ mod tests {
         assert_eq!(plain.len(), 2);
         let crash = shim.env(Path::new("/j"), Some((17, Class::Meta)));
         assert_eq!(crash[2], ("HTSHIM_CRASH_AT".to_owned(), "17".to_owned()));
-        assert_eq!(
-            crash[3],
-            ("HTSHIM_CRASH_CLASS".to_owned(), "meta".to_owned())
-        );
+        assert_eq!(crash[3], ("HTSHIM_CRASH_CLASS".to_owned(), "meta".to_owned()));
         let all = shim.env(Path::new("/j"), Some((1, Class::All)));
         assert_eq!(all[3].1, "all");
     }
@@ -783,16 +688,13 @@ mod tests {
         if !have_cc() {
             return;
         }
-        let dir = Scratch::new("build");
+        let dir = TempDir::new("build");
         let out = dir.path().join("out");
         let first = Shim::build(&out).expect("the shim builds");
         let built = fs::metadata(&first.path).unwrap().modified().unwrap();
         let again = Shim::build(&out).expect("the shim is there");
         assert_eq!(first.path, again.path);
-        assert_eq!(
-            fs::metadata(&again.path).unwrap().modified().unwrap(),
-            built
-        );
+        assert_eq!(fs::metadata(&again.path).unwrap().modified().unwrap(), built);
 
         let bad = dir.path().join("bad.c");
         put(&bad, b"int main( { return nonsense; }\n");
@@ -828,7 +730,6 @@ mod tests {
     }
 
     impl Counted {
-        /// Whether a call of this kind is a crash point of `class`.
         fn counts(self, class: Class) -> bool {
             match self {
                 Self::Always => true,
@@ -841,25 +742,17 @@ mod tests {
     /// What a finished call has done to the directory, for the test to see.
     #[derive(Clone, Copy)]
     enum Effect {
-        /// Nothing that shows.
         Nothing,
-        /// The file is gone.
         Gone(&'static str),
-        /// The file has this length.
         Len(&'static str, u64),
     }
 
-    /// A `Step`, in fewer lines.
     const fn step(
         counted: Counted,
         records: &'static [(u8, &'static str, u64)],
         effect: Effect,
     ) -> Step {
-        Step {
-            counted,
-            records,
-            effect,
-        }
+        Step { counted, records, effect }
     }
 
     /// What `HELPER_C` does, step by step, in its order.
@@ -886,14 +779,13 @@ mod tests {
         step(Counted::FdatasyncOnly, &[], Effect::Nothing),
     ];
 
-    /// A C program that calls libc the way the node does. Before each step
-    /// it creates a file `step-N`, so that the test sees how far it got, and
-    /// it prints a line `id NAME DEV INO` for each file it makes. The steps
-    /// are `C_STEPS`: the first four sync and truncate, then two opens with
-    /// `O_TRUNC`, a rename over a file, an unlink, an unlink of a file with two
-    /// names, a rename over nothing, two calls that fail and must keep their
-    /// `errno`, `unlinkat`, `renameat`, a rename of a file onto itself (which
-    /// replaces nothing), a directory removed, and a directory synced.
+    /// A C program that calls libc the way the node does. Before each step it
+    /// creates a file `step-N`, so that the test sees how far it got, and it
+    /// prints a line `id NAME DEV INO` for each file it makes. The steps are
+    /// `C_STEPS`: syncs and truncations, opens with `O_TRUNC`, renames and
+    /// unlinks (of a file with two names too), two calls that fail and must
+    /// keep their `errno`, `unlinkat`, `renameat`, a rename of a file onto
+    /// itself (which replaces nothing), and a directory removed and synced.
     const HELPER_C: &str = r#"
 #define _GNU_SOURCE
 #include <errno.h>
@@ -1035,32 +927,24 @@ int main(int argc, char **argv) {
         step(Counted::Always, &[(b'S', "e", 7)], Effect::Nothing),
         step(Counted::Always, &[(b'U', "e", 0)], Effect::Gone("d")),
         step(Counted::Always, &[(b'U', "f", 0)], Effect::Gone("f")),
-        step(
-            Counted::Always,
-            &[(b'U', "sub/x", 0)],
-            Effect::Gone("sub/x"),
-        ),
+        step(Counted::Always, &[(b'U', "sub/x", 0)], Effect::Gone("sub/x")),
         step(Counted::Always, &[], Effect::Nothing),
     ];
 
     /// One run of a test program in a directory of its own.
     struct Ran {
         /// The directory of the run: `work` for the program, `journal.bin`.
-        dir: Scratch,
+        dir: TempDir,
         /// How the program ended.
         status: ExitStatus,
         /// The files it said it made: name to device and inode.
         ids: HashMap<String, (u64, u64)>,
-        /// What it printed.
         stdout: String,
-        /// What it complained of.
         stderr: String,
-        /// The journal it left.
         journal: Vec<u8>,
     }
 
     impl Ran {
-        /// The directory the program worked in.
         fn work(&self) -> PathBuf {
             self.dir.path().join("work")
         }
@@ -1069,14 +953,12 @@ int main(int argc, char **argv) {
     /// Run the command that `command` makes for a working directory, under the
     /// shim and with `crash`.
     fn launch(shim: &Shim, crash: Option<(u64, Class)>, command: &dyn Fn(&Path) -> Command) -> Ran {
-        let dir = Scratch::new("run");
+        let dir = TempDir::new("run");
         let work = dir.path().join("work");
         fs::create_dir(&work).unwrap();
         let journal = dir.path().join("journal.bin");
-        let output = command(&work)
-            .envs(shim.env(&journal, crash))
-            .output()
-            .expect("the program starts");
+        let output =
+            command(&work).envs(shim.env(&journal, crash)).output().expect("the program starts");
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let ids = stdout
             .lines()
@@ -1112,7 +994,6 @@ int main(int argc, char **argv) {
             .collect()
     }
 
-    /// Whether the effect of a call shows in the directory.
     fn shows(effect: Effect, work: &Path) -> bool {
         match effect {
             Effect::Nothing => true,
@@ -1142,12 +1023,7 @@ int main(int argc, char **argv) {
         }
         match dies {
             Some(_) => assert_eq!(ran.status.signal(), Some(9), "{what}: {:?}", ran.status),
-            None => assert!(
-                ran.status.success(),
-                "{what}: {:?} {}",
-                ran.status,
-                ran.stderr
-            ),
+            None => assert!(ran.status.success(), "{what}: {:?} {}", ran.status, ran.stderr),
         }
         let done = dies.map_or(steps.len(), |(i, _)| i);
         let want: Vec<_> = steps[..done]
@@ -1158,22 +1034,13 @@ int main(int argc, char **argv) {
         assert_eq!(decode(&ran.journal), want, "{what}: the journal");
         let work = ran.work();
         for step in &steps[..done] {
-            assert!(
-                shows(step.effect, &work),
-                "{what}: an earlier call did not show"
-            );
+            assert!(shows(step.effect, &work), "{what}: an earlier call did not show");
         }
         let started = dies.map_or(steps.len(), |(i, _)| i + 1);
         for n in 1..=started {
-            assert!(
-                work.join(format!("step-{n}")).exists(),
-                "{what}: step {n} began"
-            );
+            assert!(work.join(format!("step-{n}")).exists(), "{what}: step {n} began");
         }
-        assert!(
-            !work.join(format!("step-{}", started + 1)).exists(),
-            "{what}: ran on"
-        );
+        assert!(!work.join(format!("step-{}", started + 1)).exists(), "{what}: ran on");
         if let Some((i, after)) = dies {
             let effect = steps[i].effect;
             assert_eq!(
@@ -1196,21 +1063,12 @@ int main(int argc, char **argv) {
         }
     }
 
-    /// Compile `HELPER_C` into `dir` and return the program.
     fn compile_helper(dir: &Path) -> PathBuf {
         let (source, program) = (dir.join("helper.c"), dir.join("helper"));
         put(&source, HELPER_C.as_bytes());
-        let output = Command::new(CC)
-            .arg("-o")
-            .arg(&program)
-            .arg(&source)
-            .output()
-            .expect("cc runs");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let output =
+            Command::new(CC).arg("-o").arg(&program).arg(&source).output().expect("cc runs");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         program
     }
 
@@ -1222,7 +1080,7 @@ int main(int argc, char **argv) {
         if !have_cc() {
             return;
         }
-        let dir = Scratch::new("c-program");
+        let dir = TempDir::new("c-program");
         let shim = Shim::build(&dir.path().join("shim")).expect("the shim builds");
         let helper = compile_helper(dir.path());
         let run = |crash| {
@@ -1233,16 +1091,9 @@ int main(int argc, char **argv) {
             })
         };
         let whole = run(None);
-        let high: Vec<&str> = whole
-            .stdout
-            .lines()
-            .filter(|l| l.starts_with("journal-fd"))
-            .collect();
-        assert_eq!(
-            high,
-            ["journal-fd 1000 1"],
-            "the journal is out of the way and close-on-exec"
-        );
+        let high: Vec<&str> =
+            whole.stdout.lines().filter(|l| l.starts_with("journal-fd")).collect();
+        assert_eq!(high, ["journal-fd 1000 1"], "the journal is out of the way and close-on-exec");
         exercise(C_STEPS, &run);
     }
 
@@ -1254,7 +1105,7 @@ int main(int argc, char **argv) {
         if !have_cc() {
             return;
         }
-        let dir = Scratch::new("no-journal");
+        let dir = TempDir::new("no-journal");
         let shim = Shim::build(&dir.path().join("shim")).expect("the shim builds");
         let helper = compile_helper(dir.path());
         let cases: [&[(&str, &str)]; 3] = [
@@ -1283,12 +1134,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    /// The program that a test of a real Rust binary runs: this test
-    /// binary, with the name of this test as its filter. It does nothing
-    /// unless `HTSHIM_TEST_DIR` names a directory, and then it does what
-    /// `RUST_STEPS` says with `std`, as the node does: a `File` created and
-    /// appended to, `sync_all`, `sync_data`, `set_len`, `File::create` over a
-    /// file, `rename`, `remove_file`, `remove_dir_all` and a synced directory.
+    /// The program that a test of a real Rust binary runs: this test binary,
+    /// with the name of this test as its filter. It does nothing unless
+    /// `HTSHIM_TEST_DIR` names a directory, and then it does what `RUST_STEPS`
+    /// says with `std`, as the node does.
     #[test]
     fn rust_child_for_the_shim_test() {
         let Some(dir) = std::env::var_os("HTSHIM_TEST_DIR").map(PathBuf::from) else {
@@ -1296,11 +1145,8 @@ int main(int argc, char **argv) {
         };
         // The ids go before a newline, since the test harness has begun a line.
         let make = |name: &str, byte: u8, len: usize| {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .append(true)
-                .open(dir.join(name))
-                .unwrap();
+            let mut file =
+                OpenOptions::new().create_new(true).append(true).open(dir.join(name)).unwrap();
             file.write_all(&vec![byte; len]).unwrap();
             let meta = file.metadata().unwrap();
             println!("\nid {name} {} {}", meta.dev(), meta.ino());
@@ -1308,12 +1154,7 @@ int main(int argc, char **argv) {
         };
         let step = |n: usize| {
             let marker = dir.join(format!("step-{n}"));
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(marker)
-                .unwrap();
+            OpenOptions::new().create(true).write(true).truncate(false).open(marker).unwrap();
         };
         let mut a = make("a", b'a', 10);
         step(1);
@@ -1355,7 +1196,7 @@ int main(int argc, char **argv) {
     /// and waits: the calls before it stand, and none of them comes after.
     #[test]
     fn a_program_whose_power_is_off_does_nothing_more() {
-        let build = Scratch::new("off");
+        let build = TempDir::new("off");
         let shim = Shim::build(build.path()).expect("the shim");
         let helper = compile_helper(build.path());
         let (work, off) = (build.path().join("work"), build.path().join("off"));
@@ -1390,7 +1231,7 @@ int main(int argc, char **argv) {
     /// and the others are.
     #[test]
     fn a_disk_that_lies_answers_and_keeps_nothing() {
-        let build = Scratch::new("lie");
+        let build = TempDir::new("lie");
         let shim = Shim::build(build.path()).expect("the shim");
         let helper = compile_helper(build.path());
         let ran = launch(&shim, None, &|work| {
@@ -1399,11 +1240,8 @@ int main(int argc, char **argv) {
             command
         });
         assert!(ran.status.success(), "{}", ran.stderr);
-        let synced: Vec<(u64, u64)> = decode(&ran.journal)
-            .into_iter()
-            .filter(|r| r.0 == b'S')
-            .map(|r| (r.1, r.2))
-            .collect();
+        let synced: Vec<(u64, u64)> =
+            decode(&ran.journal).into_iter().filter(|r| r.0 == b'S').map(|r| (r.1, r.2)).collect();
         assert_eq!(synced, [ran.ids["b"], ran.ids["e"]]);
     }
 
@@ -1412,18 +1250,14 @@ int main(int argc, char **argv) {
         if !have_cc() {
             return;
         }
-        let dir = Scratch::new("rust-program");
+        let dir = TempDir::new("rust-program");
         let shim = Shim::build(&dir.path().join("shim")).expect("the shim builds");
         let exe = std::env::current_exe().expect("this binary");
         exercise(RUST_STEPS, &|crash| {
             launch(&shim, crash, &|work| {
                 let mut command = Command::new(&exe);
                 command
-                    .args([
-                        "rust_child_for_the_shim_test",
-                        "--nocapture",
-                        "--test-threads=1",
-                    ])
+                    .args(["rust_child_for_the_shim_test", "--nocapture", "--test-threads=1"])
                     .env("HTSHIM_TEST_DIR", work);
                 command
             })

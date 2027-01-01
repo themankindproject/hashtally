@@ -123,11 +123,7 @@ mod mutant {
                 .iter()
                 .zip(first..)
                 .map(|(tag, lsn)| Done {
-                    applied: if *tag == REMOVE {
-                        Applied::Removed
-                    } else {
-                        Applied::Added
-                    },
+                    applied: if *tag == REMOVE { Applied::Removed } else { Applied::Added },
                     lsn,
                 })
                 .collect()),
@@ -141,10 +137,7 @@ async fn append_operations(raft: &Raft, operations: Vec<Operation>) -> Answer {
     if let [operation] = operations.as_slice() {
         let operation = operation.clone();
         let done = raft.client_write(operation).await.map_err(refusal)?;
-        return Ok(vec![Done {
-            applied: done.data,
-            lsn: done.log_id.index,
-        }]);
+        return Ok(vec![Done { applied: done.data, lsn: done.log_id.index }]);
     }
     let mut results = raft
         .client_write_many(operations, WriteOption::default())
@@ -154,10 +147,9 @@ async fn append_operations(raft: &Raft, operations: Vec<Operation>) -> Answer {
     while let Some(result) = futures_util::StreamExt::next(&mut results).await {
         let result = result.map_err(|e| Refusal::Stopped(e.to_string()))?;
         match result {
-            Ok(response) => done.push(Done {
-                applied: response.response,
-                lsn: response.log_id.index,
-            }),
+            Ok(response) => {
+                done.push(Done { applied: response.response, lsn: response.log_id.index });
+            }
             Err(e) => return Err(client_refusal(e)),
         }
     }
@@ -196,7 +188,6 @@ pub(crate) struct Writes {
     /// The node's state, vote and membership: it changes with the leader and
     /// not with every entry.
     status: WatchReceiverOf<TypeConfig, RaftServerMetrics<TypeConfig>>,
-    /// Tells a leader that is there from one that has gone.
     contact: Contact,
     forwarder: Forwarder,
     /// The node's room for writes: without, this node refuses what it would
@@ -206,9 +197,7 @@ pub(crate) struct Writes {
 
 impl std::fmt::Debug for Writes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Writes")
-            .field("node", &self.node)
-            .finish_non_exhaustive()
+        f.debug_struct("Writes").field("node", &self.node).finish_non_exhaustive()
     }
 }
 
@@ -226,11 +215,7 @@ impl Members for Writes {
 
     fn address(&self, node: u64) -> Option<String> {
         let status = self.status.borrow_watched();
-        status
-            .membership_config
-            .membership()
-            .get_node(&node)
-            .map(|member| member.addr.clone())
+        status.membership_config.membership().get_node(&node).map(|member| member.addr.clone())
     }
 }
 
@@ -271,8 +256,7 @@ impl Writes {
 
     fn leader_in(&self, status: &RaftServerMetrics<TypeConfig>) -> Option<u64> {
         let silence = status.last_leader_contact.map(|at| at.elapsed());
-        self.contact
-            .leader(self.node, status.current_leader, silence)
+        self.contact.leader(self.node, status.current_leader, silence)
     }
 
     /// Let go of the connection to a leader that is no longer one, or that
@@ -282,9 +266,7 @@ impl Writes {
     }
 
     async fn forward(&self, leader: u64, batch: &Batch) -> Answer {
-        self.forwarder
-            .forward(leader, self, &batch.shared_body())
-            .await
+        self.forwarder.forward(leader, self, &batch.shared_body()).await
     }
 
     /// [`forward`](Self::forward) to `leader`, unless this node learns, while

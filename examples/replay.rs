@@ -32,32 +32,17 @@ type Clip = (String, usize, Query, SearchOptions);
 
 fn read_u32s(p: &Path) -> Vec<u32> {
     let b = std::fs::read(p).unwrap();
-    b.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| u32::from_le_bytes(c))
-        .collect()
+    b.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect()
 }
 
 fn read_u64s(p: &Path) -> Vec<u64> {
     let b = std::fs::read(p).unwrap();
-    b.as_chunks::<8>()
-        .0
-        .iter()
-        .map(|&c| u64::from_le_bytes(c))
-        .collect()
+    b.as_chunks::<8>().0.iter().map(|&c| u64::from_le_bytes(c)).collect()
 }
 
 fn uuid(hi: u64, lo: u64) -> String {
     let h = format!("{hi:016x}{lo:016x}");
-    format!(
-        "{}-{}-{}-{}-{}",
-        &h[0..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..32]
-    )
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
 /// Every posting of the dump, streamed from the two per-posting arrays.
@@ -76,10 +61,7 @@ fn load_rows(snap: &Path) -> Vec<Posting> {
         let m = chunk.min(n - i);
         rf.read_exact(&mut rb[..m * 4]).unwrap();
         tf.read_exact(&mut tb[..m * 4]).unwrap();
-        let (refs, times) = (
-            rb[..m * 4].as_chunks::<4>().0,
-            tb[..m * 4].as_chunks::<4>().0,
-        );
+        let (refs, times) = (rb[..m * 4].as_chunks::<4>().0, tb[..m * 4].as_chunks::<4>().0);
         for (&rc, &tc) in refs.iter().zip(times) {
             while offsets[k + 1] as usize <= i {
                 k += 1;
@@ -157,23 +139,15 @@ fn search_clips(cat: &Catalog, clips: &[Clip], snap: &Path, out: &Path) {
             }
             best = best.min(ms);
         }
-        let items: Vec<String> = cands
-            .iter()
-            .map(|c| candidate_json(c, &his, &los))
-            .collect();
+        let items: Vec<String> = cands.iter().map(|c| candidate_json(c, &his, &los)).collect();
         writeln!(
             jsonl,
             "{{\"name\":\"{name}\",\"rows\":{rows},\"candidates\":[{}]}}",
             items.join(",")
         )
         .unwrap();
-        writeln!(
-            csv,
-            "{name},{rows},{},{},{first:.3},{best:.3}",
-            q.hash_count(),
-            cands.len()
-        )
-        .unwrap();
+        writeln!(csv, "{name},{rows},{},{},{first:.3},{best:.3}", q.hash_count(), cands.len())
+            .unwrap();
     }
     eprintln!("searched {} clips", clips.len());
 }
@@ -218,19 +192,12 @@ fn map_catalog(_: &Path, _: bool) -> Catalog {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let (snap, fp, out) = (
-        Path::new(&args[1]),
-        Path::new(&args[2]),
-        Path::new(&args[3]),
-    );
+    let (snap, fp, out) = (Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]));
     let save = (args.get(4).map(String::as_str) == Some("--save")).then(|| Path::new(&args[5]));
     let mmap = args.iter().any(|a| a == "--mmap");
     let trusted = args.iter().any(|a| a == "--trusted");
-    let coding = if args.iter().any(|a| a == "--gaps") {
-        RefCoding::Gaps
-    } else {
-        RefCoding::Packed
-    };
+    let coding =
+        if args.iter().any(|a| a == "--gaps") { RefCoding::Gaps } else { RefCoding::Packed };
     let afc = snap.join("catalog.afc");
     let cat = if afc.exists() && save.is_none() {
         let t = Instant::now();
@@ -275,16 +242,8 @@ fn main() {
         eprintln!("catalog: {} references", cat.reference_count());
         if let Some(path) = save {
             let t = Instant::now();
-            cat.write_to(BufWriter::with_capacity(
-                1 << 23,
-                File::create(path).unwrap(),
-            ))
-            .unwrap();
-            eprintln!(
-                "wrote {} in {:.1} s",
-                path.display(),
-                t.elapsed().as_secs_f64()
-            );
+            cat.write_to(BufWriter::with_capacity(1 << 23, File::create(path).unwrap())).unwrap();
+            eprintln!("wrote {} in {:.1} s", path.display(), t.elapsed().as_secs_f64());
         }
         cat
     };

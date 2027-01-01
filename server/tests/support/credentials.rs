@@ -3,13 +3,8 @@
 //! called. The authority callers trust, the node's certificate for
 //! `localhost` and the loopback addresses, and two tokens for each role. Made
 //! once for the test process (`credentials()`) and written where a node is
-//! started; the test client (`crash/client.rs`) trusts the authority and sends
+//! started; the test client (`client.rs`) trusts the authority and sends
 //! the token of the role a route takes.
-
-#![allow(
-    dead_code,
-    reason = "each test that includes this file uses a part of it"
-)]
 
 use std::fmt::Write as _;
 use std::fs;
@@ -18,7 +13,7 @@ use std::sync::OnceLock;
 
 use hashtally_server::{Role, TokenSource, Tokens};
 
-use crate::certs::Authority;
+use super::certs::Authority;
 
 /// A name of the node's certificate, which a client verifies the node by.
 pub const CLIENT_NAME: &str = "localhost";
@@ -68,12 +63,7 @@ pub fn credentials() -> &'static Credentials {
                 .collect::<String>()
         };
         let tokens = Role::ALL.iter().map(|_| [token(), token()]).collect();
-        Credentials {
-            ca: authority.pem(),
-            cert,
-            key,
-            tokens,
-        }
+        Credentials { ca: authority.pem(), cert, key, tokens }
     })
 }
 
@@ -136,14 +126,10 @@ impl Credentials {
     /// The flags that give a node the files `write` made in `dir`.
     pub fn flags(&self, dir: &Path) -> Vec<String> {
         let files = self.write(dir);
-        [
-            ("--tls-cert", files.cert),
-            ("--tls-key", files.key),
-            ("--tokens", files.tokens),
-        ]
-        .into_iter()
-        .flat_map(|(flag, path)| [flag.to_owned(), path.display().to_string()])
-        .collect()
+        [("--tls-cert", files.cert), ("--tls-key", files.key), ("--tokens", files.tokens)]
+            .into_iter()
+            .flat_map(|(flag, path)| [flag.to_owned(), path.display().to_string()])
+            .collect()
     }
 }
 
@@ -168,9 +154,7 @@ pub fn authorized<B>(mut request: axum::http::Request<B>) -> axum::http::Request
     if !request.headers().contains_key("authorization")
         && let Some(bearer) = bearer_for(request.method().as_str(), request.uri().path())
     {
-        request
-            .headers_mut()
-            .insert("authorization", bearer.parse().expect("a header value"));
+        request.headers_mut().insert("authorization", bearer.parse().expect("a header value"));
     }
     request
 }

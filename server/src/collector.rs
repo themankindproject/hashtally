@@ -119,24 +119,18 @@ impl Stats {
         if report.skipped.is_some_and(|s| s != Skipped::NoCheckpoints) {
             self.skipped.fetch_add(1, Relaxed);
         }
-        self.deleted_checkpoints
-            .fetch_add(report.checkpoints_deleted as u64, Relaxed);
-        self.deleted_objects
-            .fetch_add(report.objects_deleted as u64, Relaxed);
-        self.deleted_chunks
-            .fetch_add(report.chunks_deleted as u64, Relaxed);
+        self.deleted_checkpoints.fetch_add(report.checkpoints_deleted as u64, Relaxed);
+        self.deleted_objects.fetch_add(report.objects_deleted as u64, Relaxed);
+        self.deleted_chunks.fetch_add(report.chunks_deleted as u64, Relaxed);
         self.deleted_bytes.fetch_add(report.bytes_deleted, Relaxed);
-        self.kept_checkpoints
-            .store(report.checkpoints_kept as u64, Relaxed);
+        self.kept_checkpoints.store(report.checkpoints_kept as u64, Relaxed);
         self.log_floor.store(report.log_floor.unwrap_or(0), Relaxed);
         self.waiting.store(report.waiting as u64, Relaxed);
         self.dangling.store(report.dangling_total as u64, Relaxed);
         self.last_millis.store(millis, Relaxed);
         if !report.interrupted {
             self.last_success.store(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs()),
+                SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
                 Relaxed,
             );
         }
@@ -234,10 +228,7 @@ impl Stats {
                 self.dangling.load(Relaxed),
             ),
         ] {
-            let _ = writeln!(
-                out,
-                "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
-            );
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}");
         }
     }
 }
@@ -362,10 +353,7 @@ impl<A: Archive> Task<A> {
         } else {
             self.log.error(
                 "archive_collect_failed",
-                &[
-                    ("error", text.as_str().into()),
-                    ("retry_ms", retry_ms.into()),
-                ],
+                &[("error", text.as_str().into()), ("retry_ms", retry_ms.into())],
             );
         }
     }
@@ -422,9 +410,7 @@ pub(crate) fn start<A: Archive + 'static>(
     log: Log,
     metrics: Arc<Metrics>,
 ) -> io::Result<Handle> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let (stop, stopped) = watch::channel(false);
     metrics.collector.enabled.store(true, Relaxed);
     let task = Task {
@@ -437,20 +423,15 @@ pub(crate) fn start<A: Archive + 'static>(
         failures: 0,
     };
     let cpus = cpus.to_vec();
-    let thread = thread::Builder::new()
-        .name("archive-collect".into())
-        .spawn(move || {
-            // Not in this crate's own tests: what they check is timing.
-            #[cfg(not(test))]
-            crate::priority::enter(crate::priority::MERGE, &cpus);
-            #[cfg(test)]
-            drop(cpus);
-            runtime.block_on(run(task, stopped));
-        })?;
-    Ok(Handle {
-        stop,
-        thread: Some(thread),
-    })
+    let thread = thread::Builder::new().name("archive-collect".into()).spawn(move || {
+        // Not in this crate's own tests: what they check is timing.
+        #[cfg(not(test))]
+        crate::priority::enter(crate::priority::MERGE, &cpus);
+        #[cfg(test)]
+        drop(cpus);
+        runtime.block_on(run(task, stopped));
+    })?;
+    Ok(Handle { stop, thread: Some(thread) })
 }
 
 /// Start collecting for the node `config` describes, if it is told to:
@@ -479,17 +460,11 @@ pub(crate) fn start_for(
         Err(e) => return Err(format!("the collector's work directory: {e}")),
     }
     fs::create_dir_all(&scratch).map_err(|e| format!("the collector's work directory: {e}"))?;
-    let opened: AnyArchive = archive
-        .backend
-        .open(0)
-        .map_err(|e| format!("the archive: {e}"))?;
+    let opened: AnyArchive = archive.backend.open(0).map_err(|e| format!("the archive: {e}"))?;
     start(
         opened,
         lead,
-        Settings {
-            policy: archive.retention,
-            every: archive.collect_every,
-        },
+        Settings { policy: archive.retention, every: archive.collect_every },
         scratch,
         &config.write_cpus,
         config.log.clone(),
@@ -549,10 +524,7 @@ mod tests {
             if condition(&text) {
                 return text;
             }
-            assert!(
-                started.elapsed() < Duration::from_secs(10),
-                "{what}: {text}"
-            );
+            assert!(started.elapsed() < Duration::from_secs(10), "{what}: {text}");
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -567,10 +539,7 @@ mod tests {
     }
 
     fn settings() -> Settings {
-        Settings {
-            policy: small(),
-            every: Duration::from_millis(60),
-        }
+        Settings { policy: small(), every: Duration::from_millis(60) }
     }
 
     #[test]
@@ -603,10 +572,7 @@ mod tests {
             .build()
             .expect("a runtime")
             .block_on(state(&sim.archive));
-        assert!(
-            !before.iter().any(|(k, _)| k == "collector/clock"),
-            "no pass wrote the clock"
-        );
+        assert!(!before.iter().any(|(k, _)| k == "collector/clock"), "no pass wrote the clock");
 
         // The leader: passes, and what they delete.
         leading.store(true, Relaxed);
@@ -614,50 +580,25 @@ mod tests {
             sample(t, "hashtally_archive_collector_passes_total") >= 2
         });
         assert_eq!(sample(&text, "hashtally_archive_collector_active"), 1);
-        assert!(
-            sample(
-                &text,
-                "hashtally_archive_collector_deleted_checkpoints_total"
-            ) > 0
-        );
+        assert!(sample(&text, "hashtally_archive_collector_deleted_checkpoints_total") > 0);
         assert!(sample(&text, "hashtally_archive_collector_deleted_objects_total") > 0);
         assert!(sample(&text, "hashtally_archive_collector_deleted_chunks_total") > 0);
         assert!(sample(&text, "hashtally_archive_collector_deleted_bytes_total") > 0);
         assert!(sample(&text, "hashtally_archive_collector_kept_checkpoints") >= 12);
         assert!(sample(&text, "hashtally_archive_collector_log_floor_lsn") > 0);
-        assert!(
-            sample(
-                &text,
-                "hashtally_archive_collector_last_success_timestamp_seconds"
-            ) > 0
-        );
+        assert!(sample(&text, "hashtally_archive_collector_last_success_timestamp_seconds") > 0);
         assert_eq!(sample(&text, "hashtally_archive_collector_errors_total"), 0);
-        assert_eq!(
-            sample(&text, "hashtally_archive_collector_dangling_checkpoints"),
-            0
-        );
-        assert_eq!(
-            sample(&text, "hashtally_archive_collector_waiting_objects"),
-            2
-        );
+        assert_eq!(sample(&text, "hashtally_archive_collector_dangling_checkpoints"), 0);
+        assert_eq!(sample(&text, "hashtally_archive_collector_waiting_objects"), 2);
 
         // Deposed: it stops, and the gauge says so.
         leading.store(false, Relaxed);
         until(&metrics, "the gauge to fall", |t| {
             sample(t, "hashtally_archive_collector_active") == 0
         });
-        let passes = sample(
-            &rendered(&metrics),
-            "hashtally_archive_collector_passes_total",
-        );
+        let passes = sample(&rendered(&metrics), "hashtally_archive_collector_passes_total");
         thread::sleep(Duration::from_millis(300));
-        assert_eq!(
-            sample(
-                &rendered(&metrics),
-                "hashtally_archive_collector_passes_total"
-            ),
-            passes
-        );
+        assert_eq!(sample(&rendered(&metrics), "hashtally_archive_collector_passes_total"), passes);
         handle.stop();
         let _ = fs::remove_dir_all(dir);
     }
@@ -738,37 +679,20 @@ mod tests {
         until(&metrics, "two failures", |t| {
             sample(t, "hashtally_archive_collector_errors_total") >= 2
         });
-        assert_eq!(
-            sample(
-                &rendered(&metrics),
-                "hashtally_archive_collector_passes_total"
-            ),
-            0
-        );
+        assert_eq!(sample(&rendered(&metrics), "hashtally_archive_collector_passes_total"), 0);
         down.refusing.store(false, Relaxed);
-        until(&metrics, "a pass", |t| {
-            sample(t, "hashtally_archive_collector_passes_total") >= 1
-        });
+        until(&metrics, "a pass", |t| sample(t, "hashtally_archive_collector_passes_total") >= 1);
         handle.stop();
         let text = String::from_utf8(
-            captured
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
+            captured.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
         )
         .expect("UTF-8");
         let lines: Vec<&str> = text.lines().collect();
         assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("archive_collect_failed") && l.contains("clock_skew")),
+            lines.iter().any(|l| l.contains("archive_collect_failed") && l.contains("clock_skew")),
             "{lines:?}"
         );
-        assert!(
-            lines.iter().any(|l| l.contains("archive_collected")),
-            "{lines:?}"
-        );
+        assert!(lines.iter().any(|l| l.contains("archive_collected")), "{lines:?}");
         let _ = fs::remove_dir_all(dir);
     }
 }
